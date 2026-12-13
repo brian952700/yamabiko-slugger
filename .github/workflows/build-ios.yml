@@ -193,6 +193,49 @@ jobs:
       - name: Build iOS IPA with MyGo
         run: go tool mygo build -platform ios
 
+      - name: Narrow NetworkExtension entitlement to packet-tunnel-provider & re-verify (signed builds)
+        if: steps.cfg.outputs.signed == 'true'
+        run: |
+          set -euo pipefail
+          IPA="$(cd dist/ios-arm64 && pwd)/$(ls dist/ios-arm64/*.ipa | head -n 1 | xargs basename)"
+          SIGN_ID="$(security find-identity -v -p codesigning | awk -F'"' '/Apple Distribution|iPhone Distribution|Apple Development/{print $2; exit}')"
+          if [ -z "$SIGN_ID" ]; then
+            echo "ERROR: No codesigning identity found in keychain" >&2
+            exit 1
+          fi
+          echo "Re-signing with trimmed NE entitlement using identity: $SIGN_ID"
+          WORK="$RUNNER_TEMP/resign-ipa"
+          rm -rf "$WORK" && mkdir -p "$WORK"
+          unzip -q "$IPA" -d "$WORK"
+          APP="$WORK/Payload/Yamabiko.app"
+          EXT="$APP/PlugIns/PacketTunnel.appex"
+
+          trim_and_sign() {
+            local bundle="$1"
+            local ent_in="$2"
+            local ent_out="$3"
+            codesign -d --entitlements "$ent_in" --xml "$bundle"
+            python3 - "$ent_in" "$ent_out" <<'PY'
+          import plistlib, sys
+          src, dst = sys.argv[1], sys.argv[2]
+          with open(src, "rb") as f:
+              ent = plistlib.load(f)
+          if "com.apple.developer.networking.networkextension" in ent:
+              ent["com.apple.developer.networking.networkextension"] = ["packet-tunnel-provider"]
+          with open(dst, "wb") as f:
+              plistlib.dump(ent, f)
+          PY
+            codesign --force --sign "$SIGN_ID" --entitlements "$ent_out" --generate-entitlement-der "$bundle"
+          }
+
+          trim_and_sign "$EXT" "$WORK/ext-orig.plist" "$WORK/ext-trimmed.plist"
+          trim_and_sign "$APP" "$WORK/app-orig.plist" "$WORK/app-trimmed.plist"
+          codesign --verify --deep --strict -vv "$APP"
+
+          rm -f "$IPA"
+          (cd "$WORK" && ditto -c -k --sequesterRsrc --keepParent Payload "$IPA")
+          ls -lh "$IPA"
+
       - name: Inspect built IPA metadata & signatures
         run: |
           set -euo pipefail
