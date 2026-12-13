@@ -1,0 +1,204 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+// Package obfs is tsubasa's outer obfuscation layer (Tier 0/1). It wraps every
+// wire datagram in a PSK-keyed keystream XOR with a fresh per-packet nonce, so
+// that:
+//
+//   - the cleartext session id + counter that the inner format exposes at the
+//     front of each datagram (a fixed-position, monotonically-increasing
+//     fingerprint) is hidden;
+//   - the body is uniform-keyed-random with no fixed prefix, so two packets
+//     share no static bytes; and
+//   - only a peer holding the PSK can un-obfuscate, so an active prober that
+//     replays or injects traffic gets nothing recognizable back.
+//
+// Keyed, and with no fixed bytes: a datagram looks like nothing in particular.
+//
+// # Constant overhead, runtime-switchable shaping (Tier 1)
+//
+// Every wrapped datagram has the SAME layout regardless of mode:
+//
+//	[prefix:5][nonce:12][body = pkt XOR keystream(nonce)]
+//
+// The 17-byte overhead never changes; only the CONTENT of the 5-byte prefix
+// depends on the mode:
+//
+//   - ModePlain: 5 random bytes (the whole datagram uniformly random, about
+//     four set bits a byte, like any other keyed-random transport).
+//   - ModeTLS: a TLS application-data record header (0x17 0x03 0x03 <len16>),
+//     so that the datagram begins as a TLS record does, for paths that treat
+//     traffic with no recognisable header differently.
+//
+// Because the overhead is mode-independent and the receiver ALWAYS strips a
+// fixed 17 bytes (the prefix content is decorative), the sender can flip modes
+// at any time with no re-negotiation, no auto-detection ambiguity, and no
+// change to the window-dodging size budget. The adaptive tuner (Tier 1) uses
+// this to probe which prefix a given path actually treats better and switch to
+// it mid-flow.
+//
+// The obfuscation key is separate from the data-plane keys; obfs provides no
+// confidentiality of its own (the inner AEAD does), only unlinkability + probe
+// resistance + entropy shaping.
+package obfs
+
+import (
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
+	"crypto/sha256"
+	"errors"
+	"sync/atomic"
+)
+
+// Wire layout constants. The overhead (prefixLen+nonceLen) is constant across
+// all modes so the mode can be switched at runtime without resizing.
+const (
+	prefixLen = 5  // decorative prefix slot (random in ModePlain, fake TLS header in ModeTLS)
+	nonceLen  = 12 // per-packet random nonce: 96-bit keeps the keystream-collision horizon ~2^48 (an 8-byte/64-bit nonce collides near 2^32 packets, which would leak that two flows share a PSK)
+	overhead  = prefixLen + nonceLen
+)
+
+// Mode selects what goes in the prefix slot. It can be changed at runtime via SetMode; both ends agree on overhead
+// (always constant) but only the SENDER's mode affects the bytes a given
+// datagram carries -- the receiver is mode-agnostic.
+type Mode int32
+
+const (
+	ModePlain Mode = iota // random prefix: the whole datagram uniformly random
+	ModeTLS               // a TLS application-data record header
+	ModeQUIC              // RFC 9000 QUIC 1-RTT short header (01xxxxxx + 4-byte pseudo-DCID)
+	ModeDTLS              // DTLS 1.2 application-data record header (17 fe fd 00 01)
+)
+
+// String renders a Mode for logs/scorecards.
+func (m Mode) String() string {
+	switch m {
+	case ModePlain:
+		return "plain"
+	case ModeTLS:
+		return "tls"
+	case ModeQUIC:
+		return "quic"
+	case ModeDTLS:
+		return "dtls"
+	default:
+		return "mode?"
+	}
+}
+
+// Obfuscator wraps/unwraps wire datagrams. Safe for concurrent use; the mode
+// may be changed concurrently with Wrap/Unwrap.
+type Obfuscator struct {
+	block   cipher.Block
+	cidMask [4]byte // PSK-derived mask turning session IDs into opaque QUIC DCIDs
+	mode    atomic.Int32
+}
+
+// New derives an AES-256 obfuscation key from the PSK (domain-separated from the
+// data-plane keys) and returns an Obfuscator using the given initial mode.
+func New(psk []byte, mode Mode) *Obfuscator {
+	key := sha256.Sum256(append([]byte("tsubasa-obfs-v1\x00"), psk...))
+	block, err := aes.NewCipher(key[:])
+	if err != nil {
+		panic("obfs: aes key: " + err.Error()) // 32 bytes is always valid
+	}
+	cidHash := sha256.Sum256(append([]byte("tsubasa-cid-v1\x00"), psk...))
+	o := &Obfuscator{block: block}
+	copy(o.cidMask[:], cidHash[:4])
+	o.mode.Store(int32(mode))
+	return o
+}
+
+// Overhead is the bytes added on the wire per datagram. It is CONSTANT across
+// modes, so callers reserve it once from the size budget and mode switches
+// never disturb window-dodging.
+func (o *Obfuscator) Overhead() int { return overhead }
+
+// Mode reports the current sender shaping.
+func (o *Obfuscator) Mode() Mode { return Mode(o.mode.Load()) }
+
+// SetMode changes the sender shaping at runtime. Subsequent Wrap calls use the
+// new prefix content; the receiver needs no coordination because Unwrap is
+// mode-agnostic and the overhead is unchanged.
+func (o *Obfuscator) SetMode(m Mode) { o.mode.Store(int32(m)) }
+
+// Wrap returns the obfuscated datagram: a 5-byte prefix (random, or a fake TLS
+// record header in ModeTLS), a fresh random nonce, then pkt XOR keystream(nonce).
+// The layout and length are identical in every mode.
+func (o *Obfuscator) Wrap(pkt []byte) []byte {
+	out := make([]byte, overhead+len(pkt))
+	nonce := out[prefixLen : prefixLen+nonceLen]
+	body := out[prefixLen+nonceLen:]
+	switch Mode(o.mode.Load()) {
+	case ModeTLS:
+		// Fake TLS application-data record header; length covers everything
+		// after the 5-byte header (nonce + body), matching a real record.
+		rlen := nonceLen + len(pkt)
+		out[0], out[1], out[2] = 0x17, 0x03, 0x03
+		out[3], out[4] = byte(rlen>>8), byte(rlen)
+		mustRand(nonce)
+	case ModeQUIC:
+		// RFC 9000 QUIC 1-RTT Short Header: Header Form=0, Fixed Bit=1,
+		// remaining 6 bits protected/random, followed by a 4-byte DCID.
+		// Data packets carry a stable per-session opaque DCID (sid ^ cidMask);
+		// handshake packets (sid=0) carry a fresh random DCID.
+		mustRand(out[:prefixLen+nonceLen])
+		out[0] = 0x40 | (out[0] & 0x3F)
+		if len(pkt) >= 4 && (pkt[0]|pkt[1]|pkt[2]|pkt[3]) != 0 {
+			out[1] = pkt[0] ^ o.cidMask[0]
+			out[2] = pkt[1] ^ o.cidMask[1]
+			out[3] = pkt[2] ^ o.cidMask[2]
+			out[4] = pkt[3] ^ o.cidMask[3]
+		}
+	case ModeDTLS:
+		// DTLS 1.2 Application Data magic + version + epoch 1.
+		out[0], out[1], out[2], out[3], out[4] = 0x17, 0xfe, 0xfd, 0x00, 0x01
+		mustRand(nonce)
+	default:
+		// Random prefix + nonce in one draw: no fixed bytes anywhere.
+		mustRand(out[:prefixLen+nonceLen])
+	}
+	o.xor(nonce, body, pkt)
+	return out
+}
+
+func mustRand(b []byte) {
+	if _, err := rand.Read(b); err != nil {
+		panic("obfs: random bytes: " + err.Error())
+	}
+}
+
+// Unwrap reverses Wrap, returning the inner wire datagram. It is mode-agnostic:
+// it always strips the constant 5-byte prefix and 12-byte nonce, so it decodes a
+// datagram regardless of which mode the sender used when wrapping it.
+func (o *Obfuscator) Unwrap(pkt []byte) ([]byte, error) {
+	if len(pkt) < overhead {
+		return nil, errors.New("obfs: datagram shorter than header")
+	}
+	nonce := pkt[prefixLen : prefixLen+nonceLen]
+	body := pkt[prefixLen+nonceLen:]
+	out := make([]byte, len(body))
+	o.xor(nonce, out, body)
+	return out, nil
+}
+
+// PeekSID un-obfuscates only the first four bytes of a wrapped datagram: the
+// session id of a data packet, or zero for a handshake-init. A server that holds
+// several keys uses it to find the one a datagram was wrapped under without
+// unwrapping the whole datagram once per key. ok is false for a datagram too
+// short to carry one.
+func (o *Obfuscator) PeekSID(pkt []byte) (sid uint32, ok bool) {
+	if len(pkt) < overhead+4 {
+		return 0, false
+	}
+	var b [4]byte
+	o.xor(pkt[prefixLen:prefixLen+nonceLen], b[:], pkt[overhead:overhead+4])
+	return uint32(b[0])<<24 | uint32(b[1])<<16 | uint32(b[2])<<8 | uint32(b[3]), true
+}
+
+// xor applies the AES-CTR keystream (IV = nonce padded to a block) to src->dst.
+func (o *Obfuscator) xor(nonce, dst, src []byte) {
+	var iv [aes.BlockSize]byte
+	copy(iv[:], nonce)
+	cipher.NewCTR(o.block, iv[:]).XORKeyStream(dst, src)
+}

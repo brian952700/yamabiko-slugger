@@ -1,0 +1,203 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+package relay
+
+import (
+	"context"
+	"fmt"
+	"net/netip"
+	"sync"
+	"time"
+
+	"github.com/AFK-in-RL/tsubasa/tun"
+)
+
+// tunDevice is the slice of *tun.Device the hub needs (so tests can fake it).
+type tunDevice interface {
+	Read([]byte) (int, error)
+	Write([]byte) (int, error)
+	SetReadDeadline(time.Time) error
+}
+
+// tunHub makes the VPN-mode server multi-client. A single device reader demuxes
+// each reply packet to the session that owns its inner destination IP, instead
+// of every session racing to read the shared device (which limited the plain
+// NewTunServer to one client). Client→server packets are written to the device
+// here too (the kernel routes/NATs them out), and the session registers its
+// inner IP the first time it sends, so replies find their way home.
+type tunHub struct {
+	dev  tunDevice
+	mu   sync.RWMutex
+	byIP map[netip.Addr]hubRoute // inner client IP -> owning session + its deliver fn
+}
+
+// hubRoute is a reply route plus the opaque token of the session that owns it, so
+// unregister can refuse to delete a route a newer session has taken over (the
+// same inner IP re-homing onto a fresh session on a transport switch).
+type hubRoute struct {
+	owner   any
+	deliver func([]byte)
+}
+
+func newTunHub(dev tunDevice) *tunHub {
+	return &tunHub{dev: dev, byIP: make(map[netip.Addr]hubRoute)}
+}
+
+func (h *tunHub) register(ip netip.Addr, owner any, deliver func([]byte)) {
+	h.mu.Lock()
+	h.byIP[ip] = hubRoute{owner: owner, deliver: deliver}
+	h.mu.Unlock()
+}
+
+// unregister removes ip's route only if owner still owns it. A stale session being
+// reaped therefore cannot delete a newer session that re-homed the same inner IP
+// (the dual-server transport=auto switch lands the client on a different Server's
+// session that shares this hub).
+func (h *tunHub) unregister(ip netip.Addr, owner any) {
+	h.mu.Lock()
+	if r, ok := h.byIP[ip]; ok && r.owner == owner {
+		delete(h.byIP, ip)
+	}
+	h.mu.Unlock()
+}
+
+func (h *tunHub) writeToDevice(pkt []byte) error {
+	_, err := h.dev.Write(pkt)
+	return err
+}
+
+// run reads reply packets from the device and routes each to the session that
+// owns its inner destination IP, until ctx is cancelled.
+func (h *tunHub) run(ctx context.Context) error {
+	buf := make([]byte, maxDatagram)
+	for {
+		if ctx.Err() != nil {
+			return nil
+		}
+		_ = h.dev.SetReadDeadline(time.Now().Add(time.Second))
+		n, err := h.dev.Read(buf)
+		if err != nil {
+			if isTimeout(err) {
+				continue
+			}
+			if ctx.Err() != nil {
+				return nil
+			}
+			return fmt.Errorf("relay: TUN hub read: %w", err)
+		}
+		_, dst, ok := innerIPs(buf[:n])
+		if !ok {
+			continue
+		}
+		h.mu.RLock()
+		r := h.byIP[dst]
+		h.mu.RUnlock()
+		if r.deliver == nil {
+			continue // no client owns this destination; drop
+		}
+		r.deliver(append([]byte(nil), buf[:n]...))
+	}
+}
+
+// hasAddr reports whether list already holds ip.
+func hasAddr(list []netip.Addr, ip netip.Addr) bool {
+	for _, a := range list {
+		if a == ip {
+			return true
+		}
+	}
+	return false
+}
+
+// innerIPs extracts the source and destination IP of an IPv4 or IPv6 packet.
+func innerIPs(pkt []byte) (src, dst netip.Addr, ok bool) {
+	if len(pkt) < 1 {
+		return netip.Addr{}, netip.Addr{}, false
+	}
+	switch pkt[0] >> 4 {
+	case 4:
+		if len(pkt) < 20 {
+			return netip.Addr{}, netip.Addr{}, false
+		}
+		ihl := int(pkt[0]&0x0f) * 4
+		total := int(pkt[2])<<8 | int(pkt[3])
+		if ihl < 20 || ihl > len(pkt) || total < ihl || total != len(pkt) {
+			return netip.Addr{}, netip.Addr{}, false
+		}
+		return netip.AddrFrom4([4]byte{pkt[12], pkt[13], pkt[14], pkt[15]}),
+			netip.AddrFrom4([4]byte{pkt[16], pkt[17], pkt[18], pkt[19]}), true
+	case 6:
+		if len(pkt) < 40 {
+			return netip.Addr{}, netip.Addr{}, false
+		}
+		payloadLen := int(pkt[4])<<8 | int(pkt[5])
+		if 40+payloadLen != len(pkt) {
+			return netip.Addr{}, netip.Addr{}, false
+		}
+		var s, d [16]byte
+		copy(s[:], pkt[8:24])
+		copy(d[:], pkt[24:40])
+		return netip.AddrFrom16(s), netip.AddrFrom16(d), true
+	}
+	return netip.Addr{}, netip.Addr{}, false
+}
+
+// hubUpstream is a session's write-only upstream in hub mode: client packets go
+// to the shared device; replies are delivered by the hub's reader, so ReadApp is
+// never used (the per-session pumpUpstream loop is not started in hub mode).
+type hubUpstream struct{ h *tunHub }
+
+func (u *hubUpstream) WriteApp(app []byte) error { return u.h.writeToDevice(app) }
+func (u *hubUpstream) ReadApp() ([]byte, error)  { return nil, errUpTimeout }
+func (u *hubUpstream) Close() error              { return nil }
+
+// registerHub records each inner (source) address a session sends from, so the
+// hub can route replies back to it. Every distinct address gets its own route:
+// a client is not one address — a TUN coming up emits IPv6 link-local traffic
+// before any IPv4, and registering only the first one seen would leave its real
+// address unrouted. addInner makes the add atomic against the reorderLoop (the
+// second writeUp caller) and the reaper's read, and caps how many a session may
+// claim; ss owns each route, so a later re-home onto a different session is not
+// clobbered when this one is reaped. The deliver closure encodes one reply over
+// the session's link to its current peer.
+func (s *Server) registerHub(ss *serverSession, clientPkt []byte) {
+	src, _, ok := innerIPs(clientPkt)
+	if !ok || !ss.addInner(src) {
+		return
+	}
+	s.hub.register(src, ss, func(reply []byte) {
+		peer, _ := ss.snapshot()
+		if peer == nil {
+			return
+		}
+		wires, err := ss.link.Encode(reply)
+		if err != nil {
+			return
+		}
+		for _, w := range wires {
+			if _, err := s.writeTo(ss, w, peer); err != nil {
+				return
+			}
+		}
+	})
+}
+
+// newMultiTunServerHub builds a multi-client UDP server bound to an existing hub
+// whose reader is driven externally (the dual UDP+TCP orchestrator).
+func newMultiTunServerHub(conn packetWire, hub *tunHub, cfg Config) *Server {
+	s := NewServer(conn, nil, cfg)
+	s.hub = hub
+	s.hubExternal = true
+	up := &hubUpstream{h: hub}
+	s.newUpstream = func(context.Context, uint32) (upConn, error) { return up, nil }
+	return s
+}
+
+// NewMultiTunServer is a VPN-mode server that serves many clients over one TUN
+// device, demultiplexing replies by inner destination IP. Each client must use a
+// distinct inner (tun-addr) address. Unlike NewTunServer it is not single-client.
+func NewMultiTunServer(conn packetWire, dev *tun.Device, cfg Config) *Server {
+	s := newMultiTunServerHub(conn, newTunHub(dev), cfg)
+	s.hubExternal = false // this Server owns and runs the hub reader
+	return s
+}

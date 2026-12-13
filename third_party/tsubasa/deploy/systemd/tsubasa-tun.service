@@ -1,0 +1,36 @@
+# tsubasa-tun — full-IP VPN (TCP/UDP/ICMP over the tsubasa wire), Linux only.
+# Needs CAP_NET_ADMIN + /dev/net/tun. With -gateway it also flips ip_forward and
+# installs NAT (auto-reverted on stop), so it runs less sandboxed than the relays.
+# Config lives in /etc/tsubasa/tun.env.
+[Unit]
+Description=tsubasa TUN VPN (full-IP over size-window-dodging transport)
+Documentation=https://github.com/AFK-in-RL/tsubasa
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+EnvironmentFile=/etc/tsubasa/tun.env
+ExecStart=/usr/local/bin/tsubasa-tun $TSUBASA_FLAGS
+Restart=on-failure
+RestartSec=5s
+# Graceful: on SIGTERM tsubasa removes the TUN device and (in -gateway mode)
+# reverts ip_forward, NAT and routes. Give the revert time to finish.
+KillSignal=SIGTERM
+TimeoutStopSec=20s
+LimitNOFILE=1048576
+
+# --- capabilities: TUN ioctls + ip/iptables/route management ---
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+DeviceAllow=/dev/net/tun rw
+NoNewPrivileges=yes
+# NOTE: -gateway writes /proc/sys/net/ipv4/ip_forward, so ProtectKernelTunables
+# must stay OFF for gateway mode. The remaining knobs are still safe:
+ProtectHome=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

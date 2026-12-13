@@ -1,0 +1,6 @@
+{
+  "ssh_options": ["-o", "BatchMode=yes", "-o", "ConnectTimeout=12", "-o", "StrictHostKeyChecking=yes"],
+  "client": {"ssh": ["root@client.example"], "dir": "/root/tsu-pathbench"},
+  "server": {"ssh": ["root@server.example"], "dir": "/root/tsu-pathbench", "address": "203.0.113.7"},
+  "base_port": 39300
+}

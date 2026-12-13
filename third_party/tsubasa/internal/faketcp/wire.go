@@ -1,0 +1,32 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+package faketcp
+
+import (
+	"errors"
+	"net/netip"
+	"time"
+)
+
+// ErrUnsupported is returned by Dial/Listen where raw-socket fake-TCP is not
+// available (any non-Linux build for now).
+var ErrUnsupported = errors.New("faketcp: unsupported on this platform")
+
+// WireConn is the client side of a fake-TCP wire: a connected datagram channel
+// (each Write is one tsubasa wire datagram carried as a TCP segment). It mirrors
+// the subset of *net.UDPConn the relay's client uses.
+type WireConn interface {
+	Read(b []byte) (int, error)
+	Write(b []byte) (int, error)
+	SetReadDeadline(t time.Time) error
+	Close() error
+}
+
+// WirePacketConn is the server side: an unconnected datagram channel that demuxes
+// peers by address, mirroring the subset of *net.UDPConn the relay's server uses.
+type WirePacketConn interface {
+	ReadFrom(b []byte) (int, netip.AddrPort, error)
+	WriteTo(b []byte, peer netip.AddrPort) (int, error)
+	SetReadDeadline(t time.Time) error
+	Close() error
+}

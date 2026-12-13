@@ -1,0 +1,922 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+<title>Yamabiko</title>
+<style>
+  :root {
+    --line: #008803;
+    --line-soft: rgba(0, 136, 3, 0.12);
+    --line-tint: rgba(0, 136, 3, 0.055);
+    --surface: #ffffff;
+    --ground: #f3f6f3;
+    --ink: #1a1e1a;
+    --ink-soft: rgba(26, 30, 26, 0.64);
+    --ink-faint: rgba(26, 30, 26, 0.42);
+    --rule: #e0e5e0;
+    --running: #008803;
+    --late: #d98200;
+    --stopped: #e5381e;
+    --code-bg: #eef2ee;
+    --tab-bg: rgba(255, 255, 255, 0.88);
+  }
+  [data-night="1"] {
+    --surface: #151917;
+    --ground: #0c0f0d;
+    --ink: #eef1ee;
+    --ink-soft: rgba(238, 241, 238, 0.68);
+    --ink-faint: rgba(238, 241, 238, 0.42);
+    --rule: #252d27;
+    --running: #4cc764;
+    --late: #f2b13a;
+    --stopped: #ff6b57;
+    --code-bg: #1b211d;
+    --tab-bg: rgba(21, 25, 23, 0.90);
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    height: 100%;
+    background: var(--ground);
+    color: var(--ink);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
+    font-size: 14px;
+    line-height: 1.45;
+    -webkit-font-smoothing: antialiased;
+    user-select: none;
+    overflow: hidden;
+  }
+
+  .shell {
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+  }
+
+  /* Top Header */
+  .topbar {
+    padding: calc(env(safe-area-inset-top, 12px) + 10px) 16px 12px;
+    background: var(--surface);
+    border-bottom: 1px solid var(--rule);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-shrink: 0;
+  }
+  .topbar-brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .topbar-brand img {
+    height: 28px;
+    width: auto;
+    object-fit: contain;
+  }
+  .topbar-meta {
+    font-size: 11px;
+    color: var(--ink-faint);
+    display: flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .line-dot {
+    width: 8px; height: 8px; border-radius: 50%; background: var(--line); display: inline-block;
+  }
+
+  /* Scrollable Content */
+  .content {
+    flex: 1;
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+    padding: 14px 14px calc(env(safe-area-inset-bottom, 0px) + 78px);
+  }
+  .tab-page { display: none; flex-direction: column; gap: 12px; max-width: 560px; margin: 0 auto; }
+  .tab-page.active { display: flex; }
+
+  /* Station Hero Card */
+  .station {
+    background: var(--surface);
+    border: 1px solid var(--rule);
+    border-radius: 16px;
+    overflow: hidden;
+  }
+  .station-stripe { height: 6px; background: var(--line); }
+  .station-body { padding: 16px; display: flex; flex-direction: column; gap: 14px; }
+  .station-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+  .kicker { font-size: 10.5px; letter-spacing: 0.08em; color: var(--ink-faint); font-weight: 700; text-transform: uppercase; }
+  .station-name { font-size: 23px; font-weight: 800; letter-spacing: -0.02em; margin-top: 2px; }
+  .station-addr { font-size: 12px; color: var(--ink-soft); font-family: ui-monospace, Menlo, monospace; margin-top: 2px; word-break: break-all; }
+
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 5px 11px; border-radius: 999px; font-size: 12px; font-weight: 700;
+    border: 1px solid var(--rule); background: var(--ground); color: var(--ink-soft);
+    flex-shrink: 0;
+  }
+  .pill .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ink-faint); }
+  .pill.connected { color: var(--running); border-color: color-mix(in srgb, var(--running) 35%, transparent); background: color-mix(in srgb, var(--running) 10%, transparent); }
+  .pill.connected .dot { background: var(--running); box-shadow: 0 0 0 3px color-mix(in srgb, var(--running) 22%, transparent); }
+  .pill.connecting { color: var(--late); border-color: color-mix(in srgb, var(--late) 35%, transparent); }
+  .pill.connecting .dot { background: var(--late); }
+
+  .badges { display: flex; flex-wrap: wrap; gap: 6px; }
+  .badge {
+    font-size: 11px; font-weight: 600; padding: 3px 8px; border-radius: 6px;
+    background: var(--ground); border: 1px solid var(--rule); color: var(--ink-soft);
+  }
+  .badge.ok { color: var(--running); border-color: color-mix(in srgb, var(--running) 32%, var(--rule)); }
+
+  /* Primary Connect Button */
+  .hero-btn {
+    width: 100%; border: none; border-radius: 13px; padding: 14px 16px;
+    font-size: 16px; font-weight: 700; cursor: pointer;
+    background: var(--line); color: #fff;
+    transition: transform 0.1s, opacity 0.15s;
+  }
+  .hero-btn:active { transform: scale(0.985); opacity: 0.92; }
+  .hero-btn.disconnect {
+    background: color-mix(in srgb, var(--stopped) 12%, var(--surface));
+    color: var(--stopped);
+    border: 1.5px solid color-mix(in srgb, var(--stopped) 42%, var(--rule));
+  }
+  .hero-btn:disabled { opacity: 0.5; }
+
+  /* Cards */
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--rule);
+    border-radius: 15px;
+    padding: 14px 15px;
+  }
+  .card-head {
+    display: flex; align-items: center; justify-content: space-between;
+    margin-bottom: 10px; gap: 8px;
+  }
+  .card-title { font-size: 13.5px; font-weight: 700; }
+  .card-sub { font-size: 11.5px; color: var(--ink-faint); }
+
+  /* FEC Scorecard (Mobile Stacked/Grid) */
+  .fec-row {
+    display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px;
+  }
+  .fec-cell {
+    background: var(--ground); border: 1px solid var(--rule); border-radius: 10px;
+    padding: 9px 10px;
+  }
+  .fec-cell.good {
+    border-color: color-mix(in srgb, var(--running) 42%, var(--rule));
+    background: color-mix(in srgb, var(--running) 8%, var(--ground));
+  }
+  .fec-lbl { font-size: 10.5px; color: var(--ink-faint); font-weight: 600; }
+  .fec-val { font-size: 18px; font-weight: 800; font-variant-numeric: tabular-nums; margin-top: 2px; }
+  .fec-sub { font-size: 10.5px; color: var(--ink-soft); margin-top: 2px; }
+
+  .score-strip {
+    margin-top: 10px; padding: 9px 12px; border-radius: 10px;
+    background: var(--line-tint); border: 1px solid color-mix(in srgb, var(--line) 30%, var(--rule));
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  }
+  .score-left { display: flex; align-items: baseline; gap: 8px; }
+  .score-grade { font-size: 20px; font-weight: 800; color: var(--line); }
+  .score-pts { font-size: 13px; font-weight: 700; font-variant-numeric: tabular-nums; }
+  .score-desc { font-size: 11.5px; color: var(--ink-soft); }
+
+  /* 2x2 Stats */
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .mini-stat {
+    background: var(--surface); border: 1px solid var(--rule); border-radius: 13px; padding: 12px 13px;
+  }
+  .mini-lbl { font-size: 11px; color: var(--ink-faint); }
+  .mini-val { font-size: 19px; font-weight: 800; font-variant-numeric: tabular-nums; margin-top: 2px; }
+  .mini-sub { font-size: 11px; color: var(--ink-soft); margin-top: 2px; }
+
+  /* Tracks */
+  .tracks { display: flex; flex-direction: column; gap: 7px; }
+  .track {
+    display: grid; grid-template-columns: 64px 66px 1fr 56px 54px;
+    align-items: center; gap: 8px;
+    padding: 8px 10px; border-radius: 9px; background: var(--ground); border: 1px solid var(--rule);
+    font-size: 12px; font-variant-numeric: tabular-nums;
+  }
+  .track-bar { height: 5px; border-radius: 99px; background: var(--rule); overflow: hidden; }
+  .track-fill { height: 100%; border-radius: 99px; background: var(--line); }
+  .track-fill.standby { background: var(--ink-faint); opacity: 0.55; }
+  .track-fill.dead { background: var(--stopped); }
+
+  /* Nodes & Forms */
+  .node-item {
+    padding: 12px 13px; border-radius: 12px; border: 1.5px solid var(--rule);
+    background: var(--ground); display: flex; flex-direction: column; gap: 8px;
+  }
+  .node-item.active { border-color: var(--line); background: var(--line-tint); }
+  .node-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .node-name { font-size: 15px; font-weight: 700; }
+  .node-addr { font-size: 12px; color: var(--ink-soft); font-family: ui-monospace, Menlo, monospace; }
+  .node-btns { display: flex; gap: 7px; flex-wrap: wrap; }
+
+  .btn {
+    border: 1px solid var(--rule); background: var(--surface); color: var(--ink);
+    border-radius: 9px; padding: 7px 12px; font-size: 12.5px; font-weight: 600; cursor: pointer;
+  }
+  .btn-primary { background: var(--line); border-color: var(--line); color: #fff; }
+  .btn-danger { color: var(--stopped); border-color: color-mix(in srgb, var(--stopped) 40%, var(--rule)); }
+
+  .field { display: flex; flex-direction: column; gap: 4px; margin-bottom: 10px; }
+  .field label { font-size: 11.5px; color: var(--ink-soft); font-weight: 600; }
+  input[type="text"], input[type="number"], select {
+    width: 100%; padding: 10px 11px; border-radius: 9px;
+    border: 1px solid var(--rule); background: var(--ground); color: var(--ink);
+    font-size: 13.5px; font-family: ui-monospace, Menlo, monospace; outline: none;
+    user-select: text;
+  }
+  input:focus, select:focus { border-color: var(--line); }
+
+  /* Logs */
+  .log-box {
+    background: var(--code-bg); border: 1px solid var(--rule); border-radius: 10px;
+    padding: 10px 11px; height: 280px; overflow-y: auto;
+    font-family: ui-monospace, Menlo, monospace; font-size: 11.5px; line-height: 1.5;
+    white-space: pre-wrap; word-break: break-word; user-select: text;
+  }
+
+  /* Palette */
+  .palette { display: flex; flex-wrap: wrap; gap: 8px; }
+  .line-chip {
+    display: flex; align-items: center; gap: 6px; padding: 7px 11px;
+    border-radius: 999px; border: 1.5px solid var(--rule); background: var(--ground);
+    font-size: 12px; font-weight: 600; cursor: pointer; color: var(--ink);
+  }
+  .line-chip.active { border-color: var(--line); background: var(--line-soft); }
+
+  /* Bottom iOS Tab Bar */
+  .tabbar {
+    position: fixed; left: 0; right: 0; bottom: 0;
+    background: var(--tab-bg);
+    -webkit-backdrop-filter: blur(18px);
+    backdrop-filter: blur(18px);
+    border-top: 1px solid var(--rule);
+    padding: 6px 10px calc(env(safe-area-inset-bottom, 0px) + 6px);
+    display: grid; grid-template-columns: repeat(3, 1fr);
+    z-index: 30;
+  }
+  .tab-btn {
+    border: none; background: transparent; color: var(--ink-faint);
+    display: flex; flex-direction: column; align-items: center; gap: 3px;
+    font-size: 10.5px; font-weight: 600; padding: 4px 0; cursor: pointer;
+  }
+  .tab-btn.active { color: var(--line); }
+  .tab-btn svg { width: 21px; height: 21px; stroke: currentColor; fill: none; stroke-width: 1.85; stroke-linecap: round; stroke-linejoin: round; }
+
+  .toast {
+    position: fixed; left: 50%; bottom: calc(env(safe-area-inset-bottom, 0px) + 74px);
+    transform: translateX(-50%) translateY(10px);
+    background: var(--ink); color: var(--surface);
+    padding: 9px 15px; border-radius: 999px; font-size: 12.5px; font-weight: 600;
+    opacity: 0; pointer-events: none; transition: all 0.2s; z-index: 90; white-space: nowrap;
+  }
+  .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+  .preview-note {
+    display: none; padding: 9px 12px; border-radius: 10px; font-size: 12px;
+    background: color-mix(in srgb, var(--late) 12%, var(--surface));
+    border: 1px solid color-mix(in srgb, var(--late) 35%, var(--rule));
+    color: var(--ink);
+  }
+  .preview-note.show { display: block; }
+</style>
+</head>
+<body>
+<div class="shell">
+  <header class="topbar">
+    <div class="topbar-brand">
+      <img id="brandLogo" src="logo.png" alt="Yamabiko" />
+      <div class="topbar-meta">
+        <span class="line-dot"></span>
+        <span id="lineLabel">Yamabiko やまびこ</span>
+      </div>
+    </div>
+    <button class="btn" id="nightQuickBtn" style="padding:5px 10px; font-size:12px;">夜间</button>
+  </header>
+
+  <main class="content">
+    <!-- TAB 1: SERVICE -->
+    <section class="tab-page active" id="tab-service">
+      <div class="preview-note" id="previewNote">
+        当前运行在桌面预览模式（macOS）；打包安装到 iPhone 后点击下方按钮即可拉起系统 VPN 扩展。
+      </div>
+
+      <div class="station">
+        <div class="station-stripe"></div>
+        <div class="station-body">
+          <div class="station-top">
+            <div style="min-width:0;">
+              <div class="kicker">TSUBASA STEALTH · iOS VPN</div>
+              <div class="station-name" id="activeName">尚未添加节点</div>
+              <div class="station-addr" id="activeAddr">请前往「节点管理」导入或新建节点</div>
+            </div>
+            <div class="pill" id="statusPill">
+              <span class="dot"></span>
+              <span id="statusText">未连接</span>
+            </div>
+          </div>
+
+          <div class="badges" id="featureBadges" style="display:none;">
+            <span class="badge ok">X25519 + 256-bit PSK</span>
+            <span class="badge" id="badgeObfs">obfs=quic</span>
+            <span class="badge" id="badgeHop">端口跳跃</span>
+            <span class="badge" id="badgeTls">TLS 回落</span>
+          </div>
+
+          <button class="hero-btn" id="connectBtn">连接 VPN 隧道</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div class="card-title">FEC 抗丢包成效 (tsubasa scorecard)</div>
+          <div class="card-sub" id="fecModeText">等待连接</div>
+        </div>
+        <div class="fec-row">
+          <div class="fec-cell">
+            <div class="fec-lbl">公网原始丢包</div>
+            <div class="fec-val" id="fecRaw">-- %</div>
+            <div class="fec-sub">下行 FEC 前</div>
+          </div>
+          <div class="fec-cell">
+            <div class="fec-lbl">FEC / HARQ</div>
+            <div class="fec-val" id="fecMasked">-- %</div>
+            <div class="fec-sub" id="fecCount">补回 -- 包</div>
+          </div>
+          <div class="fec-cell good" id="fecResCell">
+            <div class="fec-lbl">应用层残余</div>
+            <div class="fec-val" id="fecResidual" style="color:var(--running)">-- %</div>
+            <div class="fec-sub">目标 ≤ 0.1%</div>
+          </div>
+        </div>
+        <div class="score-strip">
+          <div class="score-left">
+            <span class="score-grade" id="scoreGrade">--</span>
+            <span class="score-pts" id="scorePts">-- / 100</span>
+          </div>
+          <span class="score-desc" id="scoreDesc">未采样</span>
+        </div>
+      </div>
+
+      <div class="grid2">
+        <div class="mini-stat">
+          <div class="mini-lbl">最小延迟 (Min RTT)</div>
+          <div class="mini-val" id="statMinRtt">-- ms</div>
+          <div class="mini-sub" id="statCurRtt">当前 -- ms</div>
+        </div>
+        <div class="mini-stat">
+          <div class="mini-lbl">路径 PMTU / 传输</div>
+          <div class="mini-val" id="statMtu">-- B</div>
+          <div class="mini-sub" id="statTransport">auto (UDP/TLS)</div>
+        </div>
+        <div class="mini-stat">
+          <div class="mini-lbl">累计下行</div>
+          <div class="mini-val" id="statDown">--</div>
+          <div class="mini-sub" id="statDelivered">已交付 -- 包</div>
+        </div>
+        <div class="mini-stat">
+          <div class="mini-lbl">累计上行</div>
+          <div class="mini-val" id="statUp">--</div>
+          <div class="mini-sub" id="statUptime">运行时长 --</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div class="card-title">多路径轨道 (上行探测)</div>
+          <div class="card-sub" id="tracksSub">未运行</div>
+        </div>
+        <div class="tracks" id="tracksList"></div>
+      </div>
+    </section>
+
+    <!-- TAB 2: NODES -->
+    <section class="tab-page" id="tab-nodes">
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <div class="card-title">已添加节点</div>
+            <div class="card-sub">支持 tsubasa:// 链接导入或手动添加</div>
+          </div>
+          <button class="btn" id="btnNewNode" style="padding:5px 10px; font-size:12px;">+ 新建节点</button>
+        </div>
+        <div style="display:flex; flex-direction:column; gap:10px;" id="nodesList"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div class="card-title">导入 tsubasa:// 链接</div>
+        </div>
+        <div class="field">
+          <label>分享链接或 名称=主机:端口</label>
+          <input type="text" id="importInput" placeholder="tsubasa://密码@IP:端口?obfs=quic&sni=域名#名称" />
+        </div>
+        <div class="field">
+          <label>自定义名称（可选）</label>
+          <input type="text" id="importName" placeholder="例如 my-vps" />
+        </div>
+        <button class="btn btn-primary" id="btnImport" style="width:100%; padding:10px;">导入并设为当前节点</button>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div class="card-title" id="editorTitle">手动新建节点</div>
+          <div class="card-sub">保存后下次连接生效</div>
+        </div>
+        <div class="field"><label>节点名称</label><input type="text" id="edName" placeholder="例如 my-vps" /></div>
+        <div class="field"><label>服务器 (IP:端口)</label><input type="text" id="edServer" placeholder="1.2.3.4:15300" /></div>
+        <div class="field"><label>连接密钥 (PSK Password)</label><input type="text" id="edPassword" placeholder="服务端配置的连接密钥" /></div>
+        <div class="grid2">
+          <div class="field"><label>虚拟 IP (避免与 Mac 冲突)</label><input type="text" id="edTunAddr" placeholder="10.9.0.3/24" /></div>
+          <div class="field"><label>多路径数 (1-8)</label><input type="number" id="edPaths" min="1" max="8" value="4" /></div>
+        </div>
+        <div class="grid2">
+          <div class="field">
+            <label>UDP 伪装模式</label>
+            <select id="edObfs">
+              <option value="quic">quic (RFC9000 1-RTT)</option>
+              <option value="dtls">dtls (DTLS 1.2)</option>
+              <option value="none">none (纯随机)</option>
+              <option value="tls">tls (旧兼容)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>传输模式</label>
+            <select id="edTransport">
+              <option value="auto">auto (UDP→TLS)</option>
+              <option value="udp">udp</option>
+              <option value="tcp">tcp (TLS)</option>
+            </select>
+          </div>
+        </div>
+        <div class="grid2">
+          <div class="field"><label>端口跳跃范围</label><input type="text" id="edPortHop" placeholder="15000-15999" /></div>
+          <div class="field"><label>TLS 回落 SNI 域名</label><input type="text" id="edSni" placeholder="vpn.example.com" /></div>
+        </div>
+        <button class="btn btn-primary" id="btnSaveNode" style="width:100%; padding:10px;">创建并设为当前节点</button>
+      </div>
+    </section>
+
+    <!-- TAB 3: LOGS & THEME -->
+    <section class="tab-page" id="tab-logs">
+      <div class="card">
+        <div class="card-head">
+          <div class="card-title">新干线主题配色</div>
+          <div class="card-sub">同步官方 Yamabiko 配色方案</div>
+        </div>
+        <div class="palette" id="paletteWrap"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div class="card-title">PacketTunnel 扩展日志</div>
+          <button class="btn" id="btnRefreshLogs" style="padding:4px 9px; font-size:11.5px;">刷新</button>
+        </div>
+        <div class="log-box" id="logBox">等待连接日志…</div>
+      </div>
+    </section>
+  </main>
+
+  <nav class="tabbar">
+    <button class="tab-btn active" data-tab="service">
+      <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M7 20h10M12 16v4M7 10h10"/></svg>
+      <span>运行看板</span>
+    </button>
+    <button class="tab-btn" data-tab="nodes">
+      <svg viewBox="0 0 24 24"><circle cx="6" cy="6" r="3"/><circle cx="18" cy="6" r="3"/><circle cx="12" cy="18" r="3"/><path d="M8.5 7.5 11 15.2M15.5 7.5 13 15.2"/></svg>
+      <span>节点管理</span>
+    </button>
+    <button class="tab-btn" data-tab="logs">
+      <svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h10"/></svg>
+      <span>日志外观</span>
+    </button>
+  </nav>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+const LINES = [
+  { name: 'Yamabiko', kana: 'やまびこ', color: '#008803', night: '#4cc764' },
+  { name: 'Tsubasa',  kana: 'つばさ',   color: '#6A3D9A', night: '#a67cd6' },
+  { name: 'Hayabusa', kana: 'はやぶさ', color: '#00866B', night: '#3ec4a8' },
+  { name: 'Komachi',  kana: 'こまち',   color: '#C8102E', night: '#ef5b72' },
+  { name: 'Kagayaki', kana: 'かがやき', color: '#1F4E9D', night: '#6695e6' },
+  { name: 'Toki',     kana: 'とき',     color: '#D9457A', night: '#f27da8' },
+];
+
+let appState = null;
+let cardSamples = [];
+let busy = false;
+let editingNodeId = '';
+
+async function api(path, body) {
+  const opts = body !== undefined
+    ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }
+    : { method: 'GET' };
+  const res = await fetch('api://localhost' + path, opts);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+  return data;
+}
+
+function toast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.classList.add('show');
+  clearTimeout(window.__tt);
+  window.__tt = setTimeout(() => el.classList.remove('show'), 2600);
+}
+
+function esc(s) {
+  return String(s || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+function fmtBytes(n) {
+  if (!n || n < 0) return '0 B';
+  const u = ['B', 'KB', 'MB', 'GB'];
+  let i = 0, v = n;
+  while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
+  return (v >= 100 || i === 0 ? v.toFixed(0) : v.toFixed(1)) + ' ' + u[i];
+}
+
+function fmtDur(sec) {
+  if (!sec || sec <= 0) return '--';
+  const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60;
+  if (h > 0) return `${h}h ${m}m`;
+  if (m > 0) return `${m}m ${s}s`;
+  return `${s}s`;
+}
+
+function applyLook(look) {
+  const idx = (look && look.line) || 0;
+  const night = !!(look && look.night);
+  const l = LINES[idx] || LINES[0];
+  const accent = night ? l.night : l.color;
+  document.documentElement.setAttribute('data-night', night ? '1' : '0');
+  document.documentElement.style.setProperty('--line', accent);
+  document.documentElement.style.setProperty('--line-soft', accent + (night ? '24' : '1a'));
+  document.documentElement.style.setProperty('--line-tint', accent + (night ? '14' : '0d'));
+  document.getElementById('lineLabel').textContent = `${l.name} ${l.kana}`;
+  document.getElementById('nightQuickBtn').textContent = night ? '日间' : '夜间';
+  document.getElementById('brandLogo').src = night ? 'logo-night.png' : 'logo.png';
+  document.querySelectorAll('.line-chip').forEach((c, i) => c.classList.toggle('active', i === idx));
+}
+
+function buildPalette() {
+  const wrap = document.getElementById('paletteWrap');
+  wrap.innerHTML = '';
+  LINES.forEach((l, i) => {
+    const b = document.createElement('button');
+    b.className = 'line-chip';
+    b.innerHTML = `<span class="line-dot" style="background:${l.color}"></span>${l.name} ${l.kana}`;
+    b.onclick = async () => {
+      if (!appState) return;
+      appState.look = { line: i, night: !!(appState.look && appState.look.night) };
+      applyLook(appState.look);
+      await api('/look', appState.look).catch(() => {});
+    };
+    wrap.appendChild(b);
+  });
+}
+
+function activeNode() {
+  if (!appState || !appState.nodes) return null;
+  return appState.nodes.find(n => n.id === appState.active_id) || appState.nodes[0] || null;
+}
+
+function switchTab(tabName) {
+  document.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === tabName));
+  document.querySelectorAll('.tab-page').forEach(p => p.classList.toggle('active', p.id === 'tab-' + tabName));
+  if (tabName === 'nodes') fillEditor(activeNode());
+}
+
+function fillEditor(n) {
+  if (!n) {
+    editingNodeId = '';
+    document.getElementById('editorTitle').textContent = '手动新建节点';
+    document.getElementById('btnSaveNode').textContent = '创建并设为当前节点';
+    document.getElementById('edName').value = '';
+    document.getElementById('edServer').value = '';
+    document.getElementById('edPassword').value = '';
+    document.getElementById('edTunAddr').value = '10.9.0.3/24';
+    document.getElementById('edPaths').value = 4;
+    document.getElementById('edObfs').value = 'quic';
+    document.getElementById('edTransport').value = 'auto';
+    document.getElementById('edPortHop').value = '15000-15999';
+    document.getElementById('edSni').value = '';
+    return;
+  }
+  editingNodeId = n.id || '';
+  document.getElementById('editorTitle').textContent = '编辑当前节点参数';
+  document.getElementById('btnSaveNode').textContent = '保存节点配置';
+  document.getElementById('edName').value = n.name || '';
+  document.getElementById('edServer').value = n.server || '';
+  document.getElementById('edPassword').value = n.password || '';
+  document.getElementById('edTunAddr').value = n.tun_addr || '10.9.0.3/24';
+  document.getElementById('edPaths').value = n.paths || 4;
+  document.getElementById('edObfs').value = n.obfs_prefix || 'quic';
+  document.getElementById('edTransport').value = n.transport || 'auto';
+  document.getElementById('edPortHop').value = n.port_hop || '';
+  document.getElementById('edSni').value = n.tcp_sni || '';
+}
+
+function updateScorecard(st) {
+  const now = Date.now();
+  const loss = Math.max(0, (st.loss_pct || 0) / 100);
+  const delivered = st.delivered || 0;
+  const recovered = st.recovered || 0;
+  const rtt = st.rtt_ms || 0;
+  const minRtt = st.min_rtt_ms || 0;
+
+  if (cardSamples.length && delivered < cardSamples[cardSamples.length - 1].delivered) cardSamples = [];
+  cardSamples.push({ ts: now, rtt, minRtt, loss, delivered, recovered });
+  while (cardSamples.length > 2 && cardSamples[0].ts < now - 60000) cardSamples.shift();
+
+  const first = cardSamples[0], last = cardSamples[cardSamples.length - 1];
+  const avgLoss = cardSamples.reduce((a, s) => a + s.loss, 0) / cardSamples.length;
+  const dDel = Math.max(0, last.delivered - first.delivered);
+  const dRec = Math.max(0, last.recovered - first.recovered);
+
+  let masked = 0, modeTxt = '采样中…';
+  if (dDel >= 10) {
+    masked = dRec / dDel;
+    modeTxt = `近 60s 滑窗 (Δ${dRec}/${dDel})`;
+  } else if (delivered > 0) {
+    masked = recovered / delivered;
+    modeTxt = `累计 (${recovered}/${delivered})`;
+  }
+  const residual = Math.max(0, avgLoss - masked);
+
+  const rtts = cardSamples.map(s => s.rtt).filter(v => v > 0).sort((a, b) => a - b);
+  const p95 = rtts.length ? rtts[Math.min(rtts.length - 1, Math.floor(rtts.length * 0.95))] : rtt;
+  let winMin = minRtt;
+  for (const s of cardSamples) if (s.minRtt > 0 && (winMin === 0 || s.minRtt < winMin)) winMin = s.minRtt;
+
+  let score = 100 - Math.min(60, residual * 100 * 12);
+  let jitter = 0;
+  if (winMin > 0 && p95 > winMin) {
+    jitter = p95 - winMin;
+    score -= Math.min(25, (jitter / winMin) * 100 * 0.5);
+  }
+  score = Math.max(0, Math.round(score));
+
+  let grade = 'F', verdict = '较差', color = 'var(--stopped)';
+  if (score >= 90) { grade = 'A'; verdict = '健康'; color = 'var(--running)'; }
+  else if (score >= 75) { grade = 'B'; verdict = '良好'; color = 'var(--running)'; }
+  else if (score >= 60) { grade = 'C'; verdict = '可用'; color = 'var(--late)'; }
+  else if (score >= 40) { grade = 'D'; verdict = '降级'; color = 'var(--late)'; }
+
+  document.getElementById('fecModeText').textContent = modeTxt;
+  document.getElementById('fecRaw').textContent = (avgLoss * 100).toFixed(2) + '%';
+  document.getElementById('fecMasked').textContent = (masked * 100).toFixed(1) + '%';
+  document.getElementById('fecCount').textContent = `补回 ${recovered} 包`;
+  document.getElementById('fecResidual').textContent = (residual * 100).toFixed(2) + '%';
+  document.getElementById('scoreGrade').textContent = grade;
+  document.getElementById('scoreGrade').style.color = color;
+  document.getElementById('scorePts').textContent = `${score} / 100`;
+  document.getElementById('scoreDesc').textContent = `${verdict} · P95 抖动 +${Math.round(jitter)} ms`;
+}
+
+function render(data, syncEditor = false) {
+  appState = data;
+  applyLook(data.look);
+  document.getElementById('previewNote').classList.toggle('show', !data.vpn_supported);
+
+  const node = activeNode();
+  const badgesEl = document.getElementById('featureBadges');
+  if (node) {
+    document.getElementById('activeName').textContent = node.name;
+    document.getElementById('activeAddr').textContent = `${node.server} · ${node.tun_addr}`;
+    document.getElementById('badgeObfs').textContent = `obfs=${node.obfs_prefix || 'quic'}`;
+    document.getElementById('badgeHop').textContent = node.port_hop ? `端口跳跃 ${node.port_hop}` : '单端口';
+    document.getElementById('badgeTls').textContent = node.tcp_sni ? `TLS(${node.tcp_sni})` : '纯 UDP';
+    badgesEl.style.display = 'flex';
+    if (syncEditor) fillEditor(node);
+  } else {
+    document.getElementById('activeName').textContent = '尚未添加节点';
+    document.getElementById('activeAddr').textContent = '请前往「节点管理」导入 tsubasa:// 链接或手动添加';
+    badgesEl.style.display = 'none';
+    if (syncEditor) fillEditor(null);
+  }
+
+  const vs = data.vpn_status || 'disconnected';
+  const pill = document.getElementById('statusPill');
+  const btn = document.getElementById('connectBtn');
+  pill.className = 'pill ' + (vs === 'connected' ? 'connected' : (vs === 'connecting' || vs === 'reasserting' ? 'connecting' : ''));
+  const labels = {
+    connected: '已连接', connecting: '连接中…', reasserting: '重连中…',
+    disconnecting: '断开中…', disconnected: '未连接', invalid: '未配置'
+  };
+  document.getElementById('statusText').textContent = labels[vs] || vs;
+
+  const isUp = vs === 'connected' || vs === 'connecting' || vs === 'reasserting';
+  btn.textContent = isUp ? '断开 VPN 隧道' : (node ? '连接 VPN 隧道' : '前往添加节点');
+  btn.className = 'hero-btn' + (isUp ? ' disconnect' : '');
+  btn.disabled = busy;
+
+  // Telemetry from PacketTunnel.appex
+  const tel = data.telemetry;
+  if (tel && tel.running && tel.stats) {
+    const st = tel.stats;
+    document.getElementById('statMinRtt').textContent = st.min_rtt_ms ? `${Math.round(st.min_rtt_ms)} ms` : '-- ms';
+    document.getElementById('statCurRtt').textContent = st.rtt_ms ? `当前 ${Math.round(st.rtt_ms)} ms` : '校准中…';
+    document.getElementById('statMtu').textContent = st.max_wire ? `${st.max_wire} B` : '-- B';
+    document.getElementById('statTransport').textContent = tel.transport || 'udp';
+    document.getElementById('statDown').textContent = fmtBytes(st.bytes_down);
+    document.getElementById('statUp').textContent = fmtBytes(st.bytes_up);
+    document.getElementById('statDelivered').textContent = `已交付 ${st.delivered || 0} 包`;
+    document.getElementById('statUptime').textContent = `运行时长 ${fmtDur(tel.uptime_s)}`;
+    updateScorecard(st);
+
+    const paths = tel.paths || [];
+    const wrap = document.getElementById('tracksList');
+    if (paths.length) {
+      const act = paths.filter(p => p.active && !p.dead).length;
+      document.getElementById('tracksSub').textContent = `${act}/${paths.length} 条承载`;
+      const maxR = Math.max(200, ...paths.map(p => p.rtt_ms || 0));
+      wrap.innerHTML = paths.map(p => {
+        const cls = p.dead ? 'dead' : (p.active ? 'active' : 'standby');
+        const stTxt = p.dead ? '断开' : (p.active ? '承载' : '热备');
+        const lossTxt = p.loss != null ? `${(p.loss * 100).toFixed(1)}%` : '--';
+        const pct = p.rtt_ms ? Math.min(100, Math.max(15, Math.round((1 - p.rtt_ms / (maxR * 1.4)) * 100))) : 25;
+        return `<div class="track">
+          <b>Track #${p.id}</b>
+          <span style="color:${p.dead?'var(--stopped)':(p.active?'var(--running)':'var(--ink-soft)')}">● ${stTxt}</span>
+          <div class="track-bar"><div class="track-fill ${cls}" style="width:${pct}%"></div></div>
+          <span style="text-align:right">${p.rtt_ms || '--'} ms</span>
+          <span style="text-align:right; color:var(--ink-faint)">${lossTxt}</span>
+        </div>`;
+      }).join('');
+    } else {
+      document.getElementById('tracksSub').textContent = '单路径';
+      wrap.innerHTML = '<div style="color:var(--ink-faint); font-size:12px;">当前为单路径连接</div>';
+    }
+    if (tel.logs && tel.logs.length) {
+      document.getElementById('logBox').textContent = tel.logs.join('\n');
+    }
+  } else {
+    cardSamples = [];
+    document.getElementById('fecModeText').textContent = '未连接';
+    document.getElementById('tracksSub').textContent = '未运行';
+    document.getElementById('tracksList').innerHTML = '<div style="color:var(--ink-faint); font-size:12px;">连接 VPN 后显示多路径实时状态</div>';
+  }
+
+  // Nodes list
+  const nWrap = document.getElementById('nodesList');
+  nWrap.innerHTML = '';
+  const nodeList = data.nodes || [];
+  if (nodeList.length === 0) {
+    nWrap.innerHTML = '<div style="color:var(--ink-faint); font-size:12.5px; padding:6px 2px;">暂无节点，请在下方粘贴 tsubasa:// 链接导入，或手动填写服务器参数创建。</div>';
+  }
+  nodeList.forEach(n => {
+    const isAct = n.id === data.active_id;
+    const div = document.createElement('div');
+    div.className = 'node-item' + (isAct ? ' active' : '');
+    div.innerHTML = `
+      <div class="node-head">
+        <div class="node-name">${esc(n.name)} ${isAct ? '<span class="badge ok">当前</span>' : ''}</div>
+        <span class="badge">${esc(n.obfs_prefix || 'quic')} · ${n.paths || 4}路</span>
+      </div>
+      <div class="node-addr">${esc(n.server)} · 跳跃 ${esc(n.port_hop || '关')} · ${esc(n.tun_addr)}</div>
+      <div class="node-btns">
+        ${!isAct ? `<button class="btn btn-primary" data-a="sel">选中</button>` : ''}
+        <button class="btn" data-a="copy">复制链接</button>
+        <button class="btn btn-danger" data-a="del">删除</button>
+      </div>
+    `;
+    const sel = div.querySelector('[data-a="sel"]');
+    if (sel) sel.onclick = async () => {
+      await api('/nodes/select', { id: n.id });
+      toast(`已选中 ${n.name}`);
+      poll(true);
+    };
+    div.querySelector('[data-a="copy"]').onclick = async () => {
+      try { await navigator.clipboard.writeText(n.share_uri); toast('已复制 tsubasa:// 链接'); }
+      catch { toast(n.share_uri); }
+    };
+    const del = div.querySelector('[data-a="del"]');
+    if (del) del.onclick = async () => {
+      try { await api('/nodes/delete', { id: n.id }); toast('已删除节点'); poll(true); }
+      catch (e) { toast(e.message); }
+    };
+    nWrap.appendChild(div);
+  });
+}
+
+async function poll(syncEditor = false) {
+  try {
+    const data = await api('/state');
+    render(data, syncEditor);
+  } catch (e) { console.error(e); }
+}
+
+// Navigation
+document.querySelectorAll('.tab-btn').forEach(btn => {
+  btn.onclick = () => switchTab(btn.dataset.tab);
+});
+
+document.getElementById('btnNewNode').onclick = () => {
+  fillEditor(null);
+  document.getElementById('edName').focus();
+  toast('请填写下方节点参数后保存');
+};
+
+document.getElementById('nightQuickBtn').onclick = async () => {
+  if (!appState) return;
+  appState.look = { line: (appState.look && appState.look.line) || 0, night: !(appState.look && appState.look.night) };
+  applyLook(appState.look);
+  await api('/look', appState.look).catch(() => {});
+};
+
+document.getElementById('connectBtn').onclick = async () => {
+  if (!appState || busy) return;
+  const vs = appState.vpn_status;
+  const isUp = vs === 'connected' || vs === 'connecting' || vs === 'reasserting';
+  if (!isUp && !activeNode()) {
+    switchTab('nodes');
+    toast('请先导入或新建节点');
+    return;
+  }
+  busy = true;
+  document.getElementById('connectBtn').disabled = true;
+  try {
+    if (isUp) {
+      await api('/disconnect', {});
+      toast('正在断开隧道…');
+    } else {
+      toast('正在派生密钥并拉起系统 VPN…');
+      await api('/connect', { node_id: appState.active_id });
+      toast('已请求启动系统 VPN');
+    }
+  } catch (e) {
+    toast(e.message);
+  } finally {
+    busy = false;
+    setTimeout(() => poll(false), 600);
+  }
+};
+
+document.getElementById('btnImport').onclick = async () => {
+  const input = document.getElementById('importInput').value.trim();
+  const name = document.getElementById('importName').value.trim();
+  if (!input) { toast('请先粘贴链接'); return; }
+  try {
+    const r = await api('/nodes/import', { input, name });
+    document.getElementById('importInput').value = '';
+    document.getElementById('importName').value = '';
+    toast(`已导入 ${r.node.name}`);
+    poll(true);
+  } catch (e) { toast(e.message); }
+};
+
+document.getElementById('btnSaveNode').onclick = async () => {
+  const cur = editingNodeId ? (appState && appState.nodes || []).find(n => n.id === editingNodeId) : null;
+  const base = cur || {
+    id: '',
+    tun_mtu: 1280,
+    port_hop_interval: '120s',
+    fec_enabled: true,
+    fec_gen: 16,
+    fec_min: 1,
+    fec_target: 0.001,
+    fec_harq: true,
+    reorder: true,
+    keepalive: '15s',
+    dns: ['1.1.1.1', '8.8.8.8'],
+  };
+  const updated = {
+    ...base,
+    id: editingNodeId || '',
+    name: document.getElementById('edName').value.trim(),
+    server: document.getElementById('edServer').value.trim(),
+    password: document.getElementById('edPassword').value.trim(),
+    tun_addr: document.getElementById('edTunAddr').value.trim() || '10.9.0.3/24',
+    paths: Math.max(1, Math.min(8, parseInt(document.getElementById('edPaths').value, 10) || 4)),
+    obfs_prefix: document.getElementById('edObfs').value,
+    obfs_enabled: true,
+    transport: document.getElementById('edTransport').value,
+    port_hop: document.getElementById('edPortHop').value.trim(),
+    tcp_sni: document.getElementById('edSni').value.trim(),
+    tcp_insecure: false,
+  };
+  try {
+    await api('/nodes/save', updated);
+    toast(editingNodeId ? '节点配置已保存' : '已创建并选中新节点');
+    poll(true);
+  } catch (e) { toast(e.message); }
+};
+
+document.getElementById('btnRefreshLogs').onclick = () => poll(false);
+
+buildPalette();
+poll(true);
+setInterval(() => poll(false), 2000);
+</script>
+</body>
+</html>

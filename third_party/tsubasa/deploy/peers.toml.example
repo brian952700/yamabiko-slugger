@@ -1,0 +1,35 @@
+# /etc/tsubasa/peers.toml   (chmod 600, owned by root)
+# For tsubasa-tun -mode server -peers /etc/tsubasa/peers.toml
+#
+# One section per client: a password of its own, and the inner (tunnel) addresses
+# it may send from. The server takes packets from a client only from its own
+# addresses, and from nobody else from them, so one client cannot take over the
+# replies of another. Clients need nothing new: each puts its own password where
+# the shared one used to go, and its own address in tun-addr.
+#
+# With this file the shared password (TSUBASA_PASSWORD / -password) may be left
+# out; then only the clients listed here are served. If it is given too, it keeps
+# working for any inner address not listed here.
+#
+# At most 64 clients.
+
+[laptop]
+password = "change-me-to-a-long-random-secret-1"
+ips = ["10.9.0.2"]
+
+[phone]
+password = "change-me-to-a-long-random-secret-2"
+ips = ["10.9.0.3"]
+
+# A client that routes a subnet behind it holds the subnet too:
+# [office]
+# password = "change-me-to-a-long-random-secret-3"
+# ips = ["10.9.0.4", "192.168.1.0/24"]
+
+# A client taken off the server, without forgetting it: its handshakes get no
+# answer, and the server's log says who tried and why it was refused. Deleting
+# the section instead leaves its attempts looking like any wrong password.
+# [old-tablet]
+# password = "the-password-it-still-has"
+# ips = ["10.9.0.9"]
+# refuse = "lost in March"

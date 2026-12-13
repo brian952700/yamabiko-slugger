@@ -1,0 +1,22 @@
+# server.toml — tsubasa-server settings as a file instead of a flag string.
+# Keys are exactly the flag names (run `tsubasa-server -h`); a config file is
+# just "the flags, in a file". CLI flags override the file.
+#   tsubasa-server -config /etc/tsubasa/server.toml
+# The same flat style works for tsubasa-middle and tsubasa-tun (their own flags).
+# chmod 600 if you put the password here — prefer the TSUBASA_PASSWORD env.
+
+# password = "a long random secret"   # prefer TSUBASA_PASSWORD env
+listen      = ":15300"
+upstream    = "127.0.0.1:51820"
+fec         = true
+fec-gen     = 16
+fec-min     = 1
+fec-target  = 0.001
+harq        = true
+cc          = false
+cc-compete  = false
+obfs        = true
+obfs-prefix = "tls"
+workers     = 2
+idle        = "2m"
+policy      = "auto"

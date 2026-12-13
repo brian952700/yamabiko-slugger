@@ -1,0 +1,23 @@
+# Build output
+/tsubasa-server
+/tsubasa-client
+/tsubasa-middle
+/tsubasa-server.exe
+/tsubasa-client.exe
+/tsubasa-middle.exe
+*.exe
+*.test
+
+# Go
+/bin/
+/dist/
+
+# Local
+*.log
+*.pcap
+.DS_Store
+/yamabiko
+/notes/
+/logo/
+/.scratch/
+/pathbench-results/

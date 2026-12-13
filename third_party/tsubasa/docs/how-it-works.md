@@ -1,0 +1,754 @@
+# How tsubasa works
+
+The long version of the [README](../README.md): each mechanism in turn, the
+options that control it, and what it measured. The numbers come from real
+paths between China, Japan and the US, and from loss emulated with netem in
+Linux network namespaces; each says which. Options go on the command line of
+the programs named; "both ends" means the two ends must agree.
+
+- [Packet sizes a path drops](#packet-sizes-a-path-drops)
+- [Error correction](#error-correction)
+- [Reordering](#reordering)
+- [Several routes at once](#several-routes-at-once)
+- [Measuring as it runs](#measuring-as-it-runs)
+- [Pacing on delay (experimental)](#pacing-on-delay-experimental)
+- [Relaying through other hosts](#relaying-through-other-hosts)
+- [Several servers](#several-servers)
+- [Tuning itself](#tuning-itself)
+- [Obfuscation](#obfuscation)
+- [The VPN](#the-vpn)
+- [When UDP does not get through](#when-udp-does-not-get-through)
+- [Encryption](#encryption)
+- [Building and running](#building-and-running)
+- [Code layout](#code-layout)
+- [Limitations](#limitations)
+
+## Packet sizes a path drops
+
+*Options: `-window auto|LO-HI|none`, `-policy auto|padup|split`, `-calibrate`, `-pmtu`, `-mtu`.*
+
+Some middleboxes silently drop UDP whose IP total length falls in a fixed
+range, which this document calls the **drop window** (a badly-scoped
+anti-reflection rule). `ping`, `iperf3` and friends use a fixed packet size
+and sail right through; real small and mid-size UDP packets don't.
+[qbreak](https://github.com/AFK-in-RL/qbreak) finds that window to the byte.
+tsubasa carries traffic across the same path with **no datagram ever landing
+in the window**, and it can **find the window itself**, at runtime, without
+you running qbreak or hard-coding anything.
+
+### Padding up, or splitting down
+
+The filter keys on the on-wire UDP-payload length. So tsubasa guarantees every
+datagram it emits is either **below** the window or **above** it, never inside:
+
+- **Pad up** (default). An in-window datagram is lifted just past the upper edge.
+  For the canonical window (IP total `[340,560]` = wire `[312,532]`) the top is
+  far below the MTU, so there is always room to pad up, and the cost is at most
+  ~220 bytes — usually far less. Padding lives **inside** the AEAD, so the
+  middlebox sees only uniform-random bytes of a legal length; it cannot tell
+  padding from data, nor where the real data ends.
+- **Split down**. If the window instead reaches the MTU (no room to pad up), or
+  a datagram is simply too big for the MTU, tsubasa fragments it at the
+  application layer into legal-sized chunks and reassembles on the far side.
+  (It never relies on IP fragmentation, which such filters also tend to drop.)
+
+`auto` picks pad-up vs split from where the window sits relative to the MTU.
+For a single sub-MTU window, pad-up alone is sufficient and is what runs.
+
+The window is given in IP-total-length units (what qbreak headlines); tsubasa
+subtracts the 28-byte IP+UDP header internally.
+
+### Finding the window by itself
+
+By default the client doesn't need to be told the window — it embeds a qbreak-style
+sweep in the data plane. Over the encrypted session it asks the server (via a
+`PROBEREQ` control frame) to send back `PROBE` datagrams at a spread of wire
+sizes; sizes whose probes never arrive are inside the drop window. A coarse sweep
+locates the window, then a binary search pins each edge **to the byte**. The
+client then shapes its own egress and sends a `SHAPECFG` telling the server to
+shape the return path too — so one measurement tunes **both directions**. It
+re-checks periodically, so if the provider moves the window, tsubasa follows.
+
+```
+client                                   server
+  ──PROBEREQ {320,384,448,512,…}──▶
+  ◀──PROBE@320 ✓ ─ (PROBE@384 ✗ dropped) ─ PROBE@512 ✗ ─ PROBE@576 ✓──
+  …binary-search the edges…  →  window wire [340,540]
+  ──SHAPECFG [340,540]──────────▶   (server now pads its egress past 540)
+```
+
+A probe that never arrives proves a drop only if its request arrived, and the
+path also loses datagrams at random. So every request after the first also asks
+for a *canary*, the smallest size already seen to pass: the canary back without
+the size under test means that size was dropped, and the verdict is asked for a
+second time before it is believed; neither back means the request was lost, and
+it is asked again. A run that cannot get its answers changes nothing and is
+retried within seconds. Against a synthetic path losing 20 % of everything,
+300 runs reported the exact window 290 times and nothing the other ten; before
+this, 200 of the 240 that reported had an edge wrong.
+
+Probes are cheap (a few dozen small datagrams at start-up, a coarse re-check every
+few minutes) and ride the live session. Turn it off with `-calibrate=false` and
+pin `-window` manually. This is the main thing tsubasa does that other UDP
+tunnels don't: adapt to the path instead of assuming a fixed packet size.
+
+The same machinery also discovers the **path MTU** (`-pmtu`, on by default): it
+probes upward for the largest wire size that still arrives. Oversized datagrams
+the path would fragment are dropped by the very same length filters (and never
+IP-fragment cleanly), so the largest size whose probes survive is the usable MTU;
+tsubasa caps its egress there instead of trusting a static `-mtu`. It only ever
+lowers below the configured ceiling, never raises above it.
+
+## Error correction
+
+*Options: `-fec` (both ends), `-fec-gen`, `-fec-min`, `-fec-target`, `-harq`.*
+
+On a lossy link, retransmits cost a round trip you may not have. tsubasa can
+instead recover lost datagrams **in place**, with no retransmit, using a
+generation-based random linear code over GF(256):
+
+- Datagrams are grouped into generations and sent **verbatim** (the code is
+  *systematic* — zero decode cost when nothing is lost).
+- A few **repair** symbols per generation let the receiver reconstruct losses,
+  including **bursts** (random linear coding recovers far better than naively
+  resending), without asking the sender for anything.
+- The redundancy is **adaptive**: each side measures the loss on its inbound
+  path and tells the peer how much redundancy to add — more only when the line
+  is actually bad. It is sized for the **tail**, not the average: the fewest
+  repairs per generation that leave at most `-fec-target` (default 0.1 %) of
+  datagrams unrecovered, for the generation sizes actually in flight, with the
+  loss estimate raised to a one-sided 95 % confidence bound while it rests on
+  few samples. This follows the streaming-FEC direction in the recent
+  literature (e.g. Tambur, NSDI '23; Tetrys, RFC 9407) rather than fixed block FEC.
+- What a generation still lacks after its first-shot repairs is **asked for**
+  (`-harq`, on by default with `-fec`): the receiver lists the generations it
+  cannot decode, including ones lost whole, and the sender answers with fresh
+  repairs for just those, from sources it keeps only as long as an answer can still
+  arrive in time (twice the receiver's 400 ms deadline). Each request goes out
+  twice and is tried up to three times, and answers are capped at half a repair per
+  source sent. Both ends must run it; an end that predates it is never asked.
+
+Repairs are sized to dodge the same drop window and are kept under the MTU, so
+they never fragment. Enable it on **both** ends: `-fec` (tune with `-fec-gen`,
+`-fec-min`, `-fec-target`, `-harq`). Measured end-to-end: at 15 % loss each way, FEC carried 100 % of a
+240-datagram run through, versus a ~72 % un-protected round-trip.
+
+### What it measured
+
+On a real Shanghai↔Tokyo path that loses 8–20 % of bare UDP at every size (no
+drop window — just an ordinary bad international link), with configs interleaved
+so each saw the same stretch of a drifting path: **residual loss went from ~7 %
+to ~1 %**, and 800/1200-byte datagrams reached 100 %.
+
+Sizing repairs for the tail was measured with netem in network namespaces, the
+two builds interleaved, 200-byte datagrams, after an 8 s warm-up (the first
+seconds of a session, before the loss estimate settles, lose more). At 1–12 %
+independent loss the residual fell from 0.10–4.2 % to 0.015–0.075 %, inside the
+0.1 % target at every level, for 6–30 % more wire bytes; at 8 % loss, 3.1 % →
+0.023 % for 321 → 401 bytes per datagram. Bursty loss stays out of reach of
+block FEC alone: a Gilbert-Elliott channel losing ~21 % in bursts went from
+12–13 % to 3.4–3.8 %. On two real Shanghai↔Tokyo paths (1000 pps, four
+interleaved rounds each, 1.7–5.5 % loss on the wire) the tunnel's residual went
+from 1.0–1.9 % to 0.2–1.05 % and from 1.3–3.4 % to 0.3–1.05 %, only 2.5–3.5×
+less. Real loss comes in runs — up to six times as often as independent loss
+would give, and up to 14 datagrams long — and it varies from second to second;
+sizing for independent loss covers neither. So the target holds for independent
+loss, not yet on real paths.
+
+Retransmitted repairs close most of what remained on real paths. With one build
+and three arms interleaved — FEC alone, HARQ, and HARQ with a looser 1 % first-shot
+target — the residual in namespaces went from 0.03–0.05 % to 0 at 3–12 %
+independent loss (nine runs), and under Gilbert-Elliott bursts from 1.2 %, 2.6 %
+and 3.5 % to 0, 0.009 % and 0.25 %, for wire bytes within 2 % of FEC alone. On
+Shanghai↔Tokyo paths at 1000 pps the tunnel lost 0.87 % of an echo run with FEC
+alone and 0.001 % with HARQ (six rounds), and 0.28 % and 0.011 % on a second path
+whose 1-vCPU server lost up to 24 % of its CPU to steal (nine rounds). The price is
+lateness: a rebuilt datagram arrives when its fresh repair does, up to a few
+hundred milliseconds after its neighbours, and is delivered out of order rather
+than dropped. A 1 % first-shot target saved 7–10 % of wire bytes without raising
+the residual, but leaned on those late deliveries harder — p99 latency rose from 8
+to 22 ms at independent loss, from 42 to 121 ms under the heaviest bursts, and to
+767 ms on the stalling server — so the default target stays at 0.1 %.
+
+What that lateness costs a TCP stream inside the tunnel is the question, since TCP
+reads reordering as loss. Measured with iperf3 over the tun subnet in namespaces,
+it gains: over three interleaved rounds a single stream went from 104 to 116 Mbit/s
+at 1 % independent loss, with its retransmits falling from 158 to 5; from 73 to
+80 Mbit/s at 3 %; and under 2 %/30 % Gilbert–Elliott bursts from 30 to 74 Mbit/s
+with a quarter of the retransmits. The reorder buffer re-inserts a rebuilt datagram
+into the gap it was already holding, so the stream sees a delayed segment instead of
+a hole, and stops paying for holes it cannot fill. That holds when the repair-rate
+controller has converged: over 60 s FEC alone settled at 4–6 repairs per generation
+and still moved 28 Mbit/s against HARQ's 71. CPU per delivered bit stayed within
+5 % of FEC alone; the cost was 3–4 % more wire bytes per delivered byte over 60 s,
+up to 11 % in the shorter bursty runs. Through a middle the two segments repair
+independently — a far-segment loss is asked for and answered between middle and
+server, and the client never has to ask.
+
+## Reordering
+
+*Option: `-reorder` (on by default).*
+
+A reordering path (common on long international paths) is not lossy, but an inner TCP reads
+out-of-order arrivals as loss: it fast-retransmits and collapses its window for
+nothing. `-reorder` (on by default) resequences the received inner stream before
+handing it up, holding an out-of-order gap briefly (40 ms, above the FEC flush)
+for the missing sequence to arrive. A datagram that turns up after its gap was
+given up on — one the path held back, or one FEC or HARQ rebuilt once its repair
+arrived — is still delivered, once, up to a second late: to the transport inside,
+late beats never. It is **receiver-local** — no server change and no negotiation
+— and in-order traffic is untouched.
+
+## Several routes at once
+
+*Option: `-paths N` on the client.*
+
+Between two hosts there is usually more than one route, and which one a
+packet takes is decided by a hash of its addresses and ports: routers spread
+flows over parallel links that way. So two sockets of one client, talking to
+the same server port, can cross different links -- and those links are not
+alike. Measured from one host in China, sixteen source ports at the same
+moment: towards the US they lost between 9 % and 17 % of their datagrams, no
+port's losses related to another's; towards Japan between 12 % and 33 %, with
+three ports at twice the loss of the rest, and round trips from 53 to 102 ms.
+
+`-paths N` on the client opens N sockets to the server. All are one session:
+one handshake, one set of keys, and a number in each packet's header saying
+which socket it left by. Each end keeps its own account of every path, from
+the other end's reports -- how many of the packets sent on it arrived, and
+how long they took -- and sends on the path that loses least and on every
+other that is nearly as good and not much slower, in turn. The rest carry a
+keepalive every tenth of a second while there is traffic, so that a path that
+improves is noticed, and one that stops answering is dropped within a second.
+Each end chooses for its own direction: on the path to Japan above it was the
+way back that lost, so it was the server's choice that mattered.
+
+Over that path, an echo test of 200 datagrams a second, each arm measured in
+turn for four rounds:
+
+| | lost | median round trip | wire bytes per application byte |
+|---|---|---|---|
+| one path | 21.3 % | 123 ms | 1.20 |
+| eight paths | 1.6 % | 56 ms | 1.34 |
+| one path, `-fec` | 0.067 % | 91 ms | 1.47 |
+| eight paths, `-fec` | 0.033 % | 56 ms | 1.61 |
+
+The single path there was one of the poor ones, which is the point: with one
+socket, which route you get is luck, and it stays until the socket is closed.
+Three quarters of an hour later a new single socket drew a quick route, and
+the gap was the ordinary one: 7.2 % lost on one path and 3.4 % on four; with
+`-fec`, none of 24 000 on one path and 4 on four, for 1.47 and 1.50 wire bytes.
+(Between the two runs a fault in how error correction counted loss over
+several paths was found and fixed; the last row of the table predates it,
+and its 1.61 would be about 1.5 now.)
+
+Towards the US the same night, where no path stood out, there was less to
+gain and it was gained: one path lost 3.7 %, four 2.2 %, eight 2.0 %, for
+1.20, 1.23 and 1.25 wire bytes per application byte. The extra bytes are the
+reports and keepalives, a few kilobytes a second for eight paths whatever the
+traffic (this run had them four times a second per path; the run to Japan
+above still had ten); at megabits they vanish.
+
+The server needs no option: it learns a path when a packet arrives on it.
+Datagrams that took different paths arrive out of order, so `-paths` turns
+resequencing on at the receiver (see above). It is for the UDP transport;
+with `-v` each end logs how its paths stand.
+
+## Measuring as it runs
+
+*Option: `-report <interval>` on the client.*
+
+tsubasa measures the path as it runs — delivery feedback (ACKs) yields a
+windowed min-RTT and bottleneck bandwidth (the "measure, don't guess" inputs a
+congestion controller needs). With `-report 1h` the client accumulates that and
+prints a scorecard each interval:
+
+```
+═══ tsubasa scorecard · ran 1h0m0s ═══
+  path       minRTT 41ms · p50 44ms · p95 58ms · jitter 17ms
+  bandwidth  avg 92.4 · peak 118.0 Mbit/s
+  loss       channel 2.10% · residual 0.08% (after FEC)
+  window     IP-total [340,560] (dodged)
+  delivered  4821093 datagrams · 41277 recovered by FEC
+  SCORE      93 / 100  (A — healthy)
+```
+
+The score is a transparent heuristic weighted toward **residual loss** (what the
+application still sees after FEC) and latency jitter — i.e. it scores *experience*,
+not raw throughput.
+
+## Pacing on delay (experimental)
+
+*Options: `-cc` (both ends), `-cc-compete`.*
+
+**Experimental in 1.0: off by default, and best left off unless bounding
+delay through a slow bottleneck matters more to you than rate.** It does bound
+delay, and what that costs is measured below; the estimator and controller it
+rests on are the part of tsubasa most likely to change.
+
+The same min-RTT / bandwidth estimates drive a **delay-based, loss-insensitive
+Copa-style controller** (`internal/cc`): it paces egress at the rate the
+queueing delay implies and treats RTT inflation — not loss — as the congestion
+signal, so a lossy link never triggers false back-off (loss is FEC's job). It is
+*unreliable* by design (never retransmits), which avoids the TCP-meltdown of
+nested reliable tunnels. The control law is validated in a closed-loop fluid sim
+(full utilization, ~2 ms standing queue); end-to-end through a bufferbloating
+bottleneck, pacing held **RTT at 100 ms versus 538 ms un-paced** (a 5× win).
+Enable with `-cc` on both ends. Best paired with a transport that has no CC of
+its own (WireGuard, raw UDP) rather than nested under QUIC.
+
+What it acts on is the queue on the way out, and only that. Each end reports,
+for the packets it receives, when they arrived by its own clock and how long
+it waited before reporting; the sender takes the round trip with that wait
+removed, and takes the queueing delay from arrival time less departure time,
+which does not include the way back. Before this it read the whole round trip:
+a report held for up to 20 ms looked like delay, and a queue in the other
+direction slowed this one.
+
+Measured through a loopback path with a 30 ms round trip and a bottleneck that
+queues: sending one way it filled bottlenecks of 60 KB/s, 500 KB/s, 2 MB/s and
+8 MB/s to 99 % or more with nothing dropped, holding the round trip within a
+few milliseconds of its minimum at the three larger ones and at about 100 ms
+at 60 KB/s (the standing queue its δ asks for, which is most of a second's
+worth of packets at that rate; a smaller δ shortens it). With both directions
+loaded through a 500 KB/s bottleneck, both carried it in full. Not yet
+measured on a real long path under load, which is why it stays experimental.
+
+A delay controller will, however, yield to buffer-filling (loss-based) cross-
+traffic that never lets the queue drain. `-cc-compete` adds Copa's competitive
+mode: when the bottleneck queue stays full for several RTTs, tsubasa lowers its
+δ to hold a fair share, restoring the small-queue default the moment the queue
+drains again (signalling the cross-traffic is gone). Off by default — a private
+IPLC is best served by the low-latency default; turn it on for a contended path.
+
+## Relaying through other hosts
+
+*Program: `tsubasa-middle`, with `-next`, `-up-password`, `-status`.*
+
+A real deployment is often a chain — e.g. a fronting node, an IPLC entry, and a
+landing node. `tsubasa-middle` is a relay that terminates a downstream tsubasa
+session and, per session, originates an upstream session to the next hop,
+splicing the application payloads between them:
+
+```
+app ─▶ tsubasa-client ─▶ tsubasa-middle ─▶ tsubasa-middle ─▶ tsubasa-server ─▶ upstream
+        (origin)          (front)           (ixp entry)        (landing)
+```
+
+Each segment keeps **its own** window calibration, FEC and congestion control, so
+every hop dodges its own drop window and recovers its own loss. Because every
+segment is *unreliable* (pace + FEC, never retransmit), nesting them cannot
+meltdown the way nested reliable tunnels do — the chain just inherits the slowest
+segment's pacing.
+
+Crucially the chain is **link-aware**: each node measures its upstream segment and
+emits a `STATUS` frame downstream; middles forward the statuses they receive one
+hop closer to the origin, which assembles a per-hop picture and folds it into the
+scorecard:
+
+```
+  chain      3 hops (client outward)
+    hop1     minRTT 12ms · loss 0.01% · bw 95.0 Mbit/s · IP-total [340,560]
+    hop2     minRTT 41ms · loss 0.80% · bw 92.4 Mbit/s · IP-total [360,520]
+    hop3     minRTT 88ms · loss 3.10% · bw 88.0 Mbit/s · IP-total [340,560]
+```
+
+So from the origin you can see which hop is the weak link — including the window
+each hop discovered. Segments may use different PSKs (`-up-password` /
+`TSUBASA_UP_PASSWORD` on a middle) so each link is independently keyed.
+
+## Several servers
+
+*Options: `-server a,b,…` and `-failover` on the client.*
+
+A client may be given several server addresses (comma-separated `-server`, e.g.
+an IPLC entry and an AWS entry to the same landing). It uses one at a time and
+fails over to the next when the active path goes silent — specifically when it is
+actively sending yet has received nothing for `-failover`, so an idle path is
+never rotated. A single end-to-end flow can't split its bytes across two egress
+IPs, so this buys **resilience** (survive a dead path), not aggregate bandwidth.
+Spreading one session over several routes to the same server is what `-paths`
+does (above).
+
+## Tuning itself
+
+*Option: `-autotune <interval>` on the client.*
+
+The knobs above — congestion-control aggressiveness, FEC redundancy floor,
+obfuscation shaping — interact with a given path in ways that are hard to guess
+ahead of time. `-autotune <interval>` lets the client find good values
+empirically: it sweeps a small config space, scores each candidate over a short
+window using the same scorecard `-report` prints, and commits the highest-scoring
+one. The scorecard *is* the objective function, so it optimises for experience
+(residual loss + jitter), not a proxy metric.
+
+It then holds the chosen config until the interval elapses — or until the live
+score drops materially below the chosen baseline, which triggers an early
+re-tune. So the slow optimiser is itself adaptive to a changing path.
+
+Crucially it sets only *bases*: the fast control loops keep adapting around them
+(Copa still paces and competitive mode still lowers δ; the FEC loop still raises
+redundancy above the chosen floor; calibration, PMTU and failover all keep
+running). It is tune-then-adapt, not tune-then-freeze. The swept dimensions are
+exactly the ones you enabled: Copa δ if `-cc`, the FEC floor if `-fec`, the
+obfuscation prefix if `-obfs`.
+
+## Obfuscation
+
+*Options: `-obfs` (both ends), `-obfs-prefix none|tls`.*
+
+By default the tsubasa wire is recognisable: the AEAD leaves a 4-byte session id
+and an 8-byte monotonically-increasing counter in cleartext at the front of every
+datagram — a fixed-position, incrementing fingerprint. `-obfs` wraps the whole
+datagram in a PSK-keyed AES-CTR keystream XOR with a fresh per-packet nonce, so
+that fingerprint disappears, no two packets share static bytes, and only a peer
+holding the password can un-obfuscate (an active prober that injects or replays
+traffic gets nothing recognisable back).
+
+A bare keystream XOR is uniformly random from the first byte, and some paths treat
+traffic with no recognisable header differently from the rest. `-obfs-prefix tls`
+makes each datagram begin like a TLS application-data record (`\x17\x03\x03` +
+length) instead.
+
+The prefix is **adaptive**. The obfs framing has constant overhead (13 bytes)
+regardless of mode, and the receiver decodes *mode-agnostically* — it always
+strips the same header whether the prefix was random or TLS-shaped. So the sender
+can switch shaping at runtime with no re-negotiation, no auto-detection, and no
+change to the window-dodging size budget. Under `-autotune` the client treats the
+prefix as a tuning dimension and lets the path decide: a path that throttles one
+shaping scores it lower, and the tuner switches to the other.
+
+Because decode is mode-agnostic, **only `-obfs` (on/off) and the password need to
+match across ends** — each end's `-obfs-prefix` just shapes its own egress.
+Enable `-obfs` on both ends; leave the prefix to `-autotune`, or pin it.
+
+## The VPN
+
+*Program: `tsubasa-tun`, with `-mode`, `-tun-addr`, `-gateway`, `-routes`, `-multi`, `-peers`, `-tcp-listen`.*
+
+The relays above carry UDP between two ports. `tsubasa-tun` instead attaches a
+TUN device at each end and carries **whole IP packets** — TCP, UDP, ICMP — over
+the same tsubasa wire, turning it into a point-to-point VPN. Linux uses
+`/dev/net/tun`; Windows uses Wintun (Administrator privileges and `wintun.dll`
+are required). Other platforms currently build an unsupported stub.
+
+Tunnelling TCP over a UDP transport is usually a trap (the "TCP-over-TCP
+meltdown": two reliable layers fighting over retransmits). tsubasa avoids it
+precisely *because it is unreliable* — it never retransmits, so the inner TCP
+owns reliability end-to-end exactly as it would on bare IP. And FEC turns the
+usual weakness of a lossy path into a strength: by masking loss it keeps the
+inner TCP's congestion window open (the Mathis bound is brutal — throughput falls
+with the square root of loss), so a tunnelled TCP flow on a lossy international
+path can run several times faster than the same flow run natively. Measured on a
+real China→Japan path, FEC lifted a tunnelled TCP transfer roughly 9× (≈11 → 105
+Mbit/s).
+
+`-gateway` on a Linux server makes it a full internet gateway: it enables IP
+forwarding and NATs the tunnel subnet out the box's WAN interface. `-routes
+a.b.c.d/n,…` on the client routes those CIDRs through the tunnel (`0.0.0.0/0`
+for everything, pinning each server IP via the old default route first so the
+wire packets don't loop). Both the server's NAT/forwarding and the client's
+routes are recorded and **auto-reverted on exit** — the box's networking changes
+only for the process lifetime. The built-in gateway setup is not available on
+Windows; use a Linux landing or configure Windows forwarding/NAT separately.
+
+```sh
+# landing (becomes the internet egress)
+TSUBASA_PASSWORD=… tsubasa-tun -mode server -tun-addr 10.9.0.1/24 -gateway
+# origin (routes its traffic out the landing)
+TSUBASA_PASSWORD=… tsubasa-tun -mode client -tun-addr 10.9.0.2/24 \
+    -server landing.example:15300 -routes 0.0.0.0/0
+```
+
+**Several clients.** `-multi` serves many clients over the one TUN, routing each
+reply by its inner destination address. With one shared password that is only
+safe among clients that trust each other: the server cannot tell them apart, so
+a client that sends a single packet from another's inner address receives that
+client's replies from then on. `-peers FILE` closes this: the file gives each
+client a password of its own and the inner addresses it may send from
+(`deploy/peers.toml.example`), the server learns from the handshake which client
+it is talking to, and it takes packets from a client only from its own
+addresses and from nobody else from them. Clients change nothing but their
+password. The shared password may then be left out, and only the listed clients
+are served; given as well, it keeps working for addresses nobody is bound to.
+Checked with real TUN devices in network namespaces: under a shared password
+the second client connected from the first one's address and the first one's
+connections timed out from then on; under `-peers` the attempt failed, the
+first client was undisturbed, and the server logged who had tried which
+address. Up to 64 clients. A datagram from an address the server has no
+session with has to be tried under every key -- 44 us for the 65 keys of a
+full server on a desktop core, less with `-obfs` -- and anyone can send those, so the time
+such trials may take is capped at a tenth of each second: past that, datagrams
+that would need one are dropped untried until the budget refills, and a
+client that returns from an address the server knows it by is served
+regardless. Under such a flood a client connecting from a new address may
+need several tries; sessions that are up are not touched.
+
+All the transport features compose: the VPN still dodges the window, calibrates,
+recovers loss with FEC, paces with `-cc`, and (with `-obfs`) obfuscates.
+
+`-tcp-listen :443` on the server (with
+`-tcp-cert`/`-tcp-key` for TLS) additionally accepts the TCP stream transport on
+the same TUN, which is the fallback for a path that blocks UDP outright.
+
+## When UDP does not get through
+
+*Option: `-transport udp|faketcp|auto`.*
+
+Datagram relays (`tsubasa-client`, `tsubasa-server`, `tsubasa-tun`) also accept
+`-transport udp|faketcp|auto`. `faketcp` rewrites the UDP-style wire as a fake
+TCP flow for UDP-scrubbing paths; `auto` starts on UDP and switches to fake-TCP
+after probing. Server-side `auto` listens on both UDP and fake-TCP. The raw
+fake-TCP wire is Linux/root-only (CAP_NET_RAW + CAP_NET_ADMIN for the temporary
+RST-drop rule, which is comment-tagged, scoped to the one port, and removed on
+exit). It is live-validated on a real Shanghai↔Tokyo path with the client behind
+a cloud NAT: the wire came up in ~1 s and carried 800/1200-byte datagrams at
+100 %, and with UDP scrubbed mid-session `auto` detected it in 4 s and converged
+onto fake-TCP in ~12 s with traffic fully restored. One caveat worth knowing:
+`auto` only switches while the application keeps sending — the signature is
+"actively sending yet hearing nothing", so an app that stalls when the tunnel
+dies can keep it from ever firing.
+
+`yamabiko` additionally has `transport = "tcp"` and `"auto"` for the real
+TCP/TLS stream fallback; use `faketcp-auto` when you mean UDP first, then
+fake-TCP.
+
+## Encryption
+
+Built **only from audited primitives** — X25519 (`crypto/ecdh`), HKDF-SHA256
+(`crypto/hkdf`) and AES-256-GCM (`crypto/cipher`) from the Go standard library,
+and Argon2id from `golang.org/x/crypto`. No cipher, MAC or KDF is reimplemented.
+The shape is deliberately WireGuard-like: an ephemeral X25519 exchange gives
+forward secrecy, a pre-shared key (from your password) is mixed into the KDF
+for authentication and to resist a weak ephemeral RNG, and the data plane uses
+a per-direction key with a monotonic counter nonce and an 8128-packet sliding
+replay window.
+
+**The password becomes the key through Argon2id** (RFC 9106's second
+recommended parameters: three passes over 64 MiB, four lanes). The key
+authenticates the handshake, so anyone who records one handshake can test
+password guesses offline; the derivation is what each guess costs: 20 ms and
+64 MiB on a desktop core, 195 ms on a one-core VPS, paid once at start. A
+long random password is still the right choice.
+
+**The handshake carries a protocol version.** Each end says which versions it
+speaks and the two settle on the highest in common, along with the optional
+parts ("capabilities") both implement; an end that meets a field it does not
+know skips it. This is version 1. When the two ends share no version, the
+server answers -- sealed under the key, so only the right peer can read it --
+with the versions it does speak, and both logs say so; nothing is left to look
+like a wrong password or a dead server. Builds from before this field existed
+speak an older handshake and cannot be told from noise: they and this build
+simply do not connect, so upgrade both ends of a link together.
+
+**Then every session moves to keys a quantum computer would also have to
+break.** Right after the handshake the two ends run ML-KEM-768 (FIPS 203,
+from the Go standard library) inside the session and derive new keys from its
+secret and the handshake's. Nothing but that exchange crosses under the first
+keys, and no application data before the second keys exist. An ML-KEM key is
+1184 bytes and its ciphertext 1088, far more than the 128-byte handshake
+datagrams -- which are that small so as to pass a path that drops by size
+before anything is known about it -- so each is cut into pieces that make
+datagrams of exactly the handshake's size, sent with as many repair pieces, so
+that any half of a flight rebuilds it. It costs one more round trip before
+data flows: on real paths, 224-268 ms more to the US and 55-103 ms more to
+Japan, in every one of 55 tunnels opened, none needing a resend.
+
+What that buys is narrower than "post-quantum security", and worth stating
+exactly. The first keys already mix in the pre-shared key, so a recorded
+session cannot be read by breaking X25519 alone: the password is needed too.
+The second keys protect a recorded session against someone who can break
+X25519 *and* later learns the password -- or held it all along, as everyone
+does who shares one password with other clients. Authentication is still the
+password's.
+
+**A lost handshake datagram costs a quarter of a second, not five.** The two
+handshake datagrams cross a path that may lose one in seven. The client sends
+its handshake again after 250 ms, then after 500 more, and so on for five
+seconds, each time as a fresh handshake, and takes the answer to any of them.
+
+The wire is specified in [PROTOCOL.md](../PROTOCOL.md).
+
+The only hand-written part is the **handshake choreography** (which key is mixed
+into which HKDF call, the framing, the replay logic, the exchange that follows).
+It is kept small and commented in `crypto/crypto.go` and
+`link/pq.go`. If you need a formally-analysed
+handshake, swap it for `flynn/noise`; the data plane stays as-is.
+
+## Building and running
+
+Go 1.27.3+ (the module enforces this patch level). The dependencies are two:
+`golang.org/x/sys` for the Linux and Windows system calls and
+`golang.org/x/crypto` for Argon2id. (`yamabiko` adds a userspace TCP/IP stack
+for its proxy mode.)
+
+```sh
+go build ./cmd/tsubasa-server
+go build ./cmd/tsubasa-client
+go build ./cmd/tsubasa-middle   # only needed for chained multi-hop
+go build ./cmd/tsubasa-tun      # full-IP VPN mode (Linux or Windows/Wintun)
+go build ./cmd/...              # or everything at once
+```
+
+`bash deploy/build-linux.sh` cross-builds the shipping binaries static for
+linux amd64+arm64 into `dist/`. `cmd/` also holds diagnostics that are not part
+of a deployment: `faketcp-probe` (validate the raw fake-TCP wire end to end),
+`lossprobe`, `livetest` and `blobserve` (path measurements).
+
+A release is a set of archives, one per system and processor, each holding the
+commands built without cgo, the README, the changelog and the example
+configs, and a `SHA256SUMS` file over the archives; `deploy/build-release.sh
+VERSION` makes them, and makes the same bytes from the same source each time.
+
+Both ends just share a password (use `TSUBASA_PASSWORD` so it isn't visible in
+`ps`). The window is discovered automatically — no need to measure it first.
+
+**Far endpoint** (the side past the filter), forwarding to a real service:
+
+```sh
+TSUBASA_PASSWORD='a long random secret' \
+  ./tsubasa-server -listen :15300 -upstream 127.0.0.1:51820
+```
+
+**Near endpoint:**
+
+```sh
+TSUBASA_PASSWORD='a long random secret' \
+  ./tsubasa-client -listen 127.0.0.1:15301 -server far.example.net:15300
+```
+
+The client probes the path, finds the window, and tells the server to shape its
+egress — watch it with `-v`. Then aim your real client at `127.0.0.1:15301`: for
+WireGuard set the peer `Endpoint = 127.0.0.1:15301` (tsubasa carries the WG UDP to
+`:51820` on the far side); for another UDP application, point its server
+address there.
+
+If you already know the window (e.g. from qbreak) and want to skip probing, pin
+it: `-calibrate=false -window 340-560` on **both** ends. For a lossy link, add
+`-fec` on **both** ends to recover loss without retransmits.
+
+Useful flags (all binaries): `-window auto|LO-HI|none` (LO-HI in IP total length),
+`-mtu` (wire UDP payload ceiling, default 1452), `-policy auto|padup|split`, `-fec`
+(+`-fec-gen`/`-fec-min`/`-fec-target`/`-harq`), `-cc` (Copa pacing, both ends), `-cc-compete` (compete
+with buffer-fillers), `-obfs` (outer obfuscation, both ends) + `-obfs-prefix
+none|tls` (the obfuscation prefix), `-v` (verbose). Client/middle: `-calibrate`
+(default on), `-pmtu` (path-MTU discovery, default on). Client: `-server a,b,...`
+(multi-route), `-failover`, `-report <dur>` (scorecard), `-autotune <dur>`
+(empirically tune CC/FEC/obfs, then keep adapting), `-keepalive`. Middle: `-next`,
+`-up-password`, `-status`. Server/middle: `-idle`, `-workers N` (Linux multi-core
+receive via SO_REUSEPORT). `tsubasa-tun` (VPN mode): `-mode
+client|server`, `-tun`/`-tun-addr`, `-gateway`, `-multi`, `-peers FILE` (server),
+`-routes` (client).
+
+`-reorder` (default on) resequences the received inner stream; `-workers N`
+(Linux) fans the server's receive across cores via SO_REUSEPORT.
+
+For a three-hop chain, run a `tsubasa-client` at the origin, a `tsubasa-middle`
+on each intermediate node (each `-next` pointing at the following hop), and a
+plain `tsubasa-server` on the landing:
+
+```sh
+# origin
+tsubasa-client  -listen 127.0.0.1:15301 -server front.example:15300 -report 1h
+# fronting node
+tsubasa-middle  -listen :15300 -next ixp.example:15300
+# ixp entry
+tsubasa-middle  -listen :15300 -next landing.example:15300
+# landing
+tsubasa-server  -listen :15300 -upstream 127.0.0.1:51820
+```
+
+Build static Linux binaries for a server with `CGO_ENABLED=0 GOOS=linux
+GOARCH=amd64 go build ./cmd/...` (no libc dependency).
+
+## Code layout
+
+```
+app  ──udp──▶  tsubasa-client(:local)  ──tsubasa wire──▶  tsubasa-server(:wan)  ──udp──▶  upstream
+     ◀──udp──               ◀──tsubasa wire──                      ◀──udp──
+```
+
+Point your real client (a WireGuard peer endpoint, a QUIC application, a game) at
+`tsubasa-client`'s local port; point `tsubasa-server` at the real upstream.
+tsubasa is protocol-agnostic plaintext-in / plaintext-out — it carries anything
+UDP. Internally:
+
+| layer            | job                                                                  |
+|------------------|----------------------------------------------------------------------|
+| `sizing`| given the window + MTU, decide pad-up vs split and the exact size     |
+| `internal/frame` | inner format (`DATA`/`FRAG`/`FEC`/control) with padding hidden in AEAD|
+| `crypto`| X25519 + HKDF-SHA256 handshake, AES-256-GCM data plane, replay window |
+| `internal/fec`   | generation-based GF(256) random linear code: encode + recover        |
+| `internal/cc`    | RTT/bandwidth estimator + Copa-style delay-based controller (+ competitive mode) |
+| `internal/report`| the test-while-running scorecard, including the per-hop chain view    |
+| `link`  | fuses them into Encode (1 app datagram → N wire) / Decode; per-hop `STATUS` |
+| `internal/calib` | self-calibration: window sweep + byte-exact edges + path-MTU discovery |
+| `internal/obfs`  | optional outer obfuscation: PSK-keyed keystream XOR + an adaptive prefix (random or TLS-record) |
+| `internal/reorder`| resequences the received inner stream so a reordering path doesn't trip the inner TCP |
+| `internal/faketcp`| the raw fake-TCP wire: fake handshake, BPF filter, scoped RST suppression |
+| `streamconn`| length-framed TCP/TLS stream transport (the UDP-blocked fallback) |
+| `tun`   | the TUN device for full-IP VPN mode (Linux `/dev/net/tun`, Windows Wintun) |
+| `relay` | the Server / Client / Middle relays, control plane, multi-route failover, and `-autotune` |
+| `conf`    | the TOML config: parse, validate, reject unknown keys, write back |
+| `netcfg`  | routes, NAT and `ip_forward` — installed transactionally, verified, reverted on exit |
+
+## Limitations
+
+- **Size-shaping gets past a length/port *filter*; `-obfs` removes fixed bytes
+  and entropy patterns; neither imitates a protocol.** Without `-obfs`, tsubasa
+  makes your traffic the right *size* but not a particular *shape* —
+  uniform-random ciphertext of a legal length, with a cleartext session/counter
+  prefix and a fixed 128-byte handshake, is itself a signature to a real protocol
+  classifier. `-obfs` removes that cleartext fingerprint and resists active
+  probing, and `-obfs-prefix tls` (auto-selected under `-autotune`) gives each
+  datagram a TLS record header. What it does **not** do is imitate a real
+  protocol end to end (which the literature shows is fragile) or borrow a genuine
+  TLS handshake: a middlebox doing deep stateful TLS analysis could still tell the
+  difference. Treat `-obfs` as a step up from a stateless length filter, not as
+  a protocol imitation.
+- **One contiguous window.** The sizing engine and the calibrator model a single
+  `[lo,hi]` window. Multiple disjoint windows or a dynamic/stateful filter are out
+  of scope (and against a stateful filter your legitimate traffic should pass
+  anyway).
+- **Calibration measures one direction and assumes symmetry.** The client probes
+  the server→client (return) path — where these filters usually sit — and shapes
+  both directions from that one measurement. `SHAPECFG` is best-effort: it
+  rides the session and is re-sent each calibration round and on re-handshake,
+  but is not acknowledged.
+- **Path-MTU discovery is heuristic.** `-pmtu` (default on) finds the largest
+  wire size whose probes survive the path and caps egress there; `-mtu` is the
+  ceiling it never exceeds. On a path that *reassembles* fragments rather than
+  dropping them it can over-estimate, so keep `-mtu` conservative for any outer
+  encapsulation. Oversized app datagrams are split, never IP-fragmented.
+- **Per-datagram cap 65535 B**, and reassembly is best-effort (UDP): a lost
+  fragment drops that datagram, exactly as plain UDP loss would.
+- **FEC costs bandwidth and is symmetric-by-measurement.** Redundancy adapts to
+  measured loss, but a baseline (`-fec-min`, default 1 repair/generation) is
+  always sent so loss stays observable — i.e. a few percent overhead even on a
+  clean link. Sizing for `-fec-target` rather than the mean makes a lossy link
+  dearer: at 8 % loss a generation carries six repairs rather than two, about
+  +25 % wire bytes; loosen it (e.g. `-fec-target 0.01`) to trade residual loss
+  back for bandwidth. Standalone repair symbols are as large as the biggest datagram they
+  cover. When the link is actually lossy, tsubasa instead **adaptively inflates
+  data frames and rides the repairs inside them** (FECDATAR): driven by the
+  measured egress loss, so it spends the extra bytes only when loss warrants, and
+  the redundancy travels *with* the data (lower-latency, fewer packets) instead of
+  batched at generation-end. Note this is a deliberate bandwidth-for-resilience
+  trade that kicks in automatically above ~0.3 % loss — it is not "free padding"
+  (minimal pad-up leaves no usable room; the inflation is the cost). Pair FEC with
+  `-cc` (or a self-pacing transport like WireGuard) rather than blasting unpaced.
+- **HARQ trades lateness for loss.** A datagram rebuilt from a retransmitted
+  repair reaches the application a round trip or more after its neighbours, out of
+  order — up to ~350 ms late on the Tokyo path — and for a real-time stream that
+  can be as good as lost. A sender keeps each generation's sources for twice the
+  receiver's deadline (800 ms by default, never more than 8 MiB) and spends at most
+  half a repair per source it sends on answers.
+- **The handshake crypto is not formally analysed, and nobody outside the
+  project has reviewed it.** It reuses vetted primitives but the choreography
+  is bespoke (it is written down in `PROTOCOL.md`); treat it as defence for a
+  private link, not as a hardened public transport.
+- **`tsubasa-tun` routes IPv4 and nothing else.** It installs the IPv4 routes
+  it is given; IPv6 traffic goes where it went before. (`yamabiko` refuses
+  IPv6 while its tunnel is up; its own limits are in
+  [its README](https://github.com/AFK-in-RL/yamabiko).) See `THREAT-MODEL.md` for the
+  security-side gaps.

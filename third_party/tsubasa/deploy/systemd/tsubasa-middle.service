@@ -1,0 +1,40 @@
+# tsubasa-middle — chained relay node (terminates a downstream session,
+# originates an upstream session to the next hop). One per intermediate node.
+# Config lives in /etc/tsubasa/middle.env.
+[Unit]
+Description=tsubasa middle relay (chained size-window-dodging transport)
+Documentation=https://github.com/AFK-in-RL/tsubasa
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+EnvironmentFile=/etc/tsubasa/middle.env
+# TSUBASA_PASSWORD (and optional TSUBASA_UP_PASSWORD) come from the env file.
+ExecStart=/usr/local/bin/tsubasa-middle $TSUBASA_FLAGS
+Restart=on-failure
+RestartSec=5s
+KillSignal=SIGTERM
+TimeoutStopSec=15s
+LimitNOFILE=1048576
+
+# --- hardening (pure UDP relay; no FS writes, no privileges) ---
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

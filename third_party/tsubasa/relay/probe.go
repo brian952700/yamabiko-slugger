@@ -1,0 +1,111 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+package relay
+
+import (
+	"context"
+	"crypto/tls"
+	"fmt"
+	"net"
+	"time"
+
+	"github.com/AFK-in-RL/tsubasa/internal/obfs"
+	"github.com/AFK-in-RL/tsubasa/streamconn"
+)
+
+const probeTimeout = 5 * time.Second
+
+// Probe measures the handshake round-trip time to a tsubasa server: it sends a
+// real Handshake-Init and times the validated Handshake-Resp. That both ranks a
+// node by latency AND confirms it is reachable with the right PSK (a wrong PSK,
+// or an unreachable/wrong server, just times out — the server stays silent to
+// bad auth). transport is "udp" or "tcp" (tcp may be TLS-wrapped via tlsConf).
+func Probe(ctx context.Context, addr string, cfg Config, transport string, tlsConf *tls.Config) (time.Duration, error) {
+	switch transport {
+	case "", "udp", "tcp":
+	default:
+		return 0, fmt.Errorf("relay: unsupported probe transport %q", transport)
+	}
+	ctx, cancel := context.WithTimeout(ctx, probeTimeout)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	init, err := cfg.newInitiator()
+	if err != nil {
+		return 0, err
+	}
+	hello, err := init.Hello()
+	if err != nil {
+		return 0, err
+	}
+	deadline, _ := ctx.Deadline()
+	network := "udp"
+	if transport == "tcp" {
+		network = "tcp"
+	}
+	raw, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+	if err != nil {
+		return 0, err
+	}
+	defer raw.Close()
+	stopCancel := context.AfterFunc(ctx, func() { _ = raw.Close() })
+	defer stopCancel()
+	// Bound DNS, dialing, TLS, writes and reads by the same operation budget.
+	if err := raw.SetDeadline(deadline); err != nil {
+		return 0, err
+	}
+
+	if transport == "tcp" {
+		var c net.Conn = raw
+		if tlsConf != nil {
+			tc := tls.Client(raw, tlsConf)
+			if err := tc.HandshakeContext(ctx); err != nil {
+				return 0, err
+			}
+			c = tc
+		}
+		sc := streamconn.New(c, maxDatagram)
+		start := time.Now()
+		if err := sc.WriteMsg(hello); err != nil {
+			return 0, err
+		}
+		buf := make([]byte, maxDatagram)
+		n, err := sc.ReadMsg(buf)
+		if err != nil {
+			return 0, err
+		}
+		if _, err := init.Finish(buf[:n]); err != nil {
+			return 0, err
+		}
+		return time.Since(start), nil
+	}
+
+	var ob *obfs.Obfuscator
+	if cfg.Obfs {
+		ob = obfs.New(cfg.PSK, cfg.obfsMode())
+	}
+	out := hello
+	if ob != nil {
+		out = ob.Wrap(hello)
+	}
+	start := time.Now()
+	if _, err := raw.Write(out); err != nil {
+		return 0, err
+	}
+	buf := make([]byte, maxDatagram)
+	n, err := raw.Read(buf)
+	if err != nil {
+		return 0, err
+	}
+	resp := buf[:n]
+	if ob != nil {
+		if resp, err = ob.Unwrap(resp); err != nil {
+			return 0, err
+		}
+	}
+	if _, err := init.Finish(resp); err != nil {
+		return 0, err
+	}
+	return time.Since(start), nil
+}

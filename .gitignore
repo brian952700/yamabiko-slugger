@@ -1,0 +1,10 @@
+.mygo/
+.build/
+modules/vpn/swift/.build/
+build/
+dist/
+*.p12
+*.key
+*.cer
+*.mobileprovision
+.DS_Store

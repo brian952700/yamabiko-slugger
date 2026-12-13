@@ -1,0 +1,21 @@
+{
+  "name": "Yamabiko",
+  "identifier": "com.theslugger.yamabiko",
+  "version": "1.0.5",
+  "icon": "resources/icon.png",
+  "out": "dist",
+  "ios": {
+    "buildNumber": "5",
+    "minimumSystemVersion": "17.0",
+    "distribution": "unsigned",
+    "orientations": ["portrait"],
+    "extensions": [
+      {
+        "path": "build/PacketTunnel.appex"
+      }
+    ],
+    "infoPlist": {
+      "NSLocalNetworkUsageDescription": "Yamabiko requires local network access to keep LAN traffic direct."
+    }
+  }
+}

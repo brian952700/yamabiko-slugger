@@ -1,0 +1,253 @@
+name: Build iOS IPA (MyGo + PacketTunnel)
+
+on:
+  workflow_dispatch:
+    inputs:
+      bundle_id:
+        description: "主 App Bundle ID（扩展自动为 <bundle_id>.tunnel），留空则用 mygo.json 默认值"
+        required: false
+        default: ""
+      distribution:
+        description: "打包模式：unsigned / development / ad-hoc / app-store（TestFlight）"
+        required: false
+        default: "app-store"
+        type: choice
+        options:
+          - app-store
+          - ad-hoc
+          - development
+          - unsigned
+      build_number:
+        description: "可选 Build 号（CFBundleVersion，正整数；留空则自动按 run_number 递增）"
+        required: false
+        default: ""
+      upload_testflight:
+        description: "distribution=app-store 且配置了 ASC API Key Secrets 时自动上传 TestFlight"
+        required: false
+        default: true
+        type: boolean
+  push:
+    branches: ["main", "master"]
+
+jobs:
+  build-ios:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Verify Xcode & iOS SDK
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          xcrun --sdk iphoneos --show-sdk-version
+          xcrun --sdk iphoneos --show-sdk-build-version
+
+      - name: Configure Bundle ID, build number & distribution
+        id: cfg
+        env:
+          INPUT_BUNDLE_ID: ${{ github.event.inputs.bundle_id }}
+          SECRET_BUNDLE_ID: ${{ secrets.IOS_BUNDLE_ID }}
+          INPUT_DIST: ${{ github.event.inputs.distribution }}
+          INPUT_BUILD_NUM: ${{ github.event.inputs.build_number }}
+          INPUT_UPLOAD_TF: ${{ github.event.inputs.upload_testflight }}
+          RUN_NUMBER: ${{ github.run_number }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          HAS_CERT: ${{ secrets.IOS_CERT_P12 != '' }}
+          HAS_ADHOC_PROFILES: ${{ secrets.IOS_APP_PROFILE != '' && secrets.IOS_EXT_PROFILE != '' }}
+          HAS_APPSTORE_PROFILES: ${{ secrets.IOS_APPSTORE_APP_PROFILE != '' && secrets.IOS_APPSTORE_EXT_PROFILE != '' }}
+          HAS_ASC_KEY: ${{ secrets.ASC_KEY_ID != '' && secrets.ASC_ISSUER_ID != '' && secrets.ASC_API_KEY_P8 != '' }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+
+          cfg = json.load(open("mygo.json"))
+          bid = (os.environ.get("INPUT_BUNDLE_ID") or os.environ.get("SECRET_BUNDLE_ID") or "").strip()
+          if bid:
+              cfg["identifier"] = bid
+
+          has_cert = os.environ.get("HAS_CERT") == "true"
+          has_adhoc = os.environ.get("HAS_ADHOC_PROFILES") == "true"
+          has_appstore = os.environ.get("HAS_APPSTORE_PROFILES") == "true"
+          has_asc = os.environ.get("HAS_ASC_KEY") == "true"
+
+          input_dist = (os.environ.get("INPUT_DIST") or "").strip()
+          if input_dist:
+              dist = input_dist
+          else:
+              # On git push, default to ad-hoc if Ad Hoc profiles exist, else unsigned
+              dist = "ad-hoc" if (has_cert and has_adhoc) else "unsigned"
+
+          if dist != "unsigned" and not has_cert:
+              print("ERROR: IOS_CERT_P12 secret not set for signed build.", file=sys.stderr)
+              sys.exit(1)
+          if dist == "app-store" and not has_appstore:
+              print("ERROR: IOS_APPSTORE_APP_PROFILE / IOS_APPSTORE_EXT_PROFILE secrets are required for app-store (TestFlight) builds.", file=sys.stderr)
+              sys.exit(1)
+          if dist in ("ad-hoc", "development") and not has_adhoc:
+              print("ERROR: IOS_APP_PROFILE / IOS_EXT_PROFILE secrets are required for ad-hoc/development builds.", file=sys.stderr)
+              sys.exit(1)
+
+          ios_cfg = cfg.setdefault("ios", {})
+          ios_cfg["distribution"] = dist
+
+          raw_bn = (os.environ.get("INPUT_BUILD_NUM") or "").strip()
+          if raw_bn:
+              build_num = raw_bn
+          else:
+              cfg_bn = int(str(ios_cfg.get("buildNumber") or "1")) if str(ios_cfg.get("buildNumber") or "").isdigit() else 1
+              run_bn = int(os.environ.get("RUN_NUMBER") or "1")
+              build_num = str(max(cfg_bn, run_bn))
+          ios_cfg["buildNumber"] = build_num
+
+          team = (os.environ.get("APPLE_TEAM_ID") or "").strip()
+          if team and dist != "unsigned":
+              ios_cfg["team"] = team
+
+          json.dump(cfg, open("mygo.json", "w"), indent=2)
+
+          upload_tf = (dist == "app-store" and has_asc and (os.environ.get("INPUT_UPLOAD_TF", "true").lower() == "true"))
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write(f"signed={'true' if dist != 'unsigned' else 'false'}\n")
+              out.write(f"dist={dist}\n")
+              out.write(f"build_number={build_num}\n")
+              out.write(f"validate_asc={'true' if (dist == 'app-store' and has_asc) else 'false'}\n")
+              out.write(f"upload_testflight={'true' if upload_tf else 'false'}\n")
+
+          print("Effective mygo.json:")
+          print(json.dumps(cfg, indent=2))
+          PY
+
+      - name: Import Apple Signing Certificate & Provisioning Profiles (signed builds only)
+        if: steps.cfg.outputs.signed == 'true'
+        env:
+          DIST_MODE: ${{ steps.cfg.outputs.dist }}
+          IOS_CERT_P12: ${{ secrets.IOS_CERT_P12 }}
+          IOS_CERT_PASSWORD: ${{ secrets.IOS_CERT_PASSWORD }}
+          IOS_APP_PROFILE: ${{ secrets.IOS_APP_PROFILE }}
+          IOS_EXT_PROFILE: ${{ secrets.IOS_EXT_PROFILE }}
+          IOS_APPSTORE_APP_PROFILE: ${{ secrets.IOS_APPSTORE_APP_PROFILE }}
+          IOS_APPSTORE_EXT_PROFILE: ${{ secrets.IOS_APPSTORE_EXT_PROFILE }}
+        run: |
+          set -euo pipefail
+          KEYCHAIN="$RUNNER_TEMP/ios-signing.keychain-db"
+          KC_PASS="$(openssl rand -base64 24)"
+          security create-keychain -p "$KC_PASS" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KC_PASS" "$KEYCHAIN"
+
+          echo "$IOS_CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -P "$IOS_CERT_PASSWORD" -A -f pkcs12 -k "$KEYCHAIN"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KC_PASS" "$KEYCHAIN"
+          security list-keychain -d user -s "$KEYCHAIN" login.keychain-db
+
+          PROF_DIR="$HOME/Library/MobileDevice/Provisioning Profiles"
+          mkdir -p "$PROF_DIR"
+          if [ "$DIST_MODE" = "app-store" ]; then
+            echo "$IOS_APPSTORE_APP_PROFILE" | base64 --decode > "$PROF_DIR/app.mobileprovision"
+            echo "$IOS_APPSTORE_EXT_PROFILE" | base64 --decode > "$PROF_DIR/ext.mobileprovision"
+          else
+            echo "$IOS_APP_PROFILE" | base64 --decode > "$PROF_DIR/app.mobileprovision"
+            echo "$IOS_EXT_PROFILE" | base64 --decode > "$PROF_DIR/ext.mobileprovision"
+          fi
+
+          python3 - "$PROF_DIR" "$DIST_MODE" <<'PY'
+          import json, os, plistlib, subprocess, sys
+          prof_dir, dist = sys.argv[1], sys.argv[2]
+          for label, fname in [("app", "app.mobileprovision"), ("ext", "ext.mobileprovision")]:
+              path = os.path.join(prof_dir, fname)
+              raw = subprocess.check_output(["security", "cms", "-D", "-i", path])
+              pl = plistlib.loads(raw)
+              ent = pl.get("Entitlements", {})
+              appid = ent.get("application-identifier", "")
+              has_devs = bool(pl.get("ProvisionedDevices"))
+              beta = bool(ent.get("beta-reports-active"))
+              print(f"[{label}] Name={pl.get('Name')} AppID={appid} Devices={len(pl.get('ProvisionedDevices', []))} beta-reports-active={beta}")
+              if dist == "app-store":
+                  if has_devs:
+                      sys.exit(f"ERROR: {label} profile is Ad Hoc/Dev (contains ProvisionedDevices), not App Store Connect!")
+                  if not beta:
+                      sys.exit(f"ERROR: {label} profile is missing beta-reports-active entitlement required for TestFlight!")
+
+          cfg = json.load(open("mygo.json"))
+          cfg["ios"]["provisioningProfile"] = os.path.join(prof_dir, "app.mobileprovision")
+          cfg["ios"]["extensions"][0]["provisioningProfile"] = os.path.join(prof_dir, "ext.mobileprovision")
+          json.dump(cfg, open("mygo.json", "w"), indent=2)
+          PY
+
+          security find-identity -v -p codesigning
+
+      - name: Run Go unit tests
+        run: go test -race . ./tunnelcore
+
+      - name: Build PacketTunnel.appex (Go tsubasa-stealth + Swift NEPacketTunnelProvider)
+        env:
+          IOS_BUILD_NUMBER: ${{ steps.cfg.outputs.build_number }}
+        run: ./ios/build-extension.sh
+
+      - name: Build iOS IPA with MyGo
+        run: go tool mygo build -platform ios
+
+      - name: Inspect built IPA metadata & signatures
+        run: |
+          set -euo pipefail
+          ls -lh dist/ios-arm64/
+          IPA="$(ls dist/ios-arm64/*.ipa | head -n 1)"
+          TMP="$RUNNER_TEMP/ipa-inspect"
+          rm -rf "$TMP" && mkdir -p "$TMP"
+          unzip -q "$IPA" -d "$TMP"
+          echo "=== Yamabiko.app Info.plist ==="
+          plutil -p "$TMP/Payload/Yamabiko.app/Info.plist"
+          echo "=== PacketTunnel.appex Info.plist ==="
+          plutil -p "$TMP/Payload/Yamabiko.app/PlugIns/PacketTunnel.appex/Info.plist"
+          echo "=== Vpn.framework Info.plist ==="
+          plutil -p "$TMP/Payload/Yamabiko.app/Frameworks/Vpn.framework/Info.plist" || true
+          echo "=== Yamabiko.app Entitlements ==="
+          codesign -d --entitlements - "$TMP/Payload/Yamabiko.app" || true
+          echo "=== PacketTunnel.appex Entitlements ==="
+          codesign -d --entitlements - "$TMP/Payload/Yamabiko.app/PlugIns/PacketTunnel.appex" || true
+
+      - name: Upload IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Yamabiko-iOS-IPA-${{ steps.cfg.outputs.dist }}
+          path: dist/ios-arm64/*.ipa
+          retention-days: 30
+
+      - name: Validate & Upload to TestFlight (App Store Connect)
+        if: steps.cfg.outputs.validate_asc == 'true'
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_API_KEY_P8: ${{ secrets.ASC_API_KEY_P8 }}
+          DO_UPLOAD: ${{ steps.cfg.outputs.upload_testflight }}
+        run: |
+          set -euo pipefail
+          IPA="$(ls dist/ios-arm64/*.ipa | head -n 1)"
+          KEY_DIR="$HOME/.appstoreconnect/private_keys"
+          mkdir -p "$KEY_DIR"
+          KEY_FILE="$KEY_DIR/AuthKey_${ASC_KEY_ID}.p8"
+          trap 'rm -f "$KEY_FILE"' EXIT
+          echo "$ASC_API_KEY_P8" | base64 --decode > "$KEY_FILE"
+          chmod 600 "$KEY_FILE"
+
+          echo "=== Validating $IPA with App Store Connect ==="
+          xcrun altool --validate-app \
+            -f "$IPA" \
+            -t ios \
+            --apiKey "$ASC_KEY_ID" \
+            --apiIssuer "$ASC_ISSUER_ID"
+
+          if [ "$DO_UPLOAD" = "true" ]; then
+            echo "=== Uploading $IPA to TestFlight ==="
+            xcrun altool --upload-app \
+              -f "$IPA" \
+              -t ios \
+              --apiKey "$ASC_KEY_ID" \
+              --apiIssuer "$ASC_ISSUER_ID"
+          fi
