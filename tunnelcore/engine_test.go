@@ -114,3 +114,33 @@ func TestPacketBridgeBatchUploadAndDownload(t *testing.T) {
 		t.Fatalf("unexpected delivered packets: %x", total)
 	}
 }
+
+func TestRingLoggerCircularBounded(t *testing.T) {
+	rl := newRingLogger(4)
+	for i := 0; i < 10; i++ {
+		_, _ = rl.Write([]byte("line-" + string(rune('0'+i)) + "\n"))
+	}
+	lines, seq := rl.Snapshot()
+	if seq != 10 {
+		t.Fatalf("expected seq=10, got %d", seq)
+	}
+	want := []string{"line-6", "line-7", "line-8", "line-9"}
+	if len(lines) != len(want) {
+		t.Fatalf("expected %d lines, got %d (%v)", len(want), len(lines), lines)
+	}
+	for i := range want {
+		if lines[i] != want[i] {
+			t.Fatalf("line[%d] = %q, want %q", i, lines[i], want[i])
+		}
+	}
+	// Verify long line truncation
+	long := make([]byte, maxLogLineBytes+100)
+	for i := range long {
+		long[i] = 'a'
+	}
+	_, _ = rl.Write(long)
+	lines2, seq2 := rl.Snapshot()
+	if seq2 != 11 || len(lines2[len(lines2)-1]) > maxLogLineBytes+4 {
+		t.Fatalf("expected truncated line, got len=%d seq=%d", len(lines2[len(lines2)-1]), seq2)
+	}
+}

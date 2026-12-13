@@ -53,14 +53,32 @@ type TunnelConfig struct {
 	DNS             []string `json:"dns"`
 }
 
+const (
+	defaultLogRingCap = 120
+	maxLogLineBytes   = 320
+)
+
+// ringLogger is a fixed-capacity circular buffer so long-running VPN sessions
+// never grow backing-array memory or retain evicted log strings.
 type ringLogger struct {
 	mu     sync.Mutex
 	max    int
-	lines  []string
+	buf    []string
+	head   int // next write index
+	count  int // valid entries (<= max)
+	seq    uint64
 	onLine func(string)
 }
 
-func newRingLogger(max int) *ringLogger { return &ringLogger{max: max} }
+func newRingLogger(max int) *ringLogger {
+	if max <= 0 {
+		max = defaultLogRingCap
+	}
+	return &ringLogger{
+		max: max,
+		buf: make([]string, max),
+	}
+}
 
 func (r *ringLogger) SetCallback(fn func(string)) {
 	r.mu.Lock()
@@ -81,10 +99,15 @@ func (r *ringLogger) Write(p []byte) (int, error) {
 		if line == "" {
 			continue
 		}
-		r.lines = append(r.lines, line)
-		if len(r.lines) > r.max {
-			r.lines = r.lines[len(r.lines)-r.max:]
+		if len(line) > maxLogLineBytes {
+			line = line[:maxLogLineBytes] + "…"
 		}
+		r.buf[r.head] = line
+		r.head = (r.head + 1) % r.max
+		if r.count < r.max {
+			r.count++
+		}
+		r.seq++
 		if cb != nil {
 			added = append(added, line)
 		}
@@ -96,12 +119,15 @@ func (r *ringLogger) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-func (r *ringLogger) Snapshot() []string {
+func (r *ringLogger) Snapshot() ([]string, uint64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	out := make([]string, len(r.lines))
-	copy(out, r.lines)
-	return out
+	out := make([]string, r.count)
+	start := (r.head - r.count + r.max) % r.max
+	for i := 0; i < r.count; i++ {
+		out[i] = r.buf[(start+i)%r.max]
+	}
+	return out, r.seq
 }
 
 const (
@@ -329,7 +355,7 @@ type Engine struct {
 }
 
 func NewEngine() *Engine {
-	return &Engine{logs: newRingLogger(200)}
+	return &Engine{logs: newRingLogger(defaultLogRingCap)}
 }
 
 func parseTunnelConfig(rawJSON string) (TunnelConfig, []byte, relay.Config, time.Duration, error) {
@@ -564,11 +590,14 @@ func (e *Engine) StatusJSON() string {
 	started := e.startedAt
 	e.mu.Unlock()
 
+	logs, logSeq := e.logs.Snapshot()
 	if cli == nil {
 		out, _ := json.Marshal(map[string]any{
 			"running": false,
 			"version": version.Version,
-			"logs":    e.logs.Snapshot(),
+			"logs":    logs,
+			"log_seq": logSeq,
+			"log_cap": e.logs.max,
 		})
 		return string(out)
 	}
@@ -581,7 +610,9 @@ func (e *Engine) StatusJSON() string {
 		"uptime_s":  int(time.Since(started).Seconds()),
 		"version":   version.Version,
 		"stats":     snap,
-		"logs":      e.logs.Snapshot(),
+		"logs":      logs,
+		"log_seq":   logSeq,
+		"log_cap":   e.logs.max,
 	}
 	if p, ok := cli.(interface{ Paths() []link.PathStat }); ok {
 		paths := p.Paths()

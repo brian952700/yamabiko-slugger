@@ -154,52 +154,55 @@
     display: flex; align-items: center; justify-content: space-between;
     margin-bottom: 10px; gap: 8px;
   }
-  .card-title { font-size: 13.5px; font-weight: 700; }
-  .card-sub { font-size: 11.5px; color: var(--ink-faint); }
+  .card-title { font-size: 13.5px; font-weight: 700; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .card-sub { font-size: 11px; color: var(--ink-faint); flex-shrink: 0; white-space: nowrap; font-variant-numeric: tabular-nums; }
 
   /* FEC Scorecard (Mobile Stacked/Grid) */
   .fec-row {
-    display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px;
+    display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px;
   }
   .fec-cell {
+    min-width: 0;
     background: var(--ground); border: 1px solid var(--rule); border-radius: 10px;
-    padding: 9px 10px;
+    padding: 9px 9px;
   }
   .fec-cell.good {
     border-color: color-mix(in srgb, var(--running) 42%, var(--rule));
     background: color-mix(in srgb, var(--running) 8%, var(--ground));
   }
-  .fec-lbl { font-size: 10.5px; color: var(--ink-faint); font-weight: 600; }
-  .fec-val { font-size: 18px; font-weight: 800; font-variant-numeric: tabular-nums; margin-top: 2px; }
-  .fec-sub { font-size: 10.5px; color: var(--ink-soft); margin-top: 2px; }
+  .fec-lbl { font-size: 10.5px; color: var(--ink-faint); font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .fec-val { font-size: clamp(15px, 4.3vw, 18px); font-weight: 800; font-variant-numeric: tabular-nums; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .fec-sub { font-size: 10.5px; color: var(--ink-soft); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
 
   .score-strip {
     margin-top: 10px; padding: 9px 12px; border-radius: 10px;
     background: var(--line-tint); border: 1px solid color-mix(in srgb, var(--line) 30%, var(--rule));
     display: flex; align-items: center; justify-content: space-between; gap: 8px;
   }
-  .score-left { display: flex; align-items: baseline; gap: 8px; }
+  .score-left { display: flex; align-items: baseline; gap: 8px; flex-shrink: 0; }
   .score-grade { font-size: 20px; font-weight: 800; color: var(--line); }
   .score-pts { font-size: 13px; font-weight: 700; font-variant-numeric: tabular-nums; }
-  .score-desc { font-size: 11.5px; color: var(--ink-soft); }
+  .score-desc { font-size: 11.5px; color: var(--ink-soft); min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
   /* 2x2 Stats */
-  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .grid2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
   .mini-stat {
+    min-width: 0;
     background: var(--surface); border: 1px solid var(--rule); border-radius: 13px; padding: 12px 13px;
   }
-  .mini-lbl { font-size: 11px; color: var(--ink-faint); }
-  .mini-val { font-size: 19px; font-weight: 800; font-variant-numeric: tabular-nums; margin-top: 2px; }
-  .mini-sub { font-size: 11px; color: var(--ink-soft); margin-top: 2px; }
+  .mini-lbl { font-size: 11px; color: var(--ink-faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .mini-val { font-size: clamp(16px, 4.8vw, 19px); font-weight: 800; font-variant-numeric: tabular-nums; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .mini-sub { font-size: 11px; color: var(--ink-soft); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
 
   /* Tracks */
   .tracks { display: flex; flex-direction: column; gap: 7px; }
   .track {
-    display: grid; grid-template-columns: 64px 66px 1fr 56px 54px;
-    align-items: center; gap: 8px;
+    display: grid; grid-template-columns: 62px 58px minmax(0, 1fr) 54px 48px;
+    align-items: center; gap: 7px;
     padding: 8px 10px; border-radius: 9px; background: var(--ground); border: 1px solid var(--rule);
     font-size: 12px; font-variant-numeric: tabular-nums;
   }
+  .track > * { min-width: 0; white-space: nowrap; }
   .track-bar { height: 5px; border-radius: 99px; background: var(--rule); overflow: hidden; }
   .track-fill { height: 100%; border-radius: 99px; background: var(--line); }
   .track-fill.standby { background: var(--ink-faint); opacity: 0.55; }
@@ -335,7 +338,7 @@
 
       <div class="card">
         <div class="card-head">
-          <div class="card-title">FEC 抗丢包成效 (tsubasa scorecard)</div>
+          <div class="card-title">FEC 抗丢包成效</div>
           <div class="card-sub" id="fecModeText">等待连接</div>
         </div>
         <div class="fec-row">
@@ -475,8 +478,14 @@
 
       <div class="card">
         <div class="card-head">
-          <div class="card-title">PacketTunnel 扩展日志</div>
-          <button class="btn" id="btnRefreshLogs" style="padding:4px 9px; font-size:11.5px;">刷新</button>
+          <div>
+            <div class="card-title">PacketTunnel 扩展日志</div>
+            <div class="card-sub" id="logMeta">循环缓冲 · 最多保留 120 条</div>
+          </div>
+          <div style="display:flex; gap:6px; flex-shrink:0;">
+            <button class="btn" id="btnCopyLogs" style="padding:4px 9px; font-size:11.5px;">复制</button>
+            <button class="btn" id="btnRefreshLogs" style="padding:4px 9px; font-size:11.5px;">刷新</button>
+          </div>
         </div>
         <div class="log-box" id="logBox">等待连接日志…</div>
       </div>
@@ -514,6 +523,7 @@ let appState = null;
 let cardSamples = [];
 let busy = false;
 let editingNodeId = '';
+let lastLogKey = '';
 
 async function api(path, body) {
   const opts = body !== undefined
@@ -539,15 +549,33 @@ function esc(s) {
 
 function fmtBytes(n) {
   if (!n || n < 0) return '0 B';
-  const u = ['B', 'KB', 'MB', 'GB'];
+  const u = ['B', 'KB', 'MB', 'GB', 'TB'];
   let i = 0, v = n;
   while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
   return (v >= 100 || i === 0 ? v.toFixed(0) : v.toFixed(1)) + ' ' + u[i];
 }
 
+function fmtCount(n) {
+  if (!n || n < 0) return '0';
+  if (n < 10000) return String(Math.round(n));
+  if (n < 1e6) return (n / 1e3).toFixed(n >= 1e5 ? 0 : 1) + 'K';
+  if (n < 1e9) return (n / 1e6).toFixed(n >= 1e8 ? 0 : 2) + 'M';
+  return (n / 1e9).toFixed(2) + 'B';
+}
+
+function fmtRtt(ms) {
+  if (!ms || ms <= 0) return '-- ms';
+  if (ms >= 10000) return (ms / 1000).toFixed(1) + ' s';
+  return `${Math.round(ms)} ms`;
+}
+
 function fmtDur(sec) {
   if (!sec || sec <= 0) return '--';
-  const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60;
+  const d = Math.floor(sec / 86400);
+  const h = Math.floor((sec % 86400) / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = sec % 60;
+  if (d > 0) return `${d}d ${h}h`;
   if (h > 0) return `${h}h ${m}m`;
   if (m > 0) return `${m}m ${s}s`;
   return `${s}s`;
@@ -594,6 +622,10 @@ function switchTab(tabName) {
   document.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === tabName));
   document.querySelectorAll('.tab-page').forEach(p => p.classList.toggle('active', p.id === 'tab-' + tabName));
   if (tabName === 'nodes') fillEditor(activeNode());
+  if (tabName === 'logs') {
+    const lb = document.getElementById('logBox');
+    requestAnimationFrame(() => { lb.scrollTop = lb.scrollHeight; });
+  }
 }
 
 function fillEditor(n) {
@@ -645,11 +677,11 @@ function updateScorecard(st) {
 
   let masked = 0, modeTxt = '采样中…';
   if (dDel >= 10) {
-    masked = dRec / dDel;
-    modeTxt = `近 60s 滑窗 (Δ${dRec}/${dDel})`;
+    masked = Math.min(1, dRec / dDel);
+    modeTxt = `60s Δ${fmtCount(dRec)}/${fmtCount(dDel)}`;
   } else if (delivered > 0) {
-    masked = recovered / delivered;
-    modeTxt = `累计 (${recovered}/${delivered})`;
+    masked = Math.min(1, recovered / delivered);
+    modeTxt = `累计 ${fmtCount(recovered)}/${fmtCount(delivered)}`;
   }
   const residual = Math.max(0, avgLoss - masked);
 
@@ -674,8 +706,8 @@ function updateScorecard(st) {
 
   document.getElementById('fecModeText').textContent = modeTxt;
   document.getElementById('fecRaw').textContent = (avgLoss * 100).toFixed(2) + '%';
-  document.getElementById('fecMasked').textContent = (masked * 100).toFixed(1) + '%';
-  document.getElementById('fecCount').textContent = `补回 ${recovered} 包`;
+  document.getElementById('fecMasked').textContent = (masked >= 0.9995 ? '100' : (masked * 100).toFixed(1)) + '%';
+  document.getElementById('fecCount').textContent = `补回 ${fmtCount(recovered)} 包`;
   document.getElementById('fecResidual').textContent = (residual * 100).toFixed(2) + '%';
   document.getElementById('scoreGrade').textContent = grade;
   document.getElementById('scoreGrade').style.color = color;
@@ -724,13 +756,13 @@ function render(data, syncEditor = false) {
   const tel = data.telemetry;
   if (tel && tel.running && tel.stats) {
     const st = tel.stats;
-    document.getElementById('statMinRtt').textContent = st.min_rtt_ms ? `${Math.round(st.min_rtt_ms)} ms` : '-- ms';
-    document.getElementById('statCurRtt').textContent = st.rtt_ms ? `当前 ${Math.round(st.rtt_ms)} ms` : '校准中…';
+    document.getElementById('statMinRtt').textContent = fmtRtt(st.min_rtt_ms);
+    document.getElementById('statCurRtt').textContent = st.rtt_ms ? `当前 ${fmtRtt(st.rtt_ms)}` : '校准中…';
     document.getElementById('statMtu').textContent = st.max_wire ? `${st.max_wire} B` : '-- B';
     document.getElementById('statTransport').textContent = tel.transport || 'udp';
     document.getElementById('statDown').textContent = fmtBytes(st.bytes_down);
     document.getElementById('statUp').textContent = fmtBytes(st.bytes_up);
-    document.getElementById('statDelivered').textContent = `已交付 ${st.delivered || 0} 包`;
+    document.getElementById('statDelivered').textContent = `已交付 ${fmtCount(st.delivered)} 包`;
     document.getElementById('statUptime').textContent = `运行时长 ${fmtDur(tel.uptime_s)}`;
     updateScorecard(st);
 
@@ -749,7 +781,7 @@ function render(data, syncEditor = false) {
           <b>Track #${p.id}</b>
           <span style="color:${p.dead?'var(--stopped)':(p.active?'var(--running)':'var(--ink-soft)')}">● ${stTxt}</span>
           <div class="track-bar"><div class="track-fill ${cls}" style="width:${pct}%"></div></div>
-          <span style="text-align:right">${p.rtt_ms || '--'} ms</span>
+          <span style="text-align:right">${fmtRtt(p.rtt_ms)}</span>
           <span style="text-align:right; color:var(--ink-faint)">${lossTxt}</span>
         </div>`;
       }).join('');
@@ -757,14 +789,23 @@ function render(data, syncEditor = false) {
       document.getElementById('tracksSub').textContent = '单路径';
       wrap.innerHTML = '<div style="color:var(--ink-faint); font-size:12px;">当前为单路径连接</div>';
     }
-    if (tel.logs && tel.logs.length) {
-      document.getElementById('logBox').textContent = tel.logs.join('\n');
-    }
   } else {
     cardSamples = [];
     document.getElementById('fecModeText').textContent = '未连接';
     document.getElementById('tracksSub').textContent = '未运行';
     document.getElementById('tracksList').innerHTML = '<div style="color:var(--ink-faint); font-size:12px;">连接 VPN 后显示多路径实时状态</div>';
+  }
+  if (tel && tel.logs && tel.logs.length) {
+    const cap = tel.log_cap || 120;
+    const logKey = `${tel.log_seq || 0}:${tel.logs.length}`;
+    document.getElementById('logMeta').textContent = `循环缓冲 · 最近 ${tel.logs.length} / ${cap} 条`;
+    if (logKey !== lastLogKey) {
+      const lb = document.getElementById('logBox');
+      const nearBottom = !lastLogKey || (lb.scrollHeight - lb.scrollTop - lb.clientHeight < 40);
+      lb.textContent = tel.logs.join('\n');
+      lastLogKey = logKey;
+      if (nearBottom) lb.scrollTop = lb.scrollHeight;
+    }
   }
 
   // Nodes list
@@ -912,11 +953,22 @@ document.getElementById('btnSaveNode').onclick = async () => {
   } catch (e) { toast(e.message); }
 };
 
-document.getElementById('btnRefreshLogs').onclick = () => poll(false);
+document.getElementById('btnCopyLogs').onclick = async () => {
+  const txt = document.getElementById('logBox').textContent || '';
+  try { await navigator.clipboard.writeText(txt); toast('已复制扩展日志'); }
+  catch { toast('复制失败，请长按日志框选择'); }
+};
+
+document.getElementById('btnRefreshLogs').onclick = () => {
+  lastLogKey = '';
+  poll(false);
+};
 
 buildPalette();
 poll(true);
-setInterval(() => poll(false), 2000);
+setInterval(() => {
+  if (document.visibilityState === 'visible') poll(false);
+}, 2000);
 </script>
 </body>
 </html>
