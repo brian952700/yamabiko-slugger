@@ -14,12 +14,15 @@ func TestDefaultConfigIsEmptyAndShareURIRoundTrip(t *testing.T) {
 	if len(cfg.Nodes) != 0 || cfg.ActiveID != "" {
 		t.Fatalf("expected zero preloaded nodes for clean distribution, got %+v", cfg)
 	}
+	if cfg.DeviceTunAddr == "" {
+		t.Fatalf("expected auto-allocated DeviceTunAddr, got empty")
+	}
 
 	tpl := defaultNodeTemplate()
-	if tpl.Server != "" || tpl.Password != "" || tpl.TCPSNI != "" {
-		t.Fatalf("template must not contain hardcoded server/password/sni: %+v", tpl)
+	if tpl.Server != "" || tpl.Password != "" || tpl.TCPSNI != "" || tpl.TunAddr != "" {
+		t.Fatalf("template must not contain hardcoded server/password/sni/tun_addr: %+v", tpl)
 	}
-	if tpl.ObfsPrefix != "quic" || tpl.PortHop != "15000-15999" || tpl.TunAddr != "10.9.0.3/24" || tpl.TunMTU != 1280 {
+	if tpl.ObfsPrefix != "quic" || tpl.PortHop != "15000-15999" || tpl.TunMTU != 1280 {
 		t.Fatalf("unexpected node template defaults: %+v", tpl)
 	}
 

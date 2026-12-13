@@ -176,8 +176,9 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     private struct ParsedNetConfig {
         var serverIP: String = ""
-        var tunIP: String = "10.9.0.3"
+        var tunIP: String = "10.9.0.42"
         var tunMask: String = "255.255.255.0"
+        var tunNetwork: String = "10.9.0.0"
         var mtu: Int = 1280
         var dns: [String] = ["1.1.1.1", "8.8.8.8"]
     }
@@ -198,6 +199,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             if parts.count == 2, let prefixLen = Int(parts[1]) {
                 cfg.tunMask = prefixToSubnetMask(prefixLen)
             }
+            cfg.tunNetwork = networkAddress(ip: cfg.tunIP, mask: cfg.tunMask)
         }
         if let mtu = obj["tun_mtu"] as? Int, mtu >= 1200 && mtu <= 1500 {
             cfg.mtu = mtu
@@ -215,7 +217,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         let ipv4 = NEIPv4Settings(addresses: [cfg.tunIP], subnetMasks: [cfg.tunMask])
         ipv4.includedRoutes = [
             NEIPv4Route.default(),
-            NEIPv4Route(destinationAddress: "10.9.0.0", subnetMask: "255.255.255.0"),
+            NEIPv4Route(destinationAddress: cfg.tunNetwork, subnetMask: cfg.tunMask),
         ]
 
         // Keep LAN, loopback, link-local, and the VPS endpoint outside the tunnel to avoid routing loops.
@@ -242,6 +244,17 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         let p = max(0, min(32, prefix))
         let mask: UInt32 = p == 0 ? 0 : (~UInt32(0) << UInt32(32 - p))
         return "\((mask >> 24) & 0xff).\((mask >> 16) & 0xff).\((mask >> 8) & 0xff).\(mask & 0xff)"
+    }
+
+    private func networkAddress(ip: String, mask: String) -> String {
+        var ipAddr = in_addr()
+        var maskAddr = in_addr()
+        guard ip.withCString({ inet_pton(AF_INET, $0, &ipAddr) == 1 }),
+              mask.withCString({ inet_pton(AF_INET, $0, &maskAddr) == 1 }) else {
+            return "10.9.0.0"
+        }
+        let net = UInt32(bigEndian: ipAddr.s_addr) & UInt32(bigEndian: maskAddr.s_addr)
+        return "\((net >> 24) & 0xff).\((net >> 16) & 0xff).\((net >> 8) & 0xff).\(net & 0xff)"
     }
 
     private func isIPv4Literal(_ s: String) -> Bool {

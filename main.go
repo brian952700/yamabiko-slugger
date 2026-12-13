@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	crand "crypto/rand"
 	"embed"
 	"encoding/hex"
 	"encoding/json"
@@ -23,6 +24,8 @@ import (
 	"github.com/egoist/mygo"
 	"yamabiko-ios/modules/vpn"
 )
+
+const appDisplayVersion = "1.0.6"
 
 //go:embed all:web
 var embeddedWeb embed.FS
@@ -61,9 +64,10 @@ type LookTheme struct {
 
 // AppConfig is persisted inside the iOS/macOS app data directory.
 type AppConfig struct {
-	ActiveID string       `json:"active_id"`
-	Nodes    []NodeConfig `json:"nodes"`
-	Look     LookTheme    `json:"look"`
+	ActiveID      string       `json:"active_id"`
+	DeviceTunAddr string       `json:"device_tun_addr,omitempty"`
+	Nodes         []NodeConfig `json:"nodes"`
+	Look          LookTheme    `json:"look"`
 }
 
 // TunnelPayload is passed to PacketTunnel.appex with a pre-derived 32-byte
@@ -92,12 +96,24 @@ type TunnelPayload struct {
 	DNS             []string `json:"dns"`
 }
 
+// generateDeviceTunAddr allocates a persistent per-device inner IP in
+// 10.9.0.16–10.9.0.250/24 so multiple devices sharing one server never collide
+// without asking the user to manually configure virtual IPs.
+func generateDeviceTunAddr() string {
+	var b [1]byte
+	if _, err := crand.Read(b[:]); err != nil {
+		return "10.9.0.42/24"
+	}
+	host := 16 + int(b[0])%235 // 16..250 inclusive
+	return fmt.Sprintf("10.9.0.%d/24", host)
+}
+
 // defaultNodeTemplate returns clean protocol defaults for a newly imported or
 // manually created node (with no pre-populated server address or secret).
 func defaultNodeTemplate() NodeConfig {
 	return NodeConfig{
-		TunAddr:         "10.9.0.3/24", // distinct from Mac's 10.9.0.2/24
-		TunMTU:          1280,          // avoids 2-segment splitting with QUIC obfs + FEC + cellular PMTU
+		TunAddr:         "", // empty = automatically use persisted DeviceTunAddr
+		TunMTU:          1280,
 		Transport:       "auto",
 		TCPInsecure:     false,
 		PortHop:         "15000-15999",
@@ -118,9 +134,10 @@ func defaultNodeTemplate() NodeConfig {
 
 func defaultAppConfig() AppConfig {
 	return AppConfig{
-		ActiveID: "",
-		Nodes:    []NodeConfig{},
-		Look:     LookTheme{Line: 0, Night: false},
+		ActiveID:      "",
+		DeviceTunAddr: generateDeviceTunAddr(),
+		Nodes:         []NodeConfig{},
+		Look:          LookTheme{Line: 0, Night: false},
 	}
 }
 
@@ -167,6 +184,10 @@ func (b *Backend) loadConfig() {
 			loaded.Nodes = []NodeConfig{}
 		}
 		migrated := false
+		if strings.TrimSpace(loaded.DeviceTunAddr) == "" {
+			loaded.DeviceTunAddr = generateDeviceTunAddr()
+			migrated = true
+		}
 		for i := range loaded.Nodes {
 			if loaded.Nodes[i].TunMTU == 0 {
 				loaded.Nodes[i].TunMTU = 1280
@@ -361,6 +382,7 @@ func (b *Backend) handler() http.Handler {
 		}
 
 		writeJSON(w, http.StatusOK, map[string]any{
+			"version":       appDisplayVersion,
 			"platform":      runtime.GOOS,
 			"vpn_supported": supported,
 			"vpn_status":    vpnStatus,
@@ -395,19 +417,20 @@ func (b *Backend) handler() http.Handler {
 		nodePtr := b.activeNodeLocked()
 		if nodePtr == nil {
 			b.mu.Unlock()
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "尚未添加节点，请先在「节点管理」中导入或新建节点"})
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "尚未添加节点，请先前往「节点」页添加"})
 			return
 		}
 		node := *nodePtr
+		deviceTunAddr := b.cfg.DeviceTunAddr
 		ctrl := b.ctrl
 		b.mu.Unlock()
 
 		if strings.TrimSpace(node.Server) == "" || !strings.Contains(node.Server, ":") {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "节点服务器地址无效，请检查节点配置"})
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "服务器地址无效，请检查节点配置"})
 			return
 		}
 		if strings.TrimSpace(node.Password) == "" {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请先填写节点连接密钥 (PSK Password)"})
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请先填写连接密钥"})
 			return
 		}
 
@@ -416,8 +439,16 @@ func (b *Backend) handler() http.Handler {
 			return
 		}
 		if ctrl == nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "当前为桌面预览模式，请在 iPhone 上运行以启动系统 VPN 扩展"})
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "桌面预览模式不支持启动系统 VPN"})
 			return
+		}
+
+		effectiveTunAddr := strings.TrimSpace(node.TunAddr)
+		if effectiveTunAddr == "" {
+			effectiveTunAddr = deviceTunAddr
+		}
+		if effectiveTunAddr == "" {
+			effectiveTunAddr = generateDeviceTunAddr()
 		}
 
 		pskHex := b.derivePSKHex(node.Password)
@@ -425,7 +456,7 @@ func (b *Backend) handler() http.Handler {
 			Name:            node.Name,
 			Server:          node.Server,
 			PSKHex:          pskHex,
-			TunAddr:         node.TunAddr,
+			TunAddr:         effectiveTunAddr,
 			TunMTU:          node.TunMTU,
 			Transport:       node.Transport,
 			TCPSNI:          node.TCPSNI,
@@ -524,7 +555,7 @@ func (b *Backend) handler() http.Handler {
 			return
 		}
 		if node.Password == "" {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请填写连接密钥 (PSK Password)"})
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请填写连接密钥"})
 			return
 		}
 		if _, _, err := relay.ParsePortRange(node.PortHop); err != nil {
@@ -535,9 +566,7 @@ func (b *Backend) handler() http.Handler {
 		if node.Name == "" {
 			node.Name = strings.Split(node.Server, ":")[0]
 		}
-		if strings.TrimSpace(node.TunAddr) == "" {
-			node.TunAddr = tpl.TunAddr
-		}
+		node.TunAddr = strings.TrimSpace(node.TunAddr)
 		if node.TunMTU == 0 {
 			node.TunMTU = tpl.TunMTU
 		}

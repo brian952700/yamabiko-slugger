@@ -1,11 +1,11 @@
 {
   "name": "Yamabiko",
   "identifier": "com.theslugger.yamabiko",
-  "version": "1.0.5",
+  "version": "1.0.6",
   "icon": "resources/icon.png",
   "out": "dist",
   "ios": {
-    "buildNumber": "5",
+    "buildNumber": "6",
     "minimumSystemVersion": "17.0",
     "distribution": "unsigned",
     "orientations": ["portrait"],
