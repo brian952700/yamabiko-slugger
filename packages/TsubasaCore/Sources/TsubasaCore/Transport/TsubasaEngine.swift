@@ -64,13 +64,22 @@ public final class TsubasaEngine: @unchecked Sendable {
         var lastPathsDesc: String = ""
     }
 
+    /// Concrete nominal box wrapping the delivery closure.
+    /// IMPORTANT: Never store a bare function/closure type directly as the generic `State`
+    /// of `OSAllocatedUnfairLock<((...) -> Void)?>`, because Swift's `withLock { $0 }` inout
+    /// writeback wraps bare generic closures in nested reabstraction thunks on every read,
+    /// causing a SIGBUS stack overflow after ~3,300 deliveries on 512 KiB GCD worker stacks!
+    private struct DeliverBox: Sendable {
+        var callback: (@Sendable ([Data]) -> Void)?
+    }
+
     private let stateLock = OSAllocatedUnfairLock(initialState: CoreState())
     private let reorderLock = OSAllocatedUnfairLock<ReorderBuffer?>(initialState: nil)
     private let ioQueue = DispatchQueue(label: "com.theslugger.yamabiko.io", qos: .userInitiated)
     private let controlQueue = DispatchQueue(label: "com.theslugger.yamabiko.ctrl", qos: .utility)
     private let reconnectQueue = DispatchQueue(label: "com.theslugger.yamabiko.reconnect", qos: .utility)
     private let logger = RingLogger(capacity: RingLogger.defaultCapacity)
-    private let deliverLock = OSAllocatedUnfairLock<(@Sendable ([Data]) -> Void)?>(initialState: nil)
+    private let deliverLock = OSAllocatedUnfairLock(initialState: DeliverBox())
 
     public init() {}
 
@@ -96,7 +105,7 @@ public final class TsubasaEngine: @unchecked Sendable {
             ? Obfuscator(psk: psk, mode: ObfsMode(fromWireName: cfg.obfsPrefix))
             : nil
 
-        deliverLock.withLock { $0 = deliverPackets }
+        deliverLock.withLock { $0.callback = deliverPackets }
         stateLock.withLock { st in
             st.config = cfg
             st.endpoint = endpoint
@@ -171,7 +180,7 @@ public final class TsubasaEngine: @unchecked Sendable {
             return (tr, tm)
         }
         reorderLock.withLock { $0 = nil }
-        deliverLock.withLock { $0 = nil }
+        deliverLock.withLock { $0.callback = nil }
         for t in timers { t.cancel() }
         switch oldTransport {
         case .udp(let w): w.close()
@@ -528,7 +537,7 @@ public final class TsubasaEngine: @unchecked Sendable {
         guard !valid.isEmpty else { return }
         let downDelta = bytes
         stateLock.withLock { $0.bytesDown &+= downDelta }
-        if let cb = deliverLock.withLock({ $0 }) {
+        if let cb = deliverLock.withLock({ $0.callback }) {
             cb(valid)
         }
     }

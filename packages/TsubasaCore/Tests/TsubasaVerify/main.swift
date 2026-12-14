@@ -448,6 +448,37 @@ func runHighThroughputStress() throws {
         stormPeak <= maxDecBytes + 65536 && stormDec.currentHeldBytes <= maxDecBytes,
         "Unrecoverable loss storm strictly capped: peak=\(stormPeak / 1024) KiB, final=\(stormDec.currentHeldBytes / 1024) KiB <= 4096 KiB"
     )
+
+    // 3C. Regression test for Swift OSAllocatedUnfairLock closure reabstraction thunk stack overflow:
+    // Run 50,000 callback fetches & invocations on a 512 KiB GCD worker queue + teardown.
+    struct TestDeliverBox: Sendable {
+        var callback: (@Sendable ([Data]) -> Void)?
+    }
+    let gcdQueue = DispatchQueue(label: "tsubasa.verify.gcd-stack-test", qos: .userInitiated)
+    let boxLock = OSAllocatedUnfairLock(initialState: TestDeliverBox())
+    let countLock = OSAllocatedUnfairLock<Int>(initialState: 0)
+    boxLock.withLock {
+        $0.callback = { pkts in
+            countLock.withLock { $0 += pkts.count }
+        }
+    }
+    let gcdDone = DispatchSemaphore(value: 0)
+    let samplePkt = [Data([0x45, 0x00, 0x00, 0x14])]
+    gcdQueue.async {
+        for _ in 0..<50_000 {
+            if let cb = boxLock.withLock({ $0.callback }) {
+                cb(samplePkt)
+            }
+        }
+        boxLock.withLock { $0.callback = nil }
+        gcdDone.signal()
+    }
+    let gcdOK = gcdDone.wait(timeout: .now() + 5.0) == .success
+    let delivered50k = countLock.withLock { $0 }
+    check(
+        gcdOK && delivered50k == 50_000,
+        "50,000 GCD 512KiB-stack callback deliveries + teardown (zero thunk recursion / SIGBUS)"
+    )
 }
 
 do {
