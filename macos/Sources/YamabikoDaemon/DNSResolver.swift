@@ -1,0 +1,176 @@
+import Darwin
+import Foundation
+import os
+
+/// Pure Swift RFC 1035 DNS A-record resolver routed strictly through `utun` via `IP_BOUND_IF`,
+/// preventing local ISP DNS leaks for `socks5h://` and HTTP CONNECT requests.
+final class TunnelDNSResolver: @unchecked Sendable {
+    private struct CacheEntry {
+        let ip: in_addr
+        let expiresAt: ContinuousClock.Instant
+    }
+
+    private let cacheLock = OSAllocatedUnfairLock<[String: CacheEntry]>(initialState: [:])
+
+    func resolveIPv4(
+        host rawHost: String,
+        ifIndex: UInt32,
+        bindIP: String,
+        dnsServers: [String]
+    ) -> in_addr? {
+        let host = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !host.isEmpty else { return nil }
+
+        // Direct IPv4 literal?
+        var literal = in_addr()
+        if host.withCString({ inet_pton(AF_INET, $0, &literal) == 1 }) {
+            return literal
+        }
+
+        // Cache hit?
+        let now: ContinuousClock.Instant = .now
+        if let cached = cacheLock.withLock({ $0[host] }), cached.expiresAt > now {
+            return cached.ip
+        }
+
+        let servers = dnsServers.isEmpty ? ["1.1.1.1", "8.8.8.8"] : dnsServers
+        for server in servers {
+            if let (ip, ttl) = queryA(host: host, dnsServer: server, ifIndex: ifIndex, bindIP: bindIP) {
+                let clampTTL = max(15, min(300, ttl))
+                cacheLock.withLock { map in
+                    if map.count > 1024 { map.removeAll() }
+                    map[host] = CacheEntry(ip: ip, expiresAt: now + .seconds(clampTTL))
+                }
+                return ip
+            }
+        }
+        return nil
+    }
+
+    func clearCache() {
+        cacheLock.withLock { $0.removeAll() }
+    }
+
+    private func queryA(host: String, dnsServer: String, ifIndex: UInt32, bindIP: String) -> (in_addr, Int)? {
+        let txID = UInt16.random(in: 1...UInt16.max)
+        guard let query = buildQuery(txID: txID, host: host) else { return nil }
+
+        let fd = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+        guard fd >= 0 else { return nil }
+        defer { Darwin.close(fd) }
+
+        var idx = ifIndex
+        guard Darwin.setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &idx, socklen_t(MemoryLayout<UInt32>.size)) == 0 else {
+            return nil
+        }
+
+        var local = sockaddr_in()
+        local.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        local.sin_family = sa_family_t(AF_INET)
+        local.sin_port = 0
+        _ = bindIP.withCString { inet_pton(AF_INET, $0, &local.sin_addr) }
+        _ = withUnsafePointer(to: &local) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.bind(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+
+        var remote = sockaddr_in()
+        remote.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        remote.sin_family = sa_family_t(AF_INET)
+        remote.sin_port = UInt16(53).bigEndian
+        guard dnsServer.withCString({ inet_pton(AF_INET, $0, &remote.sin_addr) == 1 }) else { return nil }
+
+        let sent = query.withUnsafeBytes { raw in
+            withUnsafePointer(to: &remote) { rptr in
+                rptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    Darwin.sendto(fd, raw.baseAddress, raw.count, 0, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+        }
+        guard sent == query.count else { return nil }
+
+        // Wait up to 2.0s via poll
+        var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+        guard Darwin.poll(&pfd, 1, 2000) > 0 else { return nil }
+
+        var resp = [UInt8](repeating: 0, count: 1024)
+        let n = resp.withUnsafeMutableBytes { raw in
+            Darwin.recv(fd, raw.baseAddress, raw.count, 0)
+        }
+        guard n >= 12 else { return nil }
+        return parseFirstARecord(resp: Array(resp[0..<n]), expectedTxID: txID)
+    }
+
+    private func buildQuery(txID: UInt16, host: String) -> [UInt8]? {
+        var msg: [UInt8] = [
+            UInt8(txID >> 8), UInt8(txID & 0xFF),
+            0x01, 0x00, // Standard query, RD=1
+            0x00, 0x01, // QDCOUNT=1
+            0x00, 0x00, // ANCOUNT=0
+            0x00, 0x00, // NSCOUNT=0
+            0x00, 0x00, // ARCOUNT=0
+        ]
+        for label in host.split(separator: ".") {
+            let bytes = Array(label.utf8)
+            guard !bytes.isEmpty && bytes.count <= 63 else { return nil }
+            msg.append(UInt8(bytes.count))
+            msg.append(contentsOf: bytes)
+        }
+        msg.append(0x00) // root label
+        msg.append(contentsOf: [0x00, 0x01]) // QTYPE = A (1)
+        msg.append(contentsOf: [0x00, 0x01]) // QCLASS = IN (1)
+        return msg
+    }
+
+    private func parseFirstARecord(resp: [UInt8], expectedTxID: UInt16) -> (in_addr, Int)? {
+        let tx = (UInt16(resp[0]) << 8) | UInt16(resp[1])
+        guard tx == expectedTxID else { return nil }
+        let qdCount = Int((UInt16(resp[4]) << 8) | UInt16(resp[5]))
+        let anCount = Int((UInt16(resp[6]) << 8) | UInt16(resp[7]))
+        guard anCount > 0 else { return nil }
+
+        var off = 12
+        for _ in 0..<qdCount {
+            guard let next = skipName(resp, from: off), next + 4 <= resp.count else { return nil }
+            off = next + 4
+        }
+
+        for _ in 0..<anCount {
+            guard let nameEnd = skipName(resp, from: off), nameEnd + 10 <= resp.count else { return nil }
+            let rtype = (UInt16(resp[nameEnd]) << 8) | UInt16(resp[nameEnd + 1])
+            let rclass = (UInt16(resp[nameEnd + 2]) << 8) | UInt16(resp[nameEnd + 3])
+            let ttl = Int((UInt32(resp[nameEnd + 4]) << 24) | (UInt32(resp[nameEnd + 5]) << 16)
+                | (UInt32(resp[nameEnd + 6]) << 8) | UInt32(resp[nameEnd + 7]))
+            let rdLen = Int((UInt16(resp[nameEnd + 8]) << 8) | UInt16(resp[nameEnd + 9]))
+            let rdStart = nameEnd + 10
+            guard rdStart + rdLen <= resp.count else { return nil }
+
+            if rtype == 1 && rclass == 1 && rdLen == 4 {
+                let raw = (UInt32(resp[rdStart]) << 24)
+                    | (UInt32(resp[rdStart + 1]) << 16)
+                    | (UInt32(resp[rdStart + 2]) << 8)
+                    | UInt32(resp[rdStart + 3])
+                return (in_addr(s_addr: raw.bigEndian), ttl)
+            }
+            off = rdStart + rdLen
+        }
+        return nil
+    }
+
+    private func skipName(_ msg: [UInt8], from start: Int) -> Int? {
+        var i = start
+        var jumps = 0
+        while i < msg.count {
+            let b = msg[i]
+            if b == 0 { return i + 1 }
+            if (b & 0xC0) == 0xC0 {
+                return i + 2 <= msg.count ? i + 2 : nil
+            }
+            i += 1 + Int(b)
+            jumps += 1
+            if jumps > 128 { return nil }
+        }
+        return nil
+    }
+}

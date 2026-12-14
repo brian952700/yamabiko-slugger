@@ -1,0 +1,177 @@
+import SwiftUI
+import YamabikoShared
+
+struct MacSettingsView: View {
+    @Environment(MacAppState.self) private var state
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var appVersion: String {
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.0.0"
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                Text("设置")
+                    .font(.title2.weight(.bold))
+
+                appearanceCard
+                proxyAndServiceCard
+                diagnosticsLogsCard
+
+                Text("Yamabiko v\(appVersion)")
+                    .font(.footnote)
+                    .foregroundStyle(.tertiary)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.top, 4)
+            }
+            .padding(20)
+        }
+        .task {
+            await state.refreshLogs()
+        }
+    }
+
+    private var appearanceCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("外观与新干线配色").font(.subheadline.weight(.semibold))
+                Spacer()
+                Picker("", selection: Binding(
+                    get: { state.config.look.appearance },
+                    set: { state.setAppearance($0) }
+                )) {
+                    ForEach(AppearancePreference.allCases, id: \.self) { m in
+                        Text(m.title).tag(m)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 180)
+            }
+
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 3), spacing: 10) {
+                ForEach(ShinkansenLine.all) { line in
+                    let selected = state.config.look.line == line.id
+                    let c = line.accentColor(for: colorScheme)
+                    Button {
+                        state.setShinkansenLine(line.id)
+                    } label: {
+                        HStack(spacing: 8) {
+                            Circle()
+                                .fill(c)
+                                .frame(width: 10, height: 10)
+                                .overlay(Circle().stroke(c.opacity(0.28), lineWidth: 4))
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(line.name).font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
+                                Text(line.kana).font(.caption2).foregroundStyle(.secondary)
+                            }
+                            Spacer(minLength: 0)
+                            if selected {
+                                Image(systemName: "checkmark").font(.caption.weight(.bold)).foregroundStyle(c)
+                            }
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 9)
+                        .background(RoundedRectangle(cornerRadius: 10).fill(selected ? c.opacity(0.14) : Color(nsColor: .controlBackgroundColor)))
+                        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(selected ? c : Color.clear, lineWidth: 1.2))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .macCard()
+    }
+
+    private var proxyAndServiceCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("本地代理与后台服务").font(.subheadline.weight(.semibold))
+
+            HStack(spacing: 16) {
+                HStack {
+                    Text("SOCKS5 端口").font(.caption).foregroundStyle(.secondary)
+                    TextField("1080", value: Binding(
+                        get: { Int(state.prefs.socksPort) },
+                        set: { state.prefs.socksPort = UInt16(max(1024, min(65535, $0))); state.savePrefs() }
+                    ), format: .number.grouping(.never))
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 80)
+                }
+
+                HStack {
+                    Text("HTTP 端口").font(.caption).foregroundStyle(.secondary)
+                    TextField("1081", value: Binding(
+                        get: { Int(state.prefs.httpPort) },
+                        set: { state.prefs.httpPort = UInt16(max(1024, min(65535, $0))); state.savePrefs() }
+                    ), format: .number.grouping(.never))
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 80)
+                }
+
+                Toggle("连接时自动开启系统代理", isOn: Binding(
+                    get: { state.prefs.autoSystemProxy },
+                    set: { state.prefs.autoSystemProxy = $0; state.savePrefs() }
+                ))
+                .font(.caption)
+
+                Spacer()
+            }
+
+            Divider()
+
+            HStack {
+                HStack(spacing: 6) {
+                    Circle().fill(state.daemonOnline ? Color.green : Color.orange).frame(width: 8, height: 8)
+                    Text(state.daemonOnline ? "本地网络服务运行正常" : "尚未安装本地网络服务（首次连接将自动授权安装）")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button(state.daemonOnline ? "重装服务" : "安装服务") {
+                    Task { _ = await state.installHelperService() }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+        }
+        .macCard()
+    }
+
+    private var diagnosticsLogsCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("诊断日志").font(.subheadline.weight(.semibold))
+                    Text("最近 \(state.logs.count) / \(state.logCap) 条")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("复制") {
+                    state.copyToClipboard(state.logs.joined(separator: "\n"), toast: "已复制 \(state.logs.count) 条日志")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(state.logs.isEmpty)
+
+                Button("刷新") {
+                    Task { await state.refreshLogs() }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(!state.daemonOnline || state.isLoadingLogs)
+            }
+
+            ScrollView {
+                Text(state.logs.isEmpty ? "暂无诊断日志" : state.logs.joined(separator: "\n"))
+                    .font(.caption.monospaced())
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(12)
+            }
+            .frame(height: 180)
+            .background(RoundedRectangle(cornerRadius: 10).fill(Color(nsColor: .textBackgroundColor)))
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(.separator.opacity(0.5)))
+        }
+        .macCard()
+    }
+}

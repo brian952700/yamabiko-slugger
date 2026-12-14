@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import YamabikoShared
 
 struct SettingsView: View {
     @Environment(VPNManager.self) private var vpn

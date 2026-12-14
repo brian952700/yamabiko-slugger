@@ -3,6 +3,7 @@ import NetworkExtension
 import Observation
 import SwiftUI
 import TsubasaCore
+import YamabikoShared
 
 /// Main App state controller & cached `NETunnelProviderManager` coordinator.
 ///

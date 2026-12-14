@@ -1,0 +1,73 @@
+name: Build macOS App (Pure Swift v2)
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_number:
+        description: "可选 Build 号（正整数；留空则自动按 run_number 递增）"
+        required: false
+        default: ""
+  push:
+    branches: ["main", "master", "v2-swift"]
+    paths:
+      - "macos/**"
+      - "packages/**"
+      - ".github/workflows/build-macos.yml"
+
+jobs:
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go (for live Swift <-> Go tsubasa-stealth interop test only)
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: third_party/tsubasa/go.mod
+
+      - name: Verify Swift & macOS SDK
+        run: |
+          sw_vers
+          xcodebuild -version
+          swift --version
+
+      - name: Run TsubasaCore Swift tests & live Swift <-> Go interop suite
+        run: |
+          set -euo pipefail
+          cd packages/TsubasaCore
+          swift run -c release TsubasaVerify
+          swift test -c release
+
+      - name: Verify YamabikoShared builds cleanly
+        run: |
+          set -euo pipefail
+          cd packages/YamabikoShared
+          swift build -c release
+
+      - name: Build Pure Swift macOS Yamabiko.app & YamabikoDaemon
+        env:
+          INPUT_BUILD_NUM: ${{ github.event.inputs.build_number }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          BUILD_NUM="${INPUT_BUILD_NUM:-$RUN_NUMBER}"
+          if [ "$BUILD_NUM" -lt 10 ] 2>/dev/null; then
+            BUILD_NUM=10
+          fi
+          chmod +x macos/build.sh
+          YAMABIKO_BUILD="$BUILD_NUM" ./macos/build.sh
+
+      - name: Inspect built macOS bundle & daemon version
+        run: |
+          set -euo pipefail
+          ls -lh macos/dist/
+          macos/dist/Yamabiko.app/Contents/MacOS/YamabikoDaemon --version
+          codesign --verify --deep --strict -vv macos/dist/Yamabiko.app
+
+      - name: Upload macOS App Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Yamabiko-macOS-v2-Swift
+          path: macos/dist/Yamabiko-macOS-*.zip
+          retention-days: 30

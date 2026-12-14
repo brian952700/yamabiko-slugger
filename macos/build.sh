@@ -1,0 +1,103 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Portable Pure Swift macOS Yamabiko.app builder.
+# Usage:
+#   ./build.sh            -> builds dist/Yamabiko.app (and dist/Yamabiko-macOS-2.0.0.zip)
+#   ./build.sh --install  -> also installs into /Applications/Yamabiko.app
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+OUT_DIR="$SCRIPT_DIR/dist"
+APP_BUNDLE="$OUT_DIR/Yamabiko.app"
+VERSION="${YAMABIKO_VERSION:-2.0.0}"
+BUILD_NUM="${YAMABIKO_BUILD:-10}"
+BUNDLE_ID="${MAC_BUNDLE_ID:-com.theslugger.yamabiko.mac}"
+INSTALL_APP=false
+
+for arg in "$@"; do
+  case "$arg" in
+    --install) INSTALL_APP=true ;;
+  esac
+done
+
+echo "[1/4] Building Pure Swift Yamabiko + YamabikoDaemon (release)..."
+cd "$SCRIPT_DIR"
+swift build -c release --product Yamabiko
+swift build -c release --product YamabikoDaemon
+BIN_DIR="$(swift build -c release --show-bin-path)"
+
+echo "[2/4] Generating macOS AppIcon.icns..."
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+swift "$SCRIPT_DIR/Assets/make_icon.swift" "$SCRIPT_DIR/Assets/mark.png" "$TMP/icon_1024.png"
+ICONSET="$TMP/AppIcon.iconset"
+mkdir -p "$ICONSET"
+for sz in 16 32 128 256 512; do
+  sips -z $sz $sz "$TMP/icon_1024.png" --out "$ICONSET/icon_${sz}x${sz}.png" >/dev/null
+  sz2=$((sz * 2))
+  sips -z $sz2 $sz2 "$TMP/icon_1024.png" --out "$ICONSET/icon_${sz}x${sz}@2x.png" >/dev/null
+done
+iconutil -c icns "$ICONSET" -o "$TMP/AppIcon.icns"
+
+echo "[3/4] Assembling $APP_BUNDLE..."
+rm -rf "$APP_BUNDLE"
+mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
+
+install -m 755 "$BIN_DIR/Yamabiko" "$APP_BUNDLE/Contents/MacOS/Yamabiko"
+install -m 755 "$BIN_DIR/YamabikoDaemon" "$APP_BUNDLE/Contents/MacOS/YamabikoDaemon"
+cp "$TMP/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
+cp "$SCRIPT_DIR/Assets/logo.png" "$SCRIPT_DIR/Assets/logo-night.png" "$SCRIPT_DIR/Assets/mark.png" "$APP_BUNDLE/Contents/Resources/"
+
+cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>zh_CN</string>
+    <key>CFBundleDisplayName</key>
+    <string>Yamabiko</string>
+    <key>CFBundleExecutable</key>
+    <string>Yamabiko</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
+    <key>CFBundleIdentifier</key>
+    <string>${BUNDLE_ID}</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>Yamabiko</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>${VERSION}</string>
+    <key>CFBundleVersion</key>
+    <string>${BUILD_NUM}</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>14.0</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSAppTransportSecurity</key>
+    <dict>
+        <key>NSAllowsLocalNetworking</key>
+        <true/>
+    </dict>
+</dict>
+</plist>
+EOF
+
+echo "[4/4] Codesigning (ad-hoc) & packaging..."
+codesign --force --deep --sign - "$APP_BUNDLE"
+codesign --verify --deep --strict "$APP_BUNDLE"
+(cd "$OUT_DIR" && rm -f "Yamabiko-macOS-${VERSION}.zip" && ditto -c -k --sequesterRsrc --keepParent Yamabiko.app "Yamabiko-macOS-${VERSION}.zip")
+
+du -sh "$APP_BUNDLE" "$APP_BUNDLE/Contents/MacOS/Yamabiko" "$APP_BUNDLE/Contents/MacOS/YamabikoDaemon" "$OUT_DIR/Yamabiko-macOS-${VERSION}.zip"
+
+if [ "$INSTALL_APP" = "true" ]; then
+  echo "Installing to /Applications/Yamabiko.app..."
+  rm -rf "/Applications/Yamabiko.app"
+  cp -R "$APP_BUNDLE" "/Applications/Yamabiko.app"
+  echo "INSTALLED_OK"
+fi
+
+echo "BUILD_MACOS_OK"

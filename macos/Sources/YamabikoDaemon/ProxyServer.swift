@@ -1,0 +1,436 @@
+import Darwin
+import Foundation
+import os
+
+/// Pure Swift mixed SOCKS5 + HTTP CONNECT proxy server whose outbound TCP sockets
+/// are explicitly bound to `utun` via `IP_BOUND_IF`, leveraging Apple's native XNU
+/// kernel TCP/IP stack (zero userspace TCP stack bugs, full SACK/CUBIC speed!).
+final class LocalProxyServer: @unchecked Sendable {
+    struct TargetBinding: Sendable {
+        let ifIndex: UInt32
+        let bindIP: String
+        let dnsServers: [String]
+    }
+
+    private let resolver = TunnelDNSResolver()
+    private let acceptQueue = DispatchQueue(label: "com.yamabiko.proxy.accept", qos: .userInitiated)
+    private let workerQueue = DispatchQueue(label: "com.yamabiko.proxy.worker", qos: .userInitiated, attributes: .concurrent)
+
+    private struct State {
+        var listeners: [(fd: Int32, source: DispatchSourceRead)] = []
+        var binding: TargetBinding?
+    }
+    private let stateLock = OSAllocatedUnfairLock(initialState: State())
+
+    func start(ports: [UInt16], binding: TargetBinding) throws {
+        stop()
+        resolver.clearCache()
+
+        var opened: [(Int32, DispatchSourceRead)] = []
+        let uniquePorts = Array(Set(ports)).sorted()
+        do {
+            for port in uniquePorts where port > 0 {
+                let fd = try listenLoopback(port: port)
+                let src = DispatchSource.makeReadSource(fileDescriptor: fd, queue: acceptQueue)
+                src.setEventHandler { [weak self] in
+                    while true {
+                        var addr = sockaddr_in()
+                        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+                        let clientFD = withUnsafeMutablePointer(to: &addr) { ptr in
+                            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                                Darwin.accept(fd, sa, &len)
+                            }
+                        }
+                        if clientFD < 0 { break }
+                        self?.handleAccepted(clientFD)
+                    }
+                }
+                src.setCancelHandler {
+                    Darwin.close(fd)
+                }
+                opened.append((fd, src))
+            }
+        } catch {
+            for (fd, _) in opened { Darwin.close(fd) }
+            throw error
+        }
+
+        let finalOpened = opened
+        stateLock.withLock { st in
+            st.listeners = finalOpened
+            st.binding = binding
+        }
+        for (_, src) in finalOpened {
+            src.resume()
+        }
+    }
+
+    func stop() {
+        let listeners = stateLock.withLock { st -> [(Int32, DispatchSourceRead)] in
+            let l = st.listeners
+            st.listeners.removeAll()
+            st.binding = nil
+            return l
+        }
+        for (_, src) in listeners {
+            src.cancel()
+        }
+        resolver.clearCache()
+    }
+
+    private func listenLoopback(port: UInt16) throws -> Int32 {
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
+        guard fd >= 0 else {
+            throw NSError(domain: "Proxy", code: Int(errno), userInfo: [NSLocalizedDescriptionKey: "socket() failed"])
+        }
+        var one: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port.bigEndian
+        _ = "127.0.0.1".withCString { inet_pton(AF_INET, $0, &addr.sin_addr) }
+
+        let bindRC = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.bind(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bindRC == 0, Darwin.listen(fd, 256) == 0 else {
+            let e = errno
+            Darwin.close(fd)
+            throw NSError(domain: "Proxy", code: Int(e), userInfo: [NSLocalizedDescriptionKey: "监听 127.0.0.1:\(port) 失败 (errno=\(e))"])
+        }
+        let flags = fcntl(fd, F_GETFL, 0)
+        if flags >= 0 { _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK) }
+        return fd
+    }
+
+    private func handleAccepted(_ clientFD: Int32) {
+        var one: Int32 = 1
+        setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+        setsockopt(clientFD, IPPROTO_TCP, TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size))
+
+        // Ensure blocking mode with sensible handshake timeout on client socket
+        let flags = fcntl(clientFD, F_GETFL, 0)
+        if flags >= 0 { _ = fcntl(clientFD, F_SETFL, flags & ~O_NONBLOCK) }
+        var tv = timeval(tv_sec: 15, tv_usec: 0)
+        setsockopt(clientFD, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+        workerQueue.async { [weak self] in
+            defer { Darwin.close(clientFD) }
+            guard let self, let binding = self.stateLock.withLock({ $0.binding }) else { return }
+
+            var firstByte: UInt8 = 0
+            let peek = Darwin.recv(clientFD, &firstByte, 1, MSG_PEEK)
+            guard peek == 1 else { return }
+
+            if firstByte == 0x05 {
+                self.handleSOCKS5(clientFD: clientFD, binding: binding)
+            } else {
+                self.handleHTTP(clientFD: clientFD, binding: binding)
+            }
+        }
+    }
+
+    // MARK: - RFC 1928 SOCKS5 (CONNECT + Remote DNS)
+
+    private func handleSOCKS5(clientFD: Int32, binding: TargetBinding) {
+        guard let greeting = readExact(clientFD, count: 2), greeting[0] == 0x05 else { return }
+        let nMethods = Int(greeting[1])
+        guard nMethods > 0, readExact(clientFD, count: nMethods) != nil else { return }
+        // Accept NO AUTH (0x00)
+        guard writeAll(clientFD, bytes: [0x05, 0x00]) else { return }
+
+        guard let reqHdr = readExact(clientFD, count: 4), reqHdr[0] == 0x05 else { return }
+        let cmd = reqHdr[1]
+        let atyp = reqHdr[3]
+        guard cmd == 0x01 else { // CONNECT only
+            _ = writeAll(clientFD, bytes: [0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            return
+        }
+
+        let targetAddr: in_addr
+        switch atyp {
+        case 0x01: // IPv4
+            guard let ipBytes = readExact(clientFD, count: 4) else { return }
+            let raw = (UInt32(ipBytes[0]) << 24) | (UInt32(ipBytes[1]) << 16)
+                | (UInt32(ipBytes[2]) << 8) | UInt32(ipBytes[3])
+            targetAddr = in_addr(s_addr: raw.bigEndian)
+        case 0x03: // DomainName
+            guard let lenByte = readExact(clientFD, count: 1),
+                  let domainBytes = readExact(clientFD, count: Int(lenByte[0])),
+                  let host = String(bytes: domainBytes, encoding: .utf8) else { return }
+            guard let resolved = resolver.resolveIPv4(
+                host: host,
+                ifIndex: binding.ifIndex,
+                bindIP: binding.bindIP,
+                dnsServers: binding.dnsServers
+            ) else {
+                _ = writeAll(clientFD, bytes: [0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                return
+            }
+            targetAddr = resolved
+        default:
+            _ = writeAll(clientFD, bytes: [0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            return
+        }
+
+        guard let portBytes = readExact(clientFD, count: 2) else { return }
+        let port = (UInt16(portBytes[0]) << 8) | UInt16(portBytes[1])
+
+        guard let remoteFD = dialBoundTCP(target: targetAddr, port: port, binding: binding) else {
+            _ = writeAll(clientFD, bytes: [0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            return
+        }
+        defer { Darwin.close(remoteFD) }
+
+        guard writeAll(clientFD, bytes: [0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]) else { return }
+        spliceBidirectional(clientFD, remoteFD)
+    }
+
+    // MARK: - HTTP CONNECT & Plain HTTP Proxy
+
+    private func handleHTTP(clientFD: Int32, binding: TargetBinding) {
+        guard let headData = readHTTPHeaders(clientFD),
+              let headStr = String(data: headData, encoding: .utf8) else { return }
+        let lines = headStr.components(separatedBy: "\r\n")
+        guard let reqLine = lines.first else { return }
+        let parts = reqLine.split(separator: " ")
+        guard parts.count >= 3 else { return }
+        let method = String(parts[0]).uppercased()
+        let target = String(parts[1])
+
+        if method == "CONNECT" {
+            let (host, port) = splitHostPort(target, defaultPort: 443)
+            guard !host.isEmpty,
+                  let ip = resolver.resolveIPv4(
+                    host: host,
+                    ifIndex: binding.ifIndex,
+                    bindIP: binding.bindIP,
+                    dnsServers: binding.dnsServers
+                  ),
+                  let remoteFD = dialBoundTCP(target: ip, port: port, binding: binding) else {
+                _ = writeAll(clientFD, bytes: Array("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n".utf8))
+                return
+            }
+            defer { Darwin.close(remoteFD) }
+            guard writeAll(clientFD, bytes: Array("HTTP/1.1 200 Connection Established\r\n\r\n".utf8)) else { return }
+            spliceBidirectional(clientFD, remoteFD)
+            return
+        }
+
+        // Plain HTTP proxy request: e.g. GET http://example.com/path HTTP/1.1
+        guard let url = URL(string: target), let host = url.host, !host.isEmpty else {
+            _ = writeAll(clientFD, bytes: Array("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n".utf8))
+            return
+        }
+        let port = UInt16(url.port ?? 80)
+        guard let ip = resolver.resolveIPv4(
+            host: host,
+            ifIndex: binding.ifIndex,
+            bindIP: binding.bindIP,
+            dnsServers: binding.dnsServers
+        ),
+              let remoteFD = dialBoundTCP(target: ip, port: port, binding: binding) else {
+            _ = writeAll(clientFD, bytes: Array("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n".utf8))
+            return
+        }
+        defer { Darwin.close(remoteFD) }
+
+        var path = url.path.isEmpty ? "/" : url.path
+        if let q = url.query, !q.isEmpty { path += "?\(q)" }
+        var rebuilt = "\(method) \(path) \(parts[2])\r\n"
+        for line in lines.dropFirst() where !line.isEmpty {
+            if line.lowercased().hasPrefix("proxy-connection:") { continue }
+            rebuilt += "\(line)\r\n"
+        }
+        rebuilt += "\r\n"
+        guard writeAll(remoteFD, bytes: Array(rebuilt.utf8)) else { return }
+        spliceBidirectional(clientFD, remoteFD)
+    }
+
+    // MARK: - Outbound Socket Bound via IP_BOUND_IF -> utun
+
+    private func dialBoundTCP(target: in_addr, port: UInt16, binding: TargetBinding) -> Int32? {
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
+        guard fd >= 0 else { return nil }
+
+        var one: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size))
+
+        var idx = binding.ifIndex
+        guard setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &idx, socklen_t(MemoryLayout<UInt32>.size)) == 0 else {
+            Darwin.close(fd)
+            return nil
+        }
+
+        // Bind source IP to utun's inner IP (e.g. 10.9.0.2)
+        var local = sockaddr_in()
+        local.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        local.sin_family = sa_family_t(AF_INET)
+        local.sin_port = 0
+        _ = binding.bindIP.withCString { inet_pton(AF_INET, $0, &local.sin_addr) }
+        let bRC = withUnsafePointer(to: &local) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.bind(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bRC == 0 else {
+            Darwin.close(fd)
+            return nil
+        }
+
+        // Non-blocking connect with 10s poll timeout
+        let flags = fcntl(fd, F_GETFL, 0)
+        if flags >= 0 { _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK) }
+
+        var remote = sockaddr_in()
+        remote.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        remote.sin_family = sa_family_t(AF_INET)
+        remote.sin_port = port.bigEndian
+        remote.sin_addr = target
+
+        let cRC = withUnsafePointer(to: &remote) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.connect(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        if cRC < 0 {
+            if errno != EINPROGRESS {
+                Darwin.close(fd)
+                return nil
+            }
+            var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+            guard Darwin.poll(&pfd, 1, 10_000) > 0 else {
+                Darwin.close(fd)
+                return nil
+            }
+            var soErr: Int32 = 0
+            var errLen = socklen_t(MemoryLayout<Int32>.size)
+            getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &errLen)
+            if soErr != 0 {
+                Darwin.close(fd)
+                return nil
+            }
+        }
+
+        if flags >= 0 { _ = fcntl(fd, F_SETFL, flags & ~O_NONBLOCK) }
+        return fd
+    }
+
+    // MARK: - High-Speed Bidirectional Splice
+
+    private func spliceBidirectional(_ fdA: Int32, _ fdB: Int32) {
+        // Clear handshake read timeout for long-lived connections
+        var zeroTV = timeval(tv_sec: 0, tv_usec: 0)
+        setsockopt(fdA, SOL_SOCKET, SO_RCVTIMEO, &zeroTV, socklen_t(MemoryLayout<timeval>.size))
+        setsockopt(fdB, SOL_SOCKET, SO_RCVTIMEO, &zeroTV, socklen_t(MemoryLayout<timeval>.size))
+
+        var aOpen = true
+        var bOpen = true
+        var buf = [UInt8](repeating: 0, count: 32768)
+
+        while aOpen || bOpen {
+            var pfds = [
+                pollfd(fd: aOpen ? fdA : -1, events: Int16(POLLIN), revents: 0),
+                pollfd(fd: bOpen ? fdB : -1, events: Int16(POLLIN), revents: 0),
+            ]
+            let ready = Darwin.poll(&pfds, 2, 60_000)
+            if ready < 0 {
+                if errno == EINTR { continue }
+                break
+            }
+            if ready == 0 {
+                continue
+            }
+
+            if aOpen && (pfds[0].revents & Int16(POLLIN | POLLHUP | POLLERR)) != 0 {
+                let n = buf.withUnsafeMutableBytes { Darwin.recv(fdA, $0.baseAddress, $0.count, 0) }
+                if n <= 0 {
+                    aOpen = false
+                    Darwin.shutdown(fdB, SHUT_WR)
+                } else if !writeExactPtr(fdB, buf: buf, count: n) {
+                    break
+                }
+            }
+
+            if bOpen && (pfds[1].revents & Int16(POLLIN | POLLHUP | POLLERR)) != 0 {
+                let n = buf.withUnsafeMutableBytes { Darwin.recv(fdB, $0.baseAddress, $0.count, 0) }
+                if n <= 0 {
+                    bOpen = false
+                    Darwin.shutdown(fdA, SHUT_WR)
+                } else if !writeExactPtr(fdA, buf: buf, count: n) {
+                    break
+                }
+            }
+        }
+    }
+
+    // MARK: - Low-Level Helpers
+
+    private func readExact(_ fd: Int32, count: Int) -> [UInt8]? {
+        var out = [UInt8](repeating: 0, count: count)
+        var got = 0
+        while got < count {
+            let n = out.withUnsafeMutableBytes { raw in
+                Darwin.recv(fd, raw.baseAddress!.advanced(by: got), count - got, 0)
+            }
+            if n <= 0 {
+                if n < 0 && errno == EINTR { continue }
+                return nil
+            }
+            got += n
+        }
+        return out
+    }
+
+    private func readHTTPHeaders(_ fd: Int32) -> Data? {
+        var data = Data()
+        var b: UInt8 = 0
+        while data.count < 16384 {
+            let n = Darwin.recv(fd, &b, 1, 0)
+            if n <= 0 {
+                if n < 0 && errno == EINTR { continue }
+                return nil
+            }
+            data.append(b)
+            if data.count >= 4 {
+                let end = data.endIndex
+                if data[end - 4] == 13 && data[end - 3] == 10 && data[end - 2] == 13 && data[end - 1] == 10 {
+                    return data
+                }
+            }
+        }
+        return nil
+    }
+
+    private func writeAll(_ fd: Int32, bytes: [UInt8]) -> Bool {
+        writeExactPtr(fd, buf: bytes, count: bytes.count)
+    }
+
+    private func writeExactPtr(_ fd: Int32, buf: [UInt8], count: Int) -> Bool {
+        var sent = 0
+        while sent < count {
+            let n = buf.withUnsafeBytes { raw in
+                Darwin.send(fd, raw.baseAddress!.advanced(by: sent), count - sent, 0)
+            }
+            if n <= 0 {
+                if n < 0 && errno == EINTR { continue }
+                return false
+            }
+            sent += n
+        }
+        return true
+    }
+
+    private func splitHostPort(_ s: String, defaultPort: UInt16) -> (String, UInt16) {
+        if let colon = s.lastIndex(of: ":"), let p = UInt16(s[s.index(after: colon)...]) {
+            return (String(s[..<colon]), p)
+        }
+        return (s, defaultPort)
+    }
+}

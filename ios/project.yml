@@ -8,7 +8,9 @@ options:
 
 packages:
   TsubasaCore:
-    path: Packages/TsubasaCore
+    path: ../packages/TsubasaCore
+  YamabikoShared:
+    path: ../packages/YamabikoShared
 
 settings:
   base:
@@ -51,6 +53,8 @@ targets:
     dependencies:
       - package: TsubasaCore
         product: TsubasaCore
+      - package: YamabikoShared
+        product: YamabikoShared
       - target: PacketTunnel
         embed: true
         codeSign: true

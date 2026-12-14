@@ -2,29 +2,29 @@ import Foundation
 import TsubasaCore
 
 /// One user-configured exit node. Stored cleanly with zero pre-populated servers or secrets.
-struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
-    var id: String
-    var name: String
-    var server: String
-    var password: String
-    var tunAddr: String
-    var tunMTU: Int
-    var transport: String
-    var tcpSNI: String
-    var tcpInsecure: Bool
-    var portHop: String
-    var portHopInterval: String
-    var paths: Int
-    var obfsEnabled: Bool
-    var obfsPrefix: String
-    var fecEnabled: Bool
-    var fecGen: Int
-    var fecMin: Int
-    var fecTarget: Double
-    var fecHARQ: Bool
-    var reorder: Bool
-    var keepalive: String
-    var dns: [String]
+public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
+    public var id: String
+    public var name: String
+    public var server: String
+    public var password: String
+    public var tunAddr: String
+    public var tunMTU: Int
+    public var transport: String
+    public var tcpSNI: String
+    public var tcpInsecure: Bool
+    public var portHop: String
+    public var portHopInterval: String
+    public var paths: Int
+    public var obfsEnabled: Bool
+    public var obfsPrefix: String
+    public var fecEnabled: Bool
+    public var fecGen: Int
+    public var fecMin: Int
+    public var fecTarget: Double
+    public var fecHARQ: Bool
+    public var reorder: Bool
+    public var keepalive: String
+    public var dns: [String]
 
     enum CodingKeys: String, CodingKey {
         case id, name, server, password
@@ -46,7 +46,7 @@ struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
         case reorder, keepalive, dns
     }
 
-    static func emptyTemplate() -> NodeConfig {
+    public static func emptyTemplate() -> NodeConfig {
         NodeConfig(
             id: "node-\(Int64(Date().timeIntervalSince1970 * 1_000_000))",
             name: "",
@@ -73,7 +73,7 @@ struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
         )
     }
 
-    init(
+    public init(
         id: String,
         name: String,
         server: String,
@@ -121,7 +121,7 @@ struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
         self.dns = dns
     }
 
-    init(from decoder: Decoder) throws {
+    public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decodeIfPresent(String.self, forKey: .id) ?? "node-\(UUID().uuidString.prefix(8))"
         name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
@@ -149,7 +149,7 @@ struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
         dns = try c.decodeIfPresent([String].self, forKey: .dns) ?? ["1.1.1.1", "8.8.8.8"]
     }
 
-    var obfsDisplayName: String {
+    public var obfsDisplayName: String {
         switch obfsPrefix.lowercased() {
         case "quic": return "QUIC 伪装"
         case "dtls": return "DTLS 伪装"
@@ -159,7 +159,7 @@ struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
         }
     }
 
-    var obfsShortName: String {
+    public var obfsShortName: String {
         switch obfsPrefix.lowercased() {
         case "quic": return "QUIC"
         case "dtls": return "DTLS"
@@ -169,8 +169,8 @@ struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
         }
     }
 
-    /// Lossless `tsubasa://` share URI interoperable with macOS Yamabiko v1.0.6-stealth.
-    var shareURI: String {
+    /// Lossless `tsubasa://` share URI interoperable across iOS and macOS Yamabiko clients.
+    public var shareURI: String {
         var comps = URLComponents()
         comps.scheme = "tsubasa"
         if let ep = ServerEndpoint.parse(server) {
@@ -209,7 +209,7 @@ struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
 
     /// Parses `tsubasa://password@host:port?obfs=quic&hop=15000-15999&sni=example.com#Name`
     /// or `Name=host:port` or `host:port`.
-    static func parseImport(_ raw: String, customName: String = "") throws -> NodeConfig {
+    public static func parseImport(_ raw: String, customName: String = "") throws -> NodeConfig {
         let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !s.isEmpty else {
             throw NSError(domain: "Yamabiko", code: 1, userInfo: [NSLocalizedDescriptionKey: "请输入 tsubasa:// 节点链接或 主机:端口"])
@@ -287,7 +287,7 @@ struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
         return n
     }
 
-    func toTunnelConfig(pskHex: String, deviceTunAddr: String) -> TunnelConfig {
+    public func toTunnelConfig(pskHex: String, deviceTunAddr: String) -> TunnelConfig {
         let effectiveTun = tunAddr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? deviceTunAddr
             : tunAddr.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -319,12 +319,12 @@ struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
     }
 }
 
-enum AppearancePreference: String, Codable, CaseIterable, Sendable {
+public enum AppearancePreference: String, Codable, CaseIterable, Sendable {
     case system
     case light
     case dark
 
-    var title: String {
+    public var title: String {
         switch self {
         case .system: return "自动"
         case .light: return "浅色"
@@ -333,18 +333,17 @@ enum AppearancePreference: String, Codable, CaseIterable, Sendable {
     }
 }
 
-struct LookTheme: Codable, Equatable, Sendable {
-    var line: Int = 0
-    var appearance: AppearancePreference = .system
-    // Legacy v1.0.x field preserved for smooth migration
-    var night: Bool?
+public struct LookTheme: Codable, Equatable, Sendable {
+    public var line: Int = 0
+    public var appearance: AppearancePreference = .system
+    public var night: Bool?
 
-    init(line: Int = 0, appearance: AppearancePreference = .system) {
+    public init(line: Int = 0, appearance: AppearancePreference = .system) {
         self.line = line
         self.appearance = appearance
     }
 
-    init(from decoder: Decoder) throws {
+    public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         line = try c.decodeIfPresent(Int.self, forKey: .line) ?? 0
         if let app = try c.decodeIfPresent(AppearancePreference.self, forKey: .appearance) {
@@ -358,11 +357,11 @@ struct LookTheme: Codable, Equatable, Sendable {
     }
 }
 
-struct AppConfig: Codable, Equatable, Sendable {
-    var activeID: String = ""
-    var deviceTunAddr: String = AppConfig.generateDeviceTunAddr()
-    var nodes: [NodeConfig] = []
-    var look: LookTheme = LookTheme()
+public struct AppConfig: Codable, Equatable, Sendable {
+    public var activeID: String = ""
+    public var deviceTunAddr: String = AppConfig.generateDeviceTunAddr()
+    public var nodes: [NodeConfig] = []
+    public var look: LookTheme = LookTheme()
 
     enum CodingKeys: String, CodingKey {
         case activeID = "active_id"
@@ -371,14 +370,26 @@ struct AppConfig: Codable, Equatable, Sendable {
         case look
     }
 
+    public init(
+        activeID: String = "",
+        deviceTunAddr: String = AppConfig.generateDeviceTunAddr(),
+        nodes: [NodeConfig] = [],
+        look: LookTheme = LookTheme()
+    ) {
+        self.activeID = activeID
+        self.deviceTunAddr = deviceTunAddr
+        self.nodes = nodes
+        self.look = look
+    }
+
     /// Allocates a persistent per-device inner IP in 10.9.0.16–250/24 so multiple
     /// devices sharing one VPS never collide without manual IP setup.
-    static func generateDeviceTunAddr() -> String {
+    public static func generateDeviceTunAddr() -> String {
         let host = Int.random(in: 16...250)
         return "10.9.0.\(host)/24"
     }
 
-    var activeNode: NodeConfig? {
+    public var activeNode: NodeConfig? {
         if let found = nodes.first(where: { $0.id == activeID }) {
             return found
         }
@@ -388,28 +399,61 @@ struct AppConfig: Codable, Equatable, Sendable {
 
 // MARK: - Scorecard & Swift Charts Throughput Models
 
-struct ScorecardSample: Sendable {
-    let timestamp: Date
-    let rttMs: Double
-    let minRttMs: Double
-    let lossRatio: Double
-    let delivered: UInt64
-    let recovered: UInt64
+public struct ScorecardSample: Sendable {
+    public let timestamp: Date
+    public let rttMs: Double
+    public let minRttMs: Double
+    public let lossRatio: Double
+    public let delivered: UInt64
+    public let recovered: UInt64
+
+    public init(timestamp: Date, rttMs: Double, minRttMs: Double, lossRatio: Double, delivered: UInt64, recovered: UInt64) {
+        self.timestamp = timestamp
+        self.rttMs = rttMs
+        self.minRttMs = minRttMs
+        self.lossRatio = lossRatio
+        self.delivered = delivered
+        self.recovered = recovered
+    }
 }
 
-struct ScorecardSummary: Equatable, Sendable {
-    var modeText: String = "未连接"
-    var rawLossPct: Double = 0
-    var maskedPct: Double = 0
-    var residualLossPct: Double = 0
-    var recoveredCount: UInt64 = 0
-    var score: Int = 100
-    var grade: String = "A"
-    var verdict: String = "链路健康"
-    var jitterMs: Double = 0
-    var hasSamples: Bool = false
+public struct ScorecardSummary: Equatable, Sendable {
+    public var modeText: String = "未连接"
+    public var rawLossPct: Double = 0
+    public var maskedPct: Double = 0
+    public var residualLossPct: Double = 0
+    public var recoveredCount: UInt64 = 0
+    public var score: Int = 100
+    public var grade: String = "A"
+    public var verdict: String = "链路健康"
+    public var jitterMs: Double = 0
+    public var hasSamples: Bool = false
 
-    static func compute(samples: [ScorecardSample]) -> ScorecardSummary {
+    public init(
+        modeText: String = "未连接",
+        rawLossPct: Double = 0,
+        maskedPct: Double = 0,
+        residualLossPct: Double = 0,
+        recoveredCount: UInt64 = 0,
+        score: Int = 100,
+        grade: String = "A",
+        verdict: String = "链路健康",
+        jitterMs: Double = 0,
+        hasSamples: Bool = false
+    ) {
+        self.modeText = modeText
+        self.rawLossPct = rawLossPct
+        self.maskedPct = maskedPct
+        self.residualLossPct = residualLossPct
+        self.recoveredCount = recoveredCount
+        self.score = score
+        self.grade = grade
+        self.verdict = verdict
+        self.jitterMs = jitterMs
+        self.hasSamples = hasSamples
+    }
+
+    public static func compute(samples: [ScorecardSample]) -> ScorecardSummary {
         guard let first = samples.first, let last = samples.last else {
             return ScorecardSummary()
         }
@@ -470,17 +514,23 @@ struct ScorecardSummary: Equatable, Sendable {
     }
 }
 
-struct ThroughputPoint: Identifiable, Sendable {
-    let id = UUID()
-    let timestamp: Date
-    let downMbps: Double
-    let upMbps: Double
+public struct ThroughputPoint: Identifiable, Sendable {
+    public let id = UUID()
+    public let timestamp: Date
+    public let downMbps: Double
+    public let upMbps: Double
+
+    public init(timestamp: Date, downMbps: Double, upMbps: Double) {
+        self.timestamp = timestamp
+        self.downMbps = downMbps
+        self.upMbps = upMbps
+    }
 }
 
 // MARK: - Formatting Helpers
 
-enum Formatters {
-    static func bytes(_ n: UInt64) -> String {
+public enum Formatters {
+    public static func bytes(_ n: UInt64) -> String {
         let units = ["B", "KB", "MB", "GB", "TB"]
         var v = Double(n)
         var i = 0
@@ -494,7 +544,7 @@ enum Formatters {
         return String(format: "%.1f %@", v, units[i])
     }
 
-    static func compactCount(_ n: UInt64) -> String {
+    public static func compactCount(_ n: UInt64) -> String {
         if n < 10_000 { return "\(n)" }
         let d = Double(n)
         if d < 1_000_000 {
@@ -506,13 +556,13 @@ enum Formatters {
         return String(format: "%.2fB", d / 1_000_000_000.0)
     }
 
-    static func rtt(_ ms: Double) -> String {
+    public static func rtt(_ ms: Double) -> String {
         if ms <= 0 { return "-- ms" }
         if ms >= 10_000 { return String(format: "%.1f s", ms / 1000.0) }
         return "\(Int(ms.rounded())) ms"
     }
 
-    static func duration(_ sec: Int) -> String {
+    public static func duration(_ sec: Int) -> String {
         if sec <= 0 { return "--" }
         let d = sec / 86400
         let h = (sec % 86400) / 3600
@@ -524,11 +574,27 @@ enum Formatters {
         return "\(s)s"
     }
 
-    static func speedMbps(_ mbps: Double) -> String {
+    public static func speedMbps(_ mbps: Double) -> String {
         if mbps < 0.001 { return "0 Kbps" }
         if mbps < 1.0 { return "\(Int((mbps * 1000.0).rounded())) Kbps" }
         if mbps < 10.0 { return String(format: "%.2f Mbps", mbps) }
         if mbps < 100.0 { return String(format: "%.1f Mbps", mbps) }
         return String(format: "%.0f Mbps", mbps)
+    }
+
+    public static func niceCeiling(_ peak: Double) -> Double {
+        let padded = max(0.1, peak * 1.25)
+        let steps: [Double] = [0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000]
+        for s in steps where padded <= s {
+            return s
+        }
+        return ceil(padded / 100.0) * 100.0
+    }
+
+    public static func axisSpeedLabel(_ mbps: Double) -> String {
+        if mbps <= 0.0001 { return "0" }
+        if mbps < 1.0 { return "\(Int((mbps * 1000.0).rounded()))K" }
+        if mbps < 10.0 { return String(format: "%.1fM", mbps) }
+        return "\(Int(mbps.rounded()))M"
     }
 }

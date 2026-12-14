@@ -1,0 +1,276 @@
+import AppKit
+import SwiftUI
+import YamabikoShared
+
+struct MacNodesView: View {
+    @Environment(MacAppState.self) private var state
+    @Environment(\.colorScheme) private var colorScheme
+
+    @State private var showImportSheet = false
+    @State private var showAddSheet = false
+    @State private var editingNode: NodeConfig?
+
+    private var accent: Color {
+        state.currentLine.accentColor(for: colorScheme)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("节点管理")
+                    .font(.title2.weight(.bold))
+                Spacer()
+                Button {
+                    showImportSheet = true
+                } label: {
+                    Label("导入链接", systemImage: "link.badge.plus")
+                }
+                .buttonStyle(.bordered)
+
+                Button {
+                    showAddSheet = true
+                } label: {
+                    Label("添加节点", systemImage: "plus")
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(accent)
+            }
+            .padding(20)
+
+            Divider()
+
+            if state.config.nodes.isEmpty {
+                ContentUnavailableView {
+                    Label("还没有节点", systemImage: "point.3.connected.trianglepath.dotted")
+                } description: {
+                    Text("粘贴服务端分享的 tsubasa:// 链接，或手动填写服务器地址与密钥。")
+                } actions: {
+                    HStack(spacing: 10) {
+                        Button("导入节点链接") { showImportSheet = true }
+                            .buttonStyle(.borderedProminent)
+                            .tint(accent)
+                        Button("手动添加节点") { showAddSheet = true }
+                            .buttonStyle(.bordered)
+                    }
+                }
+            } else {
+                ScrollView {
+                    VStack(spacing: 10) {
+                        ForEach(state.config.nodes) { node in
+                            nodeRow(node)
+                        }
+                    }
+                    .padding(20)
+                }
+            }
+        }
+        .sheet(isPresented: $showImportSheet) {
+            MacImportSheet()
+        }
+        .sheet(isPresented: $showAddSheet) {
+            MacNodeEditorSheet(initialNode: nil)
+        }
+        .sheet(item: $editingNode) { node in
+            MacNodeEditorSheet(initialNode: node)
+        }
+    }
+
+    private func nodeRow(_ node: NodeConfig) -> some View {
+        let selected = state.activeNode?.id == node.id
+
+        return HStack(spacing: 12) {
+            Button {
+                state.selectNode(node)
+                state.showToast("已切换到「\(node.name)」")
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                        .font(.title3)
+                        .foregroundStyle(selected ? accent : .secondary.opacity(0.45))
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 6) {
+                            Text(node.name).font(.body.weight(.semibold))
+                            Text(node.obfsShortName)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(accent)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Capsule().fill(accent.opacity(0.14)))
+                            if !node.portHop.isEmpty {
+                                Text("端口跳跃")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Capsule().fill(Color(nsColor: .controlBackgroundColor)))
+                            }
+                        }
+                        Text(node.server)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Spacer()
+
+            Button("复制链接") {
+                state.copyToClipboard(node.shareURI, toast: "已复制「\(node.name)」分享链接")
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+
+            Button("编辑") {
+                editingNode = node
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+
+            Button(role: .destructive) {
+                state.deleteNode(node)
+            } label: {
+                Image(systemName: "trash")
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+        }
+        .macCard()
+    }
+}
+
+private struct MacImportSheet: View {
+    @Environment(MacAppState.self) private var state
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var input = ""
+    @State private var customName = ""
+    @State private var errorMsg: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text("导入节点链接").font(.title3.weight(.bold))
+                Spacer()
+                Button("粘贴剪贴板") {
+                    if let s = NSPasteboard.general.string(forType: .string) {
+                        input = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                        errorMsg = nil
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+
+            TextEditor(text: $input)
+                .font(.footnote.monospaced())
+                .frame(height: 90)
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(.separator))
+
+            TextField("备注名称（可选，留空自动读取链接名称）", text: $customName)
+                .textFieldStyle(.roundedBorder)
+
+            if let errorMsg {
+                Text(errorMsg).font(.caption).foregroundStyle(.red)
+            }
+
+            HStack {
+                Spacer()
+                Button("取消") { dismiss() }
+                Button("导入") {
+                    do {
+                        try state.importNode(input: input, customName: customName)
+                        dismiss()
+                    } catch {
+                        errorMsg = error.localizedDescription
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(20)
+        .frame(width: 460)
+    }
+}
+
+private struct MacNodeEditorSheet: View {
+    @Environment(MacAppState.self) private var state
+    @Environment(\.dismiss) private var dismiss
+
+    let initialNode: NodeConfig?
+    @State private var draft: NodeConfig
+    @State private var showPassword = false
+    @State private var showAdvanced = false
+    @State private var errorMsg: String?
+
+    init(initialNode: NodeConfig?) {
+        self.initialNode = initialNode
+        _draft = State(initialValue: initialNode ?? NodeConfig.emptyTemplate())
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(initialNode == nil ? "添加节点" : "编辑节点").font(.title3.weight(.bold))
+
+            Form {
+                TextField("节点名称", text: $draft.name)
+                TextField("服务器地址（主机:端口）", text: $draft.server)
+                HStack {
+                    if showPassword {
+                        TextField("连接密钥", text: $draft.password)
+                    } else {
+                        SecureField("连接密钥", text: $draft.password)
+                    }
+                    Button {
+                        showPassword.toggle()
+                    } label: {
+                        Image(systemName: showPassword ? "eye.slash" : "eye")
+                    }
+                    .buttonStyle(.borderless)
+                }
+
+                DisclosureGroup("高级网络选项", isExpanded: $showAdvanced) {
+                    Picker("伪装协议", selection: $draft.obfsPrefix) {
+                        Text("QUIC（推荐）").tag("quic")
+                        Text("DTLS 1.2").tag("dtls")
+                        Text("随机流").tag("none")
+                        Text("TLS").tag("tls")
+                    }
+                    Picker("传输策略", selection: $draft.transport) {
+                        Text("自动（UDP 优先）").tag("auto")
+                        Text("仅 UDP").tag("udp")
+                        Text("仅 TCP (TLS)").tag("tcp")
+                    }
+                    Stepper("多路径并发：\(draft.paths) 路", value: $draft.paths, in: 1...8)
+                    TextField("端口跳跃范围（如 15000-15999）", text: $draft.portHop)
+                    TextField("TLS 域名 (SNI，可选)", text: $draft.tcpSNI)
+                    TextField("自定义内网地址（留空自动分配）", text: $draft.tunAddr)
+                }
+            }
+            .formStyle(.grouped)
+
+            if let errorMsg {
+                Text(errorMsg).font(.caption).foregroundStyle(.red)
+            }
+
+            HStack {
+                Spacer()
+                Button("取消") { dismiss() }
+                Button("保存") {
+                    do {
+                        try state.saveNode(draft)
+                        dismiss()
+                    } catch {
+                        errorMsg = error.localizedDescription
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+            }
+        }
+        .padding(20)
+        .frame(width: 480)
+    }
+}

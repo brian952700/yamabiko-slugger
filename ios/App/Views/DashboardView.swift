@@ -2,6 +2,7 @@ import Charts
 import NetworkExtension
 import SwiftUI
 import TsubasaCore
+import YamabikoShared
 
 struct DashboardView: View {
     @Environment(VPNManager.self) private var vpn

@@ -1,4 +1,5 @@
 import SwiftUI
+import YamabikoShared
 
 enum AppTab: Hashable {
     case dashboard
