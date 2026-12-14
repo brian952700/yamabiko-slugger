@@ -16,9 +16,10 @@ struct MacNodesView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
-                Text("节点管理")
-                    .font(.title2.weight(.bold))
+            HStack(spacing: 10) {
+                Text("共 \(state.config.nodes.count) 个节点")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
                 Spacer()
                 Button {
                     showImportSheet = true
@@ -26,6 +27,7 @@ struct MacNodesView: View {
                     Label("导入链接", systemImage: "link.badge.plus")
                 }
                 .buttonStyle(.bordered)
+                .tint(.primary)
 
                 Button {
                     showAddSheet = true
@@ -35,9 +37,10 @@ struct MacNodesView: View {
                 .buttonStyle(.borderedProminent)
                 .tint(accent)
             }
-            .padding(20)
+            .padding(.horizontal, 20)
+            .padding(.vertical, 12)
 
-            Divider()
+            Divider().opacity(0.6)
 
             if state.config.nodes.isEmpty {
                 ContentUnavailableView {
@@ -103,7 +106,7 @@ struct MacNodesView: View {
                                     .foregroundStyle(.secondary)
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 2)
-                                    .background(Capsule().fill(Color(nsColor: .controlBackgroundColor)))
+                                    .background(Capsule().fill(Color.primary.opacity(colorScheme == .dark ? 0.06 : 0.045)))
                             }
                         }
                         Text(node.server)
@@ -121,12 +124,14 @@ struct MacNodesView: View {
                 state.copyToClipboard(node.shareURI, toast: "已复制「\(node.name)」分享链接")
             }
             .buttonStyle(.bordered)
+            .tint(.primary)
             .controlSize(.small)
 
             Button("编辑") {
                 editingNode = node
             }
             .buttonStyle(.bordered)
+            .tint(.primary)
             .controlSize(.small)
 
             Button(role: .destructive) {
@@ -135,6 +140,7 @@ struct MacNodesView: View {
                 Image(systemName: "trash")
             }
             .buttonStyle(.bordered)
+            .tint(.red)
             .controlSize(.small)
         }
         .macCard()

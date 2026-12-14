@@ -223,10 +223,16 @@ final class ControlHTTPServer: @unchecked Sendable {
 
     private func handleClient(_ fd: Int32) {
         defer { Darwin.close(fd) }
+        // Clear O_NONBLOCK inherited from the listening socket so multi-segment HTTP POST bodies block cleanly until SO_RCVTIMEO.
+        let flags = fcntl(fd, F_GETFL, 0)
+        if flags >= 0 {
+            _ = fcntl(fd, F_SETFL, flags & ~O_NONBLOCK)
+        }
         var one: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
-        var tv = timeval(tv_sec: 10, tv_usec: 0)
+        var tv = timeval(tv_sec: 15, tv_usec: 0)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
 
         guard let (method, path, body) = readRequest(fd) else { return }
 
@@ -286,7 +292,11 @@ final class ControlHTTPServer: @unchecked Sendable {
 
         while raw.count < 131072 {
             let n = buf.withUnsafeMutableBytes { Darwin.recv(fd, $0.baseAddress, $0.count, 0) }
-            if n <= 0 { break }
+            if n < 0 {
+                if errno == EINTR { continue }
+                break
+            }
+            if n == 0 { break }
             raw.append(contentsOf: buf[0..<n])
             if headerEnd == nil, let range = raw.range(of: Data("\r\n\r\n".utf8)) {
                 headerEnd = range.upperBound
@@ -314,9 +324,15 @@ final class ControlHTTPServer: @unchecked Sendable {
         return (method, path, body)
     }
 
+    private struct ErrorResponse: Encodable {
+        let ok: Bool = false
+        let error: String
+    }
+
     private func sendError(_ fd: Int32, status: Int, message: String) {
-        let escaped = message.replacingOccurrences(of: "\"", with: "\\\"")
-        sendJSON(fd, status: status, body: Data("{\"ok\":false,\"error\":\"\(escaped)\"}".utf8))
+        let body = (try? JSONEncoder().encode(ErrorResponse(error: message)))
+            ?? Data("{\"ok\":false,\"error\":\"internal error\"}".utf8)
+        sendJSON(fd, status: status, body: body)
     }
 
     private func sendJSON(_ fd: Int32, status: Int, body: Data) {
@@ -324,8 +340,17 @@ final class ControlHTTPServer: @unchecked Sendable {
         let header = "HTTP/1.1 \(status) \(reason)\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
         var payload = Data(header.utf8)
         payload.append(body)
-        _ = payload.withUnsafeBytes { raw in
-            Darwin.send(fd, raw.baseAddress, raw.count, 0)
+        payload.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            var sent = 0
+            while sent < payload.count {
+                let n = Darwin.send(fd, base.advanced(by: sent), payload.count - sent, 0)
+                if n <= 0 {
+                    if n < 0 && errno == EINTR { continue }
+                    break
+                }
+                sent += n
+            }
         }
     }
 }

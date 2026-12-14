@@ -11,10 +11,7 @@ struct MacSettingsView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                Text("设置")
-                    .font(.title2.weight(.bold))
-
+            VStack(alignment: .leading, spacing: 14) {
                 appearanceCard
                 proxyAndServiceCard
                 diagnosticsLogsCard
@@ -25,7 +22,9 @@ struct MacSettingsView: View {
                     .frame(maxWidth: .infinity, alignment: .center)
                     .padding(.top, 4)
             }
-            .padding(20)
+            .padding(.horizontal, 20)
+            .padding(.top, 14)
+            .padding(.bottom, 22)
         }
         .task {
             await state.refreshLogs()
@@ -72,7 +71,7 @@ struct MacSettingsView: View {
                         }
                         .padding(.horizontal, 12)
                         .padding(.vertical, 9)
-                        .background(RoundedRectangle(cornerRadius: 10).fill(selected ? c.opacity(0.14) : Color(nsColor: .controlBackgroundColor)))
+                        .background(RoundedRectangle(cornerRadius: 10).fill(selected ? c.opacity(0.14) : Color.primary.opacity(colorScheme == .dark ? 0.06 : 0.04)))
                         .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(selected ? c : Color.clear, lineWidth: 1.2))
                     }
                     .buttonStyle(.plain)
@@ -120,16 +119,24 @@ struct MacSettingsView: View {
 
             HStack {
                 HStack(spacing: 6) {
-                    Circle().fill(state.daemonOnline ? Color.green : Color.orange).frame(width: 8, height: 8)
-                    Text(state.daemonOnline ? "本地网络服务运行正常" : "尚未安装本地网络服务（首次连接将自动授权安装）")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    let needsUpdate = state.daemonOnline && state.isHelperOutdated
+                    Circle()
+                        .fill(needsUpdate ? Color.orange : (state.daemonOnline ? Color.green : Color.orange))
+                        .frame(width: 8, height: 8)
+                    Text(
+                        needsUpdate
+                            ? "本地网络服务有新版本（点击更新或连接时自动升级）"
+                            : (state.daemonOnline ? "本地网络服务运行正常" : "尚未安装本地网络服务（首次连接将自动授权安装）")
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button(state.daemonOnline ? "重装服务" : "安装服务") {
+                Button(state.isHelperOutdated ? "更新服务" : (state.daemonOnline ? "重装服务" : "安装服务")) {
                     Task { _ = await state.installHelperService() }
                 }
                 .buttonStyle(.bordered)
+                .tint(.primary)
                 .controlSize(.small)
             }
         }
@@ -150,6 +157,7 @@ struct MacSettingsView: View {
                     state.copyToClipboard(state.logs.joined(separator: "\n"), toast: "已复制 \(state.logs.count) 条日志")
                 }
                 .buttonStyle(.bordered)
+                .tint(.primary)
                 .controlSize(.small)
                 .disabled(state.logs.isEmpty)
 
@@ -157,6 +165,7 @@ struct MacSettingsView: View {
                     Task { await state.refreshLogs() }
                 }
                 .buttonStyle(.bordered)
+                .tint(.primary)
                 .controlSize(.small)
                 .disabled(!state.daemonOnline || state.isLoadingLogs)
             }

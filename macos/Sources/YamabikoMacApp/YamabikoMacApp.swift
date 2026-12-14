@@ -8,6 +8,15 @@ enum MacSection: String, CaseIterable, Identifiable {
     case settings = "设置"
 
     var id: String { rawValue }
+
+    var pageTitle: String {
+        switch self {
+        case .dashboard: return "运行看板"
+        case .nodes: return "节点管理"
+        case .settings: return "设置"
+        }
+    }
+
     var icon: String {
         switch self {
         case .dashboard: return "speedometer"
@@ -27,10 +36,9 @@ struct YamabikoMacApp: App {
             MacRootView()
                 .environment(appState)
                 .preferredColorScheme(appState.preferredColorScheme)
-                .frame(minWidth: 780, minHeight: 560)
+                .frame(minWidth: 840, minHeight: 620)
         }
-        .defaultSize(width: 920, height: 660)
-        .windowStyle(.hiddenTitleBar)
+        .defaultSize(width: 960, height: 740)
 
         MenuBarExtra {
             MacMenuBarContent(openMainWindow: {
@@ -54,15 +62,25 @@ struct MacRootView: View {
         state.currentLine.accentColor(for: colorScheme)
     }
 
+    private var canvasColor: Color {
+        colorScheme == .dark
+            ? Color(nsColor: .windowBackgroundColor)
+            : Color(nsColor: .underPageBackgroundColor)
+    }
+
     var body: some View {
         ZStack(alignment: .top) {
             NavigationSplitView {
-                List(MacSection.allCases, selection: $selection) { item in
-                    Label(item.rawValue, systemImage: item.icon)
-                        .tag(item)
+                VStack(spacing: 0) {
+                    sidebarBrandHeader
+                    List(MacSection.allCases, selection: $selection) { item in
+                        Label(item.rawValue, systemImage: item.icon)
+                            .font(.body.weight(.medium))
+                            .tag(item)
+                    }
+                    .listStyle(.sidebar)
                 }
-                .listStyle(.sidebar)
-                .navigationSplitViewColumnWidth(min: 170, ideal: 195, max: 230)
+                .navigationSplitViewColumnWidth(min: 190, ideal: 208, max: 240)
                 .safeAreaInset(edge: .bottom) {
                     sidebarStatusFooter
                 }
@@ -78,31 +96,84 @@ struct MacRootView: View {
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(Color(nsColor: .windowBackgroundColor))
+                .background(canvasColor)
+                .navigationTitle(selection.pageTitle)
+                .toolbar {
+                    ToolbarItem(placement: .primaryAction) {
+                        Button {
+                            let next: AppearancePreference
+                            switch state.config.look.appearance {
+                            case .system: next = (colorScheme == .dark ? .light : .dark)
+                            case .light: next = .dark
+                            case .dark: next = .light
+                            }
+                            state.setAppearance(next)
+                        } label: {
+                            Image(systemName: colorScheme == .dark ? "sun.max.fill" : "moon.fill")
+                        }
+                        .help("切换浅色与深色模式")
+                    }
+                }
             }
             .tint(accent)
 
             if let toast = state.toastMessage {
                 Text(toast)
                     .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.primary)
                     .padding(.horizontal, 16)
                     .padding(.vertical, 9)
                     .background(.ultraThinMaterial, in: Capsule())
-                    .overlay(Capsule().strokeBorder(.white.opacity(0.22), lineWidth: 0.5))
-                    .shadow(color: .black.opacity(0.15), radius: 12, y: 4)
-                    .padding(.top, 14)
+                    .overlay(Capsule().strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5))
+                    .shadow(color: .black.opacity(0.14), radius: 12, y: 4)
+                    .padding(.top, 10)
                     .transition(.move(edge: .top).combined(with: .opacity))
             }
         }
         .animation(.spring(response: 0.3, dampingFraction: 0.85), value: state.toastMessage)
     }
 
-    private var sidebarStatusFooter: some View {
-        HStack(spacing: 8) {
-            Circle()
-                .fill(state.isConnected ? Color.green : Color.secondary.opacity(0.5))
-                .frame(width: 8, height: 8)
+    private var sidebarBrandHeader: some View {
+        HStack(spacing: 10) {
+            if let url = Bundle.main.url(forResource: "mark", withExtension: "png"),
+               let nsImg = NSImage(contentsOf: url) {
+                Image(nsImage: nsImg)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: 24, height: 24)
+            } else {
+                Image(systemName: "tram.fill")
+                    .font(.title3)
+                    .foregroundStyle(accent)
+            }
             VStack(alignment: .leading, spacing: 1) {
+                Text("Yamabiko")
+                    .font(.headline.weight(.bold))
+                    .lineLimit(1)
+                HStack(spacing: 4) {
+                    Circle().fill(accent).frame(width: 6, height: 6)
+                    Text(state.currentLine.name)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 8)
+        .padding(.bottom, 10)
+    }
+
+    private var sidebarStatusFooter: some View {
+        let rtt = state.telemetry?.stats.rttMs ?? 0
+        return HStack(spacing: 9) {
+            Circle()
+                .fill(state.isConnected ? Color.green : Color.secondary.opacity(0.45))
+                .frame(width: 8, height: 8)
+                .shadow(color: state.isConnected ? Color.green.opacity(0.55) : .clear, radius: 4)
+
+            VStack(alignment: .leading, spacing: 2) {
                 Text(state.isConnected ? "已连接 · \(state.activeMode.title)" : "未连接")
                     .font(.caption.weight(.semibold))
                     .lineLimit(1)
@@ -111,11 +182,27 @@ struct MacRootView: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
+
             Spacer(minLength: 0)
+
+            if state.isConnected && rtt > 0 {
+                Text("\(Int(rtt.rounded())) ms")
+                    .font(.caption2.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
         }
-        .padding(.horizontal, 14)
+        .padding(.horizontal, 12)
         .padding(.vertical, 10)
-        .background(.ultraThinMaterial)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(Color.primary.opacity(colorScheme == .dark ? 0.06 : 0.045))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+        )
+        .padding(.horizontal, 12)
+        .padding(.bottom, 12)
     }
 }
 

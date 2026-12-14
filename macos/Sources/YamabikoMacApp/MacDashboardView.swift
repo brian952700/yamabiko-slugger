@@ -13,44 +13,26 @@ struct MacDashboardView: View {
         state.currentLine.accentColor(for: colorScheme)
     }
 
+    private var wellColor: Color {
+        Color.primary.opacity(colorScheme == .dark ? 0.06 : 0.04)
+    }
+
     var body: some View {
         ScrollView {
             VStack(spacing: 14) {
-                headerBar
                 heroCard
                 modeControlCard
                 HStack(alignment: .top, spacing: 14) {
                     scorecardCard
                     throughputChartCard
                 }
+                .fixedSize(horizontal: false, vertical: true)
                 metricsGrid
                 tracksCard
             }
-            .padding(20)
-        }
-    }
-
-    private var headerBar: some View {
-        HStack {
-            Text("运行看板")
-                .font(.title2.weight(.bold))
-            Spacer()
-            Button {
-                let next: AppearancePreference
-                switch state.config.look.appearance {
-                case .system: next = (colorScheme == .dark ? .light : .dark)
-                case .light: next = .dark
-                case .dark: next = .light
-                }
-                state.setAppearance(next)
-            } label: {
-                Image(systemName: colorScheme == .dark ? "sun.max.fill" : "moon.fill")
-                    .font(.body)
-                    .frame(width: 30, height: 30)
-                    .background(.ultraThinMaterial, in: Circle())
-            }
-            .buttonStyle(.plain)
-            .help("切换浅色与深色模式")
+            .padding(.horizontal, 20)
+            .padding(.top, 14)
+            .padding(.bottom, 22)
         }
     }
 
@@ -61,12 +43,14 @@ struct MacDashboardView: View {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 8) {
                     Text(state.activeNode?.name ?? "尚未添加节点")
-                        .font(.title3.weight(.bold))
+                        .font(.title2.weight(.bold))
+                        .lineLimit(1)
                     statusPill
                 }
                 Text(state.activeNode?.server ?? "前往「节点」导入 tsubasa:// 链接或手动添加")
                     .font(.footnote.monospaced())
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
 
                 if let node = state.activeNode {
                     HStack(spacing: 6) {
@@ -79,7 +63,7 @@ struct MacDashboardView: View {
                 }
             }
 
-            Spacer()
+            Spacer(minLength: 12)
 
             Button {
                 if state.activeNode == nil && !state.isConnected {
@@ -90,20 +74,29 @@ struct MacDashboardView: View {
             } label: {
                 HStack(spacing: 8) {
                     if state.isBusy {
-                        ProgressView().scaleEffect(0.75)
+                        ProgressView()
+                            .controlSize(.small)
+                            .tint(state.isConnected ? Color.red : Color.white)
                     } else {
                         Image(systemName: state.isConnected ? "stop.circle.fill" : (state.activeNode != nil ? "bolt.fill" : "plus.circle.fill"))
+                            .font(.body.weight(.semibold))
                     }
                     Text(state.isConnected ? "断开连接" : (state.activeNode != nil ? "连接" : "添加节点"))
-                        .font(.headline)
+                        .font(.body.weight(.semibold))
                 }
-                .padding(.horizontal, 24)
-                .frame(height: 44)
+                .frame(minWidth: 118)
+                .frame(height: 42)
+                .padding(.horizontal, 18)
                 .foregroundStyle(state.isConnected ? Color.red : Color.white)
                 .background(
                     Capsule(style: .continuous)
                         .fill(state.isConnected ? Color.red.opacity(0.14) : accent)
                 )
+                .overlay(
+                    Capsule(style: .continuous)
+                        .strokeBorder(state.isConnected ? Color.red.opacity(0.28) : Color.white.opacity(0.18), lineWidth: 0.5)
+                )
+                .shadow(color: state.isConnected ? .clear : accent.opacity(0.28), radius: 8, y: 3)
             }
             .buttonStyle(.plain)
             .disabled(state.isBusy)
@@ -130,68 +123,110 @@ struct MacDashboardView: View {
             .foregroundStyle(highlighted ? accent : .secondary)
             .padding(.horizontal, 8)
             .padding(.vertical, 3)
-            .background(Capsule().fill(highlighted ? accent.opacity(0.14) : Color(nsColor: .controlBackgroundColor)))
+            .background(Capsule().fill(highlighted ? accent.opacity(0.14) : wellColor))
     }
 
-    // MARK: - 2. Proxy vs Global TUN Mode Strip
+    // MARK: - 2. Proxy vs Global TUN Mode Strip (Spacious Two-Row Layout)
 
     private var modeControlCard: some View {
-        HStack(spacing: 16) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text("流量模式")
-                    .font(.subheadline.weight(.semibold))
-                Text(state.prefs.routingMode.subtitle)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-
-            Picker("", selection: Binding(
-                get: { state.prefs.routingMode },
-                set: { mode in Task { await state.switchRoutingMode(mode) } }
-            )) {
-                ForEach(MacRoutingMode.allCases, id: \.self) { m in
-                    Text(m.title).tag(m)
+        VStack(spacing: 12) {
+            HStack(alignment: .center, spacing: 14) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("流量模式")
+                        .font(.subheadline.weight(.semibold))
+                    Text(state.prefs.routingMode.subtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
-            }
-            .pickerStyle(.segmented)
-            .frame(width: 190)
 
-            Spacer()
+                Spacer(minLength: 12)
+
+                Picker("", selection: Binding(
+                    get: { state.prefs.routingMode },
+                    set: { mode in Task { await state.switchRoutingMode(mode) } }
+                )) {
+                    ForEach(MacRoutingMode.allCases, id: \.self) { m in
+                        Text(m.title).tag(m)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .frame(width: 204)
+            }
+
+            Divider().opacity(0.55)
 
             if state.prefs.routingMode == .proxy {
                 HStack(spacing: 10) {
-                    Text("SOCKS5 :\(state.prefs.socksPort) · HTTP :\(state.prefs.httpPort)")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
+                    portBadge(label: "SOCKS5", port: String(state.prefs.socksPort))
+                    portBadge(label: "HTTP", port: String(state.prefs.httpPort))
 
-                    Button("复制导出") {
+                    Button {
                         state.copyToClipboard(state.cliExportCommand, toast: "已复制终端代理命令")
+                    } label: {
+                        Label("复制终端命令", systemImage: "doc.on.doc")
+                            .font(.caption.weight(.medium))
                     }
                     .buttonStyle(.bordered)
+                    .tint(.primary)
                     .controlSize(.small)
 
-                    Toggle("系统代理", isOn: Binding(
-                        get: { state.systemProxyEnabled },
-                        set: { state.setSystemProxy(enabled: $0) }
-                    ))
-                    .toggleStyle(.switch)
-                    .controlSize(.small)
-                    .disabled(!state.isConnected)
+                    Spacer(minLength: 12)
+
+                    HStack(spacing: 8) {
+                        Text("系统代理")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(state.isConnected ? .primary : .secondary)
+                            .fixedSize()
+                        Toggle("", isOn: Binding(
+                            get: { state.systemProxyEnabled },
+                            set: { state.setSystemProxy(enabled: $0) }
+                        ))
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                        .disabled(!state.isConnected)
+                    }
                 }
             } else {
-                HStack(spacing: 6) {
+                HStack(spacing: 10) {
                     Image(systemName: "network.badge.shield.half.filled")
+                        .font(.body)
                         .foregroundStyle(accent)
-                    Text(state.utunName.isEmpty ? "虚拟网卡待命" : "全局接管中（\(state.utunName)）")
-                        .font(.caption.weight(.medium))
+                    Text(state.utunName.isEmpty ? "连接后自动创建虚拟网卡并接管系统流量" : "已通过 \(state.utunName) 接管系统全局流量")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Spacer(minLength: 12)
+                    Text("VPS 与局域网自动直连")
+                        .font(.caption)
                         .foregroundStyle(.secondary)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(Capsule().fill(wellColor))
                 }
             }
         }
         .macCard()
     }
 
-    // MARK: - 3. Scorecard & Swift Charts Throughput
+    private func portBadge(label: String, port: String) -> some View {
+        HStack(spacing: 5) {
+            Text(label)
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.secondary)
+            Text(port)
+                .font(.caption.weight(.semibold).monospacedDigit())
+                .foregroundStyle(.primary)
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 4)
+        .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(wellColor))
+        .fixedSize()
+    }
+
+    // MARK: - 3. Equal-Height Scorecard & Swift Charts Throughput
 
     private var scorecardCard: some View {
         let sc = state.scorecard
@@ -212,36 +247,39 @@ struct MacDashboardView: View {
                 scoreBox("应用层残余", sc.hasSamples ? String(format: "%.2f%%", sc.residualLossPct) : "--", "目标 ≤ 0.1%", tinted: sc.hasSamples && sc.residualLossPct <= 0.15)
             }
 
+            Spacer(minLength: 0)
+
             HStack(spacing: 10) {
                 Text(sc.hasSamples ? sc.grade : "-")
                     .font(.subheadline.weight(.bold))
                     .foregroundStyle(gradeColor)
-                    .frame(width: 24, height: 24)
-                    .background(RoundedRectangle(cornerRadius: 6).fill(gradeColor.opacity(0.15)))
+                    .frame(width: 26, height: 26)
+                    .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(gradeColor.opacity(0.15)))
                 Text(sc.hasSamples ? "\(sc.score) 分" : "-- 分")
                     .font(.subheadline.weight(.bold).monospacedDigit())
                 Spacer()
                 Text(sc.hasSamples ? "\(sc.verdict) · 抖动 +\(Int(sc.jitterMs.rounded())) ms" : "连接后实时评估")
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
-            .background(RoundedRectangle(cornerRadius: 10).fill(Color(nsColor: .controlBackgroundColor)))
+            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(wellColor))
         }
-        .frame(maxWidth: .infinity)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .macCard()
     }
 
     private func scoreBox(_ title: String, _ val: String, _ sub: String, tinted: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(title).font(.caption2).foregroundStyle(.secondary)
-            Text(val).font(.headline.weight(.bold).monospacedDigit()).foregroundStyle(tinted ? Color.green : Color.primary)
-            Text(sub).font(.caption2.monospacedDigit()).foregroundStyle(.tertiary)
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+            Text(val).font(.title3.weight(.bold).monospacedDigit()).foregroundStyle(tinted ? Color.green : Color.primary).lineLimit(1).minimumScaleFactor(0.75)
+            Text(sub).font(.caption2.monospacedDigit()).foregroundStyle(.tertiary).lineLimit(1)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(9)
-        .background(RoundedRectangle(cornerRadius: 10).fill(tinted ? Color.green.opacity(0.12) : Color(nsColor: .controlBackgroundColor)))
+        .padding(10)
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(tinted ? Color.green.opacity(0.12) : wellColor))
     }
 
     private struct IndexedPoint: Identifiable {
@@ -309,11 +347,11 @@ struct MacDashboardView: View {
                     }
                 }
                 .chartPlotStyle { $0.clipped() }
-                .frame(height: 112)
+                .frame(minHeight: 130, maxHeight: .infinity)
             } else {
-                RoundedRectangle(cornerRadius: 10)
-                    .fill(Color(nsColor: .controlBackgroundColor))
-                    .frame(height: 112)
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(wellColor)
+                    .frame(minHeight: 130, maxHeight: .infinity)
                     .overlay {
                         Text(state.isConnected ? "正在采样实时吞吐…" : "连接后绘制实时吞吐曲线")
                             .font(.caption)
@@ -321,7 +359,7 @@ struct MacDashboardView: View {
                     }
             }
         }
-        .frame(maxWidth: .infinity)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .macCard()
     }
 
@@ -334,18 +372,31 @@ struct MacDashboardView: View {
         let minRtt = running ? (st?.minRttMs ?? 0) : 0
 
         return LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12), count: 4), spacing: 12) {
-            tile("当前延迟", Formatters.rtt(curRtt), minRtt > 0 ? "最低 \(Formatters.rtt(minRtt))" : "等待测速…")
-            tile("传输通道", running ? (state.telemetry?.transport.uppercased() ?? "--") : "--", (running && (st?.maxWire ?? 0) > 0) ? "PMTU \(st!.maxWire) B" : "PMTU -- B")
-            tile("累计下行", running ? Formatters.bytes(st?.bytesDown ?? 0) : "0 B", running ? "交付 \(Formatters.compactCount(st?.delivered ?? 0)) 包" : "未运行")
-            tile("累计上行", running ? Formatters.bytes(st?.bytesUp ?? 0) : "0 B", running ? "运行 \(Formatters.duration(state.telemetry?.uptimeSeconds ?? 0))" : "未运行")
+            tile("当前延迟", "timer", Formatters.rtt(curRtt), minRtt > 0 ? "最低 \(Formatters.rtt(minRtt))" : "等待测速…")
+            tile("传输通道", "antenna.radiowaves.left.and.right", running ? (state.telemetry?.transport.uppercased() ?? "--") : "--", (running && (st?.maxWire ?? 0) > 0) ? "PMTU \(st!.maxWire) B" : "PMTU -- B")
+            tile("累计下行", "arrow.down.circle", running ? Formatters.bytes(st?.bytesDown ?? 0) : "0 B", running ? "交付 \(Formatters.compactCount(st?.delivered ?? 0)) 包" : "未运行")
+            tile("累计上行", "arrow.up.circle", running ? Formatters.bytes(st?.bytesUp ?? 0) : "0 B", running ? "运行 \(Formatters.duration(state.telemetry?.uptimeSeconds ?? 0))" : "未运行")
         }
     }
 
-    private func tile(_ title: String, _ value: String, _ sub: String) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(title).font(.caption).foregroundStyle(.secondary)
-            Text(value).font(.title3.weight(.bold).monospacedDigit()).lineLimit(1)
-            Text(sub).font(.caption2.monospacedDigit()).foregroundStyle(.tertiary).lineLimit(1)
+    private func tile(_ title: String, _ icon: String, _ value: String, _ sub: String) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 5) {
+                Image(systemName: icon)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Text(title)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Text(value)
+                .font(.title2.weight(.bold).monospacedDigit())
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+            Text(sub)
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(.tertiary)
+                .lineLimit(1)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .macCard()
@@ -370,7 +421,7 @@ struct MacDashboardView: View {
                     .font(.caption)
                     .foregroundStyle(.tertiary)
                     .frame(maxWidth: .infinity, alignment: .center)
-                    .padding(.vertical, 12)
+                    .padding(.vertical, 10)
             } else {
                 VStack(spacing: 8) {
                     ForEach(Array(paths.enumerated()), id: \.element.id) { idx, path in
@@ -387,7 +438,7 @@ struct MacDashboardView: View {
                             }.frame(width: 48, alignment: .leading)
                             GeometryReader { geo in
                                 ZStack(alignment: .leading) {
-                                    Capsule().fill(Color(nsColor: .controlBackgroundColor))
+                                    Capsule().fill(wellColor)
                                     Capsule().fill(color.opacity(0.85)).frame(width: geo.size.width * pct)
                                 }
                             }.frame(height: 6)
@@ -402,17 +453,39 @@ struct MacDashboardView: View {
     }
 }
 
-extension View {
-    func macCard() -> some View {
-        self
+struct MacCardModifier: ViewModifier {
+    @Environment(\.colorScheme) private var colorScheme
+
+    func body(content: Content) -> some View {
+        content
             .padding(16)
             .background(
                 RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .fill(Color(nsColor: .underPageBackgroundColor).opacity(0.75))
+                    .fill(
+                        colorScheme == .dark
+                            ? Color.white.opacity(0.055)
+                            : Color(nsColor: .controlBackgroundColor)
+                    )
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .strokeBorder(Color(nsColor: .separatorColor).opacity(0.45), lineWidth: 0.5)
+                    .strokeBorder(
+                        colorScheme == .dark
+                            ? Color.white.opacity(0.09)
+                            : Color.black.opacity(0.07),
+                        lineWidth: 0.5
+                    )
             )
+            .shadow(
+                color: colorScheme == .dark ? .clear : Color.black.opacity(0.035),
+                radius: 6,
+                y: 2
+            )
+    }
+}
+
+extension View {
+    func macCard() -> some View {
+        modifier(MacCardModifier())
     }
 }

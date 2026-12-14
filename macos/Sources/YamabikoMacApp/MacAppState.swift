@@ -108,8 +108,8 @@ final class MacAppState {
         self.prefsURL = dir.appendingPathComponent("mac-prefs.json")
 
         let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = 8
-        cfg.timeoutIntervalForResource = 15
+        cfg.timeoutIntervalForRequest = 25
+        cfg.timeoutIntervalForResource = 30
         cfg.connectionProxyDictionary = [:] // NEVER route localhost control API through proxy!
         self.session = URLSession(configuration: cfg)
 
@@ -175,8 +175,8 @@ final class MacAppState {
             saveConfig()
         }
 
-        // Ensure background YamabikoDaemon is running (one-time Touch ID / admin prompt if not yet installed)
-        if !(await pingDaemon()) {
+        // Ensure background YamabikoDaemon is running AND matches our bundled binary (auto-upgrades on app update!)
+        if !(await pingDaemon()) || isHelperOutdated {
             let installed = await installHelperService()
             guard installed else { return }
         }
@@ -323,6 +323,13 @@ final class MacAppState {
         }
         showToast("服务启动超时，请检查 /var/log/yamabiko-daemon.log")
         return false
+    }
+
+    /// Returns `true` if the installed privileged helper differs from the bundled `YamabikoDaemon` binary.
+    var isHelperOutdated: Bool {
+        guard let bundled = findBundledDaemonPath(), bundled != Self.daemonInstallPath else { return false }
+        guard FileManager.default.isExecutableFile(atPath: Self.daemonInstallPath) else { return true }
+        return !FileManager.default.contentsEqual(atPath: bundled, andPath: Self.daemonInstallPath)
     }
 
     private func findBundledDaemonPath() -> String? {
@@ -577,10 +584,12 @@ final class MacAppState {
         return http.statusCode == 200
     }
 
-    private func getJSON<T: Decodable>(path: String) async throws -> T {
+    private func getJSON<T: Decodable>(path: String, timeout: TimeInterval = 5) async throws -> T {
         let clean = path.hasPrefix("/") ? String(path.dropFirst()) : path
         let url = Self.daemonControlURL.appendingPathComponent(clean)
-        let (data, resp) = try await session.data(from: url)
+        var req = URLRequest(url: url)
+        req.timeoutInterval = timeout
+        let (data, resp) = try await session.data(for: req)
         guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
             throw NSError(domain: "Daemon", code: 1, userInfo: [NSLocalizedDescriptionKey: "后台服务响应异常"])
         }
