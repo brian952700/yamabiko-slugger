@@ -189,16 +189,24 @@ class YamabikoVpnService : VpnService() {
 
             readerThread = Thread({
                 val buf = ByteArray(4096)
+                var rxPkts = 0L
                 try {
                     while (!stopping.get()) {
                         val n = inStream.read(buf)
-                        if (n <= 0) break
+                        if (n < 0) break
+                        if (n == 0) {
+                            Thread.sleep(1)
+                            continue
+                        }
                         if (((buf[0].toInt() ushr 4) and 0x0F) == 4) {
+                            rxPkts += 1L
                             eng.pushPacket(buf.copyOf(n))
                         }
                     }
                 } catch (e: Exception) {
                     if (!stopping.get()) Log.w(TAG, "TUN read loop ended: ${e.message}")
+                } finally {
+                    Log.i(TAG, "TUN read loop exited (stopping=${stopping.get()}, tunRxPkts=$rxPkts)")
                 }
             }, "yamabiko-tun-rd").apply {
                 priority = Thread.MAX_PRIORITY - 1
@@ -238,6 +246,7 @@ class YamabikoVpnService : VpnService() {
 
         val b = Builder()
             .setSession("Yamabiko · ${cfg.name.ifEmpty { cfg.server }}")
+            .setBlocking(true)
             .setMtu(mtu)
             .addAddress(tunIP, prefixLen)
             .addRoute("0.0.0.0", 0)
