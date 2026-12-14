@@ -27,19 +27,35 @@ final class PathSet: @unchecked Sendable {
     static let lossMarginRel = 0.25
     static let rttJoinSeconds = 0.015
     static let rttStaySeconds = 0.025
+    #if os(iOS)
+    // Cellular 5G/CGNAT-safe multi-path pacing:
+    // Avoids the desktop 40 pps × 3 paths (120 pps) startup fake-QUIC probe flood
+    // that triggers stateful carrier UDP uplink blackholing within ~1.5 seconds.
+    static let deadPackets: UInt64 = 12
+    static let deadAfterSeconds = 4.0
+    static let probeBusySeconds = 0.250
+    static let probeIdleSeconds = 5.0
+    static let probeDeadSeconds = 1.5
+    static let probeNewSeconds = 0.200
+    static let probeStaggerMs = 180
+    static let joinSamples = 24.0
+    #else
     static let deadPackets: UInt64 = 30
     static let deadAfterSeconds = 2.0
     static let probeBusySeconds = 0.100
     static let probeIdleSeconds = 5.0
     static let probeDeadSeconds = 1.0
-    static let probeNewSeconds = 0.025
-    static let joinDoubt = 1.5
+    static let probeNewSeconds = 0.050
+    static let probeStaggerMs = 50
     static let joinSamples = 60.0
+    #endif
+    static let joinDoubt = 1.5
     static let busyForSeconds = 2.0
     static let evalEverySeconds = 0.250
 
     struct PathSend {
         var open = false
+        var probeNotBefore: ContinuousClock.Instant?
         var lastProbe: ContinuousClock.Instant?
         var ackedSent: UInt64 = 0
         var sent: UInt64 = 0
@@ -66,15 +82,31 @@ final class PathSet: @unchecked Sendable {
         self.lock = OSAllocatedUnfairLock(initialState: State(send: send, heard: heard))
     }
 
-    func openPaths(_ count: Int) {
+    func openPaths(_ count: Int, now: ContinuousClock.Instant = .now) {
         let n = min(count, TsubasaCrypto.maxPaths)
         lock.withLock { st in
             if n > 1 {
                 for i in 1..<n {
                     st.send[i].open = true
+                    // Stagger initial standby path probes so multi-path sockets don't slam
+                    // mobile CGNAT / carrier UDP filters in the exact same millisecond.
+                    st.send[i].probeNotBefore = now + .milliseconds(i * Self.probeStaggerMs)
                 }
                 st.multi = true
             }
+        }
+    }
+
+    func allPathsDead(now: ContinuousClock.Instant = .now) -> Bool {
+        lock.withLock { st in
+            var anyOpen = false
+            for s in st.send where s.open {
+                anyOpen = true
+                if !deadLocked(s, now: now) {
+                    return false
+                }
+            }
+            return anyOpen
         }
     }
 
@@ -155,6 +187,9 @@ final class PathSet: @unchecked Sendable {
             var due: [UInt8] = []
             for i in 0..<st.send.count {
                 guard st.send[i].open else { continue }
+                if let readyAt = st.send[i].probeNotBefore, now < readyAt {
+                    continue
+                }
                 let id = UInt8(i)
                 let on = st.active.contains(id)
                 let every: Double

@@ -1,0 +1,284 @@
+import Foundation
+import os
+
+/// Pure Swift port of `tsubasa/internal/calib/calib.go`:
+/// runs an in-band `PROBEREQ` / `PROBE` sweep after UDP connect to discover any
+/// middlebox packet-size drop window `[lo, hi]` and refines both edges to the byte.
+///
+/// Mobile/5G hardened:
+/// - Never probes above `maxWire` (`1360 B` IP-total `1388 B` by default, `discoverMTU = false`),
+///   preventing oversized MTU probes from colliding with cellular GTP-U ceilings.
+/// - Only emits 1 compact `PROBEREQ` packet per round (zero uplink packet flood).
+/// - Cooperatively cancellable via `stop()` without blocking shutdown.
+final class SizeWindowCalibrator: @unchecked Sendable {
+    struct Settings: Sendable {
+        var sizes: [Int]
+        var repeatCount: Int = 3
+        var roundTimeout: TimeInterval = 0.60
+        var initialDelay: TimeInterval = 2.0
+        var interval: TimeInterval = 300.0
+        var minWire: Int = 48
+        var maxWire: Int = 1360
+
+        init(maxWire: Int = 1360) {
+            let ceiling = max(48, min(0xFFFF, maxWire))
+            self.maxWire = ceiling
+            let raw = [64, 128, 256, 320, 384, 448, 512, 576, 704, 896, 1152, 1360]
+            var seen = Set<Int>()
+            var clean: [Int] = []
+            for s in raw {
+                let clamped = max(minWire, min(ceiling, s))
+                if seen.insert(clamped).inserted {
+                    clean.append(clamped)
+                }
+            }
+            clean.sort()
+            self.sizes = clean.isEmpty ? [minWire] : clean
+        }
+    }
+
+    private static let askAttempts = 5
+    private static let retryAfter: TimeInterval = 15.0
+
+    private struct State {
+        var stopped: Bool = false
+        var gen: UInt32 = 0
+        var pending: [UInt32: [Int: Int]] = [:]
+    }
+
+    private let settings: Settings
+    private let sendReq: @Sendable (UInt32, [ProbeSpec]) -> Bool
+    private let onResult: @Sendable (DropWindow, Int) -> Void
+    private let log: @Sendable (String) -> Void
+    private let queue = DispatchQueue(label: "com.theslugger.yamabiko.calib", qos: .utility)
+    private let lock = OSAllocatedUnfairLock(initialState: State())
+    private let stopSem = DispatchSemaphore(value: 0)
+    private var canary: Int = 0
+
+    init(
+        settings: Settings,
+        sendReq: @escaping @Sendable (UInt32, [ProbeSpec]) -> Bool,
+        onResult: @escaping @Sendable (DropWindow, Int) -> Void,
+        log: @escaping @Sendable (String) -> Void
+    ) {
+        self.settings = settings
+        self.sendReq = sendReq
+        self.onResult = onResult
+        self.log = log
+    }
+
+    func start() {
+        queue.async { [weak self] in
+            self?.runLoop()
+        }
+    }
+
+    func stop() {
+        let shouldSignal = lock.withLock { st -> Bool in
+            if st.stopped { return false }
+            st.stopped = true
+            st.pending.removeAll()
+            return true
+        }
+        if shouldSignal {
+            stopSem.signal()
+        }
+    }
+
+    /// Feeds an arriving `PROBE` frame into the active calibration round.
+    func onProbe(gen: UInt32, size: Int) {
+        lock.withLock { st in
+            guard !st.stopped, st.pending[gen] != nil else { return }
+            st.pending[gen]?[size, default: 0] += 1
+        }
+    }
+
+    private func isStopped() -> Bool {
+        lock.withLock { $0.stopped }
+    }
+
+    /// Sleeps up to `seconds`, waking immediately if `stop()` is called.
+    /// Returns `false` if stopped.
+    private func sleepOrStop(_ seconds: TimeInterval) -> Bool {
+        if isStopped() { return false }
+        guard seconds > 0 else { return true }
+        let res = stopSem.wait(timeout: .now() + seconds)
+        if res == .success {
+            // Re-signal so any subsequent check also wakes immediately.
+            stopSem.signal()
+            return false
+        }
+        return !isStopped()
+    }
+
+    private func runLoop() {
+        guard sleepOrStop(settings.initialDelay) else { return }
+        var retry = Self.retryAfter
+        while !isStopped() {
+            var wait = settings.interval
+            if let win = calibrateOnce() {
+                retry = Self.retryAfter
+                onResult(win, settings.maxWire)
+            } else {
+                if isStopped() { return }
+                wait = min(retry, wait)
+                retry = min(retry * 2.0, settings.interval)
+            }
+            guard sleepOrStop(wait) else { return }
+        }
+    }
+
+    /// Runs one coarse sweep + binary edge refinement.
+    /// Returns `nil` when stopped or inconclusive (keep existing shaping).
+    private func calibrateOnce() -> DropWindow? {
+        canary = 0
+        var passed: [Int: Bool] = [:]
+        var anyPass = false
+
+        for _ in 0..<Self.askAttempts where !anyPass {
+            guard let counts = runRound(sizes: settings.sizes) else { return nil }
+            for sz in settings.sizes where (counts[sz] ?? 0) > 0 {
+                passed[sz] = true
+                anyPass = true
+            }
+        }
+        guard anyPass else {
+            log("calibrate: no probe response; keeping maxWire=\(settings.maxWire)")
+            return nil
+        }
+        for sz in settings.sizes where passed[sz] == true {
+            canary = sz
+            break
+        }
+
+        for sz in settings.sizes where passed[sz] != true {
+            guard let isDropped = checkDropped(size: sz) else {
+                log("calibrate: inconclusive on size \(sz); keeping previous shaping")
+                return nil
+            }
+            passed[sz] = !isDropped
+        }
+
+        guard let (win, found) = detectWindow(passed: passed) else {
+            log("calibrate: window edge probe inconclusive; keeping previous shaping")
+            return nil
+        }
+        if !found {
+            log("calibrate: no drop window detected (all probed sizes <= \(settings.maxWire) pass)")
+            return DropWindow()
+        }
+        log("calibrate: drop window wire [\(win.lo),\(win.hi)] (IP [\(win.lo + 28),\(win.hi + 28)]) maxWire=\(settings.maxWire)")
+        return win
+    }
+
+    private func detectWindow(passed: [Int: Bool]) -> (DropWindow, Bool)? {
+        let sizes = settings.sizes
+        let n = sizes.count
+        var loIdx = -1
+        for i in 0..<(n - 1) {
+            if passed[sizes[i]] == true && passed[sizes[i + 1]] != true {
+                loIdx = i
+                break
+            }
+        }
+        if loIdx == -1 {
+            return (DropWindow(), false)
+        }
+        var hiIdx = -1
+        for j in (loIdx + 1)..<(n - 1) {
+            if passed[sizes[j]] != true && passed[sizes[j + 1]] == true {
+                hiIdx = j
+                break
+            }
+        }
+
+        guard let loEdge = refineLowerEdge(loPass: sizes[loIdx], hiDrop: sizes[loIdx + 1]) else {
+            return nil
+        }
+        var hiEdge = settings.maxWire
+        if hiIdx != -1 {
+            guard let refinedHi = refineUpperEdge(loDrop: sizes[hiIdx], hiPass: sizes[hiIdx + 1]) else {
+                return nil
+            }
+            hiEdge = refinedHi
+        }
+        if hiEdge < loEdge {
+            hiEdge = loEdge
+        }
+        return (DropWindow(lo: loEdge, hi: hiEdge), true)
+    }
+
+    private func refineLowerEdge(loPass rawLo: Int, hiDrop rawHi: Int) -> Int? {
+        var lo = max(settings.minWire, rawLo)
+        var hi = rawHi
+        while hi - lo > 1 {
+            let mid = (lo + hi) / 2
+            guard let drop = checkDropped(size: mid) else { return nil }
+            if drop { hi = mid } else { lo = mid }
+        }
+        return hi
+    }
+
+    private func refineUpperEdge(loDrop rawLo: Int, hiPass rawHi: Int) -> Int? {
+        var lo = rawLo
+        var hi = rawHi
+        while hi - lo > 1 {
+            let mid = (lo + hi) / 2
+            guard let drop = checkDropped(size: mid) else { return nil }
+            if drop { lo = mid } else { hi = mid }
+        }
+        return lo
+    }
+
+    private func checkDropped(size: Int) -> Bool? {
+        var confirmed = false
+        var attempt = 0
+        while attempt < Self.askAttempts {
+            guard let counts = runRound(sizes: [size]) else { return nil }
+            if (counts[size] ?? 0) > 0 {
+                return false
+            }
+            if size != canary && (counts[canary] ?? 0) > 0 {
+                if confirmed { return true }
+                confirmed = true
+            } else {
+                attempt += 1
+            }
+        }
+        return nil
+    }
+
+    private func runRound(sizes: [Int]) -> [Int: Int]? {
+        var specs: [ProbeSpec] = []
+        specs.reserveCapacity(sizes.count + 1)
+        var askedCanary = false
+        let rep = UInt8(max(1, min(255, settings.repeatCount)))
+        for sz in sizes {
+            specs.append(ProbeSpec(size: UInt16(sz), count: rep))
+            if sz == canary { askedCanary = true }
+        }
+        if canary != 0 && !askedCanary {
+            specs.append(ProbeSpec(size: UInt16(canary), count: rep))
+        }
+
+        let gen: UInt32? = lock.withLock { st in
+            guard !st.stopped else { return nil }
+            st.gen &+= 1
+            let g = st.gen
+            st.pending[g] = [:]
+            return g
+        }
+        guard let gen else { return nil }
+
+        _ = sendReq(gen, specs)
+        guard sleepOrStop(settings.roundTimeout) else {
+            lock.withLock { _ = $0.pending.removeValue(forKey: gen) }
+            return nil
+        }
+
+        return lock.withLock { st in
+            let c = st.pending.removeValue(forKey: gen) ?? [:]
+            return st.stopped ? nil : c
+        }
+    }
+}

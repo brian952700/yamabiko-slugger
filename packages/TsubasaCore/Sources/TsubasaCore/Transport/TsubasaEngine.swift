@@ -42,10 +42,17 @@ public final class TsubasaEngine: @unchecked Sendable {
         var transport: ActiveTransport = .none
         var link: TsubasaLink?
         var reorder: ReorderBuffer?
+        var calibrator: SizeWindowCalibrator?
+        var haveCalib: Bool = false
+        var calibWin: DropWindow = DropWindow()
+        var calibMaxWire: Int = 1360
         var startedAt: Date = Date()
         var lastRX: ContinuousClock.Instant = .now
+        var lastProgressRX: ContinuousClock.Instant = .now
         var lastTX: ContinuousClock.Instant?
         var lastHS: ContinuousClock.Instant = .now
+        var allDeadSince: ContinuousClock.Instant?
+        var consecutiveDeadUDPs: Int = 0
         var reconnecting: Bool = false
         var announcedHARQLinkID: UInt32 = 0
 
@@ -120,8 +127,14 @@ public final class TsubasaEngine: @unchecked Sendable {
             st.bytesDown = 0
             st.startedAt = Date()
             st.lastRX = .now
+            st.lastProgressRX = .now
             st.lastTX = nil
             st.lastHS = .now
+            st.allDeadSince = nil
+            st.consecutiveDeadUDPs = 0
+            st.haveCalib = false
+            st.calibWin = DropWindow()
+            st.calibMaxWire = cfg.maxWire
             st.reconnecting = false
             st.announcedHARQLinkID = 0
         }
@@ -168,17 +181,20 @@ public final class TsubasaEngine: @unchecked Sendable {
     }
 
     public func stop() {
-        let (oldTransport, timers) = stateLock.withLock { st -> (ActiveTransport, [DispatchSourceTimer]) in
+        let (oldTransport, timers, oldCalib) = stateLock.withLock { st -> (ActiveTransport, [DispatchSourceTimer], SizeWindowCalibrator?) in
             st.running = false
             st.sleeping = false
             st.reconnecting = false
             let tr = st.transport
             let tm = st.timers
+            let cal = st.calibrator
             st.transport = .none
             st.link = nil
+            st.calibrator = nil
             st.timers.removeAll()
-            return (tr, tm)
+            return (tr, tm, cal)
         }
+        oldCalib?.stop()
         reorderLock.withLock { $0 = nil }
         deliverLock.withLock { $0.callback = nil }
         for t in timers { t.cancel() }
@@ -245,7 +261,10 @@ public final class TsubasaEngine: @unchecked Sendable {
         let (resumed, link, transport) = stateLock.withLock { st -> (Bool, TsubasaLink?, ActiveTransport) in
             guard st.running, st.sleeping else { return (false, nil, .none) }
             st.sleeping = false
-            st.lastRX = .now
+            let now: ContinuousClock.Instant = .now
+            st.lastRX = now
+            st.lastProgressRX = now
+            st.allDeadSince = nil
             return (true, st.link, st.transport)
         }
         guard resumed else { return }
@@ -343,7 +362,10 @@ public final class TsubasaEngine: @unchecked Sendable {
             }
         )
 
-        let link = try TsubasaLink(session: session, win: DropWindow(), maxWire: cfg.maxWire, policy: .auto)
+        let (savedWin, savedMaxWire) = stateLock.withLock { st -> (DropWindow, Int) in
+            st.haveCalib ? (st.calibWin, st.calibMaxWire) : (DropWindow(), cfg.maxWire)
+        }
+        let link = try TsubasaLink(session: session, win: savedWin, maxWire: savedMaxWire, policy: .auto)
         if cfg.fecEnabled {
             link.enableFEC(maxGen: cfg.fecGen, redundancy: cfg.fecMin)
             if cfg.fecHARQ {
@@ -366,26 +388,74 @@ public final class TsubasaEngine: @unchecked Sendable {
             return b
         }() : nil
 
-        let oldTransport = stateLock.withLock { st -> ActiveTransport in
+        let calibrator = SizeWindowCalibrator(
+            settings: SizeWindowCalibrator.Settings(maxWire: cfg.maxWire),
+            sendReq: { [weak self] gen, specs in
+                self?.sendCalibrationProbeReq(gen: gen, specs: specs) ?? false
+            },
+            onResult: { [weak self] win, maxWire in
+                self?.applyCalibration(win: win, maxWire: maxWire)
+            },
+            log: { [weak self] msg in
+                self?.logger.log(msg)
+            }
+        )
+
+        let (oldTransport, oldCalib) = stateLock.withLock { st -> (ActiveTransport, SizeWindowCalibrator?) in
             let old = st.transport
+            let prevCal = st.calibrator
+            let now: ContinuousClock.Instant = .now
             st.transport = .udp(wire)
             st.link = link
-            st.lastHS = .now
-            st.lastRX = .now
+            st.calibrator = calibrator
+            st.lastHS = now
+            st.lastRX = now
+            st.lastProgressRX = now
+            st.allDeadSince = nil
             st.announcedHARQLinkID = 0
-            return old
+            return (old, prevCal)
         }
+        oldCalib?.stop()
         reorderLock.withLock { $0 = rb }
 
         // Make-before-break: drain old UDP sockets for 2s before closing.
         retireOldTransport(oldTransport)
-        logger.log("UDP connected session=\(link.id) rtt=\(rttMs)ms paths=\(wire.pathCount) obfs=\(cfg.obfsPrefix)")
+        logger.log("UDP connected session=\(link.id) rtt=\(rttMs)ms paths=\(wire.pathCount) obfs=\(cfg.obfsPrefix) maxWire=\(savedMaxWire)")
+
+        // CRITICAL for 4G/5G cellular MTU: immediately push SHAPECFG(win, maxWire=1360) so the
+        // server lowers its egress ceiling from default 1452B (1480B IP) to 1360B (1388B IP) on RTT #1!
+        wire.send(link.encodeShapeCfg(win: savedWin, maxWire: savedMaxWire))
 
         // Immediately announce HARQ capability if enabled.
         if cfg.fecEnabled && cfg.fecHARQ {
             wire.send(link.encodeFecCfg(redundancy: cfg.fecMin, lossPPM: 0))
             stateLock.withLock { $0.announcedHARQLinkID = link.id }
         }
+
+        // Start in-band size-window self-calibration (delayed 2s, discoverMTU=false).
+        calibrator.start()
+    }
+
+    private func sendCalibrationProbeReq(gen: UInt32, specs: [ProbeSpec]) -> Bool {
+        let (link, transport, running) = stateLock.withLock { ($0.link, $0.transport, $0.running) }
+        guard running, let link, case .udp(let wire) = transport else { return false }
+        guard let pkt = try? link.encodeProbeReq(gen: gen, specs: specs) else { return false }
+        return wire.send(pkt)
+    }
+
+    private func applyCalibration(win: DropWindow, maxWire: Int) {
+        let (link, transport) = stateLock.withLock { st -> (TsubasaLink?, ActiveTransport) in
+            st.haveCalib = true
+            st.calibWin = win
+            st.calibMaxWire = maxWire
+            return (st.link, st.transport)
+        }
+        guard let link else { return }
+        try? link.setWindow(win, maxWire: maxWire)
+        if case .udp(let wire) = transport {
+            wire.send(link.encodeShapeCfg(win: win, maxWire: maxWire))
+        }
+        logger.log("calibrated: shaping wire [\(win.lo),\(win.hi)] maxWire=\(maxWire)")
     }
 
     private func establishStream(endpoint: ServerEndpoint, psk: Data, cfg: TunnelConfig) throws {
@@ -407,14 +477,21 @@ public final class TsubasaEngine: @unchecked Sendable {
         // Stream is reliable & ordered: no FEC, no drop-window padding, max wire = 65507.
         let link = try TsubasaLink(session: session, win: DropWindow(), maxWire: SizingParams.maxUDPPayload, policy: .auto)
 
-        let oldTransport = stateLock.withLock { st -> ActiveTransport in
+        let (oldTransport, oldCalib) = stateLock.withLock { st -> (ActiveTransport, SizeWindowCalibrator?) in
             let old = st.transport
+            let prevCal = st.calibrator
+            let now: ContinuousClock.Instant = .now
             st.transport = .stream(stream)
             st.link = link
-            st.lastHS = .now
-            st.lastRX = .now
-            return old
+            st.calibrator = nil
+            st.lastHS = now
+            st.lastRX = now
+            st.lastProgressRX = now
+            st.allDeadSince = nil
+            st.consecutiveDeadUDPs = 0
+            return (old, prevCal)
         }
+        oldCalib?.stop()
         reorderLock.withLock { $0 = nil }
         retireOldTransport(oldTransport)
 
@@ -440,11 +517,13 @@ public final class TsubasaEngine: @unchecked Sendable {
     // MARK: - Inbound Packet Handling (Batched for High-Throughput & Minimal Lock/Syscall Overhead)
 
     private func handleInboundDatagramBatch(_ batch: [Data], isStream: Bool) {
-        let (link, transport, running) = stateLock.withLock { ($0.link, $0.transport, $0.running) }
+        let (link, transport, running, calibrator) = stateLock.withLock { ($0.link, $0.transport, $0.running, $0.calibrator) }
         guard running, let link, !batch.isEmpty else { return }
 
         let now: ContinuousClock.Instant = .now
         var anyDecoded = false
+        var sawRealProgress = false
+        var sawData = false
         var sawStreamKA = false
         var toDeliver: [Data] = []
         toDeliver.reserveCapacity(batch.count)
@@ -462,6 +541,8 @@ public final class TsubasaEngine: @unchecked Sendable {
             for ev in events {
                 switch ev {
                 case .data(let payload, let seq, let ordered):
+                    sawRealProgress = true
+                    sawData = true
                     if !isStream && ordered {
                         orderedPayloads.append((seq: seq, payload: payload))
                     } else {
@@ -469,15 +550,19 @@ public final class TsubasaEngine: @unchecked Sendable {
                     }
 
                 case .fecCfg(let redundancy, let lossPPM):
+                    // Note: server emits periodic FECCFG timers even when uplink is dead,
+                    // so FECCFG alone does NOT count as bidirectional `sawRealProgress`.
                     link.setRedundancy(redundancy)
                     link.setEgressLoss(ppm: lossPPM)
 
                 case .nack(let entries):
+                    sawRealProgress = true
                     for w in link.answerNack(entries) {
                         sendWire(w, over: transport)
                     }
 
                 case .probeReq(let gen, let specs):
+                    sawRealProgress = true
                     for sp in specs {
                         for _ in 0..<Int(sp.count) {
                             if let w = link.encodeProbe(gen: gen, targetWire: Int(sp.size)) {
@@ -487,19 +572,38 @@ public final class TsubasaEngine: @unchecked Sendable {
                     }
 
                 case .shapeCfg(let win, let maxWire):
+                    sawRealProgress = true
                     try? link.setWindow(win, maxWire: maxWire)
 
+                case .ack:
+                    // Server explicitly acknowledged our uplink packet(s) -> uplink is alive.
+                    sawRealProgress = true
+
                 case .keepalive:
+                    // Server emits 1/s dead-path keepalive probes forever even when uplink is blackholed;
+                    // intentionally does NOT refresh `lastProgressRX`.
                     if isStream { sawStreamKA = true }
 
-                case .probe:
-                    break
+                case .probe(let gen, let size):
+                    sawRealProgress = true
+                    calibrator?.onProbe(gen: gen, size: size)
                 }
             }
         }
 
         guard anyDecoded else { return }
-        stateLock.withLock { $0.lastRX = now }
+        let progress = sawRealProgress
+        let gotData = sawData
+        stateLock.withLock { st in
+            st.lastRX = now
+            if progress {
+                st.lastProgressRX = now
+                st.allDeadSince = nil
+            }
+            if gotData {
+                st.consecutiveDeadUDPs = 0
+            }
+        }
 
         if isStream, case .stream(let s) = transport {
             s.noteAuthenticated(sawKeepalive: sawStreamKA)
@@ -655,9 +759,19 @@ public final class TsubasaEngine: @unchecked Sendable {
         let (loss, symbols) = link.inboundLossSample()
         let peerK = Int(link.peerGenerationSize() + 0.5)
         let k = peerK >= 1 ? min(peerK, FECConstants.maxGenK) : cfg.fecGen
-        // CRITICAL iOS 5G guard: skip Wilson-upper explosion on tiny startup samples (< 32 symbols).
-        let p = symbols >= 32 ? FECMath.wilsonUpper(p: loss, n: symbols, z: 1.645) : loss
-        let r = FECMath.repairsFor(p: p, k: k, target: cfg.fecTarget, minR: cfg.fecMin, maxR: cfg.fecMax)
+        // CRITICAL iOS 5G guard:
+        // - Tiny startup samples (< 8 symbols, e.g. 1 lost pkt = 100%): hold at minR (1) to avoid 5x burst amplification.
+        // - Medium warmup (8..<32 symbols): skip Wilson-upper inflation and cap at min(2, fecMax).
+        // - Steady state (>= 32 symbols): full Wilson-upper adaptive FEC up to fecMax (4).
+        let r: Int
+        if symbols < 8 {
+            r = cfg.fecMin
+        } else if symbols < 32 {
+            r = FECMath.repairsFor(p: loss, k: k, target: cfg.fecTarget, minR: cfg.fecMin, maxR: min(2, cfg.fecMax))
+        } else {
+            let p = FECMath.wilsonUpper(p: loss, n: symbols, z: 1.645)
+            r = FECMath.repairsFor(p: p, k: k, target: cfg.fecTarget, minR: cfg.fecMin, maxR: cfg.fecMax)
+        }
 
         wire.send(link.encodeFecCfg(redundancy: r, lossPPM: Int(loss * 1_000_000.0)))
 
@@ -738,22 +852,64 @@ public final class TsubasaEngine: @unchecked Sendable {
     }
 
     private func onFailoverTick() {
-        let shouldReconnect = stateLock.withLock { st -> Bool in
-            guard st.running && !st.sleeping && !st.reconnecting else { return false }
-            guard case .udp = st.transport else { return false }
-            guard let tx = st.lastTX else { return false }
-            let now: ContinuousClock.Instant = .now
-            let rxSilent = durationSeconds(now - st.lastRX)
+        let now: ContinuousClock.Instant = .now
+        let action: (reason: String, escalateStream: Bool)? = stateLock.withLock { st in
+            guard st.running && !st.sleeping && !st.reconnecting else { return nil }
+            guard case .udp = st.transport, let link = st.link, let cfg = st.config else { return nil }
+            guard let tx = st.lastTX else { return nil }
+
             let txAge = durationSeconds(now - tx)
-            return rxSilent > 8.0 && txAge < 5.0
+            guard txAge < 5.0 else {
+                st.allDeadSince = nil
+                return nil
+            }
+
+            // Condition 1: no real bidirectional progress (data/ACK/probe/NACK) for > 8s while sending.
+            // Bare server keepalives (46B) and periodic FECCFG (51B) do NOT mask a blackholed uplink.
+            let progressSilent = durationSeconds(now - st.lastProgressRX)
+            var triggerReason: String?
+            if progressSilent > 8.0 {
+                triggerReason = String(format: "UDP uplink silent %.1fs (ignoring keepalives)", progressSilent)
+            }
+
+            // Condition 2: all multi-path tracks reported dead continuously for >= 4s while actively sending.
+            if link.isMultipath && link.allPathsDead() {
+                if st.allDeadSince == nil {
+                    st.allDeadSince = now
+                }
+                if let since = st.allDeadSince, durationSeconds(now - since) >= 4.0, triggerReason == nil {
+                    triggerReason = "all UDP tracks dead >= 4s"
+                }
+            } else {
+                st.allDeadSince = nil
+            }
+
+            guard let reason = triggerReason else { return nil }
+
+            if durationSeconds(now - st.lastHS) > 30.0 {
+                st.consecutiveDeadUDPs = 1
+            } else {
+                st.consecutiveDeadUDPs += 1
+            }
+            st.allDeadSince = nil
+
+            let isAuto = cfg.transport.lowercased() == "auto"
+            let escalate = isAuto && st.consecutiveDeadUDPs >= 2
+            return (reason, escalate)
         }
-        if shouldReconnect {
-            logger.log("UDP path silent > 8s while actively sending -> reconnecting")
-            triggerReconnect(reason: "silent path")
+
+        if let action {
+            if action.escalateStream {
+                logger.log("\(action.reason) (repeat in auto mode) -> escalating to TCP/TLS")
+                triggerReconnect(reason: action.reason, preferStream: true)
+            } else {
+                logger.log("\(action.reason) -> make-before-break UDP reconnect")
+                triggerReconnect(reason: action.reason, preferStream: false)
+            }
         }
     }
 
-    private func triggerReconnect(reason: String) {
+    private func triggerReconnect(reason: String, preferStream: Bool = false) {
         let snapshot = stateLock.withLock { st -> (TunnelConfig, ServerEndpoint, Data, Obfuscator?, (UInt16, UInt16)?, Double)? in
             guard st.running && !st.reconnecting else { return nil }
             guard let cfg = st.config, let ep = st.endpoint, let psk = st.psk else { return nil }
@@ -769,6 +925,7 @@ public final class TsubasaEngine: @unchecked Sendable {
             }
             var backoffMs = 250
             let mode = cfg.transport.lowercased()
+            var tryStreamFirst = preferStream && mode == "auto"
             while !self.isStopped() {
                 do {
                     switch mode {
@@ -780,15 +937,29 @@ public final class TsubasaEngine: @unchecked Sendable {
                             hopRange: hopRange, hopInterval: hopInterval, timeoutSeconds: 5.0
                         )
                     default:
-                        do {
-                            try self.establishUDP(
-                                endpoint: ep, psk: psk, cfg: cfg, obf: obf,
-                                hopRange: hopRange, hopInterval: hopInterval, timeoutSeconds: 5.0
-                            )
-                        } catch {
-                            if self.isStopped() { return }
-                            self.logger.log("reconnect: UDP failed (\(error.localizedDescription)), trying TCP/TLS")
-                            try self.establishStream(endpoint: ep, psk: psk, cfg: cfg)
+                        if tryStreamFirst {
+                            do {
+                                try self.establishStream(endpoint: ep, psk: psk, cfg: cfg)
+                            } catch {
+                                if self.isStopped() { return }
+                                self.logger.log("reconnect: TCP/TLS escalation failed (\(error.localizedDescription)), retrying UDP")
+                                tryStreamFirst = false
+                                try self.establishUDP(
+                                    endpoint: ep, psk: psk, cfg: cfg, obf: obf,
+                                    hopRange: hopRange, hopInterval: hopInterval, timeoutSeconds: 5.0
+                                )
+                            }
+                        } else {
+                            do {
+                                try self.establishUDP(
+                                    endpoint: ep, psk: psk, cfg: cfg, obf: obf,
+                                    hopRange: hopRange, hopInterval: hopInterval, timeoutSeconds: 5.0
+                                )
+                            } catch {
+                                if self.isStopped() { return }
+                                self.logger.log("reconnect: UDP failed (\(error.localizedDescription)), trying TCP/TLS")
+                                try self.establishStream(endpoint: ep, psk: psk, cfg: cfg)
+                            }
                         }
                     }
                     self.logger.log("reconnected (\(reason))")

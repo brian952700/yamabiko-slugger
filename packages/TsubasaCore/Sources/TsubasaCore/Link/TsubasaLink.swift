@@ -8,6 +8,7 @@ public enum LinkEvent: Sendable {
     case shapeCfg(win: DropWindow, maxWire: Int)
     case fecCfg(redundancy: Int, lossPPM: Int)
     case nack(entries: [NackEntry])
+    case ack(path: UInt8)
     case keepalive
 }
 
@@ -140,6 +141,10 @@ public final class TsubasaLink: @unchecked Sendable {
     public var id: UInt32 { session.id }
 
     public var isMultipath: Bool { pathSet.isMultipath }
+
+    public func allPathsDead() -> Bool {
+        pathSet.allPathsDead()
+    }
 
     public func currentParams() -> SizingParams {
         paramsLock.withLock { $0.params }
@@ -458,6 +463,11 @@ public final class TsubasaLink: @unchecked Sendable {
         return seal(FrameCodec.buildFecCfg(redundancy: red, lossQ16: q16, flags: flags))
     }
 
+    public func encodeProbeReq(gen: UInt32, specs: [ProbeSpec]) throws -> Data {
+        let plain = try FrameCodec.buildProbeReq(gen: gen, specs: specs)
+        return seal(plain)
+    }
+
     public func encodeProbe(gen: UInt32, targetWire: Int) -> Data? {
         let tw = min(0xFFFF, targetWire)
         let ps = paramsLock.withLock { $0 }
@@ -667,7 +677,7 @@ public final class TsubasaLink: @unchecked Sendable {
                 now: now
             )
             pathSet.pathAcked(path: ack.path, estimators: estimators, now: now)
-            return []
+            return [.ack(path: ack.path)]
 
         case .fecData:
             return decodeLock.withLock { dst in

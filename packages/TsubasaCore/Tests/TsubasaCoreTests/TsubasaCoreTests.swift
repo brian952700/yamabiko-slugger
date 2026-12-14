@@ -1,4 +1,5 @@
 import Foundation
+import os
 import XCTest
 @testable import TsubasaCore
 
@@ -44,5 +45,80 @@ final class TsubasaCoreTests: XCTestCase {
         _ = dec.addRepair(metas[0], coded: coded[0])
         let rec = dec.addRepair(metas[1], coded: coded[1])
         XCTAssertEqual(rec.count, 2)
+    }
+
+    func testSizeWindowCalibratorDiscoversDropWindow() {
+        var settings = SizeWindowCalibrator.Settings(maxWire: 1360)
+        settings.initialDelay = 0.0
+        settings.roundTimeout = 0.02
+        settings.interval = 60.0
+
+        final class ResultBox: @unchecked Sendable {
+            let lock = OSAllocatedUnfairLock<(win: DropWindow, maxWire: Int, cal: SizeWindowCalibrator?)>(
+                initialState: (DropWindow(), 0, nil)
+            )
+        }
+        let box = ResultBox()
+        let done = DispatchSemaphore(value: 0)
+
+        let cal = SizeWindowCalibrator(
+            settings: settings,
+            sendReq: { gen, specs in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let c = box.lock.withLock { $0.cal }
+                    for sp in specs {
+                        let sz = Int(sp.size)
+                        if sz >= 300 && sz <= 550 { continue } // simulated carrier size-drop window
+                        for _ in 0..<Int(sp.count) {
+                            c?.onProbe(gen: gen, size: sz)
+                        }
+                    }
+                }
+                return true
+            },
+            onResult: { win, maxWire in
+                box.lock.withLock {
+                    $0.win = win
+                    $0.maxWire = maxWire
+                }
+                done.signal()
+            },
+            log: { _ in }
+        )
+        box.lock.withLock { $0.cal = cal }
+        cal.start()
+        XCTAssertEqual(done.wait(timeout: .now() + 5.0), .success)
+        cal.stop()
+        box.lock.withLock { $0.cal = nil }
+
+        let (discoveredWin, discoveredMax) = box.lock.withLock { ($0.win, $0.maxWire) }
+        XCTAssertEqual(discoveredWin, DropWindow(lo: 300, hi: 550))
+        XCTAssertEqual(discoveredMax, 1360)
+    }
+
+    func testPathSetStaggersInitialProbesAndDetectsAllDead() {
+        let ps = PathSet()
+        let ests = (0..<TsubasaCrypto.maxPaths).map { _ in PathEstimator() }
+        let t0: ContinuousClock.Instant = .now
+        ps.openPaths(4, now: t0)
+        ps.noteDataActivity(now: t0)
+
+        // At t0, only path 0 is eligible; paths 1..3 are staggered by probeStaggerMs
+        let due0 = ps.dueProbes(estimators: ests, now: t0)
+        XCTAssertEqual(due0, [0])
+
+        // After 1st stagger interval, path 1 wakes without path 2 & 3 slamming simultaneously
+        let due1 = ps.dueProbes(estimators: ests, now: t0 + .milliseconds(PathSet.probeStaggerMs + 5))
+        XCTAssertTrue(due1.contains(1))
+        XCTAssertFalse(due1.contains(3))
+
+        // Mark all 4 paths dead (> deadPackets unacked for > deadAfterSeconds)
+        for p in UInt8(0)..<4 {
+            for _ in 0..<PathSet.deadPackets {
+                ps.noteSend(path: p, now: t0)
+            }
+        }
+        XCTAssertFalse(ps.allPathsDead(now: t0))
+        XCTAssertTrue(ps.allPathsDead(now: t0 + .seconds(Int(PathSet.deadAfterSeconds) + 1)))
     }
 }

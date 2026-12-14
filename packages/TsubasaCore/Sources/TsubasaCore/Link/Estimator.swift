@@ -9,7 +9,11 @@ import os
 /// fixed ~128 KiB per path, eliminating O(N^2) stalls during high-throughput bursts.
 final class PathEstimator: @unchecked Sendable {
     private static let lossTauSeconds: Double = 15.0
+    #if os(iOS)
+    private static let minLossPackets: Double = 20.0
+    #else
     private static let minLossPackets: Double = 50.0
+    #endif
     private static let ringSize = 4096 // power of 2
     private static let ringMask: UInt64 = UInt64(ringSize - 1)
     private static let rttWindow: Duration = .seconds(10)

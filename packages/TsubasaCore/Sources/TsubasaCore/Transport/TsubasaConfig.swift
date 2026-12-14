@@ -324,7 +324,7 @@ public final class RingLogger: @unchecked Sendable {
     public func log(_ message: String) {
         let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        osLog.info("\(trimmed, privacy: .public)")
+        osLog.notice("\(trimmed, privacy: .public)")
 
         let ts = formatter.string(from: Date())
         var line = "\(ts) \(trimmed)"
