@@ -130,15 +130,17 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             let stopping = self.stoppingLock.withLock { $0 }
             guard !stopping else { return }
 
-            var ipv4: [Data] = []
-            ipv4.reserveCapacity(packets.count)
-            for i in 0..<packets.count {
-                if protocols[i].int32Value == AF_INET {
-                    ipv4.append(packets[i])
+            autoreleasepool {
+                var ipv4: [Data] = []
+                ipv4.reserveCapacity(packets.count)
+                for i in 0..<packets.count {
+                    if protocols[i].int32Value == AF_INET {
+                        ipv4.append(packets[i])
+                    }
                 }
-            }
-            if !ipv4.isEmpty {
-                self.engine.pushPackets(ipv4)
+                if !ipv4.isEmpty {
+                    self.engine.pushPackets(ipv4)
+                }
             }
             self.startReadingPackets()
         }
@@ -150,11 +152,13 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         let stopping = stoppingLock.withLock { $0 }
         guard !stopping else { return }
 
-        if count <= Self.cachedIPv4Protocols.count {
-            packetFlow.writePackets(packets, withProtocols: Array(Self.cachedIPv4Protocols.prefix(count)))
-        } else {
-            let protos = Array(repeating: NSNumber(value: AF_INET), count: count)
-            packetFlow.writePackets(packets, withProtocols: protos)
+        autoreleasepool {
+            if count <= Self.cachedIPv4Protocols.count {
+                packetFlow.writePackets(packets, withProtocols: Array(Self.cachedIPv4Protocols.prefix(count)))
+            } else {
+                let protos = Array(repeating: NSNumber(value: AF_INET), count: count)
+                packetFlow.writePackets(packets, withProtocols: protos)
+            }
         }
     }
 

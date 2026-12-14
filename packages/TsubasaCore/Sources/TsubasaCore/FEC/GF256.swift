@@ -111,6 +111,46 @@ enum GF256 {
         }
     }
 
+    /// Flat-buffer in-place row operation: `buf[dstOff ..< dstOff+len] ^= buf[srcOff ..< srcOff+len] * c`.
+    /// Requires `dstOff` and `srcOff` to be non-overlapping rows inside `buf`.
+    @inline(__always)
+    static func addMulFlat(buf: UnsafeMutablePointer<UInt8>, dstOff: Int, srcOff: Int, len: Int, c: UInt8) {
+        if c == 0 { return }
+        let d = buf.advanced(by: dstOff)
+        let s = buf.advanced(by: srcOff)
+        if c == 1 {
+            for i in 0..<len {
+                d[i] ^= s[i]
+            }
+            return
+        }
+        let rowOffset = Int(c) << 8
+        mulTable.withUnsafeBufferPointer { tp in
+            guard let t = tp.baseAddress?.advanced(by: rowOffset) else { return }
+            for i in 0..<len {
+                d[i] ^= t[Int(s[i])]
+            }
+        }
+    }
+
+    /// Flat-buffer in-place row scaling: `buf[off ..< off+len] *= c`.
+    @inline(__always)
+    static func scaleFlat(buf: UnsafeMutablePointer<UInt8>, off: Int, len: Int, c: UInt8) {
+        if c == 1 { return }
+        let d = buf.advanced(by: off)
+        if c == 0 {
+            d.initialize(repeating: 0, count: len)
+            return
+        }
+        let rowOffset = Int(c) << 8
+        mulTable.withUnsafeBufferPointer { tp in
+            guard let t = tp.baseAddress?.advanced(by: rowOffset) else { return }
+            for i in 0..<len {
+                d[i] = t[Int(d[i])]
+            }
+        }
+    }
+
     /// Deterministically derives `n` non-zero GF(256) coefficients from `seed`,
     /// matching Go's `genCoeffs(seed, n)` bit-for-bit.
     static func genCoeffs(seed: UInt32, count n: Int) -> [UInt8] {

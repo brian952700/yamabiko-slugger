@@ -3,10 +3,15 @@ import os
 
 /// Per-path RTT, delivery rate, queueing delay, and egress loss estimator,
 /// matching `tsubasa/internal/cc/cc.go`.
+///
+/// Uses a fixed-size power-of-2 O(1) ring buffer keyed by monotonic packet counter
+/// (`ctr & ringMask`) instead of a hash dictionary — zero allocations, zero pruning,
+/// fixed ~128 KiB per path, eliminating O(N^2) stalls during high-throughput bursts.
 final class PathEstimator: @unchecked Sendable {
     private static let lossTauSeconds: Double = 15.0
     private static let minLossPackets: Double = 50.0
-    private static let maxSentEntries = 1 << 13 // 8192 (leaner for iOS 50 MiB cap)
+    private static let ringSize = 4096 // power of 2
+    private static let ringMask: UInt64 = UInt64(ringSize - 1)
     private static let rttWindow: Duration = .seconds(10)
     private static let bwWindow: Duration = .seconds(10)
 
@@ -19,9 +24,11 @@ final class PathEstimator: @unchecked Sendable {
         let holdMicros: UInt32
     }
 
-    private struct SendInfo {
-        let at: ContinuousClock.Instant
-        let bytes: Int
+    private struct SendSlot {
+        var valid: Bool = false
+        var ctr: UInt64 = 0
+        var at: ContinuousClock.Instant = .now
+        var bytes: Int = 0
     }
 
     private struct WindowedMin {
@@ -53,7 +60,7 @@ final class PathEstimator: @unchecked Sendable {
     }
 
     private struct State {
-        var sent: [UInt64: SendInfo] = [:]
+        var ring = [SendSlot](repeating: SendSlot(), count: PathEstimator.ringSize)
         var minRTTSeconds: Double = 0
         var minRTTAt: ContinuousClock.Instant?
         var lastRTTSeconds: Double = 0
@@ -71,32 +78,24 @@ final class PathEstimator: @unchecked Sendable {
     private let lock = OSAllocatedUnfairLock(initialState: State())
 
     func onSend(ctr: UInt64, bytes: Int, now: ContinuousClock.Instant = .now) {
+        let idx = Int(ctr & Self.ringMask)
         lock.withLock { st in
             if st.epoch == nil {
                 st.epoch = now
             }
-            st.sent[ctr] = SendInfo(at: now, bytes: bytes)
-            if st.sent.count > Self.maxSentEntries {
-                // Prune oldest half rather than random scan
-                let cutoff = now - .seconds(15)
-                st.sent = st.sent.filter { $0.value.at >= cutoff }
-                while st.sent.count > Self.maxSentEntries {
-                    if let first = st.sent.keys.first {
-                        st.sent.removeValue(forKey: first)
-                    } else {
-                        break
-                    }
-                }
-            }
+            st.ring[idx] = SendSlot(valid: true, ctr: ctr, at: now, bytes: bytes)
         }
     }
 
     func onAck(_ a: AckReport, now: ContinuousClock.Instant = .now) -> (rttSeconds: Double, queueSeconds: Double) {
-        lock.withLock { st in
+        let idx = Int(a.ctr & Self.ringMask)
+        return lock.withLock { st in
             var rttOut = 0.0
             var queueOut = 0.0
 
-            if let si = st.sent.removeValue(forKey: a.ctr) {
+            if st.ring[idx].valid && st.ring[idx].ctr == a.ctr {
+                let si = st.ring[idx]
+                st.ring[idx].valid = false
                 let elapsed = durationSeconds(now - si.at)
                 if elapsed >= 0 {
                     let hold = Double(a.holdMicros) / 1_000_000.0

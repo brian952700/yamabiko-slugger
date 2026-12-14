@@ -18,6 +18,7 @@ public final class ReorderBuffer {
     private var lateWindow: Duration = .zero
     private var skipped: [UInt32: ContinuousClock.Instant] = [:]
     private var skipOrder: [UInt32] = []
+    private var skipHead: Int = 0
 
     public init(start: UInt32 = 0, maxDepth: Int = 256, hold: Duration = .milliseconds(40)) {
         self.start = start
@@ -36,6 +37,7 @@ public final class ReorderBuffer {
         if window <= .zero {
             skipped.removeAll()
             skipOrder.removeAll()
+            skipHead = 0
         }
     }
 
@@ -47,6 +49,7 @@ public final class ReorderBuffer {
         buf.removeAll(keepingCapacity: true)
         skipped.removeAll(keepingCapacity: true)
         skipOrder.removeAll(keepingCapacity: true)
+        skipHead = 0
     }
 
     public func push(seq: UInt32, payload: Data, now: ContinuousClock.Instant = .now) -> [Data] {
@@ -103,19 +106,19 @@ public final class ReorderBuffer {
             skipOrder.append(s)
             s &+= 1
         }
-        var drop = 0
-        while drop < skipOrder.count {
-            let key = skipOrder[drop]
+        while skipHead < skipOrder.count {
+            let key = skipOrder[skipHead]
             if let at = skipped[key],
-               skipOrder.count - drop <= Int(limit),
+               skipOrder.count - skipHead <= Int(limit),
                (now - at) <= lateWindow {
                 break
             }
             skipped.removeValue(forKey: key)
-            drop += 1
+            skipHead += 1
         }
-        if drop > 0 {
-            skipOrder.removeFirst(drop)
+        if skipHead > 0 && skipHead >= skipOrder.count - skipHead {
+            skipOrder.removeFirst(skipHead)
+            skipHead = 0
         }
     }
 

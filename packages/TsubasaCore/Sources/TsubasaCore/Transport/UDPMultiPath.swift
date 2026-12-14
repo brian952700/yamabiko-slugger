@@ -78,14 +78,21 @@ final class UDPSocketSlot: @unchecked Sendable {
         var nosigpipe: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &nosigpipe, socklen_t(MemoryLayout<Int32>.size))
 
-        // Stepped Darwin UDP buffer sizing (4 MiB -> 2 MiB -> 1 MiB -> 512 KiB).
-        for sz in [4 << 20, 2 << 20, 1 << 20, 512 << 10] {
+        // Platform-tuned UDP socket buffer sizing:
+        // On iOS NEPacketTunnelProvider (50 MiB Jetsam ceiling), keep per-path socket buffers lean
+        // (512 KiB × 4 paths = 2 MiB total); on macOS use up to 2 MiB per path.
+        #if os(iOS)
+        let bufLadder = [512 << 10, 256 << 10]
+        #else
+        let bufLadder = [2 << 20, 1 << 20, 512 << 10]
+        #endif
+        for sz in bufLadder {
             var val = Int32(sz)
             if setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &val, socklen_t(MemoryLayout<Int32>.size)) == 0 {
                 break
             }
         }
-        for sz in [4 << 20, 2 << 20, 1 << 20, 512 << 10] {
+        for sz in bufLadder {
             var val = Int32(sz)
             if setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &val, socklen_t(MemoryLayout<Int32>.size)) == 0 {
                 break
@@ -116,7 +123,7 @@ final class UDPSocketSlot: @unchecked Sendable {
         port: UInt16,
         queue: DispatchQueue,
         obfuscator: Obfuscator?,
-        onDatagram: @escaping @Sendable (Data) -> Void
+        onDatagramBatch: @escaping @Sendable ([Data]) -> Void
     ) {
         self.fd = fd
         self.port = port
@@ -125,24 +132,36 @@ final class UDPSocketSlot: @unchecked Sendable {
 
         // Pre-allocated receive buffer owned by this DispatchSource's serial queue:
         // zero heap allocations per kernel wakeup when draining bursts!
-        var recvBuf = [UInt8](repeating: 0, count: 4096)
+        final class RecvBufBox: @unchecked Sendable {
+            var bytes = [UInt8](repeating: 0, count: 4096)
+        }
+        let recvBox = RecvBufBox()
         src.setEventHandler { [weak self] in
             guard let self else { return }
-            // Drain all immediately-queued datagrams in one wakeup (up to 64 per batch).
-            for _ in 0..<64 {
-                let n = recvBuf.withUnsafeMutableBytes { raw in
-                    Darwin.recv(self.fd, raw.baseAddress, raw.count, 0)
-                }
-                if n <= 0 {
-                    break
-                }
-                let rawPkt = Data(bytes: recvBuf, count: n)
-                if let obf = obfuscator {
-                    if let inner = try? obf.unwrap(rawPkt) {
-                        onDatagram(inner)
+            autoreleasepool {
+                var batch: [Data] = []
+                batch.reserveCapacity(32)
+                // Drain immediately-queued datagrams in one wakeup (up to 64 per batch)
+                // and forward them as a single batch so downstream NEPacketTunnelFlow writes
+                // execute 1 batched call instead of 64 individual ObjC/XPC transitions.
+                for _ in 0..<64 {
+                    let n = recvBox.bytes.withUnsafeMutableBytes { raw in
+                        Darwin.recv(self.fd, raw.baseAddress, raw.count, 0)
                     }
-                } else {
-                    onDatagram(rawPkt)
+                    if n <= 0 {
+                        break
+                    }
+                    let rawPkt = Data(bytes: recvBox.bytes, count: n)
+                    if let obf = obfuscator {
+                        if let inner = try? obf.unwrap(rawPkt) {
+                            batch.append(inner)
+                        }
+                    } else {
+                        batch.append(rawPkt)
+                    }
+                }
+                if !batch.isEmpty {
+                    onDatagramBatch(batch)
                 }
             }
         }
@@ -193,7 +212,7 @@ final class UDPMultiPath: @unchecked Sendable {
     private let hopIntervalSeconds: Double
     private let obfuscator: Obfuscator?
     private let ioQueue: DispatchQueue
-    private let onDatagram: @Sendable (Data) -> Void
+    private let onDatagramBatch: @Sendable ([Data]) -> Void
     private let logger: RingLogger
 
     private struct State {
@@ -218,7 +237,7 @@ final class UDPMultiPath: @unchecked Sendable {
         isCancelled: @Sendable () -> Bool,
         ioQueue: DispatchQueue,
         logger: RingLogger,
-        onDatagram: @escaping @Sendable (Data) -> Void
+        onDatagramBatch: @escaping @Sendable ([Data]) -> Void
     ) throws -> (session: TsubasaSession, wire: UDPMultiPath, rttMs: Int) {
         let baseAddr = try ResolvedAddress.resolve(host: endpoint.host, port: endpoint.port)
         let firstPort = hopRange.map { randomPort(lo: $0.lo, hi: $0.hi) } ?? endpoint.port
@@ -238,7 +257,7 @@ final class UDPMultiPath: @unchecked Sendable {
                 port: firstPort,
                 queue: ioQueue,
                 obfuscator: obfuscator,
-                onDatagram: onDatagram
+                onDatagramBatch: onDatagramBatch
             )
             var slots: [UDPSocketSlot] = [firstSlot]
 
@@ -253,7 +272,7 @@ final class UDPMultiPath: @unchecked Sendable {
                             port: p,
                             queue: ioQueue,
                             obfuscator: obfuscator,
-                            onDatagram: onDatagram
+                            onDatagramBatch: onDatagramBatch
                         ))
                     } catch {
                         // Best-effort extra paths; continue with what opened
@@ -271,7 +290,7 @@ final class UDPMultiPath: @unchecked Sendable {
                 obfuscator: obfuscator,
                 ioQueue: ioQueue,
                 logger: logger,
-                onDatagram: onDatagram
+                onDatagramBatch: onDatagramBatch
             )
             return (session, wire, rttMs)
         } catch {
@@ -363,7 +382,7 @@ final class UDPMultiPath: @unchecked Sendable {
         obfuscator: Obfuscator?,
         ioQueue: DispatchQueue,
         logger: RingLogger,
-        onDatagram: @escaping @Sendable (Data) -> Void
+        onDatagramBatch: @escaping @Sendable ([Data]) -> Void
     ) {
         self.baseAddr = baseAddr
         self.basePort = basePort
@@ -372,7 +391,7 @@ final class UDPMultiPath: @unchecked Sendable {
         self.obfuscator = obfuscator
         self.ioQueue = ioQueue
         self.logger = logger
-        self.onDatagram = onDatagram
+        self.onDatagramBatch = onDatagramBatch
         self.stateLock = OSAllocatedUnfairLock(initialState: State(slots: slots))
 
         if hopRange != nil && hopIntervalSeconds > 0 {
@@ -457,7 +476,7 @@ final class UDPMultiPath: @unchecked Sendable {
                 port: newPort,
                 queue: ioQueue,
                 obfuscator: obfuscator,
-                onDatagram: onDatagram
+                onDatagramBatch: onDatagramBatch
             )
             let swapped: (old: UDPSocketSlot, idx: Int)? = stateLock.withLock { st in
                 guard !st.closed, !st.slots.isEmpty else { return nil }

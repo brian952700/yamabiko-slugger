@@ -365,9 +365,95 @@ private func runLiveGoInterop() throws {
     #endif
 }
 
+func runHighThroughputStress() throws {
+    print("\n=== 3. High-Throughput Speedtest & Memory Ceiling Stress (25,000 pkts / 10% loss) ===")
+    let totalPkts = 25_000
+    let pktSize = 1200
+    let maxDecBytes = 4 * 1024 * 1024
+
+    let enc = FECEncoder()
+    enc.setRetention(gens: 256, maxBytes: 2 * 1024 * 1024, maxAge: .milliseconds(800))
+    let dec = FECDecoder(maxGens: 256, maxBytes: maxDecBytes)
+    dec.setRetention(maxGens: 256, maxAge: .milliseconds(400), maxBytes: maxDecBytes)
+
+    let t0 = ContinuousClock.now
+    var delivered = 0
+    var reconstructed = 0
+    var peakHeldBytes = 0
+    let payloadTemplate = Data(repeating: 0x5A, count: pktSize)
+
+    for i in 0..<totalPkts {
+        let (gen, idx) = enc.addSource(payloadTemplate)
+        // Drop 1 out of every 10 source packets deterministically (10% loss).
+        if i % 10 != 3 {
+            let syms = dec.addSource(gen: gen, idx: idx, payload: payloadTemplate)
+            for s in syms {
+                delivered += 1
+                if s.reconstructed { reconstructed += 1 }
+            }
+        }
+        if enc.pending >= 16 {
+            let (metas, coded) = enc.seal(repairs: 3)
+            for (m, c) in zip(metas, coded) {
+                let syms = dec.addRepair(m, coded: c)
+                for s in syms {
+                    delivered += 1
+                    if s.reconstructed { reconstructed += 1 }
+                }
+            }
+        }
+        let held = dec.currentHeldBytes
+        if held > peakHeldBytes { peakHeldBytes = held }
+    }
+    let (tailM, tailC) = enc.seal(repairs: 3)
+    for (m, c) in zip(tailM, tailC) {
+        for s in dec.addRepair(m, coded: c) {
+            delivered += 1
+            if s.reconstructed { reconstructed += 1 }
+        }
+    }
+
+    let elapsed = ContinuousClock.now - t0
+    let (secs, attos) = elapsed.components
+    let elapsedSec = Double(secs) + Double(attos) * 1e-18
+    let mbps = (Double(totalPkts * pktSize) * 8.0) / (max(elapsedSec, 0.001) * 1_000_000.0)
+    let peakKB = peakHeldBytes / 1024
+
+    check(
+        delivered == totalPkts && reconstructed == totalPkts / 10,
+        String(format: "FEC stress 25k pkts (10%% loss): %d/%d delivered (%d reconstructed), %.0f Mbps (%.2fs)", delivered, totalPkts, reconstructed, mbps, elapsedSec)
+    )
+    check(
+        peakHeldBytes <= maxDecBytes + 65536,
+        "FECDecoder peak held bytes strictly capped: \(peakKB) KiB <= \(maxDecBytes / 1024) KiB"
+    )
+    check(
+        elapsedSec < 3.0,
+        String(format: "Zero O(N^2) slowdown across 25k pkts (%.2fs < 3.0s)", elapsedSec)
+    )
+
+    // 3B. Worst-case 50% unrecoverable loss storm: verify FECDecoder strictly enforces 4 MiB byte cap!
+    let stormDec = FECDecoder(maxGens: 2048, maxBytes: maxDecBytes)
+    stormDec.setRetention(maxGens: 2048, maxAge: .seconds(10), maxBytes: maxDecBytes)
+    var stormPeak = 0
+    for g in UInt32(0)..<800 {
+        for idx in 0..<8 {
+            _ = stormDec.addSource(gen: g, idx: idx, payload: payloadTemplate)
+        }
+        if stormDec.currentHeldBytes > stormPeak {
+            stormPeak = stormDec.currentHeldBytes
+        }
+    }
+    check(
+        stormPeak <= maxDecBytes + 65536 && stormDec.currentHeldBytes <= maxDecBytes,
+        "Unrecoverable loss storm strictly capped: peak=\(stormPeak / 1024) KiB, final=\(stormDec.currentHeldBytes / 1024) KiB <= 4096 KiB"
+    )
+}
+
 do {
     try runGoldenVectors()
     try runLiveGoInterop()
+    try runHighThroughputStress()
     if failures > 0 {
         fputs("\nFAILED: \(failures) check(s) failed\n", stderr)
         exit(1)

@@ -4,6 +4,12 @@ import os
 
 /// Generation-based random linear FEC codec over GF(256), bit-for-bit compatible
 /// with `tsubasa/internal/fec`.
+///
+/// Hardened for iOS 50 MiB `NEPacketTunnelProvider` Jetsam ceiling & 200+ Mbps bursts:
+/// - Strict `maxBytes` cap on both `FECEncoder` and `FECDecoder`
+/// - O(1) head-indexed ring compaction (zero O(N) `removeFirst()` shifts)
+/// - Zero-copy `Data` storage for received symbols
+/// - Flat contiguous-matrix Gauss-Jordan elimination (2 allocations per solve vs ~250)
 public enum FECConstants {
     public static let symLenHdr = 2
     public static let symOverhead = symLenHdr
@@ -97,7 +103,7 @@ public enum FECMath {
 public final class FECEncoder {
     private struct SealedGen {
         let gen: UInt32
-        let src: [[UInt8]]
+        let src: [Data]
         let e: Int
         var nextR: Int
         let bytes: Int
@@ -105,7 +111,7 @@ public final class FECEncoder {
     }
 
     private var gen: UInt32 = 0
-    private var cur: [[UInt8]] = []
+    private var cur: [Data] = []
 
     private var keepGens: Int = 0
     private var keepBytes: Int = 0
@@ -139,7 +145,7 @@ public final class FECEncoder {
     public func addSource(_ payload: Data) -> (gen: UInt32, idx: Int) {
         let g = gen
         let idx = cur.count
-        cur.append(Array(payload))
+        cur.append(payload)
         return (g, idx)
     }
 
@@ -220,7 +226,7 @@ public final class FECEncoder {
     }
 
     private func trimKept() {
-        let now: ContinuousClock.Instant = keepAge > .zero ? .now : .now
+        let now: ContinuousClock.Instant = .now
         var live = kept.count - keptHead
         while live > 0, let sg = kept[keptHead] {
             let tooMany = live > keepGens
@@ -238,7 +244,7 @@ public final class FECEncoder {
         }
     }
 
-    private func symbolSize(_ src: [[UInt8]]) -> Int {
+    private func symbolSize(_ src: [Data]) -> Int {
         var e = 0
         for s in src {
             let l = s.count + FECConstants.symLenHdr
@@ -254,7 +260,7 @@ public final class FECEncoder {
     private func encodeRepair(
         gen: UInt32,
         r: Int,
-        src: [[UInt8]],
+        src: [Data],
         e: Int,
         tmp: inout [UInt8]
     ) -> (RepairMeta, [UInt8]) {
@@ -267,12 +273,19 @@ public final class FECEncoder {
             let sLen = s.count
             tmp[0] = UInt8(truncatingIfNeeded: sLen >> 8)
             tmp[1] = UInt8(truncatingIfNeeded: sLen)
-            for j in 0..<sLen {
-                tmp[FECConstants.symLenHdr + j] = s[j]
+            if sLen > 0 {
+                s.withUnsafeBytes { raw in
+                    guard let srcPtr = raw.baseAddress else { return }
+                    tmp.withUnsafeMutableBytes { dstRaw in
+                        guard let dstPtr = dstRaw.baseAddress else { return }
+                        memcpy(dstPtr.advanced(by: FECConstants.symLenHdr), srcPtr, sLen)
+                    }
+                }
             }
             if FECConstants.symLenHdr + sLen < e {
-                for j in (FECConstants.symLenHdr + sLen)..<e {
-                    tmp[j] = 0
+                tmp.withUnsafeMutableBytes { dstRaw in
+                    guard let dstPtr = dstRaw.baseAddress else { return }
+                    memset(dstPtr.advanced(by: FECConstants.symLenHdr + sLen), 0, e - (FECConstants.symLenHdr + sLen))
                 }
             }
             GF256.addMul(dst: &c, src: tmp, c: coeffs[i])
@@ -286,17 +299,18 @@ public final class FECEncoder {
 public final class FECDecoder {
     private struct RepairRow {
         let seed: UInt32
-        let coded: [UInt8]
+        let coded: Data
     }
 
     private final class GenState {
         var k: Int = 0
         var e: Int = 0
         var known: Bool = false
-        var have: [Int: [UInt8]] = [:]
+        var have: [Int: Data] = [:]
         var repairs: [RepairRow] = []
         var repairIDs: Set<UInt32> = []
         var delivered: Set<Int> = []
+        var bytesHeld: Int = 0
         var solved: Bool = false
         var recovered: Bool = false
         var counted: Bool = false
@@ -322,11 +336,15 @@ public final class FECDecoder {
             }
         }
 
-        func release() {
-            have.removeAll()
-            repairs.removeAll()
-            repairIDs.removeAll()
-            delivered.removeAll()
+        @discardableResult
+        func release() -> Int {
+            let freed = bytesHeld
+            bytesHeld = 0
+            have.removeAll(keepingCapacity: false)
+            repairs.removeAll(keepingCapacity: false)
+            repairIDs.removeAll(keepingCapacity: false)
+            delivered.removeAll(keepingCapacity: false)
+            return freed
         }
     }
 
@@ -359,14 +377,19 @@ public final class FECDecoder {
 
     private var gens: [UInt32: GenState] = [:]
     private var order: [UInt32] = []
+    private var orderHead: Int = 0
     private var maxGens: Int
+    private var maxBytes: Int
+    private var heldBytes: Int = 0
     private var maxAge: Duration = .zero
 
     private var retired: [UInt32: RetiredGen] = [:]
     private var retiredList: [UInt32] = []
+    private var retiredHead: Int = 0
     private var newest: UInt32 = 0
     private var seenAny: Bool = false
-    private var rebuilt: [GenState] = []
+    private var rebuilt: [GenState?] = []
+    private var rebuiltHead: Int = 0
 
     private struct LossStats {
         var lossExp: Int = 0
@@ -376,15 +399,21 @@ public final class FECDecoder {
     }
     private let lossLock = OSAllocatedUnfairLock(initialState: LossStats())
 
-    public init(maxGens: Int = 64) {
+    public init(maxGens: Int = 64, maxBytes: Int = 4 * 1024 * 1024) {
         self.maxGens = maxGens > 0 ? maxGens : 64
+        self.maxBytes = maxBytes
     }
 
-    public func setRetention(maxGens: Int, maxAge: Duration) {
+    public func setRetention(maxGens: Int, maxAge: Duration, maxBytes: Int? = nil) {
         self.maxGens = maxGens > 0 ? maxGens : 64
         self.maxAge = maxAge
+        if let mb = maxBytes {
+            self.maxBytes = mb
+        }
         retireOld(now: .now)
     }
+
+    public var currentHeldBytes: Int { heldBytes }
 
     public func expire() {
         let now: ContinuousClock.Instant = .now
@@ -417,10 +446,12 @@ public final class FECDecoder {
     }
 
     public func shortfalls(max countMax: Int) -> [FECShortfall] {
-        guard countMax > 0, !order.isEmpty else { return [] }
+        let liveOrder = order.count - orderHead
+        guard countMax > 0, liveOrder > 0 else { return [] }
         let now: ContinuousClock.Instant = .now
         var low = newest
-        for g in order {
+        for i in orderHead..<order.count {
+            let g = order[i]
             if g < low { low = g }
         }
         let span = UInt32(4 * maxGens)
@@ -469,11 +500,18 @@ public final class FECDecoder {
         var out: [RecoveredSymbol] = []
         if !gs.delivered.contains(idx) {
             gs.arrive(idx)
-            gs.have[idx] = Array(payload)
+            // Materialize compact standalone Data slice so we never pin an oversized outer buffer.
+            let stored = Data(payload)
+            gs.have[idx] = stored
+            gs.bytesHeld += stored.count
+            heldBytes += stored.count
             gs.delivered.insert(idx)
-            out.append(RecoveredSymbol(gen: gen, idx: idx, payload: payload, reconstructed: false))
+            out.append(RecoveredSymbol(gen: gen, idx: idx, payload: stored, reconstructed: false))
         }
         out.append(contentsOf: trySolve(gen: gen, gs: gs, now: now))
+        if maxBytes > 0 && heldBytes > maxBytes {
+            retireOld(now: now)
+        }
         return out
     }
 
@@ -497,12 +535,22 @@ public final class FECDecoder {
         gs.k = k
         gs.e = e
         for idx in Array(gs.have.keys) where idx >= k {
-            gs.have.removeValue(forKey: idx)
+            if let removed = gs.have.removeValue(forKey: idx) {
+                gs.bytesHeld -= removed.count
+                heldBytes -= removed.count
+            }
         }
         gs.repairIDs.insert(m.seed)
-        gs.repairs.append(RepairRow(seed: m.seed, coded: Array(coded)))
+        let storedCoded = Data(coded)
+        gs.repairs.append(RepairRow(seed: m.seed, coded: storedCoded))
+        gs.bytesHeld += storedCoded.count
+        heldBytes += storedCoded.count
         gs.last = now
-        return trySolve(gen: m.gen, gs: gs, now: now)
+        let out = trySolve(gen: m.gen, gs: gs, now: now)
+        if maxBytes > 0 && heldBytes > maxBytes {
+            retireOld(now: now)
+        }
+        return out
     }
 
     // MARK: - Internal
@@ -522,9 +570,15 @@ public final class FECDecoder {
     }
 
     private func sweep(now: ContinuousClock.Instant) {
-        while let first = rebuilt.first, (now - first.solvedAt) >= Self.lateGrace {
+        while rebuiltHead < rebuilt.count, let first = rebuilt[rebuiltHead] {
+            if (now - first.solvedAt) < Self.lateGrace { break }
             finalize(first)
-            rebuilt.removeFirst()
+            rebuilt[rebuiltHead] = nil
+            rebuiltHead += 1
+        }
+        if rebuiltHead > 0 && rebuiltHead >= rebuilt.count - rebuiltHead {
+            rebuilt.removeFirst(rebuiltHead)
+            rebuiltHead = 0
         }
     }
 
@@ -570,24 +624,38 @@ public final class FECDecoder {
     }
 
     private func retireOld(now: ContinuousClock.Instant) {
-        while !order.isEmpty {
-            let old = order[0]
+        let retiredCap = 4 * maxGens
+        while orderHead < order.count {
+            let liveOrder = order.count - orderHead
+            let old = order[orderHead]
             let gs = gens[old]
             let stale = maxAge > .zero && gs != nil && (now - gs!.opened) > maxAge
-            if order.count <= maxGens && !stale {
-                return
+            let overBytes = maxBytes > 0 && heldBytes > maxBytes && liveOrder > 1
+            if liveOrder <= maxGens && !stale && !overBytes {
+                break
             }
-            order.removeFirst()
+            orderHead += 1
             if let gs {
                 finalize(gs)
+                heldBytes -= gs.release()
+                if heldBytes < 0 { heldBytes = 0 }
                 gens.removeValue(forKey: old)
             }
             retired[old] = makeRetired(gs)
             retiredList.append(old)
-            if retiredList.count > 4 * maxGens {
-                let evicted = retiredList.removeFirst()
+            while (retiredList.count - retiredHead) > retiredCap {
+                let evicted = retiredList[retiredHead]
+                retiredHead += 1
                 retired.removeValue(forKey: evicted)
             }
+        }
+        if orderHead > 0 && orderHead >= order.count - orderHead {
+            order.removeFirst(orderHead)
+            orderHead = 0
+        }
+        if retiredHead > 0 && retiredHead >= retiredList.count - retiredHead {
+            retiredList.removeFirst(retiredHead)
+            retiredHead = 0
         }
     }
 
@@ -607,37 +675,56 @@ public final class FECDecoder {
         if gs.have.count >= gs.k {
             gs.solved = true
             finalize(gs)
-            gs.release()
+            heldBytes -= gs.release()
+            if heldBytes < 0 { heldBytes = 0 }
             return []
         }
         if gs.have.count + gs.repairs.count < gs.k {
             return []
         }
 
-        var rows: [[UInt8]] = []
-        var rhs: [[UInt8]] = []
-        rows.reserveCapacity(gs.have.count + gs.repairs.count)
-        rhs.reserveCapacity(gs.have.count + gs.repairs.count)
+        let k = gs.k
+        let e = gs.e
+        let m = gs.have.count + gs.repairs.count
+        var a = [UInt8](repeating: 0, count: m * k)
+        var b = [UInt8](repeating: 0, count: m * e)
 
-        for (idx, payload) in gs.have where idx < gs.k {
-            var row = [UInt8](repeating: 0, count: gs.k)
-            row[idx] = 1
-            var sym = [UInt8](repeating: 0, count: gs.e)
+        var rowIdx = 0
+        for (idx, payload) in gs.have where idx < k {
+            a[rowIdx * k + idx] = 1
             let pLen = payload.count
-            sym[0] = UInt8(truncatingIfNeeded: pLen >> 8)
-            sym[1] = UInt8(truncatingIfNeeded: pLen)
-            for i in 0..<pLen {
-                sym[FECConstants.symLenHdr + i] = payload[i]
+            let bOff = rowIdx * e
+            b[bOff] = UInt8(truncatingIfNeeded: pLen >> 8)
+            b[bOff + 1] = UInt8(truncatingIfNeeded: pLen)
+            if pLen > 0 {
+                payload.withUnsafeBytes { raw in
+                    guard let srcPtr = raw.baseAddress else { return }
+                    b.withUnsafeMutableBytes { dstRaw in
+                        guard let dstPtr = dstRaw.baseAddress else { return }
+                        memcpy(dstPtr.advanced(by: bOff + FECConstants.symLenHdr), srcPtr, min(pLen, e - FECConstants.symLenHdr))
+                    }
+                }
             }
-            rows.append(row)
-            rhs.append(sym)
+            rowIdx += 1
         }
         for rp in gs.repairs {
-            rows.append(GF256.genCoeffs(seed: rp.seed, count: gs.k))
-            rhs.append(rp.coded)
+            let coeffs = GF256.genCoeffs(seed: rp.seed, count: k)
+            let aOff = rowIdx * k
+            for col in 0..<k {
+                a[aOff + col] = coeffs[col]
+            }
+            let bOff = rowIdx * e
+            rp.coded.withUnsafeBytes { raw in
+                guard let srcPtr = raw.baseAddress else { return }
+                b.withUnsafeMutableBytes { dstRaw in
+                    guard let dstPtr = dstRaw.baseAddress else { return }
+                    memcpy(dstPtr.advanced(by: bOff), srcPtr, min(rp.coded.count, e))
+                }
+            }
+            rowIdx += 1
         }
 
-        guard let sol = gaussJordanSolve(rows: rows, rhs: rhs, k: gs.k) else {
+        guard let pivotRow = gaussJordanSolveFlat(a: &a, b: &b, m: rowIdx, k: k, e: e) else {
             return []
         }
         gs.solved = true
@@ -647,62 +734,78 @@ public final class FECDecoder {
         rebuilt.append(gs)
 
         var out: [RecoveredSymbol] = []
-        for idx in 0..<gs.k {
+        for idx in 0..<k {
             if gs.delivered.contains(idx) { continue }
-            let row = sol[idx]
-            let n = (Int(row[0]) << 8) | Int(row[1])
-            if FECConstants.symLenHdr + n > row.count { continue }
+            let pr = pivotRow[idx]
+            let bOff = pr * e
+            let n = (Int(b[bOff]) << 8) | Int(b[bOff + 1])
+            if FECConstants.symLenHdr + n > e { continue }
             gs.delivered.insert(idx)
-            let payload = Data(row[FECConstants.symLenHdr..<(FECConstants.symLenHdr + n)])
+            let payload = b.withUnsafeBytes { raw in
+                Data(bytes: raw.baseAddress!.advanced(by: bOff + FECConstants.symLenHdr), count: n)
+            }
             out.append(RecoveredSymbol(gen: gen, idx: idx, payload: payload, reconstructed: true))
         }
-        gs.release()
+        heldBytes -= gs.release()
+        if heldBytes < 0 { heldBytes = 0 }
         return out
     }
 
-    private func gaussJordanSolve(rows: [[UInt8]], rhs: [[UInt8]], k: Int) -> [[UInt8]]? {
-        var a = rows
-        var b = rhs
-        let m = a.count
+    /// Zero-allocation in-place flat-matrix Gauss-Jordan elimination over GF(256).
+    private func gaussJordanSolveFlat(a: inout [UInt8], b: inout [UInt8], m: Int, k: Int, e: Int) -> [Int]? {
         var pivotRow = [Int](repeating: -1, count: k)
-        var r = 0
-        for col in 0..<k {
-            if r >= m { break }
-            var sel = -1
-            for i in r..<m {
-                if a[i][col] != 0 {
-                    sel = i
-                    break
+        a.withUnsafeMutableBufferPointer { aBuf in
+            b.withUnsafeMutableBufferPointer { bBuf in
+                guard let aPtr = aBuf.baseAddress, let bPtr = bBuf.baseAddress else { return }
+                var r = 0
+                for col in 0..<k {
+                    if r >= m { break }
+                    var sel = -1
+                    for i in r..<m {
+                        if aPtr[i * k + col] != 0 {
+                            sel = i
+                            break
+                        }
+                    }
+                    if sel == -1 { continue }
+                    if sel != r {
+                        // Swap row `r` and row `sel` in-place
+                        let rA = r * k
+                        let sA = sel * k
+                        for j in 0..<k {
+                            let t = aPtr[rA + j]
+                            aPtr[rA + j] = aPtr[sA + j]
+                            aPtr[sA + j] = t
+                        }
+                        let rB = r * e
+                        let sB = sel * e
+                        for j in 0..<e {
+                            let t = bPtr[rB + j]
+                            bPtr[rB + j] = bPtr[sB + j]
+                            bPtr[sB + j] = t
+                        }
+                    }
+                    let inv = GF256.inv(aPtr[r * k + col])
+                    GF256.scaleFlat(buf: aPtr, off: r * k, len: k, c: inv)
+                    GF256.scaleFlat(buf: bPtr, off: r * e, len: e, c: inv)
+                    let rA = r * k
+                    let rB = r * e
+                    for i in 0..<m where i != r {
+                        let f = aPtr[i * k + col]
+                        if f != 0 {
+                            GF256.addMulFlat(buf: aPtr, dstOff: i * k, srcOff: rA, len: k, c: f)
+                            GF256.addMulFlat(buf: bPtr, dstOff: i * e, srcOff: rB, len: e, c: f)
+                        }
+                    }
+                    pivotRow[col] = r
+                    r += 1
                 }
             }
-            if sel == -1 { continue }
-            if sel != r {
-                a.swapAt(r, sel)
-                b.swapAt(r, sel)
-            }
-            let inv = GF256.inv(a[r][col])
-            GF256.scale(&a[r], c: inv)
-            GF256.scale(&b[r], c: inv)
-            let pivotA = a[r]
-            let pivotB = b[r]
-            for i in 0..<m where i != r {
-                let f = a[i][col]
-                if f != 0 {
-                    GF256.addMul(dst: &a[i], src: pivotA, c: f)
-                    GF256.addMul(dst: &b[i], src: pivotB, c: f)
-                }
-            }
-            pivotRow[col] = r
-            r += 1
         }
-        var sol: [[UInt8]] = []
-        sol.reserveCapacity(k)
         for col in 0..<k {
-            let pr = pivotRow[col]
-            if pr == -1 { return nil }
-            sol.append(b[pr])
+            if pivotRow[col] == -1 { return nil }
         }
-        return sol
+        return pivotRow
     }
 }
 

@@ -15,7 +15,13 @@ public struct HARQConfig: Sendable {
     public var deadline: Duration = .milliseconds(400)
     public var settle: Duration = .milliseconds(50)
     public var tries: Int = 3
-    public var keepBytes: Int = 4 * 1024 * 1024 // 4 MiB lean mobile cap (vs 8 MiB desktop)
+    #if os(iOS)
+    public var keepBytes: Int = 2 * 1024 * 1024      // 2 MiB encoder cap on iOS 50 MiB extension ceiling
+    public var decodeMaxBytes: Int = 4 * 1024 * 1024 // 4 MiB decoder cap on iOS 50 MiB extension ceiling
+    #else
+    public var keepBytes: Int = 6 * 1024 * 1024
+    public var decodeMaxBytes: Int = 12 * 1024 * 1024
+    #endif
     public var share: Double = 0.5
 
     public init() {}
@@ -26,12 +32,16 @@ public struct HARQConfig: Sendable {
 public final class TsubasaLink: @unchecked Sendable {
     private static let fecMTUReserve = (FrameCodec.fecRepairHdr - FrameCodec.fecDataHdr) + FECConstants.symOverhead // 8
     private static let embedLossThresholdPPM = 3000 // 0.3%
-    private static let harqKeepGens = 2048
+    #if os(iOS)
+    private static let harqKeepGens = 256
+    #else
+    private static let harqKeepGens = 1024
+    #endif
     private static let harqBurst = 256.0
     private static let harqSparePPM = 30000 // 3%
     private static let harqCopyGap: Duration = .milliseconds(20)
     private static let harqMinWait: Duration = .milliseconds(60)
-    private static let nackScanMax = 256
+    private static let nackScanMax = 64
     private static let nackPerFrame = 32
 
     private struct RepairItem {
@@ -149,7 +159,11 @@ public final class TsubasaLink: @unchecked Sendable {
             st.redundancy = red
         }
         decodeLock.withLock { dst in
-            dst.dec = FECDecoder(maxGens: 64)
+            #if os(iOS)
+            dst.dec = FECDecoder(maxGens: 64, maxBytes: 4 * 1024 * 1024)
+            #else
+            dst.dec = FECDecoder(maxGens: 64, maxBytes: 12 * 1024 * 1024)
+            #endif
         }
     }
 
@@ -165,7 +179,7 @@ public final class TsubasaLink: @unchecked Sendable {
         }
         guard hasEnc else { return }
         decodeLock.withLock { dst in
-            dst.dec?.setRetention(maxGens: Self.harqKeepGens, maxAge: cfg.deadline)
+            dst.dec?.setRetention(maxGens: Self.harqKeepGens, maxAge: cfg.deadline, maxBytes: cfg.decodeMaxBytes)
             dst.nacks.removeAll()
         }
     }
@@ -350,15 +364,15 @@ public final class TsubasaLink: @unchecked Sendable {
             return finalInners.map { seal($0) }
         }
 
-        return sendLock.withLock { st in
+        let plains: [Data] = sendLock.withLock { st in
             guard let enc = st.enc else {
-                return finalInners.map { seal($0) }
+                return finalInners
             }
             var out: [Data] = []
             out.reserveCapacity(finalInners.count + 1)
             for f in finalInners {
                 let (gen, idx) = enc.addSource(f)
-                if let embedded = tryEmbedLocked(
+                if let embedded = tryEmbedPlainLocked(
                     st: &st,
                     gen: gen,
                     idx: UInt16(idx),
@@ -367,21 +381,22 @@ public final class TsubasaLink: @unchecked Sendable {
                 ) {
                     out.append(embedded)
                 } else {
-                    out.append(seal(FrameCodec.buildFecData(gen: gen, idx: UInt16(idx), inner: f)))
+                    out.append(FrameCodec.buildFecData(gen: gen, idx: UInt16(idx), inner: f))
                 }
                 if enc.pending >= st.maxGen {
                     let items = closeGenLocked(st: &st, enc: enc)
-                    out.append(contentsOf: dispatchRepairsLocked(st: &st, items: items, ps: ps))
+                    out.append(contentsOf: dispatchRepairPlainsLocked(st: &st, items: items, ps: ps))
                 }
             }
             return out
         }
+        return plains.map { seal($0) }
     }
 
     public func flush() -> [Data] {
         let ps = paramsLock.withLock { $0 }
         guard ps.fecOn else { return [] }
-        return sendLock.withLock { st in
+        let plains: [Data] = sendLock.withLock { st in
             guard let enc = st.enc else { return [] }
             if st.harqOn {
                 enc.expire()
@@ -389,14 +404,15 @@ public final class TsubasaLink: @unchecked Sendable {
             var out: [Data] = []
             if enc.pending > 0 {
                 let items = closeGenLocked(st: &st, enc: enc)
-                out.append(contentsOf: dispatchRepairsLocked(st: &st, items: items, ps: ps))
+                out.append(contentsOf: dispatchRepairPlainsLocked(st: &st, items: items, ps: ps))
             }
             for it in st.pendingRepairs {
-                out.append(sealRepair(it, ps: ps))
+                out.append(buildRepairPlain(it, ps: ps))
             }
             st.pendingRepairs.removeAll(keepingCapacity: true)
             return out
         }
+        return plains.map { seal($0) }
     }
 
     public func keepalive() -> Data {
@@ -460,7 +476,7 @@ public final class TsubasaLink: @unchecked Sendable {
 
     public func answerNack(_ entries: [NackEntry]) -> [Data] {
         let ps = paramsLock.withLock { $0 }
-        return sendLock.withLock { st in
+        let plains: [Data] = sendLock.withLock { st in
             guard st.harqOn, let enc = st.enc else { return [] }
             let spare = st.egressPPM >= Self.harqSparePPM ? 1 : 0
             var out: [Data] = []
@@ -481,7 +497,7 @@ public final class TsubasaLink: @unchecked Sendable {
                 st.harqTokens -= Double(metas.count)
                 st.nAnswered &+= UInt64(metas.count)
                 for (i, m) in metas.enumerated() {
-                    out.append(sealRepair(RepairItem(gen: m.gen, k: m.k, e: m.e, seed: m.seed, coded: coded[i]), ps: ps))
+                    out.append(buildRepairPlain(RepairItem(gen: m.gen, k: m.k, e: m.e, seed: m.seed, coded: coded[i]), ps: ps))
                 }
             }
             if st.answered.count > Self.harqKeepGens {
@@ -489,6 +505,7 @@ public final class TsubasaLink: @unchecked Sendable {
             }
             return out
         }
+        return plains.map { seal($0) }
     }
 
     public func nackScan() -> [Data] {
@@ -746,7 +763,7 @@ public final class TsubasaLink: @unchecked Sendable {
 
     // MARK: - Private FEC Helpers (Caller holds sendLock)
 
-    private func tryEmbedLocked(
+    private func tryEmbedPlainLocked(
         st: inout SendState,
         gen: UInt32,
         idx: UInt16,
@@ -773,7 +790,7 @@ public final class TsubasaLink: @unchecked Sendable {
             return nil
         }
         st.pendingRepairs.removeFirst()
-        return seal(frame)
+        return frame
     }
 
     private func closeGenLocked(st: inout SendState, enc: FECEncoder) -> [RepairItem] {
@@ -791,22 +808,22 @@ public final class TsubasaLink: @unchecked Sendable {
         }
     }
 
-    private func dispatchRepairsLocked(st: inout SendState, items: [RepairItem], ps: ParamsState) -> [Data] {
+    private func dispatchRepairPlainsLocked(st: inout SendState, items: [RepairItem], ps: ParamsState) -> [Data] {
         guard !items.isEmpty else { return [] }
         if !st.embedFEC {
-            return items.map { sealRepair($0, ps: ps) }
+            return items.map { buildRepairPlain($0, ps: ps) }
         }
         st.pendingRepairs.append(contentsOf: items)
         let maxPending = 64
         var out: [Data] = []
         while st.pendingRepairs.count > maxPending {
             let first = st.pendingRepairs.removeFirst()
-            out.append(sealRepair(first, ps: ps))
+            out.append(buildRepairPlain(first, ps: ps))
         }
         return out
     }
 
-    private func sealRepair(_ it: RepairItem, ps: ParamsState) -> Data {
+    private func buildRepairPlain(_ it: RepairItem, ps: ParamsState) -> Data {
         let rp = SizingParams(
             overhead: TsubasaCrypto.overhead + ps.obfsOverhead,
             dataHdr: FrameCodec.fecRepairHdr,
@@ -819,7 +836,7 @@ public final class TsubasaLink: @unchecked Sendable {
         if let plan = try? rp.plan(appLength: Int(it.e)), plan.count == 1 {
             padTo = plan[0].padTo
         }
-        return seal(FrameCodec.buildFecRepair(gen: it.gen, k: it.k, e: it.e, seed: it.seed, coded: it.coded, padTo: padTo))
+        return FrameCodec.buildFecRepair(gen: it.gen, k: it.k, e: it.e, seed: it.seed, coded: it.coded, padTo: padTo)
     }
 
     private func sealNack(_ entries: [NackEntry], ps: ParamsState) -> Data? {

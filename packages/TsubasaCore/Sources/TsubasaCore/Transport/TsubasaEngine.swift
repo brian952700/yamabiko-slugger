@@ -68,6 +68,7 @@ public final class TsubasaEngine: @unchecked Sendable {
     private let reorderLock = OSAllocatedUnfairLock<ReorderBuffer?>(initialState: nil)
     private let ioQueue = DispatchQueue(label: "com.theslugger.yamabiko.io", qos: .userInitiated)
     private let controlQueue = DispatchQueue(label: "com.theslugger.yamabiko.ctrl", qos: .utility)
+    private let reconnectQueue = DispatchQueue(label: "com.theslugger.yamabiko.reconnect", qos: .utility)
     private let logger = RingLogger(capacity: RingLogger.defaultCapacity)
     private let deliverLock = OSAllocatedUnfairLock<(@Sendable ([Data]) -> Void)?>(initialState: nil)
 
@@ -328,8 +329,8 @@ public final class TsubasaEngine: @unchecked Sendable {
             isCancelled: { [weak self] in self?.isStopped() ?? true },
             ioQueue: ioQueue,
             logger: logger,
-            onDatagram: { [weak self] inner in
-                self?.handleInboundDatagram(inner, isStream: false)
+            onDatagramBatch: { [weak self] batch in
+                self?.handleInboundDatagramBatch(batch, isStream: false)
             }
         )
 
@@ -386,7 +387,7 @@ public final class TsubasaEngine: @unchecked Sendable {
             insecure: cfg.tcpInsecure,
             queue: ioQueue,
             onMessage: { [weak self] msg in
-                self?.handleInboundDatagram(msg, isStream: true)
+                self?.handleInboundDatagramBatch([msg], isStream: true)
             },
             onDisconnect: { [weak self] reason in
                 self?.logger.log("TCP/TLS disconnected (\(reason))")
@@ -427,67 +428,87 @@ public final class TsubasaEngine: @unchecked Sendable {
         }
     }
 
-    // MARK: - Inbound Packet Handling
+    // MARK: - Inbound Packet Handling (Batched for High-Throughput & Minimal Lock/Syscall Overhead)
 
-    private func handleInboundDatagram(_ wire: Data, isStream: Bool) {
+    private func handleInboundDatagramBatch(_ batch: [Data], isStream: Bool) {
         let (link, transport, running) = stateLock.withLock { ($0.link, $0.transport, $0.running) }
-        guard running, let link else { return }
-
-        guard let events = try? link.decode(wire) else {
-            return
-        }
+        guard running, let link, !batch.isEmpty else { return }
 
         let now: ContinuousClock.Instant = .now
+        var anyDecoded = false
+        var sawStreamKA = false
+        var toDeliver: [Data] = []
+        toDeliver.reserveCapacity(batch.count)
+        var orderedPayloads: [(seq: UInt32, payload: Data)] = []
+        if !isStream {
+            orderedPayloads.reserveCapacity(batch.count)
+        }
+
+        for wire in batch {
+            guard let events = try? link.decode(wire) else {
+                continue
+            }
+            anyDecoded = true
+
+            for ev in events {
+                switch ev {
+                case .data(let payload, let seq, let ordered):
+                    if !isStream && ordered {
+                        orderedPayloads.append((seq: seq, payload: payload))
+                    } else {
+                        toDeliver.append(payload)
+                    }
+
+                case .fecCfg(let redundancy, let lossPPM):
+                    link.setRedundancy(redundancy)
+                    link.setEgressLoss(ppm: lossPPM)
+
+                case .nack(let entries):
+                    for w in link.answerNack(entries) {
+                        sendWire(w, over: transport)
+                    }
+
+                case .probeReq(let gen, let specs):
+                    for sp in specs {
+                        for _ in 0..<Int(sp.count) {
+                            if let w = link.encodeProbe(gen: gen, targetWire: Int(sp.size)) {
+                                sendWire(w, over: transport)
+                            }
+                        }
+                    }
+
+                case .shapeCfg(let win, let maxWire):
+                    try? link.setWindow(win, maxWire: maxWire)
+
+                case .keepalive:
+                    if isStream { sawStreamKA = true }
+
+                case .probe:
+                    break
+                }
+            }
+        }
+
+        guard anyDecoded else { return }
         stateLock.withLock { $0.lastRX = now }
 
         if isStream, case .stream(let s) = transport {
-            let sawKA = events.contains {
-                if case .keepalive = $0 { return true }
-                return false
-            }
-            s.noteAuthenticated(sawKeepalive: sawKA)
+            s.noteAuthenticated(sawKeepalive: sawStreamKA)
         }
 
-        var toDeliver: [Data] = []
-        for ev in events {
-            switch ev {
-            case .data(let payload, let seq, let ordered):
-                if !isStream && ordered {
-                    let ready: [Data] = reorderLock.withLock { rb in
-                        guard let rb else { return [payload] }
-                        var list = rb.push(seq: seq, payload: payload, now: now)
-                        list.append(contentsOf: rb.flush(now: now))
-                        return list
-                    }
-                    toDeliver.append(contentsOf: ready)
-                } else {
-                    toDeliver.append(payload)
+        if !orderedPayloads.isEmpty {
+            let finalOrdered = orderedPayloads
+            let ready: [Data] = reorderLock.withLock { rb in
+                guard let rb else { return finalOrdered.map(\.payload) }
+                var list: [Data] = []
+                list.reserveCapacity(finalOrdered.count)
+                for item in finalOrdered {
+                    list.append(contentsOf: rb.push(seq: item.seq, payload: item.payload, now: now))
                 }
-
-            case .fecCfg(let redundancy, let lossPPM):
-                link.setRedundancy(redundancy)
-                link.setEgressLoss(ppm: lossPPM)
-
-            case .nack(let entries):
-                for w in link.answerNack(entries) {
-                    sendWire(w, over: transport)
-                }
-
-            case .probeReq(let gen, let specs):
-                for sp in specs {
-                    for _ in 0..<Int(sp.count) {
-                        if let w = link.encodeProbe(gen: gen, targetWire: Int(sp.size)) {
-                            sendWire(w, over: transport)
-                        }
-                    }
-                }
-
-            case .shapeCfg(let win, let maxWire):
-                try? link.setWindow(win, maxWire: maxWire)
-
-            case .probe, .keepalive:
-                break
+                list.append(contentsOf: rb.flush(now: now))
+                return list
             }
+            toDeliver.append(contentsOf: ready)
         }
 
         if !toDeliver.isEmpty {
@@ -715,10 +736,10 @@ public final class TsubasaEngine: @unchecked Sendable {
             let now: ContinuousClock.Instant = .now
             let rxSilent = durationSeconds(now - st.lastRX)
             let txAge = durationSeconds(now - tx)
-            return rxSilent > 5.0 && txAge < 5.0
+            return rxSilent > 8.0 && txAge < 5.0
         }
         if shouldReconnect {
-            logger.log("UDP path silent > 5s while actively sending -> reconnecting")
+            logger.log("UDP path silent > 8s while actively sending -> reconnecting")
             triggerReconnect(reason: "silent path")
         }
     }
@@ -732,7 +753,7 @@ public final class TsubasaEngine: @unchecked Sendable {
         }
         guard let (cfg, ep, psk, obf, hopRange, hopInterval) = snapshot else { return }
 
-        controlQueue.async { [weak self] in
+        reconnectQueue.async { [weak self] in
             guard let self else { return }
             defer {
                 self.stateLock.withLock { $0.reconnecting = false }
