@@ -72,17 +72,6 @@ struct SettingsView: View {
 
                 // Diagnostics Section (Logs fetched strictly on-demand!)
                 Section("运行诊断") {
-                    if let tel = vpn.telemetry, tel.running, tel.memoryHeadroomMB > 0 {
-                        HStack {
-                            Label("系统内存余量", systemImage: "memorychip")
-                                .foregroundStyle(.primary)
-                            Spacer()
-                            Text(String(format: "%.1f MB 可用", tel.memoryHeadroomMB))
-                                .font(.subheadline.monospacedDigit())
-                                .foregroundStyle(tel.memoryHeadroomMB >= 20 ? .green : .orange)
-                        }
-                    }
-
                     NavigationLink {
                         DiagnosticsLogsView()
                     } label: {

@@ -32,16 +32,6 @@ struct DashboardView: View {
             .navigationTitle("Yamabiko")
             .navigationBarTitleDisplayMode(.large)
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    HStack(spacing: 6) {
-                        Circle()
-                            .fill(accent)
-                            .frame(width: 8, height: 8)
-                        Text(vpn.currentLine.name)
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                    }
-                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
                         let next: AppearancePreference
@@ -272,72 +262,126 @@ struct DashboardView: View {
 
     // MARK: - 3. Real-Time Throughput Sparkline (Native Swift Charts)
 
+    private struct IndexedThroughputPoint: Identifiable {
+        let id: Int
+        let slot: Int
+        let downMbps: Double
+        let upMbps: Double
+    }
+
+    private func niceCeiling(_ peak: Double) -> Double {
+        let padded = max(0.1, peak * 1.25)
+        let steps: [Double] = [0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000]
+        for s in steps where padded <= s {
+            return s
+        }
+        return ceil(padded / 100.0) * 100.0
+    }
+
+    private func axisSpeedLabel(_ mbps: Double) -> String {
+        if mbps <= 0.0001 { return "0" }
+        if mbps < 1.0 { return "\(Int((mbps * 1000.0).rounded()))K" }
+        if mbps < 10.0 { return String(format: "%.1fM", mbps) }
+        return "\(Int(mbps.rounded()))M"
+    }
+
     private var throughputChartCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let maxSlots = 45
+        let history = vpn.throughputHistory
+        let startSlot = max(0, maxSlots - history.count)
+        let indexed: [IndexedThroughputPoint] = history.enumerated().map { idx, pt in
+            IndexedThroughputPoint(
+                id: startSlot + idx,
+                slot: startSlot + idx,
+                downMbps: max(0, pt.downMbps),
+                upMbps: max(0, pt.upMbps)
+            )
+        }
+        let peak = indexed.reduce(0.0) { max($0, max($1.downMbps, $1.upMbps)) }
+        let yMax = niceCeiling(peak)
+
+        return VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .firstTextBaseline) {
                 Text("实时速率")
                     .font(.subheadline.weight(.semibold))
                 Spacer()
-                HStack(spacing: 10) {
-                    Label(Formatters.speedMbps(vpn.currentDownMbps), systemImage: "arrow.down")
-                        .font(.caption.weight(.semibold).monospacedDigit())
-                        .foregroundStyle(accent)
-                    Label(Formatters.speedMbps(vpn.currentUpMbps), systemImage: "arrow.up")
-                        .font(.caption.weight(.medium).monospacedDigit())
-                        .foregroundStyle(.secondary)
+                HStack(spacing: 12) {
+                    HStack(spacing: 3) {
+                        Image(systemName: "arrow.down")
+                            .font(.caption2.weight(.bold))
+                        Text(Formatters.speedMbps(vpn.currentDownMbps))
+                            .font(.caption.weight(.semibold).monospacedDigit())
+                    }
+                    .foregroundStyle(accent)
+
+                    HStack(spacing: 3) {
+                        Image(systemName: "arrow.up")
+                            .font(.caption2.weight(.bold))
+                        Text(Formatters.speedMbps(vpn.currentUpMbps))
+                            .font(.caption.weight(.medium).monospacedDigit())
+                    }
+                    .foregroundStyle(.secondary)
                 }
             }
 
-            if vpn.throughputHistory.count >= 2 {
-                Chart(vpn.throughputHistory) { pt in
+            if indexed.count >= 2 {
+                Chart(indexed) { pt in
                     AreaMark(
-                        x: .value("时间", pt.timestamp),
-                        y: .value("下行", pt.downMbps)
+                        x: .value("时间", pt.slot),
+                        yStart: .value("基线", 0.0),
+                        yEnd: .value("下行", pt.downMbps)
                     )
-                    .interpolationMethod(.catmullRom)
+                    .interpolationMethod(.monotone)
                     .foregroundStyle(
                         LinearGradient(
-                            colors: [accent.opacity(0.32), accent.opacity(0.02)],
+                            colors: [accent.opacity(0.28), accent.opacity(0.01)],
                             startPoint: .top,
                             endPoint: .bottom
                         )
                     )
 
                     LineMark(
-                        x: .value("时间", pt.timestamp),
-                        y: .value("下行", pt.downMbps)
+                        x: .value("时间", pt.slot),
+                        y: .value("下行", pt.downMbps),
+                        series: .value("方向", "下行")
                     )
-                    .interpolationMethod(.catmullRom)
-                    .lineStyle(StrokeStyle(lineWidth: 2, lineCap: .round))
+                    .interpolationMethod(.monotone)
+                    .lineStyle(StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
                     .foregroundStyle(accent)
 
                     LineMark(
-                        x: .value("时间", pt.timestamp),
-                        y: .value("上行", pt.upMbps)
+                        x: .value("时间", pt.slot),
+                        y: .value("上行", pt.upMbps),
+                        series: .value("方向", "上行")
                     )
-                    .interpolationMethod(.catmullRom)
-                    .lineStyle(StrokeStyle(lineWidth: 1.2, dash: [4, 3]))
-                    .foregroundStyle(.secondary.opacity(0.7))
+                    .interpolationMethod(.monotone)
+                    .lineStyle(StrokeStyle(lineWidth: 1.25, lineCap: .round, dash: [4, 3]))
+                    .foregroundStyle(.secondary.opacity(0.65))
                 }
+                .chartXScale(domain: 0...(maxSlots - 1))
+                .chartYScale(domain: 0...yMax)
                 .chartXAxis(.hidden)
                 .chartYAxis {
-                    AxisMarks(position: .trailing, values: .automatic(desiredCount: 3)) { value in
+                    AxisMarks(position: .trailing, values: [0, yMax / 2, yMax]) { value in
                         AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5, dash: [2, 3]))
-                            .foregroundStyle(Color(uiColor: .separator).opacity(0.4))
+                            .foregroundStyle(Color(uiColor: .separator).opacity(0.45))
                         AxisValueLabel {
                             if let v = value.as(Double.self) {
-                                Text(v >= 10 ? "\(Int(v.rounded()))M" : String(format: "%.1fM", v))
+                                Text(axisSpeedLabel(v))
                                     .font(.caption2.monospacedDigit())
                                     .foregroundStyle(.tertiary)
                             }
                         }
                     }
                 }
-                .frame(height: 82)
+                .chartPlotStyle { plot in
+                    plot.clipped()
+                }
+                .frame(height: 88)
             } else {
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .fill(Color(uiColor: .tertiarySystemGroupedBackground))
-                    .frame(height: 64)
+                    .frame(height: 68)
                     .overlay {
                         Text(vpn.vpnStatus == .connected ? "正在采样实时吞吐…" : "连接后绘制实时吞吐曲线")
                             .font(.caption)

@@ -525,7 +525,8 @@ enum Formatters {
     }
 
     static func speedMbps(_ mbps: Double) -> String {
-        if mbps < 0.01 { return "0.0 Mbps" }
+        if mbps < 0.001 { return "0 Kbps" }
+        if mbps < 1.0 { return "\(Int((mbps * 1000.0).rounded())) Kbps" }
         if mbps < 10.0 { return String(format: "%.2f Mbps", mbps) }
         if mbps < 100.0 { return String(format: "%.1f Mbps", mbps) }
         return String(format: "%.0f Mbps", mbps)
