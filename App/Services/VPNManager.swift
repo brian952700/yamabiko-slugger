@@ -1,0 +1,502 @@
+import Foundation
+import NetworkExtension
+import Observation
+import SwiftUI
+import TsubasaCore
+
+/// Main App state controller & cached `NETunnelProviderManager` coordinator.
+///
+/// Key Apple NE performance optimizations vs v1.0.x:
+/// - Caches `NETunnelProviderManager` once (zero repeated `loadAllFromPreferences` polling)
+/// - Subscribes to `.NEVPNStatusDidChange` for 0 ms instant state updates
+/// - Suspends 1 Hz telemetry IPC automatically when backgrounded (`scenePhase != .active`)
+/// - Splits lightweight `"status"` (~400 B) from on-demand `"logs"` IPC
+/// - Runs 64 MiB Argon2id PSK derivation asynchronously off-MainActor with in-memory cache
+@MainActor
+@Observable
+final class VPNManager {
+    private static let tunnelBundleID = (Bundle.main.bundleIdentifier ?? "com.theslugger.yamabiko") + ".tunnel"
+    private static let tunnelDescription = "Yamabiko"
+
+    // Persisted configuration
+    var config: AppConfig = AppConfig()
+
+    // Live VPN connection state (driven by .NEVPNStatusDidChange)
+    var vpnStatus: NEVPNStatus = .disconnected
+    var connectedDate: Date?
+    var isBusy: Bool = false
+    var toastMessage: String?
+
+    // Live telemetry & derived visualizations
+    var telemetry: TelemetrySnapshot?
+    var scorecard: ScorecardSummary = ScorecardSummary()
+    var throughputHistory: [ThroughputPoint] = []
+    var currentDownMbps: Double = 0
+    var currentUpMbps: Double = 0
+
+    // Diagnostics logs (fetched strictly on-demand!)
+    var logs: [String] = []
+    var logSeq: UInt64 = 0
+    var logCap: Int = RingLogger.defaultCapacity
+    var isLoadingLogs: Bool = false
+
+    // Internal caches
+    @ObservationIgnored private var manager: NETunnelProviderManager?
+    @ObservationIgnored private var pskCache: [String: String] = [:]
+    @ObservationIgnored private var statusObserver: NSObjectProtocol?
+    @ObservationIgnored private var telemetryTask: Task<Void, Never>?
+    @ObservationIgnored private var toastTask: Task<Void, Never>?
+    @ObservationIgnored private var scorecardSamples: [ScorecardSample] = []
+    @ObservationIgnored private var lastBytesDown: UInt64 = 0
+    @ObservationIgnored private var lastBytesUp: UInt64 = 0
+    @ObservationIgnored private var lastSampleDate: Date?
+    @ObservationIgnored private var isSceneActive: Bool = true
+    @ObservationIgnored private let configURL: URL
+
+    init() {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let dir = appSupport.appendingPathComponent("Yamabiko", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        self.configURL = dir.appendingPathComponent("config.json")
+
+        loadConfigWithMigration()
+        observeVPNStatus()
+        Task {
+            await loadOrRefreshManager()
+        }
+    }
+
+    var activeNode: NodeConfig? { config.activeNode }
+
+    var currentLine: ShinkansenLine {
+        ShinkansenLine.line(at: config.look.line)
+    }
+
+    var preferredColorScheme: ColorScheme? {
+        switch config.look.appearance {
+        case .system: return nil
+        case .light: return .light
+        case .dark: return .dark
+        }
+    }
+
+    var isConnectedOrConnecting: Bool {
+        vpnStatus == .connected || vpnStatus == .connecting || vpnStatus == .reasserting
+    }
+
+    var statusLabel: String {
+        switch vpnStatus {
+        case .connected: return "已连接"
+        case .connecting: return "连接中…"
+        case .reasserting: return "重连中…"
+        case .disconnecting: return "断开中…"
+        case .disconnected: return "未连接"
+        case .invalid: return "未配置"
+        @unknown default: return "未连接"
+        }
+    }
+
+    // MARK: - Scene Lifecycle (Battery-Aware Polling)
+
+    func handleScenePhase(_ phase: ScenePhase) {
+        isSceneActive = (phase == .active)
+        if isSceneActive {
+            syncStatusFromCachedManager()
+            startTelemetryLoopIfNeeded()
+        } else {
+            telemetryTask?.cancel()
+            telemetryTask = nil
+        }
+    }
+
+    // MARK: - VPN Control
+
+    func toggleConnection() async {
+        if isConnectedOrConnecting {
+            await disconnect()
+        } else if let node = activeNode {
+            await connect(node: node)
+        } else {
+            showToast("请先前往「节点」添加服务器")
+        }
+    }
+
+    func connect(node: NodeConfig) async {
+        guard !isBusy else { return }
+        let server = node.server.trimmingCharacters(in: .whitespacesAndNewlines)
+        let password = node.password.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard ServerEndpoint.parse(server) != nil else {
+            showToast("服务器地址无效，请检查 主机:端口")
+            return
+        }
+        guard !password.isEmpty else {
+            showToast("请先填写连接密钥")
+            return
+        }
+        do {
+            _ = try ConfigParsers.parsePortRange(node.portHop)
+        } catch {
+            showToast(error.localizedDescription)
+            return
+        }
+
+        isBusy = true
+        defer { isBusy = false }
+
+        // Select node as active
+        if config.activeID != node.id {
+            config.activeID = node.id
+            saveConfig()
+        }
+
+        // Derive 64 MiB Argon2id PSK safely off the MainActor (never inside 50 MiB extension!)
+        let pskHex: String
+        if let cached = pskCache[password] {
+            pskHex = cached
+        } else {
+            pskHex = await Task.detached(priority: .userInitiated) {
+                Argon2id.derivePSKHex(password: password)
+            }.value
+            pskCache[password] = pskHex
+        }
+
+        let tunnelCfg = node.toTunnelConfig(pskHex: pskHex, deviceTunAddr: config.deviceTunAddr)
+        guard let payloadData = try? JSONEncoder().encode(tunnelCfg),
+              let payloadJSON = String(data: payloadData, encoding: .utf8) else {
+            showToast("无法序列化隧道配置")
+            return
+        }
+
+        do {
+            let mgr = try await ensureManager()
+            let proto = (mgr.protocolConfiguration as? NETunnelProviderProtocol) ?? NETunnelProviderProtocol()
+            proto.providerBundleIdentifier = Self.tunnelBundleID
+            proto.serverAddress = ServerEndpoint.parse(server)?.host ?? server
+            proto.providerConfiguration = ["config": payloadJSON]
+            mgr.protocolConfiguration = proto
+            mgr.localizedDescription = Self.tunnelDescription
+            mgr.isEnabled = true
+
+            try await mgr.saveToPreferences()
+            try await mgr.loadFromPreferences()
+
+            resetMetricsBuffers()
+            try mgr.connection.startVPNTunnel()
+            syncStatusFromCachedManager()
+            startTelemetryLoopIfNeeded()
+        } catch {
+            showToast("连接失败：\(error.localizedDescription)")
+        }
+    }
+
+    func disconnect() async {
+        guard !isBusy else { return }
+        isBusy = true
+        defer { isBusy = false }
+
+        manager?.connection.stopVPNTunnel()
+        syncStatusFromCachedManager()
+        resetMetricsBuffers()
+    }
+
+    // MARK: - Node & Theme Management
+
+    func importNode(input: String, customName: String = "") throws -> NodeConfig {
+        let node = try NodeConfig.parseImport(input, customName: customName)
+        config.nodes.append(node)
+        config.activeID = node.id
+        saveConfig()
+        showToast("已导入「\(node.name)」")
+        return node
+    }
+
+    func saveNode(_ rawNode: NodeConfig) throws {
+        var node = rawNode
+        node.server = node.server.trimmingCharacters(in: .whitespacesAndNewlines)
+        node.password = node.password.trimmingCharacters(in: .whitespacesAndNewlines)
+        node.name = node.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        node.tunAddr = node.tunAddr.trimmingCharacters(in: .whitespacesAndNewlines)
+        node.tcpSNI = node.tcpSNI.trimmingCharacters(in: .whitespacesAndNewlines)
+        node.portHop = node.portHop.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        guard ServerEndpoint.parse(node.server) != nil else {
+            throw NSError(domain: "Yamabiko", code: 10, userInfo: [NSLocalizedDescriptionKey: "服务器地址必须为 主机:端口"])
+        }
+        guard !node.password.isEmpty else {
+            throw NSError(domain: "Yamabiko", code: 11, userInfo: [NSLocalizedDescriptionKey: "请填写连接密钥"])
+        }
+        _ = try ConfigParsers.parsePortRange(node.portHop)
+        if node.name.isEmpty {
+            node.name = ServerEndpoint.parse(node.server)?.host ?? node.server
+        }
+        node.paths = max(1, min(8, node.paths))
+
+        if let idx = config.nodes.firstIndex(where: { $0.id == node.id }) {
+            config.nodes[idx] = node
+            showToast("已更新「\(node.name)」")
+        } else {
+            config.nodes.append(node)
+            showToast("已添加「\(node.name)」")
+        }
+        config.activeID = node.id
+        saveConfig()
+    }
+
+    func selectNode(_ node: NodeConfig) {
+        config.activeID = node.id
+        saveConfig()
+    }
+
+    func deleteNode(_ node: NodeConfig) {
+        config.nodes.removeAll { $0.id == node.id }
+        if config.activeID == node.id {
+            config.activeID = config.nodes.first?.id ?? ""
+        }
+        saveConfig()
+        showToast("已删除「\(node.name)」")
+    }
+
+    func setShinkansenLine(_ id: Int) {
+        config.look.line = id
+        saveConfig()
+    }
+
+    func setAppearance(_ pref: AppearancePreference) {
+        config.look.appearance = pref
+        saveConfig()
+    }
+
+    func showToast(_ message: String) {
+        toastTask?.cancel()
+        toastMessage = message
+        toastTask = Task {
+            try? await Task.sleep(for: .seconds(2.4))
+            if !Task.isCancelled {
+                toastMessage = nil
+            }
+        }
+    }
+
+    // MARK: - Split IPC (Status vs On-Demand Logs)
+
+    func refreshLogs() async {
+        guard let session = manager?.connection as? NETunnelProviderSession,
+              vpnStatus != .disconnected && vpnStatus != .invalid else {
+            return
+        }
+        isLoadingLogs = true
+        defer { isLoadingLogs = false }
+
+        if let data = await sendProviderMessage(session: session, payload: Data("logs".utf8)),
+           let snap = try? JSONDecoder().decode(LogsSnapshot.self, from: data) {
+            logs = snap.logs
+            logSeq = snap.logSeq
+            logCap = snap.logCap
+        }
+    }
+
+    private func pollTelemetryOnce() async {
+        guard isSceneActive,
+              let session = manager?.connection as? NETunnelProviderSession,
+              vpnStatus == .connected || vpnStatus == .connecting || vpnStatus == .reasserting else {
+            return
+        }
+        guard let data = await sendProviderMessage(session: session, payload: Data("status".utf8)),
+              let snap = try? JSONDecoder().decode(TelemetrySnapshot.self, from: data) else {
+            return
+        }
+        telemetry = snap
+        logSeq = snap.logSeq
+        logCap = snap.logCap
+        if snap.running {
+            ingestTelemetrySample(snap)
+        }
+    }
+
+    private func ingestTelemetrySample(_ snap: TelemetrySnapshot) {
+        let now = Date()
+        let st = snap.stats
+
+        // 1. Scorecard 60s sliding window
+        if let last = scorecardSamples.last, st.delivered < last.delivered {
+            scorecardSamples.removeAll()
+        }
+        scorecardSamples.append(ScorecardSample(
+            timestamp: now,
+            rttMs: st.rttMs,
+            minRttMs: st.minRttMs,
+            lossRatio: max(0.0, st.lossPct / 100.0),
+            delivered: st.delivered,
+            recovered: st.recovered
+        ))
+        while scorecardSamples.count > 2, let first = scorecardSamples.first, now.timeIntervalSince(first.timestamp) > 60.0 {
+            scorecardSamples.removeFirst()
+        }
+        scorecard = ScorecardSummary.compute(samples: scorecardSamples)
+
+        // 2. Instantaneous Down/Up Mbps for Swift Charts sparkline
+        if let prevDate = lastSampleDate, st.bytesDown >= lastBytesDown, st.bytesUp >= lastBytesUp {
+            let dt = now.timeIntervalSince(prevDate)
+            if dt >= 0.25 {
+                let dDown = Double(st.bytesDown - lastBytesDown) * 8.0 / (dt * 1_000_000.0)
+                let dUp = Double(st.bytesUp - lastBytesUp) * 8.0 / (dt * 1_000_000.0)
+                currentDownMbps = dDown
+                currentUpMbps = dUp
+                throughputHistory.append(ThroughputPoint(timestamp: now, downMbps: dDown, upMbps: dUp))
+                if throughputHistory.count > 45 {
+                    throughputHistory.removeFirst(throughputHistory.count - 45)
+                }
+            }
+        }
+        lastBytesDown = st.bytesDown
+        lastBytesUp = st.bytesUp
+        lastSampleDate = now
+    }
+
+    private func resetMetricsBuffers() {
+        telemetry = nil
+        scorecard = ScorecardSummary()
+        scorecardSamples.removeAll()
+        throughputHistory.removeAll()
+        currentDownMbps = 0
+        currentUpMbps = 0
+        lastBytesDown = 0
+        lastBytesUp = 0
+        lastSampleDate = nil
+    }
+
+    private func startTelemetryLoopIfNeeded() {
+        telemetryTask?.cancel()
+        guard isSceneActive && isConnectedOrConnecting else { return }
+        telemetryTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                await self.pollTelemetryOnce()
+                try? await Task.sleep(for: .seconds(1))
+            }
+        }
+    }
+
+    // MARK: - NETunnelProviderManager Helpers
+
+    private func observeVPNStatus() {
+        statusObserver = NotificationCenter.default.addObserver(
+            forName: .NEVPNStatusDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.syncStatusFromCachedManager()
+                if self.isConnectedOrConnecting {
+                    self.startTelemetryLoopIfNeeded()
+                } else {
+                    self.telemetryTask?.cancel()
+                    self.telemetryTask = nil
+                    if self.vpnStatus == .disconnected {
+                        self.resetMetricsBuffers()
+                    }
+                }
+            }
+        }
+    }
+
+    private func loadOrRefreshManager() async {
+        do {
+            let managers = try await NETunnelProviderManager.loadAllFromPreferences()
+            if let existing = managers.first(where: {
+                ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == Self.tunnelBundleID
+            }) ?? managers.first {
+                self.manager = existing
+                syncStatusFromCachedManager()
+                startTelemetryLoopIfNeeded()
+            }
+        } catch {
+            // No profile installed yet — created on first Connect tap.
+        }
+    }
+
+    private func ensureManager() async throws -> NETunnelProviderManager {
+        if let mgr = manager {
+            try await mgr.loadFromPreferences()
+            return mgr
+        }
+        let managers = try await NETunnelProviderManager.loadAllFromPreferences()
+        if let existing = managers.first(where: {
+            ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == Self.tunnelBundleID
+        }) ?? managers.first {
+            self.manager = existing
+            return existing
+        }
+        let fresh = NETunnelProviderManager()
+        self.manager = fresh
+        return fresh
+    }
+
+    private func syncStatusFromCachedManager() {
+        guard let conn = manager?.connection else {
+            vpnStatus = .disconnected
+            connectedDate = nil
+            return
+        }
+        vpnStatus = conn.status
+        connectedDate = conn.connectedDate
+    }
+
+    private func sendProviderMessage(session: NETunnelProviderSession, payload: Data) async -> Data? {
+        await withCheckedContinuation { continuation in
+            do {
+                try session.sendProviderMessage(payload) { response in
+                    continuation.resume(returning: response)
+                }
+            } catch {
+                continuation.resume(returning: nil)
+            }
+        }
+    }
+
+    // MARK: - Persistence & Seamless v1.0.x Migration
+
+    private func loadConfigWithMigration() {
+        let fm = FileManager.default
+        let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+        let bundleID = Bundle.main.bundleIdentifier ?? "com.theslugger.yamabiko"
+
+        // Check our v2 path first, then legacy v1.0.x MyGo paths so upgrading never loses user nodes!
+        let candidates: [URL] = [
+            configURL,
+            appSupport?.appendingPathComponent("\(bundleID)/config.json"),
+            appSupport?.appendingPathComponent("yamabiko-ios/config.json"),
+        ].compactMap { $0 }
+
+        for url in candidates {
+            if let raw = try? Data(contentsOf: url),
+               var loaded = try? JSONDecoder().decode(AppConfig.self, from: raw) {
+                if loaded.deviceTunAddr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    loaded.deviceTunAddr = AppConfig.generateDeviceTunAddr()
+                }
+                if loaded.nodes.isEmpty {
+                    loaded.activeID = ""
+                } else if loaded.activeNode == nil {
+                    loaded.activeID = loaded.nodes[0].id
+                }
+                self.config = loaded
+                if url != configURL {
+                    saveConfig()
+                }
+                return
+            }
+        }
+        self.config = AppConfig()
+        saveConfig()
+    }
+
+    private func saveConfig() {
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        if let raw = try? enc.encode(config) {
+            try? raw.write(to: configURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        }
+    }
+}

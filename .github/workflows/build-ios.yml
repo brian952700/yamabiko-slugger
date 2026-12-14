@@ -1,20 +1,20 @@
-name: Build iOS IPA (MyGo + PacketTunnel)
+name: Build iOS IPA (Pure Swift v2)
 
 on:
   workflow_dispatch:
     inputs:
       bundle_id:
-        description: "主 App Bundle ID（扩展自动为 <bundle_id>.tunnel），留空则用 mygo.json 默认值"
+        description: "主 App Bundle ID（扩展自动为 <bundle_id>.tunnel），留空则使用默认值"
         required: false
         default: ""
       distribution:
         description: "打包模式：unsigned / development / ad-hoc / app-store（TestFlight）"
         required: false
-        default: "app-store"
+        default: "ad-hoc"
         type: choice
         options:
-          - app-store
           - ad-hoc
+          - app-store
           - development
           - unsigned
       build_number:
@@ -27,7 +27,7 @@ on:
         default: true
         type: boolean
   push:
-    branches: ["main", "master"]
+    branches: ["main", "master", "v2-swift"]
 
 jobs:
   build-ios:
@@ -36,19 +36,33 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Go
+      - name: Set up Go (for live Swift <-> Go tsubasa-stealth interop test only)
         uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
+          go-version-file: third_party/tsubasa/go.mod
 
       - name: Verify Xcode & iOS SDK
         run: |
           xcodebuild -version
-          xcrun --sdk iphoneos --show-sdk-path
           xcrun --sdk iphoneos --show-sdk-version
           xcrun --sdk iphoneos --show-sdk-build-version
+          swift --version
 
-      - name: Configure Bundle ID, build number & distribution
+      - name: Run TsubasaCore Swift tests & live Swift <-> Go interop suite
+        run: |
+          set -euo pipefail
+          cd Packages/TsubasaCore
+          swift run -c release TsubasaVerify
+          swift test -c release
+
+      - name: Install XcodeGen
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+
+      - name: Resolve build configuration
         id: cfg
         env:
           INPUT_BUNDLE_ID: ${{ github.event.inputs.bundle_id }}
@@ -64,13 +78,9 @@ jobs:
           HAS_ASC_KEY: ${{ secrets.ASC_KEY_ID != '' && secrets.ASC_ISSUER_ID != '' && secrets.ASC_API_KEY_P8 != '' }}
         run: |
           python3 - <<'PY'
-          import json, os, sys
+          import os, sys
 
-          cfg = json.load(open("mygo.json"))
-          bid = (os.environ.get("INPUT_BUNDLE_ID") or os.environ.get("SECRET_BUNDLE_ID") or "").strip()
-          if bid:
-              cfg["identifier"] = bid
-
+          bid = (os.environ.get("INPUT_BUNDLE_ID") or os.environ.get("SECRET_BUNDLE_ID") or "com.theslugger.yamabiko").strip()
           has_cert = os.environ.get("HAS_CERT") == "true"
           has_adhoc = os.environ.get("HAS_ADHOC_PROFILES") == "true"
           has_appstore = os.environ.get("HAS_APPSTORE_PROFILES") == "true"
@@ -80,50 +90,36 @@ jobs:
           if input_dist:
               dist = input_dist
           else:
-              # On git push, default to ad-hoc if Ad Hoc profiles exist, else unsigned
               dist = "ad-hoc" if (has_cert and has_adhoc) else "unsigned"
 
           if dist != "unsigned" and not has_cert:
-              print("ERROR: IOS_CERT_P12 secret not set for signed build.", file=sys.stderr)
-              sys.exit(1)
+              sys.exit("ERROR: IOS_CERT_P12 secret not set for signed build.")
           if dist == "app-store" and not has_appstore:
-              print("ERROR: IOS_APPSTORE_APP_PROFILE / IOS_APPSTORE_EXT_PROFILE secrets are required for app-store (TestFlight) builds.", file=sys.stderr)
-              sys.exit(1)
+              sys.exit("ERROR: IOS_APPSTORE_APP_PROFILE / IOS_APPSTORE_EXT_PROFILE required for app-store builds.")
           if dist in ("ad-hoc", "development") and not has_adhoc:
-              print("ERROR: IOS_APP_PROFILE / IOS_EXT_PROFILE secrets are required for ad-hoc/development builds.", file=sys.stderr)
-              sys.exit(1)
-
-          ios_cfg = cfg.setdefault("ios", {})
-          ios_cfg["distribution"] = dist
+              sys.exit("ERROR: IOS_APP_PROFILE / IOS_EXT_PROFILE required for ad-hoc/development builds.")
 
           raw_bn = (os.environ.get("INPUT_BUILD_NUM") or "").strip()
-          if raw_bn:
-              build_num = raw_bn
-          else:
-              cfg_bn = int(str(ios_cfg.get("buildNumber") or "1")) if str(ios_cfg.get("buildNumber") or "").isdigit() else 1
-              run_bn = int(os.environ.get("RUN_NUMBER") or "1")
-              build_num = str(max(cfg_bn, run_bn))
-          ios_cfg["buildNumber"] = build_num
-
+          run_bn = int(os.environ.get("RUN_NUMBER") or "1")
+          build_num = raw_bn if raw_bn else str(max(10, run_bn))
           team = (os.environ.get("APPLE_TEAM_ID") or "").strip()
-          if team and dist != "unsigned":
-              ios_cfg["team"] = team
-
-          json.dump(cfg, open("mygo.json", "w"), indent=2)
-
           upload_tf = (dist == "app-store" and has_asc and (os.environ.get("INPUT_UPLOAD_TF", "true").lower() == "true"))
+
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write(f"bundle_id={bid}\n")
+              out.write(f"ext_bundle_id={bid}.tunnel\n")
               out.write(f"signed={'true' if dist != 'unsigned' else 'false'}\n")
               out.write(f"dist={dist}\n")
               out.write(f"build_number={build_num}\n")
+              out.write(f"team_id={team}\n")
               out.write(f"validate_asc={'true' if (dist == 'app-store' and has_asc) else 'false'}\n")
               out.write(f"upload_testflight={'true' if upload_tf else 'false'}\n")
 
-          print("Effective mygo.json:")
-          print(json.dumps(cfg, indent=2))
+          print(f"BundleID={bid} Dist={dist} Build={build_num} Team={team} UploadTF={upload_tf}")
           PY
 
-      - name: Import Apple Signing Certificate & Provisioning Profiles (signed builds only)
+      - name: Import Apple Signing Certificate & Provisioning Profiles
+        id: sign
         if: steps.cfg.outputs.signed == 'true'
         env:
           DIST_MODE: ${{ steps.cfg.outputs.dist }}
@@ -146,97 +142,153 @@ jobs:
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KC_PASS" "$KEYCHAIN"
           security list-keychain -d user -s "$KEYCHAIN" login.keychain-db
 
-          PROF_DIR="$HOME/Library/MobileDevice/Provisioning Profiles"
-          mkdir -p "$PROF_DIR"
-          if [ "$DIST_MODE" = "app-store" ]; then
-            echo "$IOS_APPSTORE_APP_PROFILE" | base64 --decode > "$PROF_DIR/app.mobileprovision"
-            echo "$IOS_APPSTORE_EXT_PROFILE" | base64 --decode > "$PROF_DIR/ext.mobileprovision"
-          else
-            echo "$IOS_APP_PROFILE" | base64 --decode > "$PROF_DIR/app.mobileprovision"
-            echo "$IOS_EXT_PROFILE" | base64 --decode > "$PROF_DIR/ext.mobileprovision"
-          fi
-
-          python3 - "$PROF_DIR" "$DIST_MODE" <<'PY'
-          import json, os, plistlib, subprocess, sys
-          prof_dir, dist = sys.argv[1], sys.argv[2]
-          for label, fname in [("app", "app.mobileprovision"), ("ext", "ext.mobileprovision")]:
-              path = os.path.join(prof_dir, fname)
-              raw = subprocess.check_output(["security", "cms", "-D", "-i", path])
-              pl = plistlib.loads(raw)
-              ent = pl.get("Entitlements", {})
-              appid = ent.get("application-identifier", "")
-              has_devs = bool(pl.get("ProvisionedDevices"))
-              beta = bool(ent.get("beta-reports-active"))
-              print(f"[{label}] Name={pl.get('Name')} AppID={appid} Devices={len(pl.get('ProvisionedDevices', []))} beta-reports-active={beta}")
-              if dist == "app-store":
-                  if has_devs:
-                      sys.exit(f"ERROR: {label} profile is Ad Hoc/Dev (contains ProvisionedDevices), not App Store Connect!")
-                  if not beta:
-                      sys.exit(f"ERROR: {label} profile is missing beta-reports-active entitlement required for TestFlight!")
-
-          cfg = json.load(open("mygo.json"))
-          cfg["ios"]["provisioningProfile"] = os.path.join(prof_dir, "app.mobileprovision")
-          cfg["ios"]["extensions"][0]["provisioningProfile"] = os.path.join(prof_dir, "ext.mobileprovision")
-          json.dump(cfg, open("mygo.json", "w"), indent=2)
-          PY
-
-          security find-identity -v -p codesigning
-
-      - name: Run Go unit tests
-        run: go test -race . ./tunnelcore
-
-      - name: Build PacketTunnel.appex (Go tsubasa-stealth + Swift NEPacketTunnelProvider)
-        env:
-          IOS_BUILD_NUMBER: ${{ steps.cfg.outputs.build_number }}
-        run: ./ios/build-extension.sh
-
-      - name: Build iOS IPA with MyGo
-        run: go tool mygo build -platform ios
-
-      - name: Narrow NetworkExtension entitlement to packet-tunnel-provider & re-verify (signed builds)
-        if: steps.cfg.outputs.signed == 'true'
-        run: |
-          set -euo pipefail
-          IPA="$(cd dist/ios-arm64 && pwd)/$(ls dist/ios-arm64/*.ipa | head -n 1 | xargs basename)"
-          SIGN_ID="$(security find-identity -v -p codesigning | awk -F'"' '/Apple Distribution|iPhone Distribution|Apple Development/{print $2; exit}')"
+          SIGN_ID="$(security find-identity -v -p codesigning "$KEYCHAIN" | awk -F'"' '/Apple Distribution|iPhone Distribution|Apple Development/{print $2; exit}')"
           if [ -z "$SIGN_ID" ]; then
-            echo "ERROR: No codesigning identity found in keychain" >&2
+            echo "ERROR: No codesigning identity found" >&2
             exit 1
           fi
-          echo "Re-signing with trimmed NE entitlement using identity: $SIGN_ID"
-          WORK="$RUNNER_TEMP/resign-ipa"
-          rm -rf "$WORK" && mkdir -p "$WORK"
-          unzip -q "$IPA" -d "$WORK"
-          APP="$WORK/Payload/Yamabiko.app"
-          EXT="$APP/PlugIns/PacketTunnel.appex"
+          echo "Signing identity: $SIGN_ID"
 
-          trim_and_sign() {
-            local bundle="$1"
-            local ent_in="$2"
-            local ent_out="$3"
-            codesign -d --entitlements "$ent_in" --xml "$bundle"
-            python3 - "$ent_in" "$ent_out" <<'PY'
-          import plistlib, sys
-          src, dst = sys.argv[1], sys.argv[2]
-          with open(src, "rb") as f:
-              ent = plistlib.load(f)
-          if "com.apple.developer.networking.networkextension" in ent:
-              ent["com.apple.developer.networking.networkextension"] = ["packet-tunnel-provider"]
-          with open(dst, "wb") as f:
-              plistlib.dump(ent, f)
+          PROF_DIR="$HOME/Library/MobileDevice/Provisioning Profiles"
+          mkdir -p "$PROF_DIR"
+          TMP_APP="$RUNNER_TEMP/app.mobileprovision"
+          TMP_EXT="$RUNNER_TEMP/ext.mobileprovision"
+          if [ "$DIST_MODE" = "app-store" ]; then
+            echo "$IOS_APPSTORE_APP_PROFILE" | base64 --decode > "$TMP_APP"
+            echo "$IOS_APPSTORE_EXT_PROFILE" | base64 --decode > "$TMP_EXT"
+          else
+            echo "$IOS_APP_PROFILE" | base64 --decode > "$TMP_APP"
+            echo "$IOS_EXT_PROFILE" | base64 --decode > "$TMP_EXT"
+          fi
+
+          python3 - "$PROF_DIR" "$DIST_MODE" "$TMP_APP" "$TMP_EXT" "$SIGN_ID" <<'PY'
+          import os, plistlib, shutil, subprocess, sys
+          prof_dir, dist, app_src, ext_src, sign_id = sys.argv[1:6]
+          meta = {}
+          for label, src in [("app", app_src), ("ext", ext_src)]:
+              raw = subprocess.check_output(["security", "cms", "-D", "-i", src])
+              pl = plistlib.loads(raw)
+              uuid = pl["UUID"]
+              name = pl["Name"]
+              ent = pl.get("Entitlements", {})
+              has_devs = bool(pl.get("ProvisionedDevices"))
+              beta = bool(ent.get("beta-reports-active"))
+              print(f"[{label}] UUID={uuid} Name={name} AppID={ent.get('application-identifier')} Devices={len(pl.get('ProvisionedDevices', []))} beta={beta}")
+              if dist == "app-store":
+                  if has_devs:
+                      sys.exit(f"ERROR: {label} profile contains ProvisionedDevices (not App Store)!")
+                  if not beta:
+                      sys.exit(f"ERROR: {label} profile missing beta-reports-active!")
+              shutil.copyfile(src, os.path.join(prof_dir, f"{uuid}.mobileprovision"))
+              meta[label] = (uuid, name)
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write(f"sign_id={sign_id}\n")
+              out.write(f"app_uuid={meta['app'][0]}\n")
+              out.write(f"app_name={meta['app'][1]}\n")
+              out.write(f"ext_uuid={meta['ext'][0]}\n")
+              out.write(f"ext_name={meta['ext'][1]}\n")
           PY
-            codesign --force --sign "$SIGN_ID" --entitlements "$ent_out" --generate-entitlement-der "$bundle"
-          }
 
-          trim_and_sign "$EXT" "$WORK/ext-orig.plist" "$WORK/ext-trimmed.plist"
-          trim_and_sign "$APP" "$WORK/app-orig.plist" "$WORK/app-trimmed.plist"
-          codesign --verify --deep --strict -vv "$APP"
+      - name: Generate Xcode project via XcodeGen
+        run: |
+          xcodegen generate --spec project.yml
 
-          rm -f "$IPA"
-          (cd "$WORK" && ditto -c -k --sequesterRsrc --keepParent Payload "$IPA")
-          ls -lh "$IPA"
+      - name: Archive & Export Pure Swift iOS IPA
+        env:
+          SIGNED: ${{ steps.cfg.outputs.signed }}
+          DIST_MODE: ${{ steps.cfg.outputs.dist }}
+          BUNDLE_ID: ${{ steps.cfg.outputs.bundle_id }}
+          EXT_BUNDLE_ID: ${{ steps.cfg.outputs.ext_bundle_id }}
+          BUILD_NUM: ${{ steps.cfg.outputs.build_number }}
+          TEAM_ID: ${{ steps.cfg.outputs.team_id }}
+          SIGN_ID: ${{ steps.sign.outputs.sign_id }}
+          APP_UUID: ${{ steps.sign.outputs.app_uuid }}
+          EXT_UUID: ${{ steps.sign.outputs.ext_uuid }}
+        run: |
+          set -euo pipefail
+          ARCHIVE_PATH="$RUNNER_TEMP/Yamabiko.xcarchive"
+          EXPORT_DIR="$RUNNER_TEMP/export"
+          OUT_DIR="dist/ios-arm64"
+          mkdir -p "$OUT_DIR"
 
-      - name: Inspect built IPA metadata & signatures
+          if [ "$SIGNED" = "true" ]; then
+            xcodebuild archive \
+              -project Yamabiko.xcodeproj \
+              -scheme Yamabiko \
+              -configuration Release \
+              -destination "generic/platform=iOS" \
+              -archivePath "$ARCHIVE_PATH" \
+              APP_BUNDLE_ID="$BUNDLE_ID" \
+              EXT_BUNDLE_ID="$EXT_BUNDLE_ID" \
+              CURRENT_PROJECT_VERSION="$BUILD_NUM" \
+              DEVELOPMENT_TEAM="$TEAM_ID" \
+              CODE_SIGN_STYLE=Manual \
+              CODE_SIGN_IDENTITY="$SIGN_ID" \
+              APP_PROFILE_SPECIFIER="$APP_UUID" \
+              EXT_PROFILE_SPECIFIER="$EXT_UUID" \
+              | tee "$RUNNER_TEMP/archive.log" | tail -n 80
+
+            EXPORT_METHOD="$DIST_MODE"
+            if [ "$DIST_MODE" = "app-store" ]; then
+              EXPORT_METHOD="app-store-connect"
+            fi
+
+            cat > "$RUNNER_TEMP/ExportOptions.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+              <key>method</key>
+              <string>${EXPORT_METHOD}</string>
+              <key>signingStyle</key>
+              <string>manual</string>
+              <key>teamID</key>
+              <string>${TEAM_ID}</string>
+              <key>signingCertificate</key>
+              <string>${SIGN_ID}</string>
+              <key>stripSwiftSymbols</key>
+              <true/>
+              <key>compileBitcode</key>
+              <false/>
+              <key>provisioningProfiles</key>
+              <dict>
+                  <key>${BUNDLE_ID}</key>
+                  <string>${APP_UUID}</string>
+                  <key>${EXT_BUNDLE_ID}</key>
+                  <string>${EXT_UUID}</string>
+              </dict>
+          </dict>
+          </plist>
+          EOF
+
+            xcodebuild -exportArchive \
+              -archivePath "$ARCHIVE_PATH" \
+              -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" \
+              -exportPath "$EXPORT_DIR"
+
+            cp "$EXPORT_DIR"/*.ipa "$OUT_DIR/Yamabiko-2.0.0-${DIST_MODE}-b${BUILD_NUM}.ipa"
+          else
+            xcodebuild archive \
+              -project Yamabiko.xcodeproj \
+              -scheme Yamabiko \
+              -configuration Release \
+              -destination "generic/platform=iOS" \
+              -archivePath "$ARCHIVE_PATH" \
+              APP_BUNDLE_ID="$BUNDLE_ID" \
+              EXT_BUNDLE_ID="$EXT_BUNDLE_ID" \
+              CURRENT_PROJECT_VERSION="$BUILD_NUM" \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGN_IDENTITY=""
+
+            WORK="$RUNNER_TEMP/unsigned-ipa"
+            mkdir -p "$WORK/Payload"
+            cp -R "$ARCHIVE_PATH/Products/Applications/Yamabiko.app" "$WORK/Payload/"
+            (cd "$WORK" && ditto -c -k --sequesterRsrc --keepParent Payload "$(cd "$GITHUB_WORKSPACE/$OUT_DIR" && pwd)/Yamabiko-2.0.0-unsigned-b${BUILD_NUM}.ipa")
+          fi
+
+      - name: Inspect built Pure Swift IPA metadata, size & signatures
         run: |
           set -euo pipefail
           ls -lh dist/ios-arm64/
@@ -244,21 +296,26 @@ jobs:
           TMP="$RUNNER_TEMP/ipa-inspect"
           rm -rf "$TMP" && mkdir -p "$TMP"
           unzip -q "$IPA" -d "$TMP"
+          APP="$TMP/Payload/Yamabiko.app"
+          EXT="$APP/PlugIns/PacketTunnel.appex"
+          echo "=== Binary sizes ==="
+          du -sh "$APP" "$APP/Yamabiko" "$EXT" "$EXT/PacketTunnel"
           echo "=== Yamabiko.app Info.plist ==="
-          plutil -p "$TMP/Payload/Yamabiko.app/Info.plist"
+          plutil -p "$APP/Info.plist"
           echo "=== PacketTunnel.appex Info.plist ==="
-          plutil -p "$TMP/Payload/Yamabiko.app/PlugIns/PacketTunnel.appex/Info.plist"
-          echo "=== Vpn.framework Info.plist ==="
-          plutil -p "$TMP/Payload/Yamabiko.app/Frameworks/Vpn.framework/Info.plist" || true
+          plutil -p "$EXT/Info.plist"
           echo "=== Yamabiko.app Entitlements ==="
-          codesign -d --entitlements - "$TMP/Payload/Yamabiko.app" || true
+          codesign -d --entitlements - "$APP" || true
           echo "=== PacketTunnel.appex Entitlements ==="
-          codesign -d --entitlements - "$TMP/Payload/Yamabiko.app/PlugIns/PacketTunnel.appex" || true
+          codesign -d --entitlements - "$EXT" || true
+          if [ "${{ steps.cfg.outputs.signed }}" = "true" ]; then
+            codesign --verify --deep --strict -vv "$APP"
+          fi
 
       - name: Upload IPA Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Yamabiko-iOS-IPA-${{ steps.cfg.outputs.dist }}
+          name: Yamabiko-iOS-v2-Swift-${{ steps.cfg.outputs.dist }}
           path: dist/ios-arm64/*.ipa
           retention-days: 30
 

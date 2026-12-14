@@ -1,0 +1,379 @@
+import Foundation
+import os
+import TsubasaCore
+
+private func elapsedMs(since t0: ContinuousClock.Instant) -> Int {
+    let (s, a) = (ContinuousClock.now - t0).components
+    return Int(((Double(s) + Double(a) * 1e-18) * 1000.0).rounded())
+}
+
+// Standalone zero-dependency Swift + Live Go Interop verification suite
+// (runs directly under macOS Command Line Tools as well as Xcode CI).
+
+private var failures = 0
+
+private func check(_ cond: Bool, _ msg: String) {
+    if cond {
+        print("  [PASS] \(msg)")
+    } else {
+        fputs("  [FAIL] \(msg)\n", stderr)
+        failures += 1
+    }
+}
+
+private func hex(_ data: Data) -> String {
+    data.map { String(format: "%02x", $0) }.joined()
+}
+
+private func runGoldenVectors() throws {
+    print("=== 1. Golden Vectors vs Go tsubasa-stealth ===")
+
+    // Argon2id DerivePSK (64 MiB, t=3, p=4)
+    let pskCases: [(String, String)] = [
+        ("", "907a115508b7acec14018bb840ec9cde066b1182a99971c0a05e1c9f3f6e713b"),
+        ("yamabiko-test-secret", "9f2ee840e09cbe2d00c6f3d6982347a83ef08ecc8e975dad3e9179977099a039"),
+        ("你好世界-tsubasa-2026!", "48b8bd514d5226deca9d903a311c180d00cb409f430ea3e8ebb91b1f261cf878"),
+    ]
+    for (pw, expected) in pskCases {
+        let t0 = ContinuousClock.now
+        let got = Argon2id.derivePSKHex(password: pw)
+        let ms = elapsedMs(since: t0)
+        check(got == expected, "Argon2id DerivePSK(\"\(pw)\") matches Go bit-for-bit (\(ms) ms)")
+        if got != expected {
+            fputs("    got:      \(got)\n    expected: \(expected)\n", stderr)
+        }
+    }
+
+    // HKDF handshakeKey
+    let psk = ConfigParsers.decodeHex("9f2ee840e09cbe2d00c6f3d6982347a83ef08ecc8e975dad3e9179977099a039")!
+    let bind = Data("0123456789abcdef0123456789abcdef".utf8)
+    let hk = TsubasaCrypto.handshakeKey(psk: psk, bind: bind)
+    let hkHex = hk.withUnsafeBytes { raw in raw.map { String(format: "%02x", $0) }.joined() }
+    check(hkHex == "e1d8acb3ce5085ef80b00f00d08af6cfbe2626a1148e3d4cd239cd2445bf6139", "HKDF-Expand handshakeKey matches Go")
+
+    // Obfuscator QUIC / DTLS / TLS / Plain
+    let expectedInner = ConfigParsers.decodeHex("12345678aabbccdd0102030405060708090a")!
+    let goWrapped = ConfigParsers.decodeHex("645a6326041809ec03458a0f4953e321f05e8ed74963570849597f81cb36606a7b2e47")!
+    let obf = Obfuscator(psk: psk, mode: .quic)
+    check((try obf.unwrap(goWrapped)) == expectedInner, "Obfuscator AES-256-CTR unwraps Go QUIC vector bit-exact")
+
+    let swWrapped = obf.wrap(expectedInner)
+    check((swWrapped[0] & 0xC0) == 0x40 && swWrapped[1...4] == goWrapped[1...4], "Obfuscator QUIC 1-RTT header & DCID match Go")
+    for m in ObfsMode.allCases {
+        obf.mode = m
+        let w = obf.wrap(expectedInner)
+        let u = try obf.unwrap(w)
+        check(w.count == expectedInner.count + 17 && u == expectedInner, "Obfuscator roundtrip mode=\(m.rawValue)")
+    }
+
+    // GF(256) FEC Encoder + FrameCodec + Decoder erasure recovery
+    let enc = FECEncoder()
+    let s0 = Data("packet-zero-hello".utf8)
+    let s1 = Data("packet-one-world-longer-payload!".utf8)
+    let s2 = Data("pkt2".utf8)
+    _ = enc.addSource(s0)
+    _ = enc.addSource(s1)
+    _ = enc.addSource(s2)
+    let (metas, coded) = enc.seal(repairs: 2)
+    check(
+        metas[0] == RepairMeta(gen: 0, k: 3, e: 34, seed: 1)
+            && hex(coded[0]) == "00e6b2bc4db965742d2b60ba3c9c1cad6c323cde8547db428ad6136d8fde856d80a7",
+        "GF(256) FEC repair #0 matches Go bit-for-bit"
+    )
+    check(
+        metas[1] == RepairMeta(gen: 0, k: 3, e: 34, seed: 40504)
+            && hex(coded[1]) == "0099d618a786f1813bf78ef71efe8102afc71e86919cf9e310ec0ad76f8691d7eeb0",
+        "GF(256) FEC repair #1 matches Go bit-for-bit"
+    )
+
+    let df = try FrameCodec.buildData(Data("hello".utf8), seq: 42, padTo: 16)
+    check(hex(df) == "0100050000002a68656c6c6f00000000", "FrameCodec DATA matches Go bit-for-bit")
+    let rf = FrameCodec.buildFecRepair(gen: metas[0].gen, k: metas[0].k, e: metas[0].e, seed: metas[0].seed, coded: coded[0])
+    check(
+        hex(rf) == "0800000000000300220000000100e6b2bc4db965742d2b60ba3c9c1cad6c323cde8547db428ad6136d8fde856d80a7",
+        "FrameCodec FECREPAIR matches Go bit-for-bit"
+    )
+
+    let dec = FECDecoder()
+    let direct = dec.addSource(gen: 0, idx: 1, payload: s1)
+    let r0 = dec.addRepair(metas[0], coded: coded[0])
+    let r1 = dec.addRepair(metas[1], coded: coded[1])
+    let byIdx = Dictionary(uniqueKeysWithValues: r1.map { ($0.idx, $0) })
+    check(
+        direct.count == 1 && r0.isEmpty && r1.count == 2 && byIdx[0]?.payload == s0 && byIdx[2]?.payload == s2,
+        "GF(256) Gauss-Jordan FEC recovers 2/3 dropped sources cleanly"
+    )
+
+    // ReplayWindow + ReorderBuffer
+    var rw = ReplayWindow()
+    check(
+        rw.admit(0) == .accepted && rw.admit(0) == .duplicate && rw.admit(9000) == .accepted
+            && rw.admit(872) == .tooOld && rw.admit(873) == .accepted,
+        "RFC 6479 8128-counter anti-replay window"
+    )
+    let rb = ReorderBuffer(start: 0, maxDepth: 16, hold: .milliseconds(40))
+    rb.acceptLate(.seconds(1))
+    let t0: ContinuousClock.Instant = .now
+    check(
+        rb.push(seq: 0, payload: Data([0]), now: t0) == [Data([0])]
+            && rb.push(seq: 2, payload: Data([2]), now: t0).isEmpty
+            && rb.push(seq: 1, payload: Data([1]), now: t0) == [Data([1]), Data([2])]
+            && rb.push(seq: 4, payload: Data([4]), now: t0).isEmpty
+            && rb.flush(now: t0 + .milliseconds(45)) == [Data([4])]
+            && rb.push(seq: 3, payload: Data([3]), now: t0 + .milliseconds(100)) == [Data([3])],
+        "ReorderBuffer resequences, skips timed-out gaps, and admits late FEC repairs"
+    )
+}
+
+private struct InteropPorts: Decodable {
+    let udp_port: Int
+    let lossy_port: Int
+    let tls_port: Int
+    let sni: String
+}
+
+private func makeFakeIPv4Packet(seq: UInt32, payloadSize: Int = 180) -> Data {
+    var bytes = [UInt8](repeating: 0, count: 20 + payloadSize)
+    bytes[0] = 0x45
+    let totalLen = UInt16(bytes.count)
+    bytes[2] = UInt8(totalLen >> 8)
+    bytes[3] = UInt8(totalLen & 0xFF)
+    bytes[8] = 64
+    bytes[9] = 17
+    bytes[12] = 10; bytes[13] = 9; bytes[14] = 0; bytes[15] = 42
+    bytes[16] = 1; bytes[17] = 1; bytes[18] = 1; bytes[19] = 1
+    bytes[20] = UInt8(truncatingIfNeeded: seq >> 24)
+    bytes[21] = UInt8(truncatingIfNeeded: seq >> 16)
+    bytes[22] = UInt8(truncatingIfNeeded: seq >> 8)
+    bytes[23] = UInt8(truncatingIfNeeded: seq)
+    for i in 24..<bytes.count {
+        bytes[i] = UInt8(truncatingIfNeeded: Int(seq) &+ i)
+    }
+    return Data(bytes)
+}
+
+private func extractSeq(from pkt: Data) -> UInt32? {
+    guard pkt.count >= 24 else { return nil }
+    let b = pkt.startIndex
+    return (UInt32(pkt[b + 20]) << 24)
+        | (UInt32(pkt[b + 21]) << 16)
+        | (UInt32(pkt[b + 22]) << 8)
+        | UInt32(pkt[b + 23])
+}
+
+private func runLiveGoInterop() throws {
+    #if os(macOS)
+    print("\n=== 2. Live End-to-End Swift TsubasaEngine <-> Real Go tsubasa-stealth Server ===")
+    let fileURL = URL(fileURLWithPath: #filePath)
+    let repoRoot = fileURL
+        .deletingLastPathComponent() // TsubasaVerify
+        .deletingLastPathComponent() // Tests
+        .deletingLastPathComponent() // TsubasaCore
+        .deletingLastPathComponent() // Packages
+        .deletingLastPathComponent() // repo root
+    let tsubasaDir = repoRoot.appendingPathComponent("third_party/tsubasa")
+    guard FileManager.default.fileExists(atPath: tsubasaDir.appendingPathComponent("tools/interopserver/main.go").path) else {
+        print("  [SKIP] third_party/tsubasa interopserver not found")
+        return
+    }
+
+    let proc = Process()
+    proc.currentDirectoryURL = tsubasaDir
+    proc.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+    proc.arguments = ["go", "run", "./tools/interopserver", "-password", "yamabiko-test-secret", "-drop-every", "7"]
+    let inPipe = Pipe()
+    let outPipe = Pipe()
+    let errPipe = Pipe()
+    proc.standardInput = inPipe
+    proc.standardOutput = outPipe
+    proc.standardError = errPipe
+    try proc.run()
+    defer {
+        try? inPipe.fileHandleForWriting.close()
+        proc.terminate()
+        proc.waitUntilExit()
+    }
+
+    let lineSem = DispatchSemaphore(value: 0)
+    let lineBox = OSAllocatedUnfairLock<Data>(initialState: Data())
+    DispatchQueue.global().async {
+        var acc = Data()
+        while true {
+            let chunk = outPipe.fileHandleForReading.availableData
+            if chunk.isEmpty { break }
+            acc.append(chunk)
+            if let nl = acc.firstIndex(of: 0x0A) {
+                let firstLine = Data(acc[..<nl])
+                lineBox.withLock { $0 = firstLine }
+                lineSem.signal()
+                return
+            }
+        }
+        lineSem.signal()
+    }
+    guard lineSem.wait(timeout: .now() + 25.0) == .success else {
+        check(false, "Go interopserver startup")
+        return
+    }
+    let jsonLine = lineBox.withLock { $0 }
+    guard !jsonLine.isEmpty else {
+        let errText = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        check(false, "Go interopserver failed: \(errText)")
+        return
+    }
+    let ports = try JSONDecoder().decode(InteropPorts.self, from: jsonLine)
+    let pskHex = "9f2ee840e09cbe2d00c6f3d6982347a83ef08ecc8e975dad3e9179977099a039"
+
+    // 2A. UDP + QUIC + 4-path + FEC + HARQ
+    do {
+        let engine = TsubasaEngine()
+        defer { engine.stop() }
+        let recLock = OSAllocatedUnfairLock<[UInt32: Data]>(initialState: [:])
+        let done = DispatchSemaphore(value: 0)
+        let cfg = TunnelConfig(
+            name: "Go-UDP-4Path",
+            server: "127.0.0.1:\(ports.udp_port)",
+            pskHex: pskHex,
+            transport: "udp",
+            portHop: "",
+            paths: 4,
+            obfsEnabled: true,
+            obfsPrefix: "quic",
+            fecEnabled: true,
+            fecGen: 8,
+            fecMin: 2,
+            fecMax: 4,
+            fecHARQ: true,
+            reorder: true
+        )
+        try engine.start(config: cfg) { pkts in
+            let hit = recLock.withLock { map -> Bool in
+                let prev = map.count
+                for p in pkts {
+                    if let seq = extractSeq(from: p) { map[seq] = p }
+                }
+                return prev < 80 && map.count >= 80
+            }
+            if hit { done.signal() }
+        }
+        var sent: [UInt32: Data] = [:]
+        for i in UInt32(0)..<80 {
+            let p = makeFakeIPv4Packet(seq: i, payloadSize: 200)
+            sent[i] = p
+            engine.pushPackets([p])
+        }
+        let ok = done.wait(timeout: .now() + 5.0) == .success
+        let got = recLock.withLock { $0 }
+        let exact = ok && got.count == 80 && sent.allSatisfy { got[$0.key] == $0.value }
+        let snap = engine.telemetrySnapshot()
+        check(
+            exact && snap.transport == "udp" && snap.paths.count == 4,
+            "UDP + QUIC obfs + 4-path + FEC: echoed 80/80 byte-exact IPv4 packets (paths=\(snap.paths.count), delivered=\(snap.stats.delivered))"
+        )
+    }
+
+    // 2B. UDP + QUIC + 14% Artificial Erasure -> Swift GF(256) FEC + HARQ Recovery
+    do {
+        let engine = TsubasaEngine()
+        defer { engine.stop() }
+        let recLock = OSAllocatedUnfairLock<Set<UInt32>>(initialState: [])
+        let done = DispatchSemaphore(value: 0)
+        let cfg = TunnelConfig(
+            name: "Go-UDP-Lossy",
+            server: "127.0.0.1:\(ports.lossy_port)",
+            pskHex: pskHex,
+            transport: "udp",
+            portHop: "",
+            paths: 1,
+            obfsEnabled: true,
+            obfsPrefix: "quic",
+            fecEnabled: true,
+            fecGen: 8,
+            fecMin: 2,
+            fecMax: 4,
+            fecHARQ: true,
+            reorder: true
+        )
+        try engine.start(config: cfg) { pkts in
+            let hit = recLock.withLock { set -> Bool in
+                let prev = set.count
+                for p in pkts {
+                    if let seq = extractSeq(from: p) { set.insert(seq) }
+                }
+                return prev < 64 && set.count >= 64
+            }
+            if hit { done.signal() }
+        }
+        for i in UInt32(0)..<64 {
+            engine.pushPackets([makeFakeIPv4Packet(seq: i, payloadSize: 180)])
+            if i % 8 == 7 {
+                Thread.sleep(forTimeInterval: 0.04)
+            }
+        }
+        let ok = done.wait(timeout: .now() + 6.0) == .success
+        let gotCount = recLock.withLock { $0.count }
+        let snap = engine.telemetrySnapshot()
+        check(
+            ok && gotCount == 64 && snap.stats.recovered > 0,
+            "14% packet-loss erasure proxy: recovered 64/64 (0.00% residual! FEC reconstructed \(snap.stats.recovered) pkts)"
+        )
+    }
+
+    // 2C. TCP/TLS Fallback (against real Go StreamServer with TLS + SNI)
+    do {
+        let engine = TsubasaEngine()
+        defer { engine.stop() }
+        let recLock = OSAllocatedUnfairLock<[UInt32: Data]>(initialState: [:])
+        let done = DispatchSemaphore(value: 0)
+        let cfg = TunnelConfig(
+            name: "Go-TCP-TLS",
+            server: "127.0.0.1:\(ports.tls_port)",
+            pskHex: pskHex,
+            transport: "tcp",
+            tcpSNI: ports.sni,
+            tcpInsecure: true,
+            portHop: "",
+            paths: 1,
+            obfsEnabled: false,
+            fecEnabled: false
+        )
+        try engine.start(config: cfg) { pkts in
+            let hit = recLock.withLock { map -> Bool in
+                let prev = map.count
+                for p in pkts {
+                    if let seq = extractSeq(from: p) { map[seq] = p }
+                }
+                return prev < 40 && map.count >= 40
+            }
+            if hit { done.signal() }
+        }
+        var sent: [UInt32: Data] = [:]
+        for i in UInt32(0)..<40 {
+            let p = makeFakeIPv4Packet(seq: i, payloadSize: 300)
+            sent[i] = p
+            engine.pushPackets([p])
+        }
+        let ok = done.wait(timeout: .now() + 5.0) == .success
+        let got = recLock.withLock { $0 }
+        let exact = ok && got.count == 40 && sent.allSatisfy { got[$0.key] == $0.value }
+        let snap = engine.telemetrySnapshot()
+        check(
+            exact && snap.transport == "tcp/tls",
+            "TCP/TLS StreamServer fallback: echoed 40/40 byte-exact IPv4 packets over TLS (sni=\(ports.sni))"
+        )
+    }
+    #endif
+}
+
+do {
+    try runGoldenVectors()
+    try runLiveGoInterop()
+    if failures > 0 {
+        fputs("\nFAILED: \(failures) check(s) failed\n", stderr)
+        exit(1)
+    }
+    print("\nALL CHECKS PASSED!")
+} catch {
+    fputs("FATAL ERROR: \(error)\n", stderr)
+    exit(1)
+}

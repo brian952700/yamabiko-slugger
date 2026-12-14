@@ -1,0 +1,360 @@
+import Foundation
+import Network
+import os
+
+/// Length-delimited TCP / TLS stream transport matching `tsubasa/streamconn` and
+/// `tsubasa/relay/stream.go` (`StreamClient`).
+///
+/// Wire format: repeated `[uint16_be len][message bytes]`.
+/// FEC, obfuscation, and drop-window padding are OFF on stream transport.
+final class TCPTLSStream: @unchecked Sendable {
+    private static let streamBeatSeconds: Double = 5.0
+    private static let streamDeadSeconds: Double = 20.0
+    private static let handshakeTimeoutSeconds: Double = 10.0
+
+    private let conn: NWConnection
+    private let queue: DispatchQueue
+    private let onMessage: @Sendable (Data) -> Void
+    private let onDisconnect: @Sendable (String) -> Void
+
+    private struct State {
+        var closed: Bool = false
+        var recvBuf: Data = Data()
+        var lastRX: ContinuousClock.Instant = .now
+        var peerArmed: Bool = false
+        var pulseTimer: DispatchSourceTimer?
+    }
+    private let stateLock = OSAllocatedUnfairLock(initialState: State())
+
+    /// Connects TCP (optionally wrapped in TLS with strict CA or opt-in insecure verification),
+    /// completes the 1-RTT tsubasa handshake, and returns `(session, stream)`.
+    static func dialAndHandshake(
+        endpoint: ServerEndpoint,
+        psk: Data,
+        sni: String,
+        insecure: Bool,
+        queue: DispatchQueue,
+        onMessage: @escaping @Sendable (Data) -> Void,
+        onDisconnect: @escaping @Sendable (String) -> Void
+    ) throws -> (session: TsubasaSession, stream: TCPTLSStream) {
+        let tcpOpts = NWProtocolTCP.Options()
+        tcpOpts.noDelay = true
+        tcpOpts.enableKeepalive = true
+        tcpOpts.keepaliveIdle = 15
+        tcpOpts.keepaliveInterval = 5
+        tcpOpts.keepaliveCount = 3
+
+        let params: NWParameters
+        let trimmedSNI = sni.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedSNI.isEmpty {
+            let tlsOpts = NWProtocolTLS.Options()
+            let secOpts = tlsOpts.securityProtocolOptions
+            sec_protocol_options_set_min_tls_protocol_version(secOpts, .TLSv12)
+            trimmedSNI.withCString { cStr in
+                sec_protocol_options_set_tls_server_name(secOpts, cStr)
+            }
+            "http/1.1".withCString { cStr in
+                sec_protocol_options_add_tls_application_protocol(secOpts, cStr)
+            }
+            if insecure {
+                sec_protocol_options_set_verify_block(secOpts, { _, _, completion in
+                    completion(true)
+                }, queue)
+            }
+            params = NWParameters(tls: tlsOpts, tcp: tcpOpts)
+        } else {
+            params = NWParameters(tls: nil, tcp: tcpOpts)
+        }
+
+        let nwEndpoint = NWEndpoint.hostPort(
+            host: NWEndpoint.Host(endpoint.host),
+            port: NWEndpoint.Port(rawValue: endpoint.port)!
+        )
+        let conn = NWConnection(to: nwEndpoint, using: params)
+
+        // Wait synchronously for TCP + TLS ready (bounded by handshakeTimeoutSeconds).
+        let readySem = DispatchSemaphore(value: 0)
+        let readyResult = OSAllocatedUnfairLock<Error?>(initialState: nil)
+        let signaled = OSAllocatedUnfairLock<Bool>(initialState: false)
+
+        conn.stateUpdateHandler = { state in
+            switch state {
+            case .ready:
+                let first = signaled.withLock { s -> Bool in
+                    if s { return false }
+                    s = true
+                    return true
+                }
+                if first { readySem.signal() }
+            case .failed(let err):
+                let first = signaled.withLock { s -> Bool in
+                    if s { return false }
+                    s = true
+                    return true
+                }
+                if first {
+                    readyResult.withLock { $0 = err }
+                    readySem.signal()
+                }
+            case .cancelled:
+                let first = signaled.withLock { s -> Bool in
+                    if s { return false }
+                    s = true
+                    return true
+                }
+                if first {
+                    readyResult.withLock { $0 = TsubasaEngineError.cancelled }
+                    readySem.signal()
+                }
+            default:
+                break
+            }
+        }
+        conn.start(queue: queue)
+
+        if readySem.wait(timeout: .now() + handshakeTimeoutSeconds) == .timedOut {
+            conn.cancel()
+            throw TsubasaEngineError.handshakeTimeout
+        }
+        if let err = readyResult.withLock({ $0 }) {
+            conn.cancel()
+            throw TsubasaEngineError.handshakeFailed("TCP/TLS connect: \(err.localizedDescription)")
+        }
+
+        // Send [uint16_be len][Handshake-Init]
+        let initiator = try TsubasaInitiator(psk: psk, caps: 0)
+        let hello = try initiator.makeHello()
+        try syncSendFramed(conn: conn, msg: hello, timeout: handshakeTimeoutSeconds)
+
+        // Read [uint16_be len][Handshake-Resp]
+        let resp = try syncReadFramed(conn: conn, timeout: handshakeTimeoutSeconds)
+        let session = try initiator.finish(response: resp)
+
+        let stream = TCPTLSStream(
+            conn: conn,
+            queue: queue,
+            onMessage: onMessage,
+            onDisconnect: onDisconnect
+        )
+        return (session, stream)
+    }
+
+    private static func syncSendFramed(conn: NWConnection, msg: Data, timeout: Double) throws {
+        let framed = frameMessage(msg)
+        let sem = DispatchSemaphore(value: 0)
+        let sendErr = OSAllocatedUnfairLock<Error?>(initialState: nil)
+        conn.send(content: framed, completion: .contentProcessed { err in
+            if let err { sendErr.withLock { $0 = err } }
+            sem.signal()
+        })
+        if sem.wait(timeout: .now() + timeout) == .timedOut {
+            conn.cancel()
+            throw TsubasaEngineError.handshakeTimeout
+        }
+        if let err = sendErr.withLock({ $0 }) {
+            conn.cancel()
+            throw TsubasaEngineError.handshakeFailed("stream write: \(err.localizedDescription)")
+        }
+    }
+
+    private static func syncReadExact(conn: NWConnection, count: Int, timeout: Double) throws -> Data {
+        var acc = Data(capacity: count)
+        let deadline = ContinuousClock.now + .milliseconds(Int(timeout * 1000))
+        while acc.count < count {
+            let rem = durationSeconds(deadline - .now)
+            if rem <= 0 {
+                conn.cancel()
+                throw TsubasaEngineError.handshakeTimeout
+            }
+            let need = count - acc.count
+            let sem = DispatchSemaphore(value: 0)
+            let chunkLock = OSAllocatedUnfairLock<(Data?, Error?, Bool)>(initialState: (nil, nil, false))
+            conn.receive(minimumIncompleteLength: 1, maximumLength: need) { data, _, isComplete, err in
+                chunkLock.withLock { $0 = (data, err, isComplete) }
+                sem.signal()
+            }
+            if sem.wait(timeout: .now() + rem) == .timedOut {
+                conn.cancel()
+                throw TsubasaEngineError.handshakeTimeout
+            }
+            let (data, err, isComplete) = chunkLock.withLock { $0 }
+            if let data, !data.isEmpty {
+                acc.append(data)
+            }
+            if let err {
+                conn.cancel()
+                throw TsubasaEngineError.handshakeFailed("stream read: \(err.localizedDescription)")
+            }
+            if isComplete && acc.count < count {
+                conn.cancel()
+                throw TsubasaEngineError.handshakeFailed("stream EOF during handshake")
+            }
+        }
+        return acc
+    }
+
+    private static func syncReadFramed(conn: NWConnection, timeout: Double) throws -> Data {
+        let hdr = try syncReadExact(conn: conn, count: 2, timeout: timeout)
+        let msgLen = (Int(hdr[hdr.startIndex]) << 8) | Int(hdr[hdr.startIndex + 1])
+        guard msgLen > 0 && msgLen <= 65535 else {
+            conn.cancel()
+            throw TsubasaEngineError.handshakeFailed("invalid stream message length \(msgLen)")
+        }
+        return try syncReadExact(conn: conn, count: msgLen, timeout: timeout)
+    }
+
+    private static func frameMessage(_ msg: Data) -> Data {
+        var out = Data(capacity: 2 + msg.count)
+        let n = UInt16(msg.count)
+        out.append(UInt8(truncatingIfNeeded: n >> 8))
+        out.append(UInt8(truncatingIfNeeded: n))
+        out.append(msg)
+        return out
+    }
+
+    private init(
+        conn: NWConnection,
+        queue: DispatchQueue,
+        onMessage: @escaping @Sendable (Data) -> Void,
+        onDisconnect: @escaping @Sendable (String) -> Void
+    ) {
+        self.conn = conn
+        self.queue = queue
+        self.onMessage = onMessage
+        self.onDisconnect = onDisconnect
+
+        conn.stateUpdateHandler = { [weak self] state in
+            switch state {
+            case .failed(let err):
+                self?.triggerDisconnect("stream failed: \(err.localizedDescription)")
+            case .cancelled:
+                self?.triggerDisconnect("stream cancelled")
+            default:
+                break
+            }
+        }
+
+        scheduleReceive()
+    }
+
+    func startPulse(sendKeepalive: @escaping @Sendable () -> Data) {
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + Self.streamBeatSeconds, repeating: Self.streamBeatSeconds)
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            let silentDead: Bool = self.stateLock.withLock { st in
+                guard !st.closed else { return false }
+                return st.peerArmed && durationSeconds(.now - st.lastRX) > Self.streamDeadSeconds
+            }
+            if silentDead {
+                self.triggerDisconnect("stream silent > \(Int(Self.streamDeadSeconds))s")
+                return
+            }
+            self.send(sendKeepalive())
+        }
+        let ok = stateLock.withLock { st -> Bool in
+            guard !st.closed else { return false }
+            st.pulseTimer = timer
+            return true
+        }
+        if ok {
+            timer.resume()
+        } else {
+            timer.cancel()
+        }
+    }
+
+    func noteAuthenticated(sawKeepalive: Bool) {
+        stateLock.withLock { st in
+            st.lastRX = .now
+            if sawKeepalive {
+                st.peerArmed = true
+            }
+        }
+    }
+
+    func send(_ msg: Data) {
+        let closed = stateLock.withLock { $0.closed }
+        guard !closed, msg.count <= 0xFFFF else { return }
+        let framed = Self.frameMessage(msg)
+        conn.send(content: framed, completion: .contentProcessed { [weak self] err in
+            if let err {
+                self?.triggerDisconnect("stream write: \(err.localizedDescription)")
+            }
+        })
+    }
+
+    func close() {
+        let timer = stateLock.withLock { st -> DispatchSourceTimer? in
+            if st.closed { return nil }
+            st.closed = true
+            let t = st.pulseTimer
+            st.pulseTimer = nil
+            return t
+        }
+        timer?.cancel()
+        conn.stateUpdateHandler = nil
+        conn.cancel()
+    }
+
+    private func scheduleReceive() {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, err in
+            guard let self else { return }
+            let closed = self.stateLock.withLock { $0.closed }
+            if closed { return }
+
+            if let data, !data.isEmpty {
+                let messages = self.extractFrames(appending: data)
+                for m in messages {
+                    self.onMessage(m)
+                }
+            }
+            if let err {
+                self.triggerDisconnect("stream read: \(err.localizedDescription)")
+                return
+            }
+            if isComplete {
+                self.triggerDisconnect("stream closed by peer")
+                return
+            }
+            self.scheduleReceive()
+        }
+    }
+
+    private func extractFrames(appending chunk: Data) -> [Data] {
+        stateLock.withLock { st in
+            st.recvBuf.append(chunk)
+            var out: [Data] = []
+            while st.recvBuf.count >= 2 {
+                let b = st.recvBuf.startIndex
+                let msgLen = (Int(st.recvBuf[b]) << 8) | Int(st.recvBuf[b + 1])
+                if st.recvBuf.count < 2 + msgLen {
+                    break
+                }
+                let start = b + 2
+                let end = start + msgLen
+                out.append(Data(st.recvBuf[start..<end]))
+                st.recvBuf.removeFirst(2 + msgLen)
+            }
+            if st.recvBuf.isEmpty {
+                st.recvBuf = Data()
+            }
+            return out
+        }
+    }
+
+    private func triggerDisconnect(_ reason: String) {
+        let shouldFire = stateLock.withLock { st -> Bool in
+            if st.closed { return false }
+            st.closed = true
+            st.pulseTimer?.cancel()
+            st.pulseTimer = nil
+            return true
+        }
+        if shouldFire {
+            conn.stateUpdateHandler = nil
+            conn.cancel()
+            onDisconnect(reason)
+        }
+    }
+}
