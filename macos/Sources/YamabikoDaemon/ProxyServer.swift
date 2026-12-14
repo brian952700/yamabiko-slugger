@@ -152,13 +152,18 @@ final class LocalProxyServer: @unchecked Sendable {
             return
         }
 
-        let targetAddr: in_addr
+        enum ResolvedTarget {
+            case ipv4(in_addr)
+            case ipv6Direct(in6_addr)
+        }
+
+        let target: ResolvedTarget
         switch atyp {
         case 0x01: // IPv4
             guard let ipBytes = readExact(clientFD, count: 4) else { return }
             let raw = (UInt32(ipBytes[0]) << 24) | (UInt32(ipBytes[1]) << 16)
                 | (UInt32(ipBytes[2]) << 8) | UInt32(ipBytes[3])
-            targetAddr = in_addr(s_addr: raw.bigEndian)
+            target = .ipv4(in_addr(s_addr: raw.bigEndian))
         case 0x03: // DomainName
             guard let lenByte = readExact(clientFD, count: 1),
                   let domainBytes = readExact(clientFD, count: Int(lenByte[0])),
@@ -172,7 +177,18 @@ final class LocalProxyServer: @unchecked Sendable {
                 _ = writeAll(clientFD, bytes: [0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
                 return
             }
-            targetAddr = resolved
+            target = .ipv4(resolved)
+        case 0x04: // IPv6 (allow direct loopback/LAN; reject public IPv6 over IPv4-only tunnel)
+            guard let ip6Bytes = readExact(clientFD, count: 16) else { return }
+            var addr6 = in6_addr()
+            withUnsafeMutableBytes(of: &addr6) { dst in
+                for i in 0..<16 { dst[i] = ip6Bytes[i] }
+            }
+            guard TunnelDNSResolver.isLocalOrPrivateIPv6(addr6) else {
+                _ = writeAll(clientFD, bytes: [0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                return
+            }
+            target = .ipv6Direct(addr6)
         default:
             _ = writeAll(clientFD, bytes: [0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
             return
@@ -181,7 +197,14 @@ final class LocalProxyServer: @unchecked Sendable {
         guard let portBytes = readExact(clientFD, count: 2) else { return }
         let port = (UInt16(portBytes[0]) << 8) | UInt16(portBytes[1])
 
-        guard let remoteFD = dialBoundTCP(target: targetAddr, port: port, binding: binding) else {
+        let remoteFD: Int32?
+        switch target {
+        case .ipv4(let ip):
+            remoteFD = dialTCP(target: ip, port: port, binding: binding)
+        case .ipv6Direct(let ip6):
+            remoteFD = dialDirectIPv6TCP(target: ip6, port: port)
+        }
+        guard let remoteFD else {
             _ = writeAll(clientFD, bytes: [0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
             return
         }
@@ -206,13 +229,7 @@ final class LocalProxyServer: @unchecked Sendable {
         if method == "CONNECT" {
             let (host, port) = splitHostPort(target, defaultPort: 443)
             guard !host.isEmpty,
-                  let ip = resolver.resolveIPv4(
-                    host: host,
-                    ifIndex: binding.ifIndex,
-                    bindIP: binding.bindIP,
-                    dnsServers: binding.dnsServers
-                  ),
-                  let remoteFD = dialBoundTCP(target: ip, port: port, binding: binding) else {
+                  let remoteFD = dialHost(host: host, port: port, binding: binding) else {
                 _ = writeAll(clientFD, bytes: Array("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n".utf8))
                 return
             }
@@ -228,13 +245,7 @@ final class LocalProxyServer: @unchecked Sendable {
             return
         }
         let port = UInt16(url.port ?? 80)
-        guard let ip = resolver.resolveIPv4(
-            host: host,
-            ifIndex: binding.ifIndex,
-            bindIP: binding.bindIP,
-            dnsServers: binding.dnsServers
-        ),
-              let remoteFD = dialBoundTCP(target: ip, port: port, binding: binding) else {
+        guard let remoteFD = dialHost(host: host, port: port, binding: binding) else {
             _ = writeAll(clientFD, bytes: Array("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n".utf8))
             return
         }
@@ -252,9 +263,28 @@ final class LocalProxyServer: @unchecked Sendable {
         spliceBidirectional(clientFD, remoteFD)
     }
 
-    // MARK: - Outbound Socket Bound via IP_BOUND_IF -> utun
+    // MARK: - Outbound Socket (Direct for Loopback/LAN, IP_BOUND_IF -> utun for Public Internet)
 
-    private func dialBoundTCP(target: in_addr, port: UInt16, binding: TargetBinding) -> Int32? {
+    private func dialHost(host rawHost: String, port: UInt16, binding: TargetBinding) -> Int32? {
+        let host = rawHost.trimmingCharacters(in: CharacterSet(charactersIn: "[] \t\r\n"))
+        guard !host.isEmpty else { return nil }
+        var addr6 = in6_addr()
+        if host.contains(":"), host.withCString({ inet_pton(AF_INET6, $0, &addr6) == 1 }) {
+            guard TunnelDNSResolver.isLocalOrPrivateIPv6(addr6) else { return nil }
+            return dialDirectIPv6TCP(target: addr6, port: port)
+        }
+        guard let ip = resolver.resolveIPv4(
+            host: host,
+            ifIndex: binding.ifIndex,
+            bindIP: binding.bindIP,
+            dnsServers: binding.dnsServers
+        ) else {
+            return nil
+        }
+        return dialTCP(target: ip, port: port, binding: binding)
+    }
+
+    private func dialTCP(target: in_addr, port: UInt16, binding: TargetBinding) -> Int32? {
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
         guard fd >= 0 else { return nil }
 
@@ -262,26 +292,30 @@ final class LocalProxyServer: @unchecked Sendable {
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size))
 
-        var idx = binding.ifIndex
-        guard setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &idx, socklen_t(MemoryLayout<UInt32>.size)) == 0 else {
-            Darwin.close(fd)
-            return nil
-        }
-
-        // Bind source IP to utun's inner IP (e.g. 10.9.0.2)
-        var local = sockaddr_in()
-        local.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        local.sin_family = sa_family_t(AF_INET)
-        local.sin_port = 0
-        _ = binding.bindIP.withCString { inet_pton(AF_INET, $0, &local.sin_addr) }
-        let bRC = withUnsafePointer(to: &local) { ptr in
-            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                Darwin.bind(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+        // CRITICAL: Never shove localhost (127.0.0.0/8) or private LAN targets into `utun`!
+        // Local gateways (e.g. local AI proxies, dev servers, LAN hosts) connect directly.
+        if !TunnelDNSResolver.isLocalOrPrivateIPv4(target) {
+            var idx = binding.ifIndex
+            guard setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &idx, socklen_t(MemoryLayout<UInt32>.size)) == 0 else {
+                Darwin.close(fd)
+                return nil
             }
-        }
-        guard bRC == 0 else {
-            Darwin.close(fd)
-            return nil
+
+            // Bind source IP to utun's inner IP (e.g. 10.9.0.2)
+            var local = sockaddr_in()
+            local.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            local.sin_family = sa_family_t(AF_INET)
+            local.sin_port = 0
+            _ = binding.bindIP.withCString { inet_pton(AF_INET, $0, &local.sin_addr) }
+            let bRC = withUnsafePointer(to: &local) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    Darwin.bind(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            guard bRC == 0 else {
+                Darwin.close(fd)
+                return nil
+            }
         }
 
         // Non-blocking connect with 10s poll timeout
@@ -306,6 +340,51 @@ final class LocalProxyServer: @unchecked Sendable {
             }
             var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
             guard Darwin.poll(&pfd, 1, 10_000) > 0 else {
+                Darwin.close(fd)
+                return nil
+            }
+            var soErr: Int32 = 0
+            var errLen = socklen_t(MemoryLayout<Int32>.size)
+            getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &errLen)
+            if soErr != 0 {
+                Darwin.close(fd)
+                return nil
+            }
+        }
+
+        if flags >= 0 { _ = fcntl(fd, F_SETFL, flags & ~O_NONBLOCK) }
+        return fd
+    }
+
+    private func dialDirectIPv6TCP(target: in6_addr, port: UInt16) -> Int32? {
+        let fd = Darwin.socket(AF_INET6, SOCK_STREAM, IPPROTO_TCP)
+        guard fd >= 0 else { return nil }
+
+        var one: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size))
+
+        let flags = fcntl(fd, F_GETFL, 0)
+        if flags >= 0 { _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK) }
+
+        var remote = sockaddr_in6()
+        remote.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+        remote.sin6_family = sa_family_t(AF_INET6)
+        remote.sin6_port = port.bigEndian
+        remote.sin6_addr = target
+
+        let cRC = withUnsafePointer(to: &remote) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.connect(fd, sa, socklen_t(MemoryLayout<sockaddr_in6>.size))
+            }
+        }
+        if cRC < 0 {
+            if errno != EINPROGRESS {
+                Darwin.close(fd)
+                return nil
+            }
+            var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+            guard Darwin.poll(&pfd, 1, 5_000) > 0 else {
                 Darwin.close(fd)
                 return nil
             }
@@ -428,6 +507,16 @@ final class LocalProxyServer: @unchecked Sendable {
     }
 
     private func splitHostPort(_ s: String, defaultPort: UInt16) -> (String, UInt16) {
+        if s.hasPrefix("[") {
+            if let close = s.firstIndex(of: "]") {
+                let host = String(s[s.index(after: s.startIndex)..<close])
+                let rest = s[s.index(after: close)...]
+                if rest.hasPrefix(":"), let p = UInt16(rest.dropFirst()) {
+                    return (host, p)
+                }
+                return (host, defaultPort)
+            }
+        }
         if let colon = s.lastIndex(of: ":"), let p = UInt16(s[s.index(after: colon)...]) {
             return (String(s[..<colon]), p)
         }

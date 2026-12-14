@@ -115,6 +115,7 @@ final class MacAppState {
 
         loadConfigWithLegacyMigration()
         loadPrefs()
+        syncSystemProxyState()
         startPolling()
     }
 
@@ -203,7 +204,11 @@ final class MacAppState {
             let status: DaemonStatusDTO = try await postJSON(path: "/connect", body: reqBody)
             resetMetricsBuffers()
             applyDaemonStatus(status)
-            if prefs.autoSystemProxy && prefs.routingMode == .proxy {
+            if prefs.routingMode == .tun {
+                if systemProxyEnabled || isLocalSystemProxyActive() {
+                    setSystemProxy(enabled: false)
+                }
+            } else if prefs.autoSystemProxy {
                 setSystemProxy(enabled: true)
             }
             showToast("已连接到「\(node.name)」")
@@ -217,7 +222,7 @@ final class MacAppState {
         isBusy = true
         defer { isBusy = false }
 
-        if systemProxyEnabled {
+        if systemProxyEnabled || isLocalSystemProxyActive() {
             setSystemProxy(enabled: false)
         }
         _ = try? await postEmpty(path: "/disconnect")
@@ -231,6 +236,9 @@ final class MacAppState {
         savePrefs()
         guard isConnected, daemonOnline else {
             activeMode = mode
+            if mode == .tun && (systemProxyEnabled || isLocalSystemProxyActive()) {
+                setSystemProxy(enabled: false)
+            }
             return
         }
         isBusy = true
@@ -238,7 +246,7 @@ final class MacAppState {
         do {
             let status: DaemonStatusDTO = try await postJSON(path: "/mode", body: DaemonModeDTO(mode: mode.rawValue))
             applyDaemonStatus(status)
-            if mode == .tun && systemProxyEnabled {
+            if mode == .tun && (systemProxyEnabled || isLocalSystemProxyActive()) {
                 setSystemProxy(enabled: false)
             }
             showToast("已切换为\(mode.title)")
@@ -347,12 +355,43 @@ final class MacAppState {
 
     // MARK: - macOS System Proxy Control
 
+    /// Standard loopback, mDNS, and RFC 1918 LAN bypass rules (matching Shadowrocket / Clash / Surge)
+    /// so local gateways (WKWebView apps, localhost APIs, dev servers, corporate LAN) never enter the proxy.
+    private static let defaultProxyBypassDomains: [String] = [
+        "127.0.0.1",
+        "localhost",
+        "*.local",
+        "::1",
+        "fe80::/10",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "169.254.0.0/16",
+        "100.64.0.0/10",
+        "198.18.0.0/15",
+        "captive.apple.com",
+    ]
+
+    func syncSystemProxyState() {
+        systemProxyEnabled = isLocalSystemProxyActive()
+    }
+
+    private func isLocalSystemProxyActive() -> Bool {
+        guard let svc = primaryNetworkService() else { return false }
+        let web = runShell("/usr/sbin/networksetup", ["-getwebproxy", svc]).out
+        let socks = runShell("/usr/sbin/networksetup", ["-getsocksfirewallproxy", svc]).out
+        let webOn = web.contains("Enabled: Yes") && web.contains("Server: 127.0.0.1") && web.contains("Port: \(prefs.httpPort)")
+        let socksOn = socks.contains("Enabled: Yes") && socks.contains("Server: 127.0.0.1") && socks.contains("Port: \(prefs.socksPort)")
+        return webOn || socksOn
+    }
+
     func setSystemProxy(enabled: Bool) {
         guard let svc = primaryNetworkService() else {
             showToast("未找到当前活跃网络接口")
             return
         }
         if enabled {
+            _ = runShell("/usr/sbin/networksetup", ["-setproxybypassdomains", svc] + Self.defaultProxyBypassDomains)
             _ = runShell("/usr/sbin/networksetup", ["-setwebproxy", svc, "127.0.0.1", "\(prefs.httpPort)"])
             _ = runShell("/usr/sbin/networksetup", ["-setsecurewebproxy", svc, "127.0.0.1", "\(prefs.httpPort)"])
             _ = runShell("/usr/sbin/networksetup", ["-setsocksfirewallproxy", svc, "127.0.0.1", "\(prefs.socksPort)"])

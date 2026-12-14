@@ -21,10 +21,20 @@ final class TunnelDNSResolver: @unchecked Sendable {
         let host = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !host.isEmpty else { return nil }
 
+        // Localhost always resolves to 127.0.0.1 (never query 1.1.1.1 over utun!).
+        if host == "localhost" || host.hasSuffix(".localhost") {
+            return in_addr(s_addr: UInt32(0x7F00_0001).bigEndian)
+        }
+
         // Direct IPv4 literal?
         var literal = in_addr()
         if host.withCString({ inet_pton(AF_INET, $0, &literal) == 1 }) {
             return literal
+        }
+
+        // mDNS (.local) or unqualified local hostnames: resolve via local OS resolver.
+        if host.hasSuffix(".local") || !host.contains(".") {
+            return resolveSystemIPv4(host: host)
         }
 
         // Cache hit?
@@ -44,7 +54,60 @@ final class TunnelDNSResolver: @unchecked Sendable {
                 return ip
             }
         }
+
+        // Fallback for private/corporate intranet domains (only resolvable by local LAN DNS).
+        if let localIP = resolveSystemIPv4(host: host), Self.isLocalOrPrivateIPv4(localIP) {
+            return localIP
+        }
         return nil
+    }
+
+    /// Returns `true` for loopback, RFC 1918 LAN, link-local, CGNAT, and multicast addresses
+    /// that must connect directly on the host instead of being forced into `utun`.
+    static func isLocalOrPrivateIPv4(_ addr: in_addr) -> Bool {
+        let ip = UInt32(bigEndian: addr.s_addr)
+        let a = (ip >> 24) & 0xFF
+        let b = (ip >> 16) & 0xFF
+        if a == 127 || a == 0 { return true }                          // 127.0.0.0/8, 0.0.0.0/8
+        if a == 10 {
+            // Keep the tunnel virtual subnet 10.9.0.0/24 routable via utun if explicitly addressed.
+            return !((ip & 0xFFFF_FF00) == 0x0A09_0000)
+        }
+        if a == 172 && (b >= 16 && b <= 31) { return true }            // 172.16.0.0/12
+        if a == 192 && b == 168 { return true }                        // 192.168.0.0/16
+        if a == 169 && b == 254 { return true }                        // 169.254.0.0/16
+        if a == 100 && (b >= 64 && b <= 127) { return true }           // 100.64.0.0/10
+        if a == 198 && (b == 18 || b == 19) { return true }            // 198.18.0.0/15 (benchmark/fake-ip)
+        if a >= 224 { return true }                                    // 224.0.0.0/4 multicast + reserved
+        return false
+    }
+
+    static func isLocalOrPrivateIPv6(_ addr: in6_addr) -> Bool {
+        var copy = addr
+        return withUnsafeBytes(of: &copy) { raw in
+            guard raw.count == 16 else { return false }
+            // ::1 loopback
+            var isLoopback = true
+            for i in 0..<15 where raw[i] != 0 { isLoopback = false; break }
+            if isLoopback && raw[15] == 1 { return true }
+            // fe80::/10 link-local
+            if raw[0] == 0xFE && (raw[1] & 0xC0) == 0x80 { return true }
+            // fc00::/7 unique local (ULA)
+            if (raw[0] & 0xFE) == 0xFC { return true }
+            return false
+        }
+    }
+
+    private func resolveSystemIPv4(host: String) -> in_addr? {
+        var hints = addrinfo()
+        hints.ai_family = AF_INET
+        hints.ai_socktype = SOCK_STREAM
+        var res: UnsafeMutablePointer<addrinfo>?
+        guard getaddrinfo(host, nil, &hints, &res) == 0, let first = res else { return nil }
+        defer { freeaddrinfo(res) }
+        return first.pointee.ai_addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { sin in
+            sin.pointee.sin_addr
+        }
     }
 
     func clearCache() {

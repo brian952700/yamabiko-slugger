@@ -183,6 +183,16 @@ final class UTUNDevice: @unchecked Sendable {
         }
     }
 
+    private static let globalBypassSubnets = [
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "169.254.0.0/16",
+        "100.64.0.0/10",
+        "198.18.0.0/15",
+        "224.0.0.0/4",
+    ]
+
     /// Live-switches between Proxy Mode (scoped route only) and Global TUN Mode (system-wide split default routes).
     func setGlobalTUN(enabled: Bool, serverHost: String, dnsServers: [String]) throws {
         let already = stateLock.withLock { $0.globalEnabled }
@@ -198,9 +208,11 @@ final class UTUNDevice: @unchecked Sendable {
                 _ = Self.runCmd("/sbin/route", ["-n", "delete", "-host", serverIP])
                 _ = Self.runCmd("/sbin/route", ["-n", "add", "-host", serverIP, gw])
             }
-            for lan in ["192.168.0.0/16", "172.16.0.0/12", "169.254.0.0/16"] {
+            for lan in Self.globalBypassSubnets {
                 _ = Self.runCmd("/sbin/route", ["-n", "add", "-net", lan, gw])
             }
+            // Ensure tunnel virtual subnet stays bound to utunX (more specific /24 overrides 10.0.0.0/8).
+            _ = Self.runCmd("/sbin/route", ["-n", "change", "-net", "\(tunNetwork)/\(prefixLen)", "-interface", name])
             _ = Self.runCmd("/sbin/route", ["-n", "add", "-net", "0.0.0.0/1", "-interface", name])
             _ = Self.runCmd("/sbin/route", ["-n", "add", "-net", "128.0.0.0/1", "-interface", name])
 
@@ -251,7 +263,7 @@ final class UTUNDevice: @unchecked Sendable {
         _ = Self.runCmd("/sbin/route", ["-n", "delete", "-net", "0.0.0.0/1", "-interface", name])
         _ = Self.runCmd("/sbin/route", ["-n", "delete", "-net", "128.0.0.0/1", "-interface", name])
         if let gw = info.1 {
-            for lan in ["192.168.0.0/16", "172.16.0.0/12", "169.254.0.0/16"] {
+            for lan in Self.globalBypassSubnets {
                 _ = Self.runCmd("/sbin/route", ["-n", "delete", "-net", lan, gw])
             }
         }
