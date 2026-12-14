@@ -1,0 +1,395 @@
+package com.theslugger.yamabiko.model
+
+import android.net.Uri
+import com.theslugger.tsubasa.transport.ServerEndpoint
+import com.theslugger.tsubasa.transport.TunnelConfig
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+import java.net.URLEncoder
+import java.util.Locale
+import kotlin.math.ceil
+import kotlin.math.roundToInt
+import kotlin.random.Random
+
+@Serializable
+data class NodeConfig(
+    val id: String = "node-${System.nanoTime()}",
+    val name: String = "",
+    val server: String = "",
+    val password: String = "",
+    @SerialName("tun_addr") val tunAddr: String = "",
+    @SerialName("tun_mtu") val tunMTU: Int = 1280,
+    val transport: String = "auto",
+    @SerialName("tcp_sni") val tcpSNI: String = "",
+    @SerialName("tcp_insecure") val tcpInsecure: Boolean = false,
+    @SerialName("port_hop") val portHop: String = "15000-15999",
+    @SerialName("port_hop_interval") val portHopInterval: String = "120s",
+    val paths: Int = 4,
+    @SerialName("obfs_enabled") val obfsEnabled: Boolean = true,
+    @SerialName("obfs_prefix") val obfsPrefix: String = "quic",
+    @SerialName("fec_enabled") val fecEnabled: Boolean = true,
+    @SerialName("fec_gen") val fecGen: Int = 16,
+    @SerialName("fec_min") val fecMin: Int = 1,
+    @SerialName("fec_target") val fecTarget: Double = 0.001,
+    @SerialName("fec_harq") val fecHARQ: Boolean = true,
+    val reorder: Boolean = true,
+    val keepalive: String = "15s",
+    val dns: List<String> = listOf("1.1.1.1", "8.8.8.8")
+) {
+    val obfsDisplayName: String
+        get() = when (obfsPrefix.lowercase()) {
+            "quic" -> "QUIC 伪装"
+            "dtls" -> "DTLS 伪装"
+            "tls" -> "TLS 伪装"
+            "none", "plain" -> "随机流"
+            else -> "QUIC 伪装"
+        }
+
+    val obfsShortName: String
+        get() = when (obfsPrefix.lowercase()) {
+            "quic" -> "QUIC"
+            "dtls" -> "DTLS"
+            "tls" -> "TLS"
+            "none", "plain" -> "随机流"
+            else -> "QUIC"
+        }
+
+    /** Lossless `tsubasa://` share URI interoperable across iOS, macOS, and Android Yamabiko clients. */
+    val shareURI: String
+        get() {
+            val ep = ServerEndpoint.parse(server)
+            val hostPart = if (ep != null) {
+                if (ep.host.contains(":")) "[${ep.host}]:${ep.port}" else "${ep.host}:${ep.port}"
+            } else server
+            val userPart = if (password.isNotEmpty()) "${URLEncoder.encode(password, "UTF-8").replace("+", "%20")}@" else ""
+            val params = ArrayList<String>()
+            if (obfsEnabled) {
+                val p = obfsPrefix.ifEmpty { "quic" }.lowercase()
+                params.add("obfs=$p")
+            }
+            val tr = transport.lowercase()
+            if (tr == "tcp" || tr == "udp") params.add("transport=$tr")
+            val hop = portHop.trim()
+            if (hop.isNotEmpty()) params.add("hop=${URLEncoder.encode(hop, "UTF-8")}")
+            val sni = tcpSNI.trim()
+            if (sni.isNotEmpty()) params.add("sni=${URLEncoder.encode(sni, "UTF-8")}")
+            if (paths in 1..8 && paths != 4) params.add("paths=$paths")
+            val query = if (params.isEmpty()) "" else "?${params.joinToString("&")}"
+            val frag = if (name.isNotEmpty()) "#${URLEncoder.encode(name, "UTF-8").replace("+", "%20")}" else ""
+            return "tsubasa://$userPart$hostPart$query$frag"
+        }
+
+    fun toTunnelConfig(pskHex: String, deviceTunAddr: String): TunnelConfig {
+        val effTun = tunAddr.trim().ifEmpty { deviceTunAddr.ifEmpty { "10.9.0.42/24" } }
+        return TunnelConfig(
+            name = name.ifEmpty { server },
+            server = server,
+            pskHex = pskHex,
+            tunAddr = effTun,
+            tunMTU = if (tunMTU in 1200..1500) tunMTU else 1280,
+            transport = transport.ifEmpty { "auto" },
+            tcpSNI = tcpSNI,
+            tcpInsecure = tcpInsecure,
+            portHop = portHop,
+            portHopInterval = portHopInterval.ifEmpty { "120s" },
+            paths = paths.coerceIn(1, 8),
+            obfsEnabled = obfsEnabled,
+            obfsPrefix = obfsPrefix.ifEmpty { "quic" },
+            fecEnabled = fecEnabled,
+            fecGen = if (fecGen > 0) fecGen else 16,
+            fecMin = if (fecMin > 0) fecMin else 1,
+            fecMax = 4,
+            fecTarget = if (fecTarget > 0.0) fecTarget else 0.001,
+            fecHARQ = fecHARQ,
+            reorder = reorder,
+            keepalive = keepalive.ifEmpty { "15s" },
+            dns = dns.ifEmpty { listOf("1.1.1.1", "8.8.8.8") },
+            maxWire = 1360
+        )
+    }
+
+    companion object {
+        fun emptyTemplate(): NodeConfig = NodeConfig(id = "node-${System.currentTimeMillis()}-${Random.nextInt(1000, 9999)}")
+
+        fun parseImport(raw: String, customName: String = ""): NodeConfig {
+            val s = raw.trim()
+            if (s.isEmpty()) throw IllegalArgumentException("请输入 tsubasa:// 节点链接或 主机:端口")
+            var n = emptyTemplate()
+
+            if (s.lowercase().startsWith("tsubasa://")) {
+                val uri = Uri.parse(s)
+                val host = uri.host?.takeIf { it.isNotEmpty() }
+                    ?: throw IllegalArgumentException("无效的 tsubasa:// 链接，请检查主机与端口")
+                val port = uri.port
+                if (port <= 0) throw IllegalArgumentException("无效的 tsubasa:// 链接，请检查端口")
+                val serverStr = if (host.contains(":")) "[$host]:$port" else "$host:$port"
+                val pw = uri.userInfo ?: ""
+
+                var obfsEnabled = true
+                var obfsPrefix = "quic"
+                var transport = "auto"
+                var sni = ""
+                var hop = "15000-15999"
+                var tunAddr = ""
+                var paths = 4
+
+                for (k in uri.queryParameterNames) {
+                    val v = uri.getQueryParameter(k)?.trim() ?: ""
+                    when (k.lowercase()) {
+                        "obfs" -> if (v.isNotEmpty()) {
+                            obfsEnabled = true
+                            obfsPrefix = v.lowercase()
+                        }
+                        "transport" -> if (v.isNotEmpty()) transport = v.lowercase()
+                        "sni" -> if (v.isNotEmpty()) sni = v
+                        "hop" -> hop = if (v.equals("none", true) || v.equals("off", true)) "" else v
+                        "tun" -> if (v.isNotEmpty()) tunAddr = v
+                        "paths" -> v.toIntOrNull()?.let { if (it in 1..8) paths = it }
+                    }
+                }
+                val prefName = customName.trim()
+                val fragName = uri.fragment?.trim().orEmpty()
+                val finalName = when {
+                    prefName.isNotEmpty() -> prefName
+                    fragName.isNotEmpty() -> fragName
+                    else -> host
+                }
+                return n.copy(
+                    name = finalName,
+                    server = serverStr,
+                    password = pw,
+                    tunAddr = tunAddr,
+                    transport = transport,
+                    tcpSNI = sni,
+                    tcpInsecure = false,
+                    portHop = hop,
+                    paths = paths,
+                    obfsEnabled = obfsEnabled,
+                    obfsPrefix = obfsPrefix
+                )
+            }
+
+            val eq = s.indexOf('=')
+            val serverStr: String
+            val nameStr: String
+            if (eq > 0) {
+                nameStr = s.substring(0, eq).trim()
+                serverStr = s.substring(eq + 1).trim()
+            } else {
+                serverStr = s
+                val prefName = customName.trim()
+                nameStr = prefName.ifEmpty { ServerEndpoint.parse(s)?.host ?: s }
+            }
+            if (ServerEndpoint.parse(serverStr) == null) {
+                throw IllegalArgumentException("格式错误：需要包含 主机:端口")
+            }
+            return n.copy(name = nameStr, server = serverStr)
+        }
+    }
+}
+
+@Serializable
+enum class AppearancePreference(val title: String) {
+    @SerialName("system") SYSTEM("自动"),
+    @SerialName("light") LIGHT("浅色"),
+    @SerialName("dark") DARK("深色")
+}
+
+@Serializable
+data class LookTheme(
+    val line: Int = 0,
+    val appearance: AppearancePreference = AppearancePreference.SYSTEM
+)
+
+@Serializable
+data class AppConfig(
+    @SerialName("active_id") val activeID: String = "",
+    @SerialName("device_tun_addr") val deviceTunAddr: String = generateDeviceTunAddr(),
+    val nodes: List<NodeConfig> = emptyList(),
+    val look: LookTheme = LookTheme()
+) {
+    val activeNode: NodeConfig?
+        get() = nodes.firstOrNull { it.id == activeID } ?: nodes.firstOrNull()
+
+    companion object {
+        fun generateDeviceTunAddr(): String = "10.9.0.${Random.nextInt(16, 251)}/24"
+    }
+}
+
+data class ShinkansenLine(
+    val id: Int,
+    val name: String,
+    val kana: String,
+    val lightHex: Long,
+    val darkHex: Long
+) {
+    companion object {
+        val all = listOf(
+            ShinkansenLine(0, "Yamabiko", "やまびこ", 0xFF008803L, 0xFF30D158L),
+            ShinkansenLine(1, "Tsubasa",  "つばさ",   0xFF6A3D9AL, 0xFFBF5AF2L),
+            ShinkansenLine(2, "Hayabusa", "はやぶさ", 0xFF00866BL, 0xFF40C8E0L),
+            ShinkansenLine(3, "Komachi",  "こまち",   0xFFC8102EL, 0xFFFF375FL),
+            ShinkansenLine(4, "Kagayaki", "かがやき", 0xFF0071E3L, 0xFF0A84FFL),
+            ShinkansenLine(5, "Toki",     "とき",     0xFFD9457AL, 0xFFFF6482L)
+        )
+
+        fun line(at: Int): ShinkansenLine = all.getOrElse(at) { all[0] }
+    }
+}
+
+data class ScorecardSample(
+    val timestampMs: Long,
+    val rttMs: Double,
+    val minRttMs: Double,
+    val lossRatio: Double,
+    val delivered: Long,
+    val recovered: Long
+)
+
+data class ScorecardSummary(
+    val modeText: String = "未连接",
+    val rawLossPct: Double = 0.0,
+    val maskedPct: Double = 0.0,
+    val residualLossPct: Double = 0.0,
+    val recoveredCount: Long = 0L,
+    val score: Int = 100,
+    val grade: String = "A",
+    val verdict: String = "链路健康",
+    val jitterMs: Double = 0.0,
+    val hasSamples: Boolean = false
+) {
+    companion object {
+        fun compute(samples: List<ScorecardSample>): ScorecardSummary {
+            val first = samples.firstOrNull() ?: return ScorecardSummary()
+            val last = samples.last()
+            val avgLoss = samples.sumOf { it.lossRatio } / samples.size.toDouble()
+            val dDel = maxOf(0L, last.delivered - first.delivered)
+            val dRec = maxOf(0L, last.recovered - first.recovered)
+
+            val masked: Double
+            val modeText: String
+            when {
+                dDel >= 10L -> {
+                    masked = minOf(1.0, dRec.toDouble() / dDel.toDouble())
+                    modeText = "60s Δ${Formatters.compactCount(dRec)}/${Formatters.compactCount(dDel)}"
+                }
+                last.delivered > 0L -> {
+                    masked = minOf(1.0, last.recovered.toDouble() / last.delivered.toDouble())
+                    modeText = "累计 ${Formatters.compactCount(last.recovered)}/${Formatters.compactCount(last.delivered)}"
+                }
+                else -> {
+                    masked = 0.0
+                    modeText = "采样中…"
+                }
+            }
+
+            val residual = maxOf(0.0, avgLoss - masked)
+            val rtts = samples.map { it.rttMs }.filter { it > 0.0 }.sorted()
+            val p95 = if (rtts.isEmpty()) last.rttMs else rtts[minOf(rtts.size - 1, (rtts.size * 0.95).toInt())]
+            var winMin = last.minRttMs
+            for (s in samples) {
+                if (s.minRttMs > 0.0 && (winMin == 0.0 || s.minRttMs < winMin)) winMin = s.minRttMs
+            }
+
+            var scoreDouble = 100.0 - minOf(60.0, residual * 100.0 * 12.0)
+            var jitter = 0.0
+            if (winMin > 0.0 && p95 > winMin) {
+                jitter = p95 - winMin
+                scoreDouble -= minOf(25.0, (jitter / winMin) * 100.0 * 0.5)
+            }
+            val score = maxOf(0, scoreDouble.roundToInt())
+            val (grade, verdict) = when {
+                score >= 90 -> "A" to "链路健康"
+                score >= 75 -> "B" to "链路良好"
+                score >= 60 -> "C" to "链路可用"
+                score >= 40 -> "D" to "链路降级"
+                else -> "F" to "链路较差"
+            }
+
+            return ScorecardSummary(
+                modeText = modeText,
+                rawLossPct = avgLoss * 100.0,
+                maskedPct = masked * 100.0,
+                residualLossPct = residual * 100.0,
+                recoveredCount = last.recovered,
+                score = score,
+                grade = grade,
+                verdict = verdict,
+                jitterMs = jitter,
+                hasSamples = true
+            )
+        }
+    }
+}
+
+data class ThroughputPoint(
+    val timestampMs: Long,
+    val downMbps: Double,
+    val upMbps: Double
+)
+
+object Formatters {
+    fun bytes(n: Long): String {
+        val units = arrayOf("B", "KB", "MB", "GB", "TB")
+        var v = maxOf(0L, n).toDouble()
+        var i = 0
+        while (v >= 1024.0 && i < units.lastIndex) {
+            v /= 1024.0
+            i++
+        }
+        return if (i == 0 || v >= 100.0) String.format(Locale.US, "%.0f %s", v, units[i])
+        else String.format(Locale.US, "%.1f %s", v, units[i])
+    }
+
+    fun compactCount(n: Long): String {
+        if (n < 10_000L) return n.toString()
+        val d = n.toDouble()
+        return when {
+            d < 1_000_000.0 -> String.format(Locale.US, if (d >= 100_000.0) "%.0fK" else "%.1fK", d / 1_000.0)
+            d < 1_000_000_000.0 -> String.format(Locale.US, if (d >= 100_000_000.0) "%.0fM" else "%.2fM", d / 1_000_000.0)
+            else -> String.format(Locale.US, "%.2fB", d / 1_000_000_000.0)
+        }
+    }
+
+    fun rtt(ms: Double): String = when {
+        ms <= 0.0 -> "-- ms"
+        ms >= 10_000.0 -> String.format(Locale.US, "%.1f s", ms / 1000.0)
+        else -> "${ms.roundToInt()} ms"
+    }
+
+    fun duration(sec: Int): String {
+        if (sec <= 0) return "--"
+        val d = sec / 86400
+        val h = (sec % 86400) / 3600
+        val m = (sec % 3600) / 60
+        val s = sec % 60
+        return when {
+            d > 0 -> "${d}d ${h}h"
+            h > 0 -> "${h}h ${m}m"
+            m > 0 -> "${m}m ${s}s"
+            else -> "${s}s"
+        }
+    }
+
+    fun speedMbps(mbps: Double): String = when {
+        mbps < 0.001 -> "0 Kbps"
+        mbps < 1.0 -> "${(mbps * 1000.0).roundToInt()} Kbps"
+        mbps < 10.0 -> String.format(Locale.US, "%.2f Mbps", mbps)
+        mbps < 100.0 -> String.format(Locale.US, "%.1f Mbps", mbps)
+        else -> String.format(Locale.US, "%.0f Mbps", mbps)
+    }
+
+    fun niceCeiling(peak: Double): Double {
+        val padded = maxOf(0.1, peak * 1.25)
+        val steps = doubleArrayOf(0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0, 1000.0)
+        for (s in steps) if (padded <= s) return s
+        return ceil(padded / 100.0) * 100.0
+    }
+
+    fun axisSpeedLabel(mbps: Double): String = when {
+        mbps <= 0.0001 -> "0"
+        mbps < 1.0 -> "${(mbps * 1000.0).roundToInt()}K"
+        mbps < 10.0 -> String.format(Locale.US, "%.1fM", mbps)
+        else -> "${mbps.roundToInt()}M"
+    }
+}

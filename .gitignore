@@ -12,3 +12,11 @@ dist/
 *.cer
 *.mobileprovision
 .DS_Store
+android/.gradle/
+android/local.properties
+android/dist/
+android/**/build/
+*.apk
+*.aab
+*.jks
+*.keystore
