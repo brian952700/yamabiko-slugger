@@ -207,25 +207,32 @@ mod imp {
                     Err(_) => return,
                 };
 
-                let tx_menu = tx.clone();
-                MenuEvent::set_event_handler(Some(move |ev: MenuEvent| {
-                    if ev.id == id_open {
-                        let _ = tx_menu.send(TrayCommand::OpenWindow);
-                    } else if ev.id == id_toggle {
-                        let _ = tx_menu.send(TrayCommand::ToggleConnection);
-                    } else if ev.id == id_quit {
-                        let _ = tx_menu.send(TrayCommand::Quit);
-                    }
-                }));
+                let tx_menu = parking_lot::Mutex::new(tx.clone());
+                let menu_handler: std::sync::Arc<dyn Fn(MenuEvent) + Send + Sync> =
+                    std::sync::Arc::new(move |ev: MenuEvent| {
+                        let cmd = if ev.id == id_open {
+                            Some(TrayCommand::OpenWindow)
+                        } else if ev.id == id_toggle {
+                            Some(TrayCommand::ToggleConnection)
+                        } else if ev.id == id_quit {
+                            Some(TrayCommand::Quit)
+                        } else {
+                            None
+                        };
+                        if let Some(c) = cmd {
+                            let _ = tx_menu.lock().send(c);
+                        }
+                    });
+                MenuEvent::set_event_handler(Some(menu_handler));
 
-                let tx_icon = tx;
+                let tx_icon = parking_lot::Mutex::new(tx);
                 TrayIconEvent::set_event_handler(Some(move |ev: TrayIconEvent| {
                     if let TrayIconEvent::Click {
                         button: MouseButton::Left,
                         ..
                     } = ev
                     {
-                        let _ = tx_icon.send(TrayCommand::OpenWindow);
+                        let _ = tx_icon.lock().send(TrayCommand::OpenWindow);
                     }
                 }));
 

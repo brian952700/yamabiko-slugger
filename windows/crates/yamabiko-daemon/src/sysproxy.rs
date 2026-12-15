@@ -69,7 +69,7 @@ mod imp {
         if rc.is_err() {
             return Err(format!("打开系统代理注册表失败: {rc:?}"));
         }
-        let res = (|| {
+        let res: Result<(), String> = (|| {
             set_reg_sz(hkey, "ProxyServer", &format!("127.0.0.1:{http_port}"))?;
             set_reg_sz(hkey, "ProxyOverride", BYPASS_LIST)?;
             set_reg_dword(hkey, "ProxyEnable", 1)?;
