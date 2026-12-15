@@ -16,6 +16,17 @@ if let idx = args.firstIndex(of: "--port"), idx + 1 < args.count, let p = UInt16
 // Ignore SIGPIPE globally so closed proxy sockets never kill the daemon.
 signal(SIGPIPE, SIG_IGN)
 
+// Raise file descriptor limit from macOS LaunchDaemon's default 256 so parallel
+// browser & speed-test streams never hit EMFILE (errno=24).
+var nofileLimit = rlimit()
+if getrlimit(RLIMIT_NOFILE, &nofileLimit) == 0 {
+    let target: rlim_t = min(nofileLimit.rlim_max, 8192)
+    if nofileLimit.rlim_cur < target {
+        nofileLimit.rlim_cur = target
+        _ = setrlimit(RLIMIT_NOFILE, &nofileLimit)
+    }
+}
+
 let controller = DaemonController()
 let server = ControlHTTPServer(controller: controller, port: controlPort)
 

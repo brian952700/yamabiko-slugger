@@ -83,8 +83,14 @@ struct MacNodesView: View {
 
         return HStack(spacing: 12) {
             Button {
+                let switched = state.activeNode?.id != node.id
                 state.selectNode(node)
-                state.showToast("已切换到「\(node.name)」")
+                if switched && state.isConnected {
+                    state.showToast("正在切换到「\(node.name)」…")
+                    Task { await state.connect(node: node) }
+                } else {
+                    state.showToast("已切换到「\(node.name)」")
+                }
             } label: {
                 HStack(spacing: 10) {
                     Image(systemName: selected ? "checkmark.circle.fill" : "circle")

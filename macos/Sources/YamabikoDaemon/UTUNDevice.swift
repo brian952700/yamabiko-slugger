@@ -138,23 +138,25 @@ final class UTUNDevice: @unchecked Sendable {
         }
         let readBufBox = ReadBufferBox()
         src.setEventHandler {
-            var batch: [Data] = []
-            batch.reserveCapacity(16)
-            for _ in 0..<32 {
-                let n = readBufBox.bytes.withUnsafeMutableBytes { raw in
-                    Darwin.read(sock, raw.baseAddress, raw.count)
-                }
-                if n <= 4 { break }
-                // Check 4-byte BE protocol family == AF_INET (2)
-                if readBufBox.bytes[0] == 0 && readBufBox.bytes[1] == 0 && readBufBox.bytes[2] == 0 && readBufBox.bytes[3] == UInt8(AF_INET) {
-                    let pkt = readBufBox.bytes.withUnsafeBytes { raw in
-                        Data(bytes: raw.baseAddress!.advanced(by: 4), count: n - 4)
+            autoreleasepool {
+                var batch: [Data] = []
+                batch.reserveCapacity(32)
+                for _ in 0..<64 {
+                    let n = readBufBox.bytes.withUnsafeMutableBytes { raw in
+                        Darwin.read(sock, raw.baseAddress, raw.count)
                     }
-                    batch.append(pkt)
+                    if n <= 4 { break }
+                    // Check 4-byte BE protocol family == AF_INET (2)
+                    if readBufBox.bytes[0] == 0 && readBufBox.bytes[1] == 0 && readBufBox.bytes[2] == 0 && readBufBox.bytes[3] == UInt8(AF_INET) {
+                        let pkt = readBufBox.bytes.withUnsafeBytes { raw in
+                            Data(bytes: raw.baseAddress!.advanced(by: 4), count: n - 4)
+                        }
+                        batch.append(pkt)
+                    }
                 }
-            }
-            if !batch.isEmpty {
-                onIPv4Packet(batch)
+                if !batch.isEmpty {
+                    onIPv4Packet(batch)
+                }
             }
         }
         src.setCancelHandler {
@@ -277,17 +279,51 @@ final class UTUNDevice: @unchecked Sendable {
 
     // MARK: - System Routing & Network Helpers
 
-    private static func detectDefaultGateway() -> String? {
+    private static func isPhysicalInterface(_ iface: String) -> Bool {
+        let ignored = ["utun", "lo", "gif", "stf", "awdl", "llw", "anpi", "ipsec", "ppp"]
+        return !iface.isEmpty && !ignored.contains(where: { iface.hasPrefix($0) })
+    }
+
+    private static func isIPv4Literal(_ s: String) -> Bool {
+        var addr = in_addr()
+        return s.withCString { inet_pton(AF_INET, $0, &addr) == 1 }
+    }
+
+    /// Finds the underlying physical default IPv4 gateway & interface even when a virtual VPN `utun` holds the top `default` route.
+    private static func detectPhysicalDefaultRoute() -> (gateway: String, iface: String)? {
+        let netstat = runCmd("/usr/sbin/netstat", ["-rn", "-f", "inet"])
+        if netstat.code == 0 {
+            for line in netstat.out.components(separatedBy: .newlines) {
+                let parts = line.split(whereSeparator: { $0 == " " || $0 == "\t" })
+                if parts.count >= 4, parts[0] == "default" {
+                    let gw = String(parts[1])
+                    let iface = String(parts[3])
+                    if isPhysicalInterface(iface), isIPv4Literal(gw) {
+                        return (gw, iface)
+                    }
+                }
+            }
+        }
         let res = runCmd("/sbin/route", ["-n", "get", "default"])
         guard res.code == 0 else { return nil }
+        var gw: String?
+        var iface: String?
         for line in res.out.components(separatedBy: .newlines) {
             let t = line.trimmingCharacters(in: .whitespaces)
             if t.hasPrefix("gateway:") {
-                let gw = t.dropFirst("gateway:".count).trimmingCharacters(in: .whitespaces)
-                if !gw.isEmpty { return gw }
+                gw = t.dropFirst("gateway:".count).trimmingCharacters(in: .whitespaces)
+            } else if t.hasPrefix("interface:") {
+                iface = t.dropFirst("interface:".count).trimmingCharacters(in: .whitespaces)
             }
         }
+        if let gw, let iface, !gw.isEmpty, isPhysicalInterface(iface) {
+            return (gw, iface)
+        }
         return nil
+    }
+
+    private static func detectDefaultGateway() -> String? {
+        detectPhysicalDefaultRoute()?.gateway
     }
 
     private static func resolveIPv4Literal(_ host: String) -> String? {
@@ -336,16 +372,7 @@ final class UTUNDevice: @unchecked Sendable {
     }
 
     private static func primaryNetworkService() -> String? {
-        let routeRes = runCmd("/sbin/route", ["-n", "get", "default"])
-        var iface: String?
-        for line in routeRes.out.components(separatedBy: .newlines) {
-            let t = line.trimmingCharacters(in: .whitespaces)
-            if t.hasPrefix("interface:") {
-                iface = t.dropFirst("interface:".count).trimmingCharacters(in: .whitespaces)
-                break
-            }
-        }
-        guard let iface, !iface.isEmpty else { return nil }
+        guard let iface = detectPhysicalDefaultRoute()?.iface, !iface.isEmpty else { return nil }
         let order = runCmd("/usr/sbin/networksetup", ["-listnetworkserviceorder"])
         var lastService: String?
         for line in order.out.components(separatedBy: .newlines) {

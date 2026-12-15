@@ -155,7 +155,7 @@ final class DaemonController: @unchecked Sendable {
 final class ControlHTTPServer: @unchecked Sendable {
     private let controller: DaemonController
     private let port: UInt16
-    private let queue = DispatchQueue(label: "com.yamabiko.daemon.http", qos: .userInitiated, attributes: .concurrent)
+    private let queue = DispatchQueue(label: "com.yamabiko.daemon.http", qos: .userInteractive)
     private var listenFD: Int32 = -1
     private var source: DispatchSourceRead?
 
@@ -204,8 +204,10 @@ final class ControlHTTPServer: @unchecked Sendable {
                     }
                 }
                 if cfd < 0 { break }
-                self?.queue.async {
+                if !spawnDetachedThread(stackSize: 256 * 1024, body: { [weak self] in
                     self?.handleClient(cfd)
+                }) {
+                    Darwin.close(cfd)
                 }
             }
         }

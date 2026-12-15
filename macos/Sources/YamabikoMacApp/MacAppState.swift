@@ -91,6 +91,7 @@ final class MacAppState {
     @ObservationIgnored private var pskCache: [String: String] = [:]
     @ObservationIgnored private var pollTask: Task<Void, Never>?
     @ObservationIgnored private var toastTask: Task<Void, Never>?
+    @ObservationIgnored private var consecutivePollFailures: Int = 0
     @ObservationIgnored private var scorecardSamples: [ScorecardSample] = []
     @ObservationIgnored private var lastBytesDown: UInt64 = 0
     @ObservationIgnored private var lastBytesUp: UInt64 = 0
@@ -280,6 +281,11 @@ final class MacAppState {
             <true/>
             <key>KeepAlive</key>
             <true/>
+            <key>SoftResourceLimits</key>
+            <dict>
+                <key>NumberOfFiles</key>
+                <integer>8192</integer>
+            </dict>
             <key>StandardOutPath</key>
             <string>/var/log/yamabiko-daemon.log</string>
             <key>StandardErrorPath</key>
@@ -409,13 +415,32 @@ final class MacAppState {
     }
 
     private func primaryNetworkService() -> String? {
-        let routeRes = runShell("/sbin/route", ["-n", "get", "default"])
+        let ignored = ["utun", "lo", "gif", "stf", "awdl", "llw", "anpi", "ipsec", "ppp"]
         var iface: String?
-        for line in routeRes.out.components(separatedBy: .newlines) {
-            let t = line.trimmingCharacters(in: .whitespaces)
-            if t.hasPrefix("interface:") {
-                iface = t.dropFirst("interface:".count).trimmingCharacters(in: .whitespaces)
-                break
+        let netstat = runShell("/usr/sbin/netstat", ["-rn", "-f", "inet"])
+        if netstat.code == 0 {
+            for line in netstat.out.components(separatedBy: .newlines) {
+                let parts = line.split(whereSeparator: { $0 == " " || $0 == "\t" })
+                if parts.count >= 4, parts[0] == "default" {
+                    let cand = String(parts[3])
+                    if !cand.isEmpty && !ignored.contains(where: { cand.hasPrefix($0) }) {
+                        iface = cand
+                        break
+                    }
+                }
+            }
+        }
+        if iface == nil {
+            let routeRes = runShell("/sbin/route", ["-n", "get", "default"])
+            for line in routeRes.out.components(separatedBy: .newlines) {
+                let t = line.trimmingCharacters(in: .whitespaces)
+                if t.hasPrefix("interface:") {
+                    let cand = t.dropFirst("interface:".count).trimmingCharacters(in: .whitespaces)
+                    if !cand.isEmpty && !ignored.contains(where: { cand.hasPrefix($0) }) {
+                        iface = cand
+                        break
+                    }
+                }
             }
         }
         guard let iface, !iface.isEmpty else { return nil }
@@ -541,13 +566,17 @@ final class MacAppState {
     private func pollOnce() async {
         do {
             let status: DaemonStatusDTO = try await getJSON(path: "/status")
+            consecutivePollFailures = 0
             daemonOnline = true
             applyDaemonStatus(status)
         } catch {
-            daemonOnline = false
-            if isConnected {
-                isConnected = false
-                resetMetricsBuffers()
+            consecutivePollFailures += 1
+            if consecutivePollFailures >= 3 {
+                daemonOnline = false
+                if isConnected {
+                    isConnected = false
+                    resetMetricsBuffers()
+                }
             }
         }
     }

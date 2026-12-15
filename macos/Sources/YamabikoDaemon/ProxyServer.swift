@@ -13,12 +13,20 @@ final class LocalProxyServer: @unchecked Sendable {
     }
 
     private let resolver = TunnelDNSResolver()
-    private let acceptQueue = DispatchQueue(label: "com.yamabiko.proxy.accept", qos: .userInitiated)
-    private let workerQueue = DispatchQueue(label: "com.yamabiko.proxy.worker", qos: .userInitiated, attributes: .concurrent)
+    private let acceptQueue = DispatchQueue(label: "com.yamabiko.proxy.accept", qos: .userInteractive)
+    private static let maxConcurrentConnections = 1024
+
+    private final class SessionToken: @unchecked Sendable {
+        let stopped = OSAllocatedUnfairLock(initialState: false)
+        var isStopped: Bool { stopped.withLock { $0 } }
+        func markStopped() { stopped.withLock { $0 = true } }
+    }
 
     private struct State {
         var listeners: [(fd: Int32, source: DispatchSourceRead)] = []
         var binding: TargetBinding?
+        var session: SessionToken?
+        var activeConnections: Int = 0
     }
     private let stateLock = OSAllocatedUnfairLock(initialState: State())
 
@@ -56,9 +64,11 @@ final class LocalProxyServer: @unchecked Sendable {
         }
 
         let finalOpened = opened
+        let token = SessionToken()
         stateLock.withLock { st in
             st.listeners = finalOpened
             st.binding = binding
+            st.session = token
         }
         for (_, src) in finalOpened {
             src.resume()
@@ -66,12 +76,15 @@ final class LocalProxyServer: @unchecked Sendable {
     }
 
     func stop() {
-        let listeners = stateLock.withLock { st -> [(Int32, DispatchSourceRead)] in
+        let (listeners, oldSession) = stateLock.withLock { st -> ([(Int32, DispatchSourceRead)], SessionToken?) in
             let l = st.listeners
+            let s = st.session
             st.listeners.removeAll()
             st.binding = nil
-            return l
+            st.session = nil
+            return (l, s)
         }
+        oldSession?.markStopped()
         for (_, src) in listeners {
             src.cancel()
         }
@@ -98,7 +111,7 @@ final class LocalProxyServer: @unchecked Sendable {
                 Darwin.bind(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
             }
         }
-        guard bindRC == 0, Darwin.listen(fd, 256) == 0 else {
+        guard bindRC == 0, Darwin.listen(fd, 512) == 0 else {
             let e = errno
             Darwin.close(fd)
             throw NSError(domain: "Proxy", code: Int(e), userInfo: [NSLocalizedDescriptionKey: "监听 127.0.0.1:\(port) 失败 (errno=\(e))"])
@@ -111,33 +124,57 @@ final class LocalProxyServer: @unchecked Sendable {
     private func handleAccepted(_ clientFD: Int32) {
         var one: Int32 = 1
         setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+        setsockopt(clientFD, SOL_SOCKET, SO_KEEPALIVE, &one, socklen_t(MemoryLayout<Int32>.size))
         setsockopt(clientFD, IPPROTO_TCP, TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size))
 
-        // Ensure blocking mode with sensible handshake timeout on client socket
+        // Ensure blocking mode with sensible handshake & send timeouts on client socket
         let flags = fcntl(clientFD, F_GETFL, 0)
         if flags >= 0 { _ = fcntl(clientFD, F_SETFL, flags & ~O_NONBLOCK) }
-        var tv = timeval(tv_sec: 15, tv_usec: 0)
-        setsockopt(clientFD, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        var rcvTV = timeval(tv_sec: 15, tv_usec: 0)
+        var sndTV = timeval(tv_sec: 30, tv_usec: 0)
+        setsockopt(clientFD, SOL_SOCKET, SO_RCVTIMEO, &rcvTV, socklen_t(MemoryLayout<timeval>.size))
+        setsockopt(clientFD, SOL_SOCKET, SO_SNDTIMEO, &sndTV, socklen_t(MemoryLayout<timeval>.size))
 
-        workerQueue.async { [weak self] in
-            defer { Darwin.close(clientFD) }
-            guard let self, let binding = self.stateLock.withLock({ $0.binding }) else { return }
+        let acquired: (TargetBinding, SessionToken)? = stateLock.withLock { st in
+            guard let b = st.binding, let s = st.session, !s.isStopped else { return nil }
+            guard st.activeConnections < Self.maxConcurrentConnections else { return nil }
+            st.activeConnections += 1
+            return (b, s)
+        }
+        guard let (binding, session) = acquired else {
+            Darwin.close(clientFD)
+            return
+        }
+
+        // CRITICAL: Run blocking per-connection socket splicing on a detached POSIX pthread
+        // completely OUTSIDE libdispatch's 64-thread root pool so high-concurrency speed tests
+        // can NEVER starve `utunQueue`, `ioQueue`, `timerQueue`, or `ControlHTTPServer`!
+        let spawned = spawnDetachedThread(stackSize: 256 * 1024) { [weak self] in
+            defer {
+                Darwin.close(clientFD)
+                self?.stateLock.withLock { $0.activeConnections = max(0, $0.activeConnections - 1) }
+            }
+            guard let self, !session.isStopped else { return }
 
             var firstByte: UInt8 = 0
             let peek = Darwin.recv(clientFD, &firstByte, 1, MSG_PEEK)
             guard peek == 1 else { return }
 
             if firstByte == 0x05 {
-                self.handleSOCKS5(clientFD: clientFD, binding: binding)
+                self.handleSOCKS5(clientFD: clientFD, binding: binding, session: session)
             } else {
-                self.handleHTTP(clientFD: clientFD, binding: binding)
+                self.handleHTTP(clientFD: clientFD, binding: binding, session: session)
             }
+        }
+        if !spawned {
+            Darwin.close(clientFD)
+            stateLock.withLock { $0.activeConnections = max(0, $0.activeConnections - 1) }
         }
     }
 
     // MARK: - RFC 1928 SOCKS5 (CONNECT + Remote DNS)
 
-    private func handleSOCKS5(clientFD: Int32, binding: TargetBinding) {
+    private func handleSOCKS5(clientFD: Int32, binding: TargetBinding, session: SessionToken) {
         guard let greeting = readExact(clientFD, count: 2), greeting[0] == 0x05 else { return }
         let nMethods = Int(greeting[1])
         guard nMethods > 0, readExact(clientFD, count: nMethods) != nil else { return }
@@ -211,12 +248,12 @@ final class LocalProxyServer: @unchecked Sendable {
         defer { Darwin.close(remoteFD) }
 
         guard writeAll(clientFD, bytes: [0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]) else { return }
-        spliceBidirectional(clientFD, remoteFD)
+        spliceBidirectional(clientFD, remoteFD, session: session)
     }
 
     // MARK: - HTTP CONNECT & Plain HTTP Proxy
 
-    private func handleHTTP(clientFD: Int32, binding: TargetBinding) {
+    private func handleHTTP(clientFD: Int32, binding: TargetBinding, session: SessionToken) {
         guard let headData = readHTTPHeaders(clientFD),
               let headStr = String(data: headData, encoding: .utf8) else { return }
         let lines = headStr.components(separatedBy: "\r\n")
@@ -235,7 +272,7 @@ final class LocalProxyServer: @unchecked Sendable {
             }
             defer { Darwin.close(remoteFD) }
             guard writeAll(clientFD, bytes: Array("HTTP/1.1 200 Connection Established\r\n\r\n".utf8)) else { return }
-            spliceBidirectional(clientFD, remoteFD)
+            spliceBidirectional(clientFD, remoteFD, session: session)
             return
         }
 
@@ -260,7 +297,7 @@ final class LocalProxyServer: @unchecked Sendable {
         }
         rebuilt += "\r\n"
         guard writeAll(remoteFD, bytes: Array(rebuilt.utf8)) else { return }
-        spliceBidirectional(clientFD, remoteFD)
+        spliceBidirectional(clientFD, remoteFD, session: session)
     }
 
     // MARK: - Outbound Socket (Direct for Loopback/LAN, IP_BOUND_IF -> utun for Public Internet)
@@ -290,7 +327,10 @@ final class LocalProxyServer: @unchecked Sendable {
 
         var one: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+        setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, socklen_t(MemoryLayout<Int32>.size))
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size))
+        var sndTV = timeval(tv_sec: 30, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &sndTV, socklen_t(MemoryLayout<timeval>.size))
 
         // CRITICAL: Never shove localhost (127.0.0.0/8) or private LAN targets into `utun`!
         // Local gateways (e.g. local AI proxies, dev servers, LAN hosts) connect directly.
@@ -362,7 +402,10 @@ final class LocalProxyServer: @unchecked Sendable {
 
         var one: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+        setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, socklen_t(MemoryLayout<Int32>.size))
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size))
+        var sndTV = timeval(tv_sec: 30, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &sndTV, socklen_t(MemoryLayout<timeval>.size))
 
         let flags = fcntl(fd, F_GETFL, 0)
         if flags >= 0 { _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK) }
@@ -403,28 +446,40 @@ final class LocalProxyServer: @unchecked Sendable {
 
     // MARK: - High-Speed Bidirectional Splice
 
-    private func spliceBidirectional(_ fdA: Int32, _ fdB: Int32) {
-        // Clear handshake read timeout for long-lived connections
+    private func spliceBidirectional(_ fdA: Int32, _ fdB: Int32, session: SessionToken) {
+        // Clear handshake read timeout for long-lived connections; enforce 30s send timeout
         var zeroTV = timeval(tv_sec: 0, tv_usec: 0)
+        var sndTV = timeval(tv_sec: 30, tv_usec: 0)
         setsockopt(fdA, SOL_SOCKET, SO_RCVTIMEO, &zeroTV, socklen_t(MemoryLayout<timeval>.size))
         setsockopt(fdB, SOL_SOCKET, SO_RCVTIMEO, &zeroTV, socklen_t(MemoryLayout<timeval>.size))
+        setsockopt(fdA, SOL_SOCKET, SO_SNDTIMEO, &sndTV, socklen_t(MemoryLayout<timeval>.size))
+        setsockopt(fdB, SOL_SOCKET, SO_SNDTIMEO, &sndTV, socklen_t(MemoryLayout<timeval>.size))
 
         var aOpen = true
         var bOpen = true
-        var buf = [UInt8](repeating: 0, count: 32768)
+        var buf = [UInt8](repeating: 0, count: 65536)
+        var lastActivity: ContinuousClock.Instant = .now
+        let idleLimit: Duration = .seconds(300)
 
-        while aOpen || bOpen {
+        while (aOpen || bOpen) && !session.isStopped {
             var pfds = [
                 pollfd(fd: aOpen ? fdA : -1, events: Int16(POLLIN), revents: 0),
                 pollfd(fd: bOpen ? fdB : -1, events: Int16(POLLIN), revents: 0),
             ]
-            let ready = Darwin.poll(&pfds, 2, 60_000)
+            // 2s slices so disconnect/stop tears down existing streams promptly
+            let ready = Darwin.poll(&pfds, 2, 2_000)
             if ready < 0 {
                 if errno == EINTR { continue }
                 break
             }
             if ready == 0 {
+                if ContinuousClock.now - lastActivity >= idleLimit {
+                    break
+                }
                 continue
+            }
+            if (pfds[0].revents & Int16(POLLNVAL)) != 0 || (pfds[1].revents & Int16(POLLNVAL)) != 0 {
+                break
             }
 
             if aOpen && (pfds[0].revents & Int16(POLLIN | POLLHUP | POLLERR)) != 0 {
@@ -432,8 +487,9 @@ final class LocalProxyServer: @unchecked Sendable {
                 if n <= 0 {
                     aOpen = false
                     Darwin.shutdown(fdB, SHUT_WR)
-                } else if !writeExactPtr(fdB, buf: buf, count: n) {
-                    break
+                } else {
+                    lastActivity = .now
+                    if !writeExactPtr(fdB, buf: buf, count: n) { break }
                 }
             }
 
@@ -442,8 +498,9 @@ final class LocalProxyServer: @unchecked Sendable {
                 if n <= 0 {
                     bOpen = false
                     Darwin.shutdown(fdA, SHUT_WR)
-                } else if !writeExactPtr(fdA, buf: buf, count: n) {
-                    break
+                } else {
+                    lastActivity = .now
+                    if !writeExactPtr(fdA, buf: buf, count: n) { break }
                 }
             }
         }
