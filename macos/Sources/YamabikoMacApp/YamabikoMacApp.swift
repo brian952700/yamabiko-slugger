@@ -239,14 +239,6 @@ struct MacMenuBarContent: View {
             }
         }
 
-        if state.prefs.routingMode == .proxy {
-            Toggle("系统代理", isOn: Binding(
-                get: { state.systemProxyEnabled },
-                set: { state.setSystemProxy(enabled: $0) }
-            ))
-            .disabled(!state.isConnected)
-        }
-
         if !state.config.nodes.isEmpty {
             Menu("切换节点") {
                 ForEach(state.config.nodes) { node in
@@ -268,10 +260,6 @@ struct MacMenuBarContent: View {
         }
 
         Divider()
-
-        Button("复制终端代理环境变量") {
-            state.copyToClipboard(state.cliExportCommand, toast: "已复制终端代理命令")
-        }
 
         Button("打开主窗口") {
             openMainWindow()

@@ -181,76 +181,8 @@ struct MacDashboardView: View {
                 .pickerStyle(.segmented)
                 .frame(width: 204)
             }
-
-            Divider().opacity(0.55)
-
-            if state.prefs.routingMode == .proxy {
-                HStack(spacing: 10) {
-                    portBadge(label: "SOCKS5", port: String(state.prefs.socksPort))
-                    portBadge(label: "HTTP", port: String(state.prefs.httpPort))
-
-                    Button {
-                        state.copyToClipboard(state.cliExportCommand, toast: "已复制终端代理命令")
-                    } label: {
-                        Label("复制终端命令", systemImage: "doc.on.doc")
-                            .font(.caption.weight(.medium))
-                    }
-                    .buttonStyle(.bordered)
-                    .tint(.primary)
-                    .controlSize(.small)
-
-                    Spacer(minLength: 12)
-
-                    HStack(spacing: 8) {
-                        Text("系统代理")
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(state.isConnected ? .primary : .secondary)
-                            .fixedSize()
-                        Toggle("", isOn: Binding(
-                            get: { state.systemProxyEnabled },
-                            set: { state.setSystemProxy(enabled: $0) }
-                        ))
-                        .labelsHidden()
-                        .toggleStyle(.switch)
-                        .controlSize(.small)
-                        .disabled(!state.isConnected)
-                    }
-                }
-            } else {
-                HStack(spacing: 10) {
-                    Image(systemName: "network.badge.shield.half.filled")
-                        .font(.body)
-                        .foregroundStyle(accent)
-                    Text(state.utunName.isEmpty ? "连接后自动创建虚拟网卡并接管系统流量" : "已通过 \(state.utunName) 接管系统流量（\(state.config.routingPolicy.title)）")
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                    Spacer(minLength: 12)
-                    Text("VPS 与局域网自动直连")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4)
-                        .background(Capsule().fill(wellColor))
-                }
-            }
         }
         .macCard()
-    }
-
-    private func portBadge(label: String, port: String) -> some View {
-        HStack(spacing: 5) {
-            Text(label)
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(.secondary)
-            Text(port)
-                .font(.caption.weight(.semibold).monospacedDigit())
-                .foregroundStyle(.primary)
-        }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 4)
-        .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(wellColor))
-        .fixedSize()
     }
 
     // MARK: - 3. Equal-Height Scorecard & Swift Charts Throughput

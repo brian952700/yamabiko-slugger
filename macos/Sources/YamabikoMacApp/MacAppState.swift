@@ -18,8 +18,8 @@ enum MacRoutingMode: String, Codable, CaseIterable, Sendable {
 
     var subtitle: String {
         switch self {
-        case .proxy: return "SOCKS5 / HTTP 代理，不接管默认路由"
-        case .tun: return "系统级虚拟网卡，全应用走分流或隧道"
+        case .proxy: return "自动配置系统代理，轻量化接管浏览器与系统应用"
+        case .tun: return "系统级虚拟网卡，接管终端与全机应用流量"
         }
     }
 }
@@ -28,7 +28,7 @@ struct MacPreferences: Codable, Equatable, Sendable {
     var routingMode: MacRoutingMode = .proxy
     var socksPort: UInt16 = 1080
     var httpPort: UInt16 = 1081
-    var autoSystemProxy: Bool = false
+    var autoSystemProxy: Bool = true
 }
 
 struct DaemonStatusDTO: Decodable {
@@ -97,6 +97,7 @@ final class MacAppState {
     var activeMode: MacRoutingMode = .proxy
     var utunName: String = ""
     var systemProxyEnabled: Bool = false
+    @ObservationIgnored private var lastProxiedService: String?
     var toastMessage: String?
 
     var telemetry: TelemetrySnapshot?
@@ -162,10 +163,6 @@ final class MacAppState {
         case .light: return .light
         case .dark: return .dark
         }
-    }
-
-    var cliExportCommand: String {
-        "export https_proxy=socks5h://127.0.0.1:\(prefs.socksPort) http_proxy=http://127.0.0.1:\(prefs.httpPort) all_proxy=socks5h://127.0.0.1:\(prefs.socksPort)"
     }
 
     // MARK: - Connection & Mode Control
@@ -241,11 +238,11 @@ final class MacAppState {
             resetMetricsBuffers()
             applyDaemonStatus(status)
             if prefs.routingMode == .tun {
-                if systemProxyEnabled || isLocalSystemProxyActive() {
-                    setSystemProxy(enabled: false)
+                if systemProxyEnabled || lastProxiedService != nil || isLocalSystemProxyActive() {
+                    setSystemProxy(enabled: false, silent: true)
                 }
-            } else if prefs.autoSystemProxy {
-                setSystemProxy(enabled: true)
+            } else {
+                setSystemProxy(enabled: true, silent: true)
             }
             showToast("已连接到「\(node.name)」")
         } catch {
@@ -258,8 +255,8 @@ final class MacAppState {
         isBusy = true
         defer { isBusy = false }
 
-        if systemProxyEnabled || isLocalSystemProxyActive() {
-            setSystemProxy(enabled: false)
+        if systemProxyEnabled || lastProxiedService != nil || isLocalSystemProxyActive() {
+            setSystemProxy(enabled: false, silent: true)
         }
         _ = try? await postEmpty(path: "/disconnect")
         isConnected = false
@@ -272,8 +269,10 @@ final class MacAppState {
         savePrefs()
         guard isConnected, daemonOnline else {
             activeMode = mode
-            if mode == .tun && (systemProxyEnabled || isLocalSystemProxyActive()) {
-                setSystemProxy(enabled: false)
+            if mode == .tun {
+                if systemProxyEnabled || lastProxiedService != nil || isLocalSystemProxyActive() {
+                    setSystemProxy(enabled: false, silent: true)
+                }
             }
             return
         }
@@ -282,8 +281,12 @@ final class MacAppState {
         do {
             let status: DaemonStatusDTO = try await postJSON(path: "/mode", body: DaemonModeDTO(mode: mode.rawValue))
             applyDaemonStatus(status)
-            if mode == .tun && (systemProxyEnabled || isLocalSystemProxyActive()) {
-                setSystemProxy(enabled: false)
+            if mode == .tun {
+                if systemProxyEnabled || lastProxiedService != nil || isLocalSystemProxyActive() {
+                    setSystemProxy(enabled: false, silent: true)
+                }
+            } else {
+                setSystemProxy(enabled: true, silent: true)
             }
             showToast("已切换为\(mode.title)")
         } catch {
@@ -498,12 +501,15 @@ final class MacAppState {
         return webOn || socksOn
     }
 
-    func setSystemProxy(enabled: Bool) {
-        guard let svc = primaryNetworkService() else {
-            showToast("未找到当前活跃网络接口")
-            return
-        }
+    func setSystemProxy(enabled: Bool, silent: Bool = false) {
         if enabled {
+            guard let svc = primaryNetworkService() else {
+                if !silent { showToast("未找到当前活跃网络接口") }
+                return
+            }
+            if let prev = lastProxiedService, prev != svc {
+                disableSystemProxy(on: prev)
+            }
             _ = runShell("/usr/sbin/networksetup", ["-setproxybypassdomains", svc] + Self.defaultProxyBypassDomains)
             _ = runShell("/usr/sbin/networksetup", ["-setwebproxy", svc, "127.0.0.1", "\(prefs.httpPort)"])
             _ = runShell("/usr/sbin/networksetup", ["-setsecurewebproxy", svc, "127.0.0.1", "\(prefs.httpPort)"])
@@ -511,14 +517,25 @@ final class MacAppState {
             _ = runShell("/usr/sbin/networksetup", ["-setwebproxystate", svc, "on"])
             _ = runShell("/usr/sbin/networksetup", ["-setsecurewebproxystate", svc, "on"])
             _ = runShell("/usr/sbin/networksetup", ["-setsocksfirewallproxystate", svc, "on"])
+            lastProxiedService = svc
             systemProxyEnabled = true
-            showToast("已开启系统代理（\(svc)）")
+            if !silent { showToast("已开启系统代理（\(svc)）") }
         } else {
-            _ = runShell("/usr/sbin/networksetup", ["-setwebproxystate", svc, "off"])
-            _ = runShell("/usr/sbin/networksetup", ["-setsecurewebproxystate", svc, "off"])
-            _ = runShell("/usr/sbin/networksetup", ["-setsocksfirewallproxystate", svc, "off"])
+            var services = Set<String>()
+            if let prev = lastProxiedService { services.insert(prev) }
+            if let cur = primaryNetworkService() { services.insert(cur) }
+            for svc in services {
+                disableSystemProxy(on: svc)
+            }
+            lastProxiedService = nil
             systemProxyEnabled = false
         }
+    }
+
+    private func disableSystemProxy(on svc: String) {
+        _ = runShell("/usr/sbin/networksetup", ["-setwebproxystate", svc, "off"])
+        _ = runShell("/usr/sbin/networksetup", ["-setsecurewebproxystate", svc, "off"])
+        _ = runShell("/usr/sbin/networksetup", ["-setsocksfirewallproxystate", svc, "off"])
     }
 
     private func primaryNetworkService() -> String? {

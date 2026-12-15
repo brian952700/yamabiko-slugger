@@ -83,39 +83,7 @@ struct MacSettingsView: View {
 
     private var proxyAndServiceCard: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("本地代理与后台服务").font(.subheadline.weight(.semibold))
-
-            HStack(spacing: 16) {
-                HStack {
-                    Text("SOCKS5 端口").font(.caption).foregroundStyle(.secondary)
-                    TextField("1080", value: Binding(
-                        get: { Int(state.prefs.socksPort) },
-                        set: { state.prefs.socksPort = UInt16(max(1024, min(65535, $0))); state.savePrefs() }
-                    ), format: .number.grouping(.never))
-                    .textFieldStyle(.roundedBorder)
-                    .frame(width: 80)
-                }
-
-                HStack {
-                    Text("HTTP 端口").font(.caption).foregroundStyle(.secondary)
-                    TextField("1081", value: Binding(
-                        get: { Int(state.prefs.httpPort) },
-                        set: { state.prefs.httpPort = UInt16(max(1024, min(65535, $0))); state.savePrefs() }
-                    ), format: .number.grouping(.never))
-                    .textFieldStyle(.roundedBorder)
-                    .frame(width: 80)
-                }
-
-                Toggle("连接时自动开启系统代理", isOn: Binding(
-                    get: { state.prefs.autoSystemProxy },
-                    set: { state.prefs.autoSystemProxy = $0; state.savePrefs() }
-                ))
-                .font(.caption)
-
-                Spacer()
-            }
-
-            Divider()
+            Text("分流规则与后台服务").font(.subheadline.weight(.semibold))
 
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
