@@ -32,10 +32,7 @@ jobs:
           set -euo pipefail
           TAG="${INPUT_TAG:-$REF_NAME}"
           VERSION="${TAG#v}"
-          BUILD_NUM="$RUN_NUM"
-          if [ "$BUILD_NUM" -lt 15 ] 2>/dev/null; then
-            BUILD_NUM=15
-          fi
+          BUILD_NUM=$((14 + RUN_NUM))
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "build_num=$BUILD_NUM" >> "$GITHUB_OUTPUT"
@@ -178,11 +175,20 @@ jobs:
 
           ---
 
+          ### 本版本核心更新
+          - **规则模式（智能分流，默认开启）**：三端内置智能路由规则库与防污染 Smart-DNS，自动区分本地直连与远端隧道流量，随时可一键切换「规则模式 / 全局模式」。
+          - **规则库定期自动更新**：客户端支持每 7 天静默拉取最新规则并原子缓存，设置页可随时点击「立即更新」热生效；仓库同步配置每周定时规则更新工作流。
+          - **Android 分应用直连**：内置 75+ 常用本地应用一键直连开关，并支持在设置页「应用分流管理」中搜索已安装应用自由勾选直连列表。
+          - **切网无感重连**：升级三端网络路径监听与传输引擎抢占重连机制，修复 Wi-Fi ↔ 蜂窝/热点切换时的断连问题。
+          - **一键无缝切节点**：已连接状态下可直接点击其他节点平滑切换，无需先手动断开。
+
+          ---
+
           ### 附件说明
           - **macOS（Apple Silicon `arm64`，macOS 14+）**：下载 `Yamabiko-macOS-{tag}-arm64.dmg`，双击挂载后把 `Yamabiko.app` 拖入 `Applications`。
-            - 支持 **代理模式**（SOCKS5 `:1080` / HTTP `:1081` + 系统代理一键开关 + 局域网/回环直连绕过）与 **全局 TUN 模式**，已修复高并发测速场景下的线程池与句柄上限问题。
+            - 支持 **代理模式**（SOCKS5 `:1080` / HTTP `:1081` + 系统代理一键开关 + 规则模式/全局模式）与 **全局 TUN 模式**（`PF_ROUTE` 毫秒级批量直连路由 + Smart-DNS）。
             - 首次打开若 macOS 提示未公证，终端执行一次 `xattr -cr /Applications/Yamabiko.app` 即可。
-          - **Android（Android 8.0+ / API 26–35，全架构通用）**：下载 `Yamabiko-Android-{tag}.apk` 直接安装（纯 Kotlin + Jetpack Compose Material 3 + 原生 `VpnService` + 快捷开关磁贴，支持 `tsubasa://` 链接一键导入，正式 Release Keystore 签名支持后续覆盖升级）。
+          - **Android（Android 8.0+ / API 26–35，全架构通用）**：下载 `Yamabiko-Android-{tag}.apk` 直接安装（纯 Kotlin + Jetpack Compose Material 3 + 原生 `VpnService` + 分应用直连 + 快捷开关磁贴，正式 Release Keystore 签名支持无缝覆盖升级）。
           - **iOS（iOS 17+）**：为避免暴露个人签名配置，不在 Release 附带 Ad-Hoc `.ipa`；请通过 **TestFlight** 安装，或使用本仓库 `.github/workflows/build-ios.yml` 配合自己的开发者账号自签构建。
           - **校验文件**：`SHA256SUMS.txt`
 
