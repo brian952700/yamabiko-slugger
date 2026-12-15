@@ -110,8 +110,7 @@ struct NodesView: View {
 
         return HStack(spacing: 12) {
             Button {
-                vpn.selectNode(node)
-                vpn.showToast("已切换到「\(node.name)」")
+                Task { await vpn.switchNode(node) }
             } label: {
                 HStack(spacing: 10) {
                     Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")

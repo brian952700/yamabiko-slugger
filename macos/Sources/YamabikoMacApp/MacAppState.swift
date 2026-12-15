@@ -12,14 +12,14 @@ enum MacRoutingMode: String, Codable, CaseIterable, Sendable {
     var title: String {
         switch self {
         case .proxy: return "代理模式"
-        case .tun: return "全局 TUN"
+        case .tun: return "TUN 模式"
         }
     }
 
     var subtitle: String {
         switch self {
         case .proxy: return "SOCKS5 / HTTP 代理，不接管默认路由"
-        case .tun: return "系统级虚拟网卡，全应用全局走隧道"
+        case .tun: return "系统级虚拟网卡，全应用走分流或隧道"
         }
     }
 }
@@ -35,6 +35,7 @@ struct DaemonStatusDTO: Decodable {
     let ok: Bool
     let running: Bool
     let mode: String
+    let routingPolicy: String?
     let utunName: String
     let socksPort: UInt16
     let httpPort: UInt16
@@ -51,6 +52,27 @@ private struct DaemonConnectDTO: Encodable {
 
 private struct DaemonModeDTO: Encodable {
     let mode: String
+}
+
+private struct DaemonPolicyDTO: Encodable {
+    let policy: String
+}
+
+private struct DaemonRulesDTO: Encodable {
+    let version: String
+    let packedBase64: String
+}
+
+private struct DaemonRulesReplyDTO: Decodable {
+    let ok: Bool
+    let version: String
+    let count: Int
+}
+
+private struct CachedRulePackDTO: Codable {
+    let version: String
+    let updatedAt: Double
+    let packedBase64: String
 }
 
 private struct DaemonErrorDTO: Decodable {
@@ -88,6 +110,10 @@ final class MacAppState {
     var logCap: Int = RingLogger.defaultCapacity
     var isLoadingLogs: Bool = false
 
+    var ruleVersion: String = SplitRules.shared.ruleVersion
+    var ruleCount: Int = SplitRules.shared.cidrCount
+    var isUpdatingRules: Bool = false
+
     @ObservationIgnored private var pskCache: [String: String] = [:]
     @ObservationIgnored private var pollTask: Task<Void, Never>?
     @ObservationIgnored private var toastTask: Task<Void, Never>?
@@ -98,6 +124,7 @@ final class MacAppState {
     @ObservationIgnored private var lastSampleDate: Date?
     @ObservationIgnored private let configURL: URL
     @ObservationIgnored private let prefsURL: URL
+    @ObservationIgnored private let rulesCacheURL: URL
     @ObservationIgnored private let session: URLSession
 
     init() {
@@ -107,6 +134,7 @@ final class MacAppState {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         self.configURL = dir.appendingPathComponent("config.json")
         self.prefsURL = dir.appendingPathComponent("mac-prefs.json")
+        self.rulesCacheURL = dir.appendingPathComponent("rules-cache.json")
 
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 25
@@ -116,8 +144,10 @@ final class MacAppState {
 
         loadConfigWithLegacyMigration()
         loadPrefs()
+        loadCachedRules()
         syncSystemProxyState()
         startPolling()
+        Task { await autoRefreshRulesIfNeeded() }
     }
 
     var activeNode: NodeConfig? { config.activeNode }
@@ -182,6 +212,7 @@ final class MacAppState {
             let installed = await installHelperService()
             guard installed else { return }
         }
+        await pushRulesToDaemonIfNeeded()
 
         let pskHex: String
         if let cached = pskCache[password] {
@@ -193,7 +224,11 @@ final class MacAppState {
             pskCache[password] = pskHex
         }
 
-        let tunnelCfg = node.toTunnelConfig(pskHex: pskHex, deviceTunAddr: config.deviceTunAddr)
+        let tunnelCfg = node.toTunnelConfig(
+            pskHex: pskHex,
+            deviceTunAddr: config.deviceTunAddr,
+            routingPolicy: config.routingPolicy
+        )
         let reqBody = DaemonConnectDTO(
             tunnel: tunnelCfg,
             mode: prefs.routingMode.rawValue,
@@ -254,6 +289,78 @@ final class MacAppState {
         } catch {
             showToast("切换模式失败：\(error.localizedDescription)")
         }
+    }
+
+    func switchRoutingPolicy(_ policy: RoutingPolicy) async {
+        config.routingPolicy = policy
+        saveConfig()
+        guard isConnected, daemonOnline else {
+            showToast("已切换为\(policy.title)")
+            return
+        }
+        isBusy = true
+        defer { isBusy = false }
+        do {
+            let status: DaemonStatusDTO = try await postJSON(path: "/policy", body: DaemonPolicyDTO(policy: policy.rawValue))
+            applyDaemonStatus(status)
+            showToast("已切换为\(policy.title)")
+        } catch {
+            showToast("切换分流策略失败：\(error.localizedDescription)")
+        }
+    }
+
+    // MARK: - Split Rules Cache & Weekly Auto-Refresh
+
+    private func loadCachedRules() {
+        guard let raw = try? Data(contentsOf: rulesCacheURL),
+              let pack = try? JSONDecoder().decode(CachedRulePackDTO.self, from: raw),
+              let applied = SplitRules.shared.applyPackedBase64(pack.packedBase64, version: pack.version) else {
+            return
+        }
+        ruleVersion = SplitRules.shared.ruleVersion
+        ruleCount = applied
+    }
+
+    private func autoRefreshRulesIfNeeded() async {
+        let weekSec: Double = 7 * 24 * 3600
+        var needs = true
+        if let raw = try? Data(contentsOf: rulesCacheURL),
+           let pack = try? JSONDecoder().decode(CachedRulePackDTO.self, from: raw),
+           Date().timeIntervalSince1970 - pack.updatedAt < weekSec {
+            needs = false
+        }
+        if needs {
+            await refreshRules(silent: true)
+        }
+    }
+
+    func refreshRules(silent: Bool = false) async {
+        guard !isUpdatingRules else { return }
+        isUpdatingRules = true
+        defer { isUpdatingRules = false }
+        do {
+            let res = try await SplitRules.shared.refreshFromRemote()
+            let pack = CachedRulePackDTO(version: res.version, updatedAt: Date().timeIntervalSince1970, packedBase64: res.packedBase64)
+            if let encoded = try? JSONEncoder().encode(pack) {
+                try? encoded.write(to: rulesCacheURL, options: [.atomic])
+            }
+            ruleVersion = res.version
+            ruleCount = res.count
+            await pushRulesToDaemonIfNeeded()
+            if !silent {
+                showToast("规则库已更新至 \(res.version)（\(res.count) 条）")
+            }
+        } catch {
+            if !silent {
+                showToast("规则更新失败：\(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func pushRulesToDaemonIfNeeded() async {
+        guard await pingDaemon() else { return }
+        let dto = DaemonRulesDTO(version: SplitRules.shared.ruleVersion, packedBase64: SplitRules.shared.currentPackedBase64)
+        let _: DaemonRulesReplyDTO? = try? await postJSON(path: "/rules", body: dto)
     }
 
     // MARK: - Privileged Helper Daemon Installer (One-Time macOS Touch ID / Admin Prompt)

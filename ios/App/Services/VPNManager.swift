@@ -41,6 +41,11 @@ final class VPNManager {
     var logCap: Int = RingLogger.defaultCapacity
     var isLoadingLogs: Bool = false
 
+    // Split rules status
+    var ruleVersion: String = SplitRules.shared.ruleVersion
+    var ruleCount: Int = SplitRules.shared.cidrCount
+    var isUpdatingRules: Bool = false
+
     // Internal caches
     @ObservationIgnored private var manager: NETunnelProviderManager?
     @ObservationIgnored private var pskCache: [String: String] = [:]
@@ -53,6 +58,13 @@ final class VPNManager {
     @ObservationIgnored private var lastSampleDate: Date?
     @ObservationIgnored private var isSceneActive: Bool = true
     @ObservationIgnored private let configURL: URL
+    @ObservationIgnored private let rulesCacheURL: URL
+
+    private struct CachedRulePack: Codable {
+        let version: String
+        let updatedAt: Double
+        let packedBase64: String
+    }
 
     init() {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -60,11 +72,14 @@ final class VPNManager {
         let dir = appSupport.appendingPathComponent("Yamabiko", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         self.configURL = dir.appendingPathComponent("config.json")
+        self.rulesCacheURL = dir.appendingPathComponent("rules-cache.json")
 
         loadConfigWithMigration()
+        loadCachedRules()
         observeVPNStatus()
         Task {
             await loadOrRefreshManager()
+            await autoRefreshRulesIfNeeded()
         }
     }
 
@@ -162,7 +177,11 @@ final class VPNManager {
             pskCache[password] = pskHex
         }
 
-        let tunnelCfg = node.toTunnelConfig(pskHex: pskHex, deviceTunAddr: config.deviceTunAddr)
+        let tunnelCfg = node.toTunnelConfig(
+            pskHex: pskHex,
+            deviceTunAddr: config.deviceTunAddr,
+            routingPolicy: config.routingPolicy
+        )
         guard let payloadData = try? JSONEncoder().encode(tunnelCfg),
               let payloadJSON = String(data: payloadData, encoding: .utf8) else {
             showToast("无法序列化隧道配置")
@@ -171,10 +190,26 @@ final class VPNManager {
 
         do {
             let mgr = try await ensureManager()
+            // If a tunnel is already running (e.g. seamless node switch or policy switch),
+            // cleanly stop and await `.disconnected` before starting the new configuration.
+            if mgr.connection.status != .disconnected && mgr.connection.status != .invalid {
+                mgr.connection.stopVPNTunnel()
+                let deadline = Date().addingTimeInterval(3.0)
+                while Date() < deadline {
+                    let st = mgr.connection.status
+                    if st == .disconnected || st == .invalid { break }
+                    try? await Task.sleep(for: .milliseconds(60))
+                }
+            }
+
             let proto = (mgr.protocolConfiguration as? NETunnelProviderProtocol) ?? NETunnelProviderProtocol()
             proto.providerBundleIdentifier = Self.tunnelBundleID
             proto.serverAddress = ServerEndpoint.parse(server)?.host ?? server
-            proto.providerConfiguration = ["config": payloadJSON]
+            proto.providerConfiguration = [
+                "config": payloadJSON,
+                "rules_b64": SplitRules.shared.currentPackedBase64,
+                "rules_ver": SplitRules.shared.ruleVersion,
+            ]
             mgr.protocolConfiguration = proto
             mgr.localizedDescription = Self.tunnelDescription
             mgr.isEnabled = true
@@ -199,6 +234,80 @@ final class VPNManager {
         manager?.connection.stopVPNTunnel()
         syncStatusFromCachedManager()
         resetMetricsBuffers()
+    }
+
+    func setRoutingPolicy(_ policy: RoutingPolicy) async {
+        guard config.routingPolicy != policy else { return }
+        config.routingPolicy = policy
+        saveConfig()
+        showToast("已切换为\(policy.title)")
+
+        if isConnectedOrConnecting, let node = activeNode {
+            await connect(node: node)
+        }
+    }
+
+    /// Selects a node and seamlessly switches the active VPN tunnel if already connected.
+    func switchNode(_ node: NodeConfig) async {
+        let wasDifferent = config.activeID != node.id
+        config.activeID = node.id
+        saveConfig()
+        if wasDifferent && isConnectedOrConnecting {
+            showToast("正在切换到「\(node.name)」…")
+            await connect(node: node)
+        } else {
+            showToast("已切换到「\(node.name)」")
+        }
+    }
+
+    // MARK: - Split Rules Cache & Weekly Auto-Refresh
+
+    private func loadCachedRules() {
+        guard let raw = try? Data(contentsOf: rulesCacheURL),
+              let pack = try? JSONDecoder().decode(CachedRulePack.self, from: raw),
+              let applied = SplitRules.shared.applyPackedBase64(pack.packedBase64, version: pack.version) else {
+            return
+        }
+        ruleVersion = SplitRules.shared.ruleVersion
+        ruleCount = applied
+    }
+
+    private func autoRefreshRulesIfNeeded() async {
+        let weekSec: Double = 7 * 24 * 3600
+        var needs = true
+        if let raw = try? Data(contentsOf: rulesCacheURL),
+           let pack = try? JSONDecoder().decode(CachedRulePack.self, from: raw),
+           Date().timeIntervalSince1970 - pack.updatedAt < weekSec {
+            needs = false
+        }
+        if needs {
+            await refreshRules(silent: true)
+        }
+    }
+
+    func refreshRules(silent: Bool = false) async {
+        guard !isUpdatingRules else { return }
+        isUpdatingRules = true
+        defer { isUpdatingRules = false }
+        do {
+            let res = try await SplitRules.shared.refreshFromRemote()
+            let pack = CachedRulePack(version: res.version, updatedAt: Date().timeIntervalSince1970, packedBase64: res.packedBase64)
+            if let encoded = try? JSONEncoder().encode(pack) {
+                try? encoded.write(to: rulesCacheURL, options: [.atomic])
+            }
+            ruleVersion = res.version
+            ruleCount = res.count
+            if !silent {
+                showToast("规则库已更新至 \(res.version)（\(res.count) 条）")
+                if isConnectedOrConnecting && config.routingPolicy == .rule, let node = activeNode {
+                    await connect(node: node)
+                }
+            }
+        } catch {
+            if !silent {
+                showToast("规则更新失败：\(error.localizedDescription)")
+            }
+        }
     }
 
     // MARK: - Node & Theme Management

@@ -54,6 +54,8 @@ public final class TsubasaEngine: @unchecked Sendable {
         var allDeadSince: ContinuousClock.Instant?
         var consecutiveDeadUDPs: Int = 0
         var reconnecting: Bool = false
+        var pendingPathChange: Bool = false
+        var pathGeneration: UInt64 = 0
         var announcedHARQLinkID: UInt32 = 0
 
         var bytesUp: UInt64 = 0
@@ -230,17 +232,26 @@ public final class TsubasaEngine: @unchecked Sendable {
         }
     }
 
-    /// Apple NE `defaultPath` KVO hook: seamlessly re-handshakes make-before-break when
-    /// switching between Wi-Fi and 5G/Cellular without dropping the VPN tunnel interface!
+    /// Network path transition hook (Wi-Fi <-> 5G / Hotspot / Ethernet):
+    /// seamlessly re-handshakes make-before-break without dropping the VPN interface.
+    /// If a reconnect is already in flight on the old dead interface, bumps `pathGeneration`
+    /// and flags `pendingPathChange` so the new interface is dialed immediately without waiting.
     public func handleNetworkPathChange() {
-        let shouldReconnect = stateLock.withLock { st -> Bool in
-            guard st.running && !st.sleeping && !st.reconnecting else { return false }
-            // Debounce rapid path oscillations within 1.5s of last handshake.
-            return durationSeconds(.now - st.lastHS) >= 1.5
+        let shouldStart = stateLock.withLock { st -> Bool in
+            guard st.running && !st.sleeping else { return false }
+            st.pathGeneration &+= 1
+            if st.reconnecting {
+                st.pendingPathChange = true
+                return false
+            }
+            return true
         }
-        guard shouldReconnect else { return }
+        guard shouldStart else {
+            logger.log("network path changed during reconnect -> interrupting stale attempt")
+            return
+        }
         logger.log("network path changed -> make-before-break reconnect")
-        triggerReconnect(reason: "network path transition")
+        triggerReconnect(reason: "network path transition", preferStream: false, settleMs: 250)
     }
 
     /// Apple NE `sleep(completionHandler:)` hook: pauses periodic timers to preserve battery.
@@ -344,8 +355,10 @@ public final class TsubasaEngine: @unchecked Sendable {
         obf: Obfuscator?,
         hopRange: (lo: UInt16, hi: UInt16)?,
         hopInterval: Double,
-        timeoutSeconds: Double
+        timeoutSeconds: Double,
+        cancelCheck: (@Sendable () -> Bool)? = nil
     ) throws {
+        let effectiveCancel: @Sendable () -> Bool = cancelCheck ?? { [weak self] in self?.isStopped() ?? true }
         let (session, wire, rttMs) = try UDPMultiPath.dialAndHandshake(
             endpoint: endpoint,
             psk: psk,
@@ -354,7 +367,7 @@ public final class TsubasaEngine: @unchecked Sendable {
             hopRange: hopRange,
             hopIntervalSeconds: hopInterval,
             timeoutSeconds: timeoutSeconds,
-            isCancelled: { [weak self] in self?.isStopped() ?? true },
+            isCancelled: effectiveCancel,
             ioQueue: ioQueue,
             logger: logger,
             onDatagramBatch: { [weak self] batch in
@@ -909,24 +922,53 @@ public final class TsubasaEngine: @unchecked Sendable {
         }
     }
 
-    private func triggerReconnect(reason: String, preferStream: Bool = false) {
-        let snapshot = stateLock.withLock { st -> (TunnelConfig, ServerEndpoint, Data, Obfuscator?, (UInt16, UInt16)?, Double)? in
+    private func triggerReconnect(reason: String, preferStream: Bool = false, settleMs: Int = 0) {
+        let snapshot = stateLock.withLock { st -> (TunnelConfig, ServerEndpoint, Data, Obfuscator?, (UInt16, UInt16)?, Double, UInt64)? in
             guard st.running && !st.reconnecting else { return nil }
             guard let cfg = st.config, let ep = st.endpoint, let psk = st.psk else { return nil }
             st.reconnecting = true
-            return (cfg, ep, psk, st.obfuscator, st.hopRange, st.hopIntervalSec)
+            st.pendingPathChange = false
+            return (cfg, ep, psk, st.obfuscator, st.hopRange, st.hopIntervalSec, st.pathGeneration)
         }
-        guard let (cfg, ep, psk, obf, hopRange, hopInterval) = snapshot else { return }
+        guard let (cfg, ep, psk, obf, hopRange, hopInterval, initialGen) = snapshot else { return }
 
         reconnectQueue.async { [weak self] in
             guard let self else { return }
             defer {
-                self.stateLock.withLock { $0.reconnecting = false }
+                self.stateLock.withLock {
+                    $0.reconnecting = false
+                    $0.pendingPathChange = false
+                }
             }
-            var backoffMs = 250
+            if settleMs > 0 {
+                Thread.sleep(forTimeInterval: Double(settleMs) / 1000.0)
+            }
+            var curGen = initialGen
+            var backoffMs = 200
             let mode = cfg.transport.lowercased()
             var tryStreamFirst = preferStream && mode == "auto"
+            var udpConsecutiveFails = 0
+
             while !self.isStopped() {
+                // Consume any newer network path transition that arrived while dialing.
+                let latestGen = self.stateLock.withLock { st -> UInt64 in
+                    st.pendingPathChange = false
+                    return st.pathGeneration
+                }
+                if latestGen != curGen {
+                    curGen = latestGen
+                    backoffMs = 200
+                    udpConsecutiveFails = 0
+                    tryStreamFirst = false
+                    Thread.sleep(forTimeInterval: 0.25)
+                }
+
+                let attemptGen = curGen
+                let cancelledForAttempt: @Sendable () -> Bool = { [weak self] in
+                    guard let self else { return true }
+                    return self.stateLock.withLock { !$0.running || $0.pathGeneration != attemptGen }
+                }
+
                 do {
                     switch mode {
                     case "tcp":
@@ -934,7 +976,8 @@ public final class TsubasaEngine: @unchecked Sendable {
                     case "udp":
                         try self.establishUDP(
                             endpoint: ep, psk: psk, cfg: cfg, obf: obf,
-                            hopRange: hopRange, hopInterval: hopInterval, timeoutSeconds: 5.0
+                            hopRange: hopRange, hopInterval: hopInterval, timeoutSeconds: 3.5,
+                            cancelCheck: cancelledForAttempt
                         )
                     default:
                         if tryStreamFirst {
@@ -946,29 +989,55 @@ public final class TsubasaEngine: @unchecked Sendable {
                                 tryStreamFirst = false
                                 try self.establishUDP(
                                     endpoint: ep, psk: psk, cfg: cfg, obf: obf,
-                                    hopRange: hopRange, hopInterval: hopInterval, timeoutSeconds: 5.0
+                                    hopRange: hopRange, hopInterval: hopInterval, timeoutSeconds: 3.5,
+                                    cancelCheck: cancelledForAttempt
                                 )
                             }
                         } else {
                             do {
                                 try self.establishUDP(
                                     endpoint: ep, psk: psk, cfg: cfg, obf: obf,
-                                    hopRange: hopRange, hopInterval: hopInterval, timeoutSeconds: 5.0
+                                    hopRange: hopRange, hopInterval: hopInterval, timeoutSeconds: 3.5,
+                                    cancelCheck: cancelledForAttempt
                                 )
                             } catch {
                                 if self.isStopped() { return }
-                                self.logger.log("reconnect: UDP failed (\(error.localizedDescription)), trying TCP/TLS")
-                                try self.establishStream(endpoint: ep, psk: psk, cfg: cfg)
+                                if cancelledForAttempt() { continue }
+                                udpConsecutiveFails += 1
+                                // During Wi-Fi <-> 5G handoff, give UDP a second quick attempt before falling back to TCP/TLS.
+                                if udpConsecutiveFails >= 2 && !cfg.tcpSNI.isEmpty {
+                                    self.logger.log("reconnect: UDP failed (\(error.localizedDescription)), trying TCP/TLS")
+                                    try self.establishStream(endpoint: ep, psk: psk, cfg: cfg)
+                                } else {
+                                    throw error
+                                }
                             }
                         }
+                    }
+
+                    // If another path change happened right as handshake completed, loop once more on the newest path.
+                    let needsAnotherPass = self.stateLock.withLock { $0.pendingPathChange || $0.pathGeneration != attemptGen }
+                    if needsAnotherPass {
+                        self.logger.log("path changed during handshake -> refreshing on newest interface")
+                        continue
                     }
                     self.logger.log("reconnected (\(reason))")
                     return
                 } catch {
                     if self.isStopped() { return }
+                    if cancelledForAttempt() {
+                        backoffMs = 200
+                        continue
+                    }
                     self.logger.log("reconnect retry failed: \(error.localizedDescription)")
-                    Thread.sleep(forTimeInterval: Double(backoffMs) / 1000.0)
-                    backoffMs = min(backoffMs * 2, 5000)
+                    // Sleep in 100ms slices so an incoming path change wakes the loop immediately.
+                    var remaining = backoffMs
+                    while remaining > 0 && !self.isStopped() && !cancelledForAttempt() {
+                        let step = min(100, remaining)
+                        Thread.sleep(forTimeInterval: Double(step) / 1000.0)
+                        remaining -= step
+                    }
+                    backoffMs = min(backoffMs * 2, 2000)
                 }
             }
         }

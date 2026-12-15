@@ -1,5 +1,7 @@
 package com.theslugger.yamabiko.ui
 
+import android.content.pm.ApplicationInfo
+import android.content.pm.PackageManager
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -14,46 +16,93 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.theslugger.tsubasa.transport.TsubasaEngine
+import com.theslugger.yamabiko.data.CommonBypassApps
+import com.theslugger.yamabiko.data.RuleStatusInfo
 import com.theslugger.yamabiko.model.AppConfig
 import com.theslugger.yamabiko.model.AppearancePreference
+import com.theslugger.yamabiko.model.RoutingPolicy
 import com.theslugger.yamabiko.model.ShinkansenLine
 import com.theslugger.yamabiko.vpn.RuntimeUiState
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+
+private data class InstalledAppEntry(
+    val packageName: String,
+    val label: String,
+    val isPreset: Boolean
+)
 
 @Composable
 fun SettingsScreen(
     appConfig: AppConfig,
+    ruleStatus: RuleStatusInfo,
     runtime: RuntimeUiState,
     currentLine: ShinkansenLine,
+    onSetRoutingPolicy: (RoutingPolicy) -> Unit,
+    onSetBypassCommonApps: (Boolean) -> Unit,
+    onSetAppBypassed: (String, Boolean) -> Unit,
+    onRefreshRules: () -> Unit,
     onSetThemeLine: (Int) -> Unit,
     onSetAppearance: (AppearancePreference) -> Unit,
     onClearLogs: () -> Unit,
     onRootGrantVpn: () -> Unit
 ) {
     val clipboard = LocalClipboardManager.current
+    val context = LocalContext.current
+    var showAppPicker by remember { mutableStateOf(false) }
+    var installedApps by remember { mutableStateOf<List<InstalledAppEntry>>(emptyList()) }
+
+    LaunchedEffect(Unit) {
+        installedApps = withContext(Dispatchers.IO) {
+            loadInstalledUserApps(context.packageManager, context.packageName)
+        }
+    }
+
+    val effectiveBypassSet = remember(appConfig) {
+        appConfig.effectiveBypassPackages(CommonBypassApps.packages).toSet()
+    }
+    val matchedInstalledCount = remember(installedApps, effectiveBypassSet) {
+        installedApps.count { effectiveBypassSet.contains(it.packageName) }
+    }
 
     Column(
         modifier = Modifier
@@ -62,7 +111,87 @@ fun SettingsScreen(
             .padding(horizontal = 16.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // 1. Shinkansen Theme Palette
+        // 1. Routing Policy, Rules Auto-Update & App Bypass
+        SettingsSectionCard("分流策略与规则") {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    for (policy in RoutingPolicy.entries) {
+                        FilterChip(
+                            selected = appConfig.routingPolicy == policy,
+                            onClick = { onSetRoutingPolicy(policy) },
+                            label = { Text(policy.title) },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+                Text(
+                    text = appConfig.routingPolicy.subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                if (appConfig.routingPolicy == RoutingPolicy.RULE) {
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("常用应用直连", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                            Text(
+                                text = "已放行 $matchedInstalledCount 个本机应用（微信、支付宝、地图等）",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = appConfig.bypassCommonApps,
+                            onCheckedChange = onSetBypassCommonApps
+                        )
+                    }
+
+                    OutlinedButton(
+                        onClick = { showAppPicker = true },
+                        shape = CircleShape,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("管理应用分流（${matchedInstalledCount} / ${installedApps.size}）")
+                    }
+                }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("规则库版本", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                        Text(
+                            text = "${ruleStatus.version} · ${ruleStatus.cidrCount} 条网段（每 7 天自动更新）",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    TextButton(
+                        onClick = onRefreshRules,
+                        enabled = !ruleStatus.updating
+                    ) {
+                        if (ruleStatus.updating) {
+                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                        } else {
+                            Text("立即更新")
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Shinkansen Theme Palette
         SettingsSectionCard("新干线主题配色") {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 for (rowIdx in 0 until 3) {
@@ -121,7 +250,7 @@ fun SettingsScreen(
             }
         }
 
-        // 2. Runtime & Root Status
+        // 3. Runtime & Root Status
         SettingsSectionCard("运行环境") {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Row(
@@ -162,7 +291,7 @@ fun SettingsScreen(
             }
         }
 
-        // 3. Diagnostics Logs
+        // 4. Diagnostics Logs
         SettingsSectionCard("隧道诊断日志") {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Row(
@@ -204,6 +333,125 @@ fun SettingsScreen(
 
         Spacer(Modifier.height(12.dp))
     }
+
+    if (showAppPicker) {
+        AppBypassPickerDialog(
+            apps = installedApps,
+            bypassedSet = effectiveBypassSet,
+            onToggleApp = onSetAppBypassed,
+            onDismiss = { showAppPicker = false }
+        )
+    }
+}
+
+@Composable
+private fun AppBypassPickerDialog(
+    apps: List<InstalledAppEntry>,
+    bypassedSet: Set<String>,
+    onToggleApp: (String, Boolean) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var query by remember { mutableStateOf("") }
+    val filtered = remember(apps, bypassedSet, query) {
+        val q = query.trim().lowercase()
+        apps.filter { q.isEmpty() || it.label.lowercase().contains(q) || it.packageName.lowercase().contains(q) }
+            .sortedWith(compareByDescending<InstalledAppEntry> { bypassedSet.contains(it.packageName) }.thenBy { it.label })
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("应用分流管理（勾选为直连）", style = MaterialTheme.typography.titleMedium) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    placeholder = { Text("搜索应用名称或包名") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 360.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    items(filtered, key = { it.packageName }) { app ->
+                        val checked = bypassedSet.contains(app.packageName)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { onToggleApp(app.packageName, !checked) }
+                                .padding(vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Checkbox(
+                                checked = checked,
+                                onCheckedChange = { onToggleApp(app.packageName, it) }
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(
+                                        text = app.label,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    if (app.isPreset) {
+                                        Text(
+                                            text = "常用",
+                                            fontSize = 10.sp,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                    }
+                                }
+                                Text(
+                                    text = app.packageName,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 10.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("完成") }
+        }
+    )
+}
+
+private fun loadInstalledUserApps(pm: PackageManager, selfPackage: String): List<InstalledAppEntry> {
+    val result = ArrayList<InstalledAppEntry>()
+    val all = try {
+        pm.getInstalledApplications(PackageManager.GET_META_DATA)
+    } catch (_: Exception) {
+        emptyList()
+    }
+    for (info in all) {
+        if (info.packageName == selfPackage) continue
+        val isSystem = (info.flags and ApplicationInfo.FLAG_SYSTEM) != 0
+        val isUpdatedSystem = (info.flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0
+        val isPreset = CommonBypassApps.packages.contains(info.packageName)
+        val hasLauncher = pm.getLaunchIntentForPackage(info.packageName) != null
+        if (!isSystem || isUpdatedSystem || isPreset || hasLauncher) {
+            val label = try {
+                pm.getApplicationLabel(info).toString().ifBlank { info.packageName }
+            } catch (_: Exception) {
+                info.packageName
+            }
+            result.add(InstalledAppEntry(info.packageName, label, isPreset))
+        }
+    }
+    return result.sortedBy { it.label }
 }
 
 @Composable

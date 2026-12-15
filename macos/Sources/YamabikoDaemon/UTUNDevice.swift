@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import os
+import TsubasaCore
 
 /// Pure Swift macOS `utun` virtual interface & route manager.
 ///
@@ -32,6 +33,8 @@ final class UTUNDevice: @unchecked Sendable {
     private struct RouteState {
         var closed: Bool = false
         var globalEnabled: Bool = false
+        var ruleRoutesEnabled: Bool = false
+        var installedRuleCIDRs: [IPv4CIDR] = []
         var physGateway: String?
         var bypassServerIP: String?
         var modifiedNetworkService: String?
@@ -195,10 +198,40 @@ final class UTUNDevice: @unchecked Sendable {
         "224.0.0.0/4",
     ]
 
-    /// Live-switches between Proxy Mode (scoped route only) and Global TUN Mode (system-wide split default routes).
-    func setGlobalTUN(enabled: Bool, serverHost: String, dnsServers: [String]) throws {
-        let already = stateLock.withLock { $0.globalEnabled }
-        if enabled == already { return }
+    /// Live-switches between Proxy Mode (scoped route only) and Global TUN Mode (system-wide split default routes),
+    /// and supports live-toggling Rule Mode (`ruleMode`) bypass routes + Smart-DNS without tearing down `utun`.
+    func setGlobalTUN(enabled: Bool, serverHost: String, dnsServers: [String], ruleMode: Bool = true) throws {
+        let cur = stateLock.withLock { ($0.globalEnabled, $0.ruleRoutesEnabled, $0.physGateway, $0.modifiedNetworkService, $0.installedRuleCIDRs) }
+        if enabled == cur.0 {
+            if enabled && ruleMode != cur.1, let gw = cur.2 {
+                // Live-toggle rule bypass routes & system DNS while staying in TUN mode.
+                if ruleMode {
+                    let cidrs = SplitRules.shared.bypassCIDRs(maxPrefixLen: 32)
+                    Self.applyBulkRoutesViaPFRoute(cidrs: cidrs, gatewayIP: gw, add: true)
+                    let vdns = SplitRules.virtualDNSIP(for: "\(tunIP)/\(prefixLen)")
+                    if let svc = cur.3 {
+                        _ = Self.runCmd("/usr/sbin/networksetup", ["-setdnsservers", svc, vdns])
+                    }
+                    stateLock.withLock { st in
+                        st.ruleRoutesEnabled = true
+                        st.installedRuleCIDRs = cidrs
+                    }
+                } else {
+                    if !cur.4.isEmpty {
+                        Self.applyBulkRoutesViaPFRoute(cidrs: cur.4, gatewayIP: gw, add: false)
+                    }
+                    let targetDNS = dnsServers.isEmpty ? ["1.1.1.1", "8.8.8.8"] : dnsServers
+                    if let svc = cur.3 {
+                        _ = Self.runCmd("/usr/sbin/networksetup", ["-setdnsservers", svc] + targetDNS)
+                    }
+                    stateLock.withLock { st in
+                        st.ruleRoutesEnabled = false
+                        st.installedRuleCIDRs = []
+                    }
+                }
+            }
+            return
+        }
 
         if enabled {
             let serverIP = Self.resolveIPv4Literal(serverHost)
@@ -213,16 +246,27 @@ final class UTUNDevice: @unchecked Sendable {
             for lan in Self.globalBypassSubnets {
                 _ = Self.runCmd("/sbin/route", ["-n", "add", "-net", lan, gw])
             }
+            var ruleCIDRs: [IPv4CIDR] = []
+            if ruleMode {
+                ruleCIDRs = SplitRules.shared.bypassCIDRs(maxPrefixLen: 32)
+                Self.applyBulkRoutesViaPFRoute(cidrs: ruleCIDRs, gatewayIP: gw, add: true)
+            }
             // Ensure tunnel virtual subnet stays bound to utunX (more specific /24 overrides 10.0.0.0/8).
             _ = Self.runCmd("/sbin/route", ["-n", "change", "-net", "\(tunNetwork)/\(prefixLen)", "-interface", name])
             _ = Self.runCmd("/sbin/route", ["-n", "add", "-net", "0.0.0.0/1", "-interface", name])
             _ = Self.runCmd("/sbin/route", ["-n", "add", "-net", "128.0.0.0/1", "-interface", name])
 
-            // Update DNS on primary network service so system DNS doesn't leak or stall
-            let (svc, prevDNS) = Self.applyTunnelDNS(service: primarySvc, servers: dnsServers.isEmpty ? ["1.1.1.1", "8.8.8.8"] : dnsServers)
+            // Update DNS on primary network service: virtual Smart-DNS in Rule Mode, remote DNS in Global Mode.
+            let targetDNS = ruleMode
+                ? [SplitRules.virtualDNSIP(for: "\(tunIP)/\(prefixLen)")]
+                : (dnsServers.isEmpty ? ["1.1.1.1", "8.8.8.8"] : dnsServers)
+            let (svc, prevDNS) = Self.applyTunnelDNS(service: primarySvc, servers: targetDNS)
 
+            let finalRuleCIDRs = ruleCIDRs
             stateLock.withLock { st in
                 st.globalEnabled = true
+                st.ruleRoutesEnabled = ruleMode
+                st.installedRuleCIDRs = finalRuleCIDRs
                 st.physGateway = gw
                 st.bypassServerIP = serverIP
                 st.modifiedNetworkService = svc
@@ -231,6 +275,15 @@ final class UTUNDevice: @unchecked Sendable {
         } else {
             teardownGlobalRoutes()
         }
+    }
+
+    /// Refreshes physical gateway bypass routes when macOS switches Wi-Fi <-> Hotspot / Ethernet while in TUN mode.
+    func refreshPhysicalGatewayIfNeeded(serverHost: String, dnsServers: [String]) {
+        let cur = stateLock.withLock { ($0.globalEnabled, $0.ruleRoutesEnabled, $0.physGateway) }
+        guard cur.0 else { return }
+        guard let newGW = Self.detectDefaultGateway(), !newGW.isEmpty, newGW != cur.2 else { return }
+        teardownGlobalRoutes()
+        try? setGlobalTUN(enabled: true, serverHost: serverHost, dnsServers: dnsServers, ruleMode: cur.1)
     }
 
     func close() {
@@ -248,23 +301,29 @@ final class UTUNDevice: @unchecked Sendable {
     }
 
     private func teardownGlobalRoutes() {
-        let info = stateLock.withLock { st -> (Bool, String?, String?, String?, [String]?) in
+        let info = stateLock.withLock { st -> (Bool, String?, String?, String?, [String]?, [IPv4CIDR]) in
             let was = st.globalEnabled
             let gw = st.physGateway
             let sip = st.bypassServerIP
             let svc = st.modifiedNetworkService
             let prev = st.previousDNS
+            let ruleCIDRs = st.installedRuleCIDRs
             st.globalEnabled = false
+            st.ruleRoutesEnabled = false
+            st.installedRuleCIDRs = []
             st.physGateway = nil
             st.bypassServerIP = nil
             st.modifiedNetworkService = nil
             st.previousDNS = nil
-            return (was, gw, sip, svc, prev)
+            return (was, gw, sip, svc, prev, ruleCIDRs)
         }
         guard info.0 else { return }
         _ = Self.runCmd("/sbin/route", ["-n", "delete", "-net", "0.0.0.0/1", "-interface", name])
         _ = Self.runCmd("/sbin/route", ["-n", "delete", "-net", "128.0.0.0/1", "-interface", name])
         if let gw = info.1 {
+            if !info.5.isEmpty {
+                Self.applyBulkRoutesViaPFRoute(cidrs: info.5, gatewayIP: gw, add: false)
+            }
             for lan in Self.globalBypassSubnets {
                 _ = Self.runCmd("/sbin/route", ["-n", "delete", "-net", lan, gw])
             }
@@ -274,6 +333,61 @@ final class UTUNDevice: @unchecked Sendable {
         }
         if let svc = info.3 {
             Self.restoreDNS(service: svc, previous: info.4)
+        }
+    }
+
+    /// Millisecond-fast BSD `PF_ROUTE` bulk route installation/removal (avoids forking `/sbin/route` 4,000+ times).
+    private static func applyBulkRoutesViaPFRoute(cidrs: [IPv4CIDR], gatewayIP: String, add: Bool) {
+        guard let gwHost = SplitRules.parseIPv4HostOrder(gatewayIP) else { return }
+        let sock = Darwin.socket(PF_ROUTE, SOCK_RAW, AF_INET)
+        guard sock >= 0 else { return }
+        defer { Darwin.close(sock) }
+
+        // Disable kernel loopback echo on this routing socket so bulk writes never stall.
+        var off: Int32 = 0
+        _ = Darwin.setsockopt(sock, SOL_SOCKET, SO_USELOOPBACK, &off, socklen_t(MemoryLayout<Int32>.size))
+
+        let hdrSize = MemoryLayout<rt_msghdr>.size
+        let saSize = MemoryLayout<sockaddr_in>.size // 16 bytes (already 4-byte aligned on Darwin)
+        let totalLen = hdrSize + saSize * 3
+        var buf = [UInt8](repeating: 0, count: totalLen)
+        let pid = getpid()
+
+        var gw = sockaddr_in()
+        gw.sin_len = UInt8(saSize)
+        gw.sin_family = sa_family_t(AF_INET)
+        gw.sin_addr = in_addr(s_addr: gwHost.bigEndian)
+
+        var seq: Int32 = 1
+        for cidr in cidrs {
+            var dst = sockaddr_in()
+            dst.sin_len = UInt8(saSize)
+            dst.sin_family = sa_family_t(AF_INET)
+            dst.sin_addr = in_addr(s_addr: cidr.network.bigEndian)
+
+            var mask = sockaddr_in()
+            mask.sin_len = UInt8(saSize)
+            mask.sin_family = sa_family_t(AF_INET)
+            mask.sin_addr = in_addr(s_addr: cidr.mask.bigEndian)
+
+            var hdr = rt_msghdr()
+            hdr.rtm_msglen = UInt16(totalLen)
+            hdr.rtm_version = UInt8(RTM_VERSION)
+            hdr.rtm_type = UInt8(add ? RTM_ADD : RTM_DELETE)
+            hdr.rtm_flags = RTF_UP | RTF_GATEWAY | RTF_STATIC
+            hdr.rtm_addrs = RTA_DST | RTA_GATEWAY | RTA_NETMASK
+            hdr.rtm_pid = pid
+            hdr.rtm_seq = seq
+            seq &+= 1
+
+            buf.withUnsafeMutableBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                memcpy(base, &hdr, hdrSize)
+                memcpy(base.advanced(by: hdrSize), &dst, saSize)
+                memcpy(base.advanced(by: hdrSize + saSize), &gw, saSize)
+                memcpy(base.advanced(by: hdrSize + saSize * 2), &mask, saSize)
+                _ = Darwin.write(sock, base, totalLen)
+            }
         }
     }
 

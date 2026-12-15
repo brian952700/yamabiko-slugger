@@ -29,9 +29,11 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
+import com.theslugger.yamabiko.data.RuleStatusInfo
 import com.theslugger.yamabiko.model.AppConfig
 import com.theslugger.yamabiko.model.AppearancePreference
 import com.theslugger.yamabiko.model.NodeConfig
+import com.theslugger.yamabiko.model.RoutingPolicy
 import com.theslugger.yamabiko.model.ShinkansenLine
 import com.theslugger.yamabiko.vpn.RuntimeUiState
 
@@ -39,6 +41,7 @@ import com.theslugger.yamabiko.vpn.RuntimeUiState
 @Composable
 fun YamabikoRoot(
     appConfig: AppConfig,
+    ruleStatus: RuleStatusInfo,
     runtime: RuntimeUiState,
     line: ShinkansenLine,
     darkTheme: Boolean,
@@ -48,6 +51,10 @@ fun YamabikoRoot(
     onSelectNode: (String) -> Unit,
     onUpsertNode: (NodeConfig) -> Unit,
     onDeleteNode: (String) -> Unit,
+    onSetRoutingPolicy: (RoutingPolicy) -> Unit,
+    onSetBypassCommonApps: (Boolean) -> Unit,
+    onSetAppBypassed: (String, Boolean) -> Unit,
+    onRefreshRules: () -> Unit,
     onSetThemeLine: (Int) -> Unit,
     onSetAppearance: (AppearancePreference) -> Unit,
     onClearLogs: () -> Unit,
@@ -130,8 +137,10 @@ fun YamabikoRoot(
             when (selectedTab) {
                 0 -> DashboardScreen(
                     activeNode = appConfig.activeNode,
+                    routingPolicy = appConfig.routingPolicy,
                     runtime = runtime,
                     onToggleConnection = onToggleConnection,
+                    onSetRoutingPolicy = onSetRoutingPolicy,
                     onSwitchToNodes = { selectedTab = 1 }
                 )
                 1 -> NodesScreen(
@@ -143,8 +152,13 @@ fun YamabikoRoot(
                 )
                 else -> SettingsScreen(
                     appConfig = appConfig,
+                    ruleStatus = ruleStatus,
                     runtime = runtime,
                     currentLine = line,
+                    onSetRoutingPolicy = onSetRoutingPolicy,
+                    onSetBypassCommonApps = onSetBypassCommonApps,
+                    onSetAppBypassed = onSetAppBypassed,
+                    onRefreshRules = onRefreshRules,
                     onSetThemeLine = onSetThemeLine,
                     onSetAppearance = onSetAppearance,
                     onClearLogs = onClearLogs,

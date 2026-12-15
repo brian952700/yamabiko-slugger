@@ -79,7 +79,11 @@ data class NodeConfig(
             return "tsubasa://$userPart$hostPart$query$frag"
         }
 
-    fun toTunnelConfig(pskHex: String, deviceTunAddr: String): TunnelConfig {
+    fun toTunnelConfig(
+        pskHex: String,
+        deviceTunAddr: String,
+        routingPolicy: RoutingPolicy = RoutingPolicy.RULE
+    ): TunnelConfig {
         val effTun = tunAddr.trim().ifEmpty { deviceTunAddr.ifEmpty { "10.9.0.42/24" } }
         return TunnelConfig(
             name = name.ifEmpty { server },
@@ -104,7 +108,8 @@ data class NodeConfig(
             reorder = reorder,
             keepalive = keepalive.ifEmpty { "15s" },
             dns = dns.ifEmpty { listOf("1.1.1.1", "8.8.8.8") },
-            maxWire = 1360
+            maxWire = 1360,
+            routingPolicy = routingPolicy.wireValue
         )
     }
 
@@ -189,6 +194,12 @@ data class NodeConfig(
 }
 
 @Serializable
+enum class RoutingPolicy(val wireValue: String, val title: String, val subtitle: String) {
+    @SerialName("rule") RULE("rule", "规则模式", "智能分流本地直连与远端隧道流量"),
+    @SerialName("global") GLOBAL("global", "全局模式", "所有公网流量均经隧道传输")
+}
+
+@Serializable
 enum class AppearancePreference(val title: String) {
     @SerialName("system") SYSTEM("自动"),
     @SerialName("light") LIGHT("浅色"),
@@ -205,11 +216,26 @@ data class LookTheme(
 data class AppConfig(
     @SerialName("active_id") val activeID: String = "",
     @SerialName("device_tun_addr") val deviceTunAddr: String = generateDeviceTunAddr(),
+    @SerialName("routing_policy") val routingPolicy: RoutingPolicy = RoutingPolicy.RULE,
+    @SerialName("bypass_common_apps") val bypassCommonApps: Boolean = true,
+    @SerialName("custom_bypass_apps") val customBypassApps: List<String> = emptyList(),
+    @SerialName("excluded_common_apps") val excludedCommonApps: List<String> = emptyList(),
     val nodes: List<NodeConfig> = emptyList(),
     val look: LookTheme = LookTheme()
 ) {
     val activeNode: NodeConfig?
         get() = nodes.firstOrNull { it.id == activeID } ?: nodes.firstOrNull()
+
+    fun effectiveBypassPackages(preset: Set<String>): List<String> {
+        if (routingPolicy != RoutingPolicy.RULE) return emptyList()
+        val set = LinkedHashSet<String>()
+        if (bypassCommonApps) {
+            set.addAll(preset)
+            set.removeAll(excludedCommonApps.toSet())
+        }
+        set.addAll(customBypassApps)
+        return set.toList()
+    }
 
     companion object {
         fun generateDeviceTunAddr(): String = "10.9.0.${Random.nextInt(16, 251)}/24"

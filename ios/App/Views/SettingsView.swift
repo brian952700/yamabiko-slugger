@@ -14,6 +14,48 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             List {
+                // Routing Policy
+                Section {
+                    Picker("分流策略", selection: Binding(
+                        get: { vpn.config.routingPolicy },
+                        set: { policy in
+                            themeHaptic += 1
+                            Task { await vpn.setRoutingPolicy(policy) }
+                        }
+                    )) {
+                        ForEach(RoutingPolicy.allCases, id: \.self) { policy in
+                            Text(policy.title).tag(policy)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .disabled(vpn.isBusy)
+
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("规则库版本")
+                                .font(.subheadline)
+                            Text("\(vpn.ruleVersion) · \(vpn.ruleCount) 条网段（每 7 天自动更新）")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button {
+                            Task { await vpn.refreshRules(silent: false) }
+                        } label: {
+                            if vpn.isUpdatingRules {
+                                ProgressView()
+                            } else {
+                                Text("立即更新")
+                            }
+                        }
+                        .disabled(vpn.isUpdatingRules)
+                    }
+                } header: {
+                    Text("分流策略")
+                } footer: {
+                    Text(vpn.config.routingPolicy.subtitle)
+                }
+
                 // Appearance & Shinkansen Theme
                 Section("外观与主题") {
                     Picker("显示模式", selection: Binding(

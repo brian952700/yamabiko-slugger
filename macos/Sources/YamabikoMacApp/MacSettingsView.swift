@@ -118,6 +118,31 @@ struct MacSettingsView: View {
             Divider()
 
             HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("分流规则库").font(.caption.weight(.semibold))
+                    Text("\(state.ruleVersion) · \(state.ruleCount) 条网段（每 7 天自动更新）")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button {
+                    Task { await state.refreshRules(silent: false) }
+                } label: {
+                    if state.isUpdatingRules {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Text("立即更新")
+                    }
+                }
+                .buttonStyle(.bordered)
+                .tint(.primary)
+                .controlSize(.small)
+                .disabled(state.isUpdatingRules)
+            }
+
+            Divider()
+
+            HStack {
                 HStack(spacing: 6) {
                     let needsUpdate = state.daemonOnline && state.isHelperOutdated
                     Circle()

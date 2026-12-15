@@ -23,6 +23,7 @@ import com.theslugger.tsubasa.wire.SizingPolicy
 import org.junit.jupiter.api.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
@@ -285,5 +286,43 @@ class TsubasaCoreTest {
         } finally {
             eng.stop()
         }
+    }
+
+    @Test
+    fun splitRulesAndComplementTest() {
+        val rules = com.theslugger.tsubasa.routing.SplitRules
+        assertTrue(rules.cidrCount >= 3500, "Expected >=3500 merged CN CIDRs, got ${rules.cidrCount}")
+        // Known mainland China public IPs
+        assertTrue(rules.isDirectPublicIPv4(rules.parseIPv4HostOrder("223.5.5.5")!!))
+        assertTrue(rules.isDirectPublicIPv4(rules.parseIPv4HostOrder("119.29.29.29")!!))
+        assertTrue(rules.isDirectPublicIPv4(rules.parseIPv4HostOrder("114.114.114.114")!!))
+        // Known overseas public IPs
+        assertFalse(rules.isDirectPublicIPv4(rules.parseIPv4HostOrder("1.1.1.1")!!))
+        assertFalse(rules.isDirectPublicIPv4(rules.parseIPv4HostOrder("8.8.8.8")!!))
+        assertFalse(rules.isDirectPublicIPv4(rules.parseIPv4HostOrder("142.250.190.78")!!))
+        // Private/loopback/unspecified must NEVER be treated as trusted direct public CN IPs
+        assertFalse(rules.isDirectPublicIPv4(rules.parseIPv4HostOrder("0.0.0.0")!!))
+        assertFalse(rules.isDirectPublicIPv4(rules.parseIPv4HostOrder("127.0.0.1")!!))
+        assertFalse(rules.isDirectPublicIPv4(rules.parseIPv4HostOrder("192.168.1.1")!!))
+        // Domains
+        assertTrue(rules.isDirectDomain("www.taobao.com"))
+        assertTrue(rules.isDirectDomain("api.bilibili.com"))
+        assertTrue(rules.isDirectDomain("foo.bar.cn."))
+        assertFalse(rules.isDirectDomain("www.google.com"))
+        assertFalse(rules.isDirectDomain("api.github.com"))
+        // Domestic DNS must always be covered even with /18 cutoff
+        val p18 = rules.bypassCIDRs(maxPrefixLen = 18)
+        val ali = rules.parseIPv4HostOrder("223.5.5.5")!!
+        assertTrue(p18.any { ali in it.start..it.end })
+        // Complement CIDR check for API 26–32
+        val comp = rules.complementCIDRs(listOf(
+            com.theslugger.tsubasa.routing.IPv4CIDR(rules.parseIPv4HostOrder("10.0.0.0")!!, 8),
+            com.theslugger.tsubasa.routing.IPv4CIDR(ali, 32)
+        ))
+        val cf = rules.parseIPv4HostOrder("1.1.1.1")!!
+        val lan = rules.parseIPv4HostOrder("10.9.0.1")!!
+        assertTrue(comp.any { cf in it.start..it.end })
+        assertFalse(comp.any { lan in it.start..it.end })
+        assertFalse(comp.any { ali in it.start..it.end })
     }
 }

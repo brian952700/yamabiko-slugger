@@ -1,15 +1,17 @@
 import Darwin
 import Foundation
 import os
+import TsubasaCore
 
 /// Pure Swift mixed SOCKS5 + HTTP CONNECT proxy server whose outbound TCP sockets
-/// are explicitly bound to `utun` via `IP_BOUND_IF`, leveraging Apple's native XNU
-/// kernel TCP/IP stack (zero userspace TCP stack bugs, full SACK/CUBIC speed!).
+/// are either routed directly (loopback/LAN or Rule Mode direct matches) or explicitly
+/// bound to `utun` via `IP_BOUND_IF`, leveraging Apple's native XNU kernel TCP/IP stack.
 final class LocalProxyServer: @unchecked Sendable {
     struct TargetBinding: Sendable {
         let ifIndex: UInt32
         let bindIP: String
         let dnsServers: [String]
+        var ruleMode: Bool
     }
 
     private let resolver = TunnelDNSResolver()
@@ -87,6 +89,13 @@ final class LocalProxyServer: @unchecked Sendable {
         oldSession?.markStopped()
         for (_, src) in listeners {
             src.cancel()
+        }
+        resolver.clearCache()
+    }
+
+    func setRuleMode(_ enabled: Bool) {
+        stateLock.withLock { st in
+            st.binding?.ruleMode = enabled
         }
         resolver.clearCache()
     }
@@ -190,7 +199,7 @@ final class LocalProxyServer: @unchecked Sendable {
         }
 
         enum ResolvedTarget {
-            case ipv4(in_addr)
+            case ipv4(in_addr, direct: Bool)
             case ipv6Direct(in6_addr)
         }
 
@@ -200,21 +209,25 @@ final class LocalProxyServer: @unchecked Sendable {
             guard let ipBytes = readExact(clientFD, count: 4) else { return }
             let raw = (UInt32(ipBytes[0]) << 24) | (UInt32(ipBytes[1]) << 16)
                 | (UInt32(ipBytes[2]) << 8) | UInt32(ipBytes[3])
-            target = .ipv4(in_addr(s_addr: raw.bigEndian))
+            let addr = in_addr(s_addr: raw.bigEndian)
+            let direct = TunnelDNSResolver.isLocalOrPrivateIPv4(addr)
+                || (binding.ruleMode && SplitRules.shared.isDirectPublicIPv4(raw))
+            target = .ipv4(addr, direct: direct)
         case 0x03: // DomainName
             guard let lenByte = readExact(clientFD, count: 1),
                   let domainBytes = readExact(clientFD, count: Int(lenByte[0])),
                   let host = String(bytes: domainBytes, encoding: .utf8) else { return }
-            guard let resolved = resolver.resolveIPv4(
+            guard let resolved = resolver.resolveWithPolicy(
                 host: host,
                 ifIndex: binding.ifIndex,
                 bindIP: binding.bindIP,
-                dnsServers: binding.dnsServers
+                dnsServers: binding.dnsServers,
+                ruleMode: binding.ruleMode
             ) else {
                 _ = writeAll(clientFD, bytes: [0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
                 return
             }
-            target = .ipv4(resolved)
+            target = .ipv4(resolved.ip, direct: resolved.direct)
         case 0x04: // IPv6 (allow direct loopback/LAN; reject public IPv6 over IPv4-only tunnel)
             guard let ip6Bytes = readExact(clientFD, count: 16) else { return }
             var addr6 = in6_addr()
@@ -236,8 +249,8 @@ final class LocalProxyServer: @unchecked Sendable {
 
         let remoteFD: Int32?
         switch target {
-        case .ipv4(let ip):
-            remoteFD = dialTCP(target: ip, port: port, binding: binding)
+        case .ipv4(let ip, let direct):
+            remoteFD = dialTCP(target: ip, port: port, binding: binding, forceDirect: direct)
         case .ipv6Direct(let ip6):
             remoteFD = dialDirectIPv6TCP(target: ip6, port: port)
         }
@@ -310,18 +323,19 @@ final class LocalProxyServer: @unchecked Sendable {
             guard TunnelDNSResolver.isLocalOrPrivateIPv6(addr6) else { return nil }
             return dialDirectIPv6TCP(target: addr6, port: port)
         }
-        guard let ip = resolver.resolveIPv4(
+        guard let resolved = resolver.resolveWithPolicy(
             host: host,
             ifIndex: binding.ifIndex,
             bindIP: binding.bindIP,
-            dnsServers: binding.dnsServers
+            dnsServers: binding.dnsServers,
+            ruleMode: binding.ruleMode
         ) else {
             return nil
         }
-        return dialTCP(target: ip, port: port, binding: binding)
+        return dialTCP(target: resolved.ip, port: port, binding: binding, forceDirect: resolved.direct)
     }
 
-    private func dialTCP(target: in_addr, port: UInt16, binding: TargetBinding) -> Int32? {
+    private func dialTCP(target: in_addr, port: UInt16, binding: TargetBinding, forceDirect: Bool) -> Int32? {
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
         guard fd >= 0 else { return nil }
 
@@ -332,9 +346,9 @@ final class LocalProxyServer: @unchecked Sendable {
         var sndTV = timeval(tv_sec: 30, tv_usec: 0)
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &sndTV, socklen_t(MemoryLayout<timeval>.size))
 
-        // CRITICAL: Never shove localhost (127.0.0.0/8) or private LAN targets into `utun`!
-        // Local gateways (e.g. local AI proxies, dev servers, LAN hosts) connect directly.
-        if !TunnelDNSResolver.isLocalOrPrivateIPv4(target) {
+        // Direct dial for loopback/LAN targets OR Rule Mode direct matches;
+        // otherwise bind strictly to `utun` via `IP_BOUND_IF`.
+        if !forceDirect && !TunnelDNSResolver.isLocalOrPrivateIPv4(target) {
             var idx = binding.ifIndex
             guard setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &idx, socklen_t(MemoryLayout<UInt32>.size)) == 0 else {
                 Darwin.close(fd)

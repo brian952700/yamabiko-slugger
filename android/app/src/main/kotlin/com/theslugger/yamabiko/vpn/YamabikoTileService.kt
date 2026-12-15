@@ -6,6 +6,7 @@ import android.net.VpnService
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 import com.theslugger.yamabiko.YamabikoApp
+import com.theslugger.yamabiko.data.CommonBypassApps
 import com.theslugger.yamabiko.data.RootHelper
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -52,7 +53,8 @@ class YamabikoTileService : TileService() {
             val pskHex = app.store.deriveOrGetPskHex(node.password)
             YamabikoVpnService.start(
                 this@YamabikoTileService,
-                node.toTunnelConfig(pskHex, cfg.deviceTunAddr)
+                node.toTunnelConfig(pskHex, cfg.deviceTunAddr, cfg.routingPolicy),
+                cfg.effectiveBypassPackages(CommonBypassApps.packages)
             )
             syncTile()
         }

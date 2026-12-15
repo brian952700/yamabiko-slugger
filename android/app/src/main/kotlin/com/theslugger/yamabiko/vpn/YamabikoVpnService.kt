@@ -16,6 +16,9 @@ import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.util.Log
+import com.theslugger.tsubasa.routing.IPv4CIDR
+import com.theslugger.tsubasa.routing.PacketDNSInterceptor
+import com.theslugger.tsubasa.routing.SplitRules
 import com.theslugger.tsubasa.transport.ServerEndpoint
 import com.theslugger.tsubasa.transport.TsubasaEngine
 import com.theslugger.tsubasa.transport.TunnelConfig
@@ -32,14 +35,15 @@ import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 /**
- * Pure Kotlin Android `VpnService` powered directly by `TsubasaEngine`.
- *
- * - Protects all UDP multi-path + port-hop + TCP/TLS sockets via `protect()` AND `addDisallowedApplication`
- * - Excludes RFC 1918 LAN, loopback, link-local, and VPS host on Android 13+ (API 33+)
- * - Dedicated TUN reader & bounded-queue TUN writer threads for smooth burst throughput
- * - Seamless Wi-Fi <-> 5G make-before-break reconnect via `ConnectivityManager.NetworkCallback`
+ * Pure Kotlin Android `VpnService` powered directly by `TsubasaEngine`:
+ * - Rule Mode (`routing_policy=rule`): zero-false-positive GeoIP route bypass + per-app bypass + concurrent Smart-DNS
+ * - Global Mode (`routing_policy=global`): full IPv4 tunnel + tunnel DNS
+ * - Serialized start/stop executor for 1-tap seamless node switching without manual disconnect
+ * - Active physical network tracking (`onAvailable` + `onLost` + `setUnderlyingNetworks`) for seamless Wi-Fi <-> 5G handoff
  */
 class YamabikoVpnService : VpnService() {
     companion object {
@@ -50,6 +54,7 @@ class YamabikoVpnService : VpnService() {
         const val ACTION_CONNECT = "com.theslugger.yamabiko.ACTION_CONNECT"
         const val ACTION_DISCONNECT = "com.theslugger.yamabiko.ACTION_DISCONNECT"
         const val EXTRA_CONFIG_JSON = "config_json"
+        const val EXTRA_BYPASS_PACKAGES = "bypass_packages"
 
         private val json = Json { ignoreUnknownKeys = true }
 
@@ -57,10 +62,11 @@ class YamabikoVpnService : VpnService() {
         var activeInstance: YamabikoVpnService? = null
             private set
 
-        fun start(context: Context, config: TunnelConfig) {
+        fun start(context: Context, config: TunnelConfig, bypassPackages: List<String> = emptyList()) {
             val intent = Intent(context, YamabikoVpnService::class.java).apply {
                 action = ACTION_CONNECT
                 putExtra(EXTRA_CONFIG_JSON, json.encodeToString(config))
+                putStringArrayListExtra(EXTRA_BYPASS_PACKAGES, ArrayList(bypassPackages))
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 context.startForegroundService(intent)
@@ -77,15 +83,21 @@ class YamabikoVpnService : VpnService() {
         }
     }
 
+    private val serviceExec = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "yamabiko-vpn-ops").apply { isDaemon = true }
+    }
     private val stopping = AtomicBoolean(false)
     private var engine: TsubasaEngine? = null
+    private var dnsInterceptor: PacketDNSInterceptor? = null
     private var tunFd: ParcelFileDescriptor? = null
     private var readerThread: Thread? = null
     private var writerThread: Thread? = null
     private val writeQueue = ArrayBlockingQueue<ByteArray>(1024)
     private var telemetryExec: ScheduledExecutorService? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
-    private var lastNetworkHandle: Long = -1L
+    private val physLock = ReentrantLock()
+    private val activePhysicalNetworks = LinkedHashMap<Long, Network>()
+    private var lastPreferredHandle: Long = -1L
 
     override fun onCreate() {
         super.onCreate()
@@ -96,7 +108,12 @@ class YamabikoVpnService : VpnService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_DISCONNECT -> {
-                stopTunnelAndSelf()
+                TunnelRuntime.onStateChanged(VpnState.DISCONNECTING)
+                serviceExec.execute {
+                    stopTunnelInternal(null)
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                }
                 return START_NOT_STICKY
             }
             ACTION_CONNECT -> {
@@ -113,8 +130,9 @@ class YamabikoVpnService : VpnService() {
                     stopSelf()
                     return START_NOT_STICKY
                 }
+                val bypassPkgs = intent.getStringArrayListExtra(EXTRA_BYPASS_PACKAGES).orEmpty()
                 promoteToForeground("正在连接 ${cfg.name.ifEmpty { cfg.server }}…")
-                Thread({ startTunnelBlocking(cfg) }, "yamabiko-vpn-start").start()
+                serviceExec.execute { startTunnelBlocking(cfg, bypassPkgs) }
                 return START_STICKY
             }
         }
@@ -123,11 +141,16 @@ class YamabikoVpnService : VpnService() {
 
     override fun onRevoke() {
         super.onRevoke()
-        stopTunnelAndSelf()
+        serviceExec.execute {
+            stopTunnelInternal(null)
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+        }
     }
 
     override fun onDestroy() {
         stopTunnelInternal(null)
+        serviceExec.shutdownNow()
         if (activeInstance === this) activeInstance = null
         super.onDestroy()
     }
@@ -137,7 +160,16 @@ class YamabikoVpnService : VpnService() {
         TunnelRuntime.clearLogsUi()
     }
 
-    private fun startTunnelBlocking(cfg: TunnelConfig) {
+    private fun enqueueToTun(packets: List<ByteArray>) {
+        for (pkt in packets) {
+            if (!writeQueue.offer(pkt)) {
+                writeQueue.poll()
+                writeQueue.offer(pkt)
+            }
+        }
+    }
+
+    private fun startTunnelBlocking(cfg: TunnelConfig, bypassPackages: List<String>) {
         stopTunnelInternal(null)
         stopping.set(false)
         TunnelRuntime.onStateChanged(VpnState.CONNECTING)
@@ -152,18 +184,28 @@ class YamabikoVpnService : VpnService() {
                 udpProtector = { sock -> protect(sock) },
                 tcpProtector = { sock -> protect(sock) }
             )
+
+            val interceptor: PacketDNSInterceptor? = if (cfg.isRuleMode) {
+                val vdns = SplitRules.virtualDNSIP(cfg.tunAddr)
+                val remoteDNS = cfg.dns.firstOrNull() ?: "1.1.1.1"
+                PacketDNSInterceptor(
+                    virtualDNS = vdns,
+                    remoteDNS = remoteDNS,
+                    udpProtector = { sock -> protect(sock) },
+                    sendToTunnel = { pkt -> eng.pushPacket(pkt) },
+                    deliverToTUN = { pkts -> enqueueToTun(pkts) }
+                )
+            } else null
+            dnsInterceptor = interceptor
+
             eng.start(cfg) { packets ->
-                for (pkt in packets) {
-                    if (!writeQueue.offer(pkt)) {
-                        writeQueue.poll()
-                        writeQueue.offer(pkt)
-                    }
-                }
+                val delivered = interceptor?.interceptInbound(packets) ?: packets
+                if (delivered.isNotEmpty()) enqueueToTun(delivered)
             }
             engine = eng
 
-            // 2. Establish Android TUN interface.
-            val pfd = buildTunInterface(cfg, ep.host)
+            // 2. Establish Android TUN interface with Rule Mode or Global Mode routing.
+            val pfd = buildTunInterface(cfg, ep.host, bypassPackages)
                 ?: throw IllegalStateException("VpnService.Builder.establish() 返回 null，请先授予 VPN 权限")
             tunFd = pfd
 
@@ -200,7 +242,11 @@ class YamabikoVpnService : VpnService() {
                         }
                         if (((buf[0].toInt() ushr 4) and 0x0F) == 4) {
                             rxPkts += 1L
-                            eng.pushPacket(buf.copyOf(n))
+                            val pkt = buf.copyOf(n)
+                            if (interceptor != null && interceptor.interceptOutboundSingle(pkt)) {
+                                continue
+                            }
+                            eng.pushPacket(pkt)
                         }
                     }
                 } catch (e: Exception) {
@@ -213,7 +259,7 @@ class YamabikoVpnService : VpnService() {
                 start()
             }
 
-            // 4. Observe underlying Wi-Fi <-> 5G path transitions.
+            // 4. Observe underlying Wi-Fi <-> 5G transitions (`onAvailable` + `onLost` + `setUnderlyingNetworks`).
             registerNetworkObserver()
 
             // 5. Start 1 Hz telemetry loop.
@@ -227,7 +273,8 @@ class YamabikoVpnService : VpnService() {
                 TunnelRuntime.onTelemetryTick(snap, logs)
             }, 0, 1000, TimeUnit.MILLISECONDS)
 
-            promoteToForeground("已连接 · ${cfg.name.ifEmpty { cfg.server }}")
+            val policyLabel = if (cfg.isRuleMode) "规则模式" else "全局模式"
+            promoteToForeground("已连接 · ${cfg.name.ifEmpty { cfg.server }} ($policyLabel)")
             TunnelRuntime.onStateChanged(VpnState.CONNECTED)
             YamabikoTileService.requestTileRefresh(this)
         } catch (e: Exception) {
@@ -237,81 +284,175 @@ class YamabikoVpnService : VpnService() {
         }
     }
 
-    private fun buildTunInterface(cfg: TunnelConfig, serverHost: String): ParcelFileDescriptor? {
+    private fun buildTunInterface(
+        cfg: TunnelConfig,
+        serverHost: String,
+        bypassPackages: List<String>
+    ): ParcelFileDescriptor? {
         val parts = cfg.tunAddr.split("/")
         val tunIP = parts.firstOrNull()?.takeIf { it.isNotBlank() } ?: "10.9.0.42"
         val prefixLen = parts.getOrNull(1)?.toIntOrNull()?.coerceIn(8, 30) ?: 24
         val mtu = cfg.tunMTU.coerceIn(1200, 1500)
-        val dnsList = cfg.dns.ifEmpty { listOf("1.1.1.1", "8.8.8.8") }
+        val ruleMode = cfg.isRuleMode
+        val dnsList = if (ruleMode) {
+            listOf(SplitRules.virtualDNSIP(cfg.tunAddr))
+        } else {
+            cfg.dns.ifEmpty { listOf("1.1.1.1", "8.8.8.8") }
+        }
 
         val b = Builder()
             .setSession("Yamabiko · ${cfg.name.ifEmpty { cfg.server }}")
             .setBlocking(true)
             .setMtu(mtu)
             .addAddress(tunIP, prefixLen)
-            .addRoute("0.0.0.0", 0)
 
         for (d in dnsList) {
             try { b.addDnsServer(d.trim()) } catch (_: Exception) {}
         }
 
-        // Belt-and-suspenders anti-loop: exclude Yamabiko itself from the VPN TUN.
-        try {
-            b.addDisallowedApplication(packageName)
-        } catch (_: Exception) {}
+        // Anti-loop: always exclude Yamabiko itself.
+        try { b.addDisallowedApplication(packageName) } catch (_: Exception) {}
+
+        // In Rule Mode, apply per-app bypass for matched common local apps & user selections.
+        var appliedApps = 0
+        if (ruleMode && bypassPackages.isNotEmpty()) {
+            for (pkg in bypassPackages) {
+                if (pkg == packageName || pkg.isBlank()) continue
+                try {
+                    b.addDisallowedApplication(pkg)
+                    appliedApps += 1
+                } catch (_: Exception) {
+                    // Package not installed on this device -> ignore silently.
+                }
+            }
+        }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             b.setMetered(false)
         }
 
-        // On Android 13+ (API 33+), cleanly exclude LAN/loopback/VPS IP while keeping the tunnel subnet routed.
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            val excludes = mutableListOf(
-                "127.0.0.0" to 8,
-                "10.0.0.0" to 8,
-                "169.254.0.0" to 16,
-                "172.16.0.0" to 12,
-                "192.168.0.0" to 16
-            )
-            try {
-                val parsed = InetAddress.getByName(serverHost)
-                if (parsed is Inet4Address && parsed.hostAddress == serverHost) {
-                    excludes.add(serverHost to 32)
-                }
-            } catch (_: Exception) {}
-
-            for ((addr, len) in excludes) {
-                try {
-                    b.excludeRoute(IpPrefix(InetAddress.getByName(addr), len))
-                } catch (_: Exception) {}
+        val baseExcludes = mutableListOf(
+            IPv4CIDR(SplitRules.parseIPv4HostOrder("127.0.0.0")!!, 8),
+            IPv4CIDR(SplitRules.parseIPv4HostOrder("10.0.0.0")!!, 8),
+            IPv4CIDR(SplitRules.parseIPv4HostOrder("169.254.0.0")!!, 16),
+            IPv4CIDR(SplitRules.parseIPv4HostOrder("172.16.0.0")!!, 12),
+            IPv4CIDR(SplitRules.parseIPv4HostOrder("192.168.0.0")!!, 16),
+            IPv4CIDR(SplitRules.parseIPv4HostOrder("100.64.0.0")!!, 10),
+            IPv4CIDR(SplitRules.parseIPv4HostOrder("224.0.0.0")!!, 4)
+        )
+        try {
+            val parsed = InetAddress.getByName(serverHost)
+            if (parsed is Inet4Address && parsed.hostAddress == serverHost) {
+                SplitRules.parseIPv4HostOrder(serverHost)?.let { baseExcludes.add(IPv4CIDR(it, 32)) }
             }
-            // Re-include the tunnel /24 subnet (e.g. 10.9.0.0/24) which is more specific than 10.0.0.0/8.
-            try {
-                val ipBytes = InetAddress.getByName(tunIP).address
-                val mask = if (prefixLen == 0) 0 else (-1 shl (32 - prefixLen))
-                val netBytes = byteArrayOf(
-                    (ipBytes[0].toInt() and (mask ushr 24)).toByte(),
-                    (ipBytes[1].toInt() and (mask ushr 16)).toByte(),
-                    (ipBytes[2].toInt() and (mask ushr 8)).toByte(),
-                    (ipBytes[3].toInt() and mask).toByte()
-                )
-                b.addRoute(InetAddress.getByAddress(netBytes), prefixLen)
-            } catch (_: Exception) {}
+        } catch (_: Exception) {}
+
+        val tunNetAddr = computeNetworkAddress(tunIP, prefixLen)
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            // Android 13+ (API 33+): native excludeRoute(IpPrefix).
+            b.addRoute("0.0.0.0", 0)
+            for (c in baseExcludes) {
+                try { b.excludeRoute(IpPrefix(c.toInetAddress(), c.prefixLen)) } catch (_: Exception) {}
+            }
+            if (ruleMode) {
+                // Zero-false-positive <= /19 subset (~1,362 routes, 98.9% coverage, ~110 KB Binder parcel).
+                val bypass = SplitRules.bypassCIDRs(maxPrefixLen = 19)
+                for (c in bypass) {
+                    try { b.excludeRoute(IpPrefix(c.toInetAddress(), c.prefixLen)) } catch (_: Exception) {}
+                }
+                Log.i(TAG, "Rule mode established (API33+): excluded=${bypass.size} cidrs, bypassedApps=$appliedApps, vdns=${dnsList.firstOrNull()}")
+            }
+            if (tunNetAddr != null) {
+                try { b.addRoute(tunNetAddr, prefixLen) } catch (_: Exception) {}
+            }
+        } else if (ruleMode) {
+            // Android 8–12 (API 26–32): no excludeRoute -> compute exact complement of LAN + <= /17 CN CIDRs.
+            val allExcluded = ArrayList<IPv4CIDR>(baseExcludes.size + 1000)
+            allExcluded.addAll(baseExcludes)
+            allExcluded.addAll(SplitRules.bypassCIDRs(maxPrefixLen = 17))
+            val included = SplitRules.complementCIDRs(allExcluded)
+            for (c in included) {
+                try { b.addRoute(c.toInetAddress(), c.prefixLen) } catch (_: Exception) {}
+            }
+            if (tunNetAddr != null) {
+                try { b.addRoute(tunNetAddr, prefixLen) } catch (_: Exception) {}
+            }
+            Log.i(TAG, "Rule mode established (API<33): included=${included.size} complement cidrs, bypassedApps=$appliedApps")
+        } else {
+            b.addRoute("0.0.0.0", 0)
         }
 
         return b.establish()
     }
 
+    private fun computeNetworkAddress(ipStr: String, prefixLen: Int): InetAddress? = try {
+        val ipBytes = InetAddress.getByName(ipStr).address
+        val mask = if (prefixLen == 0) 0 else (-1 shl (32 - prefixLen))
+        val netBytes = byteArrayOf(
+            (ipBytes[0].toInt() and (mask ushr 24)).toByte(),
+            (ipBytes[1].toInt() and (mask ushr 16)).toByte(),
+            (ipBytes[2].toInt() and (mask ushr 8)).toByte(),
+            (ipBytes[3].toInt() and mask).toByte()
+        )
+        InetAddress.getByAddress(netBytes)
+    } catch (_: Exception) {
+        null
+    }
+
     private fun registerNetworkObserver() {
         val cm = getSystemService(ConnectivityManager::class.java) ?: return
-        lastNetworkHandle = -1L
+        physLock.withLock {
+            activePhysicalNetworks.clear()
+            lastPreferredHandle = -1L
+        }
+
+        fun evaluateUnderlying(triggerReconnectIfChanged: Boolean) {
+            val preferred = physLock.withLock {
+                // Prefer Wi-Fi / Ethernet over cellular when multiple physical networks are active simultaneously.
+                val list = activePhysicalNetworks.values.toList()
+                val chosen = list.firstOrNull { net ->
+                    val caps = cm.getNetworkCapabilities(net)
+                    caps != null && (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                        || caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET))
+                } ?: list.firstOrNull()
+
+                val newHandle = chosen?.networkHandle ?: -1L
+                val prevHandle = lastPreferredHandle
+                if (newHandle != -1L) lastPreferredHandle = newHandle
+                Triple(chosen, prevHandle, newHandle)
+            }
+            val (chosen, prevHandle, newHandle) = preferred
+            try {
+                setUnderlyingNetworks(if (chosen != null) arrayOf(chosen) else null)
+            } catch (_: Exception) {}
+
+            if (triggerReconnectIfChanged && prevHandle != -1L && newHandle != -1L && prevHandle != newHandle) {
+                Log.i(TAG, "Active physical network changed ($prevHandle -> $newHandle) -> triggering make-before-break reconnect")
+                engine?.handleNetworkPathChange()
+            }
+        }
+
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                val h = network.networkHandle
-                if (lastNetworkHandle != -1L && lastNetworkHandle != h) {
-                    engine?.handleNetworkPathChange()
+                physLock.withLock { activePhysicalNetworks[network.networkHandle] = network }
+                evaluateUnderlying(triggerReconnectIfChanged = true)
+            }
+
+            override fun onLost(network: Network) {
+                val removed = physLock.withLock { activePhysicalNetworks.remove(network.networkHandle) != null }
+                if (removed) {
+                    evaluateUnderlying(triggerReconnectIfChanged = true)
                 }
-                lastNetworkHandle = h
+            }
+
+            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                ) {
+                    physLock.withLock { activePhysicalNetworks[network.networkHandle] = network }
+                    evaluateUnderlying(triggerReconnectIfChanged = true)
+                }
             }
         }
         val req = NetworkRequest.Builder()
@@ -324,15 +465,6 @@ class YamabikoVpnService : VpnService() {
         } catch (_: Exception) {}
     }
 
-    private fun stopTunnelAndSelf() {
-        TunnelRuntime.onStateChanged(VpnState.DISCONNECTING)
-        Thread({
-            stopTunnelInternal(null)
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
-        }, "yamabiko-vpn-stop").start()
-    }
-
     private fun stopTunnelInternal(errorMsg: String?) {
         stopping.set(true)
         networkCallback?.let { cb ->
@@ -341,9 +473,17 @@ class YamabikoVpnService : VpnService() {
             } catch (_: Exception) {}
         }
         networkCallback = null
+        physLock.withLock {
+            activePhysicalNetworks.clear()
+            lastPreferredHandle = -1L
+        }
 
         telemetryExec?.shutdownNow()
         telemetryExec = null
+
+        val oldInt = dnsInterceptor
+        dnsInterceptor = null
+        oldInt?.stop()
 
         val eng = engine
         engine = null

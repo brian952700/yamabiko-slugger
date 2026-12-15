@@ -1,16 +1,109 @@
 import Darwin
 import Foundation
 import os
+import TsubasaCore
 
-/// Pure Swift RFC 1035 DNS A-record resolver routed strictly through `utun` via `IP_BOUND_IF`,
-/// preventing local ISP DNS leaks for `socks5h://` and HTTP CONNECT requests.
+/// Pure Swift RFC 1035 DNS A-record resolver supporting both Global Mode (strictly via `utun`)
+/// and Rule Mode (Smart-DNS: direct domestic lookup for direct domains & verified CN IPs,
+/// zero-poisoning tunnel lookup for everything else).
 final class TunnelDNSResolver: @unchecked Sendable {
+    struct ResolvedRoute: Sendable {
+        let ip: in_addr
+        let direct: Bool
+    }
+
+    private struct CacheKey: Hashable {
+        let host: String
+        let ruleMode: Bool
+    }
+
     private struct CacheEntry {
         let ip: in_addr
+        let direct: Bool
         let expiresAt: ContinuousClock.Instant
     }
 
-    private let cacheLock = OSAllocatedUnfairLock<[String: CacheEntry]>(initialState: [:])
+    private let cacheLock = OSAllocatedUnfairLock<[CacheKey: CacheEntry]>(initialState: [:])
+
+    func resolveWithPolicy(
+        host rawHost: String,
+        ifIndex: UInt32,
+        bindIP: String,
+        dnsServers: [String],
+        ruleMode: Bool
+    ) -> ResolvedRoute? {
+        let host = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !host.isEmpty else { return nil }
+
+        // Localhost always resolves to 127.0.0.1 directly.
+        if host == "localhost" || host.hasSuffix(".localhost") {
+            return ResolvedRoute(ip: in_addr(s_addr: UInt32(0x7F00_0001).bigEndian), direct: true)
+        }
+
+        // Direct IPv4 literal?
+        var literal = in_addr()
+        if host.withCString({ inet_pton(AF_INET, $0, &literal) == 1 }) {
+            let isDirect = Self.isLocalOrPrivateIPv4(literal)
+                || (ruleMode && SplitRules.shared.isDirectPublicIPv4(networkOrder: literal))
+            return ResolvedRoute(ip: literal, direct: isDirect)
+        }
+
+        // mDNS (.local) or unqualified local hostnames: resolve via local OS resolver directly.
+        if host.hasSuffix(".local") || !host.contains(".") {
+            if let ip = resolveSystemIPv4(host: host) {
+                return ResolvedRoute(ip: ip, direct: true)
+            }
+            return nil
+        }
+
+        // Cache hit?
+        let cKey = CacheKey(host: host, ruleMode: ruleMode)
+        let now: ContinuousClock.Instant = .now
+        if let cached = cacheLock.withLock({ $0[cKey] }), cached.expiresAt > now {
+            return ResolvedRoute(ip: cached.ip, direct: cached.direct)
+        }
+
+        if ruleMode {
+            // Fast-path: known direct domain -> query domestic DNS directly on host (zero tunnel RTT).
+            if SplitRules.shared.isDirectDomain(host) {
+                for domDNS in SplitRules.domesticDNSServers {
+                    if let (ip, ttl) = queryADirect(host: host, dnsServer: domDNS, timeoutMs: 800) {
+                        storeCache(key: cKey, ip: ip, direct: true, ttl: ttl, now: now)
+                        return ResolvedRoute(ip: ip, direct: true)
+                    }
+                }
+                if let sysIP = resolveSystemIPv4(host: host) {
+                    storeCache(key: cKey, ip: sysIP, direct: true, ttl: 60, now: now)
+                    return ResolvedRoute(ip: sysIP, direct: true)
+                }
+            } else {
+                // Unknown domain Smart-DNS: probe domestic DNS first (fast ~15ms);
+                // ONLY accept if returned IP is a strict public CN IPv4 (GFW never poisons into CN IP space).
+                if let (domIP, domTTL) = queryADirect(host: host, dnsServer: SplitRules.domesticDNSServers[0], timeoutMs: 350),
+                   SplitRules.shared.isDirectPublicIPv4(networkOrder: domIP) {
+                    storeCache(key: cKey, ip: domIP, direct: true, ttl: domTTL, now: now)
+                    return ResolvedRoute(ip: domIP, direct: true)
+                }
+            }
+        }
+
+        // Clean unpoisoned lookup via tunnel DNS (`1.1.1.1` / `8.8.8.8` over `utun`).
+        let servers = dnsServers.isEmpty ? ["1.1.1.1", "8.8.8.8"] : dnsServers
+        for server in servers {
+            if let (ip, ttl) = queryA(host: host, dnsServer: server, ifIndex: ifIndex, bindIP: bindIP) {
+                let isDirect = Self.isLocalOrPrivateIPv4(ip)
+                    || (ruleMode && SplitRules.shared.isDirectPublicIPv4(networkOrder: ip))
+                storeCache(key: cKey, ip: ip, direct: isDirect, ttl: ttl, now: now)
+                return ResolvedRoute(ip: ip, direct: isDirect)
+            }
+        }
+
+        // Fallback for private/corporate intranet domains (only resolvable by local LAN DNS).
+        if let localIP = resolveSystemIPv4(host: host), Self.isLocalOrPrivateIPv4(localIP) {
+            return ResolvedRoute(ip: localIP, direct: true)
+        }
+        return nil
+    }
 
     func resolveIPv4(
         host rawHost: String,
@@ -18,48 +111,15 @@ final class TunnelDNSResolver: @unchecked Sendable {
         bindIP: String,
         dnsServers: [String]
     ) -> in_addr? {
-        let host = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !host.isEmpty else { return nil }
+        resolveWithPolicy(host: rawHost, ifIndex: ifIndex, bindIP: bindIP, dnsServers: dnsServers, ruleMode: false)?.ip
+    }
 
-        // Localhost always resolves to 127.0.0.1 (never query 1.1.1.1 over utun!).
-        if host == "localhost" || host.hasSuffix(".localhost") {
-            return in_addr(s_addr: UInt32(0x7F00_0001).bigEndian)
+    private func storeCache(key: CacheKey, ip: in_addr, direct: Bool, ttl: Int, now: ContinuousClock.Instant) {
+        let clampTTL = max(15, min(300, ttl))
+        cacheLock.withLock { map in
+            if map.count > 1024 { map.removeAll() }
+            map[key] = CacheEntry(ip: ip, direct: direct, expiresAt: now + .seconds(clampTTL))
         }
-
-        // Direct IPv4 literal?
-        var literal = in_addr()
-        if host.withCString({ inet_pton(AF_INET, $0, &literal) == 1 }) {
-            return literal
-        }
-
-        // mDNS (.local) or unqualified local hostnames: resolve via local OS resolver.
-        if host.hasSuffix(".local") || !host.contains(".") {
-            return resolveSystemIPv4(host: host)
-        }
-
-        // Cache hit?
-        let now: ContinuousClock.Instant = .now
-        if let cached = cacheLock.withLock({ $0[host] }), cached.expiresAt > now {
-            return cached.ip
-        }
-
-        let servers = dnsServers.isEmpty ? ["1.1.1.1", "8.8.8.8"] : dnsServers
-        for server in servers {
-            if let (ip, ttl) = queryA(host: host, dnsServer: server, ifIndex: ifIndex, bindIP: bindIP) {
-                let clampTTL = max(15, min(300, ttl))
-                cacheLock.withLock { map in
-                    if map.count > 1024 { map.removeAll() }
-                    map[host] = CacheEntry(ip: ip, expiresAt: now + .seconds(clampTTL))
-                }
-                return ip
-            }
-        }
-
-        // Fallback for private/corporate intranet domains (only resolvable by local LAN DNS).
-        if let localIP = resolveSystemIPv4(host: host), Self.isLocalOrPrivateIPv4(localIP) {
-            return localIP
-        }
-        return nil
     }
 
     /// Returns `true` for loopback, RFC 1918 LAN, link-local, CGNAT, and multicast addresses
@@ -156,6 +216,41 @@ final class TunnelDNSResolver: @unchecked Sendable {
         // Wait up to 2.0s via poll
         var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
         guard Darwin.poll(&pfd, 1, 2000) > 0 else { return nil }
+
+        var resp = [UInt8](repeating: 0, count: 1024)
+        let n = resp.withUnsafeMutableBytes { raw in
+            Darwin.recv(fd, raw.baseAddress, raw.count, 0)
+        }
+        guard n >= 12 else { return nil }
+        return parseFirstARecord(resp: Array(resp[0..<n]), expectedTxID: txID)
+    }
+
+    /// Direct host UDP DNS query (no `IP_BOUND_IF -> utun`) used for domestic DNS in Rule Mode.
+    private func queryADirect(host: String, dnsServer: String, timeoutMs: Int32) -> (in_addr, Int)? {
+        let txID = UInt16.random(in: 1...UInt16.max)
+        guard let query = buildQuery(txID: txID, host: host) else { return nil }
+
+        let fd = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+        guard fd >= 0 else { return nil }
+        defer { Darwin.close(fd) }
+
+        var remote = sockaddr_in()
+        remote.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        remote.sin_family = sa_family_t(AF_INET)
+        remote.sin_port = UInt16(53).bigEndian
+        guard dnsServer.withCString({ inet_pton(AF_INET, $0, &remote.sin_addr) == 1 }) else { return nil }
+
+        let sent = query.withUnsafeBytes { raw in
+            withUnsafePointer(to: &remote) { rptr in
+                rptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    Darwin.sendto(fd, raw.baseAddress, raw.count, 0, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+        }
+        guard sent == query.count else { return nil }
+
+        var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+        guard Darwin.poll(&pfd, 1, timeoutMs) > 0 else { return nil }
 
         var resp = [UInt8](repeating: 0, count: 1024)
         let n = resp.withUnsafeMutableBytes { raw in

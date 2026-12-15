@@ -17,9 +17,11 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
+import com.theslugger.yamabiko.data.CommonBypassApps
 import com.theslugger.yamabiko.data.RootHelper
 import com.theslugger.yamabiko.model.AppearancePreference
 import com.theslugger.yamabiko.model.NodeConfig
+import com.theslugger.yamabiko.model.RoutingPolicy
 import com.theslugger.yamabiko.model.ShinkansenLine
 import com.theslugger.yamabiko.ui.YamabikoRoot
 import com.theslugger.yamabiko.ui.theme.YamabikoTheme
@@ -55,8 +57,16 @@ class MainActivity : ComponentActivity() {
         handleIncomingIntent(intent)
         requestNotificationPermissionIfNeeded()
 
+        // Silent weekly auto-refresh of split rules in background (never blocks UI or tunnel).
+        lifecycleScope.launch {
+            if (app.store.shouldAutoRefreshRules()) {
+                app.store.refreshRulesNow()
+            }
+        }
+
         setContent {
             val appConfig by app.store.config.collectAsState()
+            val ruleStatus by app.store.ruleStatus.collectAsState()
             val runtime by TunnelRuntime.state.collectAsState()
             val toast by toastMessage.collectAsState()
 
@@ -85,6 +95,7 @@ class MainActivity : ComponentActivity() {
             YamabikoTheme(line = line, darkTheme = darkTheme) {
                 YamabikoRoot(
                     appConfig = appConfig,
+                    ruleStatus = ruleStatus,
                     runtime = runtime,
                     line = line,
                     darkTheme = darkTheme,
@@ -103,6 +114,10 @@ class MainActivity : ComponentActivity() {
                             YamabikoVpnService.stop(this)
                         }
                     },
+                    onSetRoutingPolicy = { policy -> setRoutingPolicy(policy) },
+                    onSetBypassCommonApps = { enabled -> setBypassCommonApps(enabled) },
+                    onSetAppBypassed = { pkg, bypassed -> setAppBypassed(pkg, bypassed) },
+                    onRefreshRules = { refreshRulesManual() },
                     onSetThemeLine = { idx -> app.store.setThemeLine(idx) },
                     onSetAppearance = { pref -> app.store.setAppearance(pref) },
                     onClearLogs = {
@@ -152,9 +167,13 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun toggleConnection() {
+    private fun isTunnelActive(): Boolean {
         val st = TunnelRuntime.state.value.vpnState
-        if (st == VpnState.CONNECTED || st == VpnState.CONNECTING) {
+        return st == VpnState.CONNECTED || st == VpnState.CONNECTING
+    }
+
+    private fun toggleConnection() {
+        if (isTunnelActive()) {
             YamabikoVpnService.stop(this)
             return
         }
@@ -164,8 +183,50 @@ class MainActivity : ComponentActivity() {
     private fun selectNode(id: String) {
         val prevActive = app.store.config.value.activeID
         app.store.selectNode(id)
-        if (prevActive != id && TunnelRuntime.state.value.vpnState == VpnState.CONNECTED) {
+        val newName = app.store.config.value.activeNode?.name.orEmpty()
+        if (prevActive != id && isTunnelActive()) {
+            toastMessage.value = "正在切换到「$newName」…"
             connectWithConsentCheck()
+        } else if (newName.isNotEmpty()) {
+            toastMessage.value = "已切换到「$newName」"
+        }
+    }
+
+    private fun setRoutingPolicy(policy: RoutingPolicy) {
+        if (app.store.config.value.routingPolicy == policy) return
+        app.store.setRoutingPolicy(policy)
+        toastMessage.value = "已切换为${policy.title}"
+        if (isTunnelActive()) {
+            connectWithConsentCheck()
+        }
+    }
+
+    private fun setBypassCommonApps(enabled: Boolean) {
+        app.store.setBypassCommonApps(enabled)
+        if (isTunnelActive() && app.store.config.value.routingPolicy == RoutingPolicy.RULE) {
+            toastMessage.value = "正在应用直连规则…"
+            connectWithConsentCheck()
+        }
+    }
+
+    private fun setAppBypassed(pkg: String, bypassed: Boolean) {
+        app.store.setAppBypassed(pkg, bypassed)
+        if (isTunnelActive() && app.store.config.value.routingPolicy == RoutingPolicy.RULE) {
+            connectWithConsentCheck()
+        }
+    }
+
+    private fun refreshRulesManual() {
+        lifecycleScope.launch {
+            val res = app.store.refreshRulesNow()
+            res.onSuccess { (ver, count) ->
+                toastMessage.value = "规则已更新至 $ver（$count 条）"
+                if (isTunnelActive() && app.store.config.value.routingPolicy == RoutingPolicy.RULE) {
+                    connectWithConsentCheck()
+                }
+            }.onFailure { err ->
+                toastMessage.value = "规则更新失败：${err.message ?: "网络异常"}"
+            }
         }
     }
 
@@ -201,7 +262,8 @@ class MainActivity : ComponentActivity() {
                 val pskHex = app.store.deriveOrGetPskHex(node.password)
                 YamabikoVpnService.start(
                     this@MainActivity,
-                    node.toTunnelConfig(pskHex, cfg.deviceTunAddr)
+                    node.toTunnelConfig(pskHex, cfg.deviceTunAddr, cfg.routingPolicy),
+                    cfg.effectiveBypassPackages(CommonBypassApps.packages)
                 )
             } catch (e: Exception) {
                 TunnelRuntime.onStateChanged(VpnState.DISCONNECTED, e.message ?: "密钥派生失败")

@@ -27,6 +27,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -49,6 +50,7 @@ import androidx.compose.ui.unit.sp
 import com.theslugger.tsubasa.link.PathStat
 import com.theslugger.yamabiko.model.Formatters
 import com.theslugger.yamabiko.model.NodeConfig
+import com.theslugger.yamabiko.model.RoutingPolicy
 import com.theslugger.yamabiko.model.ThroughputPoint
 import com.theslugger.yamabiko.vpn.RuntimeUiState
 import com.theslugger.yamabiko.vpn.VpnState
@@ -57,8 +59,10 @@ import java.util.Locale
 @Composable
 fun DashboardScreen(
     activeNode: NodeConfig?,
+    routingPolicy: RoutingPolicy,
     runtime: RuntimeUiState,
     onToggleConnection: () -> Unit,
+    onSetRoutingPolicy: (RoutingPolicy) -> Unit,
     onSwitchToNodes: () -> Unit
 ) {
     Column(
@@ -69,11 +73,53 @@ fun DashboardScreen(
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         HeroCard(activeNode, runtime, onToggleConnection, onSwitchToNodes)
+        RoutingPolicyCard(routingPolicy, onSetRoutingPolicy)
         ScorecardCard(runtime)
         ThroughputCard(runtime)
         MetricsGrid(runtime)
         MultiPathTracksCard(runtime)
         Spacer(Modifier.height(12.dp))
+    }
+}
+
+@Composable
+private fun RoutingPolicyCard(
+    policy: RoutingPolicy,
+    onSelect: (RoutingPolicy) -> Unit
+) {
+    YamabikoCard {
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("分流策略", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                Text(
+                    text = policy.title,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                for (item in RoutingPolicy.entries) {
+                    FilterChip(
+                        selected = policy == item,
+                        onClick = { onSelect(item) },
+                        label = { Text(item.title) },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+            Text(
+                text = policy.subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
     }
 }
 

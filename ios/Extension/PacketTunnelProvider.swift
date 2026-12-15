@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import Network
 import NetworkExtension
 import os
 import TsubasaCore
@@ -17,9 +18,11 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
     private let decoder = JSONDecoder()
 
     private let stoppingLock = OSAllocatedUnfairLock<Bool>(initialState: false)
+    private let dnsInterceptorLock = OSAllocatedUnfairLock<PacketDNSInterceptor?>(initialState: nil)
     private var pathObservation: NSKeyValueObservation?
-    private var lastPathStatus: NWPathStatus = .invalid
-    private var lastPathExpensive: Bool = false
+    private var nwPathMonitor: NWPathMonitor?
+    private var lastNWPathSig: String = ""
+    private var lastNEPathSig: String = ""
 
     public override func startTunnel(
         options: [String: NSObject]?,
@@ -38,8 +41,14 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             return
         }
 
+        // Apply any cached/updated rule pack passed from the Main App before building routes.
+        if let rulesB64 = proto.providerConfiguration?["rules_b64"] as? String, !rulesB64.isEmpty {
+            let rulesVer = (proto.providerConfiguration?["rules_ver"] as? String) ?? ""
+            _ = SplitRules.shared.applyPackedBase64(rulesB64, version: rulesVer)
+        }
+
         let settings = buildNetworkSettings(config: config, serverHost: endpoint.host)
-        logger.info("startTunnel server=\(config.server, privacy: .public) tun=\(config.tunAddr, privacy: .public) mtu=\(config.tunMTU)")
+        logger.info("startTunnel server=\(config.server, privacy: .public) tun=\(config.tunAddr, privacy: .public) mtu=\(config.tunMTU) policy=\(config.routingPolicy, privacy: .public)")
 
         setTunnelNetworkSettings(settings) { [weak self] error in
             guard let self else { return }
@@ -53,8 +62,34 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
 
             self.tunnelQueue.async {
                 do {
+                    let prevInt = self.dnsInterceptorLock.withLock { cur -> PacketDNSInterceptor? in
+                        let old = cur
+                        cur = nil
+                        return old
+                    }
+                    prevInt?.stop()
+
+                    if config.isRuleMode {
+                        let vdns = SplitRules.virtualDNSIP(for: config.tunAddr)
+                        let remoteDNS = config.dns.first ?? "1.1.1.1"
+                        let interceptor = PacketDNSInterceptor(
+                            virtualDNS: vdns,
+                            remoteDNS: remoteDNS,
+                            sendToTunnel: { [weak self] pkt in
+                                self?.engine.pushPackets([pkt])
+                            },
+                            deliverToTUN: { [weak self] pkts in
+                                self?.writePacketsToFlow(pkts)
+                            }
+                        )
+                        self.dnsInterceptorLock.withLock { $0 = interceptor }
+                    }
+
                     try self.engine.start(config: config) { [weak self] packets in
-                        self?.deliverInboundPackets(packets)
+                        guard let self else { return }
+                        let interceptor = self.dnsInterceptorLock.withLock { $0 }
+                        let delivered = interceptor?.interceptInbound(packets) ?? packets
+                        self.writePacketsToFlow(delivered)
                     }
                     self.startObservingDefaultPath()
                     self.startReadingPackets()
@@ -73,8 +108,18 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
     ) {
         logger.info("stopTunnel reason=\(reason.rawValue)")
         stoppingLock.withLock { $0 = true }
+        let oldInt = dnsInterceptorLock.withLock { cur -> PacketDNSInterceptor? in
+            let old = cur
+            cur = nil
+            return old
+        }
+        oldInt?.stop()
         pathObservation?.invalidate()
         pathObservation = nil
+        nwPathMonitor?.cancel()
+        nwPathMonitor = nil
+        lastNWPathSig = ""
+        lastNEPathSig = ""
 
         tunnelQueue.async { [weak self] in
             self?.engine.stop()
@@ -139,14 +184,18 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                     }
                 }
                 if !ipv4.isEmpty {
-                    self.engine.pushPackets(ipv4)
+                    let interceptor = self.dnsInterceptorLock.withLock { $0 }
+                    let forward = interceptor?.interceptOutbound(ipv4) ?? ipv4
+                    if !forward.isEmpty {
+                        self.engine.pushPackets(forward)
+                    }
                 }
             }
             self.startReadingPackets()
         }
     }
 
-    private func deliverInboundPackets(_ packets: [Data]) {
+    private func writePacketsToFlow(_ packets: [Data]) {
         let count = packets.count
         guard count > 0 else { return }
         let stopping = stoppingLock.withLock { $0 }
@@ -165,23 +214,44 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
     // MARK: - Wi-Fi <-> 5G Network Path Transition Observer
 
     private func startObservingDefaultPath() {
-        if let path = defaultPath {
-            lastPathStatus = path.status
-            lastPathExpensive = path.isExpensive
+        // 1. Primary: NWPathMonitor detects exact interface transitions (en0 <-> pdp_ip0, Wi-Fi <-> Wi-Fi, 5G IP handoff).
+        nwPathMonitor?.cancel()
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] path in
+            guard let self else { return }
+            self.tunnelQueue.async {
+                let stopping = self.stoppingLock.withLock { $0 }
+                guard !stopping else { return }
+                let ifaces = path.availableInterfaces
+                    .filter { $0.type != .other && $0.type != .loopback }
+                    .map { "\($0.name):\($0.type)" }
+                    .joined(separator: ",")
+                let sig = "\(path.status)|\(path.isExpensive)|\(ifaces)"
+                let prev = self.lastNWPathSig
+                self.lastNWPathSig = sig
+                guard !prev.isEmpty, prev != sig, path.status == .satisfied else { return }
+                self.logger.info("NWPath changed (\(prev, privacy: .public) -> \(sig, privacy: .public)) -> make-before-break reconnect")
+                self.engine.handleNetworkPathChange()
+            }
+        }
+        monitor.start(queue: tunnelQueue)
+        nwPathMonitor = monitor
+
+        // 2. Secondary: NEPacketTunnelProvider defaultPath KVO catches edge transitions missed by NWPathMonitor.
+        pathObservation?.invalidate()
+        if let cur = defaultPath {
+            lastNEPathSig = "\(cur.status.rawValue)|\(cur.isExpensive)|\(cur.isConstrained)"
         }
         pathObservation = observe(\.defaultPath, options: [.new]) { [weak self] _, change in
             guard let self, let newPath = change.newValue ?? nil else { return }
             self.tunnelQueue.async {
                 let stopping = self.stoppingLock.withLock { $0 }
                 guard !stopping else { return }
-                let changed = (newPath.status == .satisfied)
-                    && (newPath.status != self.lastPathStatus || newPath.isExpensive != self.lastPathExpensive)
-                self.lastPathStatus = newPath.status
-                self.lastPathExpensive = newPath.isExpensive
-                if changed {
-                    self.logger.info("defaultPath changed (expensive=\(newPath.isExpensive)) -> triggering make-before-break reconnect")
-                    self.engine.handleNetworkPathChange()
-                }
+                let sig = "\(newPath.status.rawValue)|\(newPath.isExpensive)|\(newPath.isConstrained)"
+                let prev = self.lastNEPathSig
+                self.lastNEPathSig = sig
+                guard !prev.isEmpty, prev != sig, newPath.status == .satisfied else { return }
+                self.engine.handleNetworkPathChange()
             }
         }
     }
@@ -217,10 +287,22 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         if isIPv4Literal(serverHost) {
             excluded.append(NEIPv4Route(destinationAddress: serverHost, subnetMask: "255.255.255.255"))
         }
+        if config.isRuleMode {
+            // Zero-false-positive <= /18 prefix subset (~1,106 routes, 98.2% coverage) stays well within
+            // iOS NEPacketTunnelProvider's 50 MiB Jetsam & XPC route ceiling while keeping direct traffic native.
+            let bypass = SplitRules.shared.bypassCIDRs(maxPrefixLen: 18)
+            excluded.reserveCapacity(excluded.count + bypass.count)
+            for cidr in bypass {
+                excluded.append(NEIPv4Route(destinationAddress: cidr.addressString, subnetMask: cidr.maskString))
+            }
+        }
         ipv4.excludedRoutes = excluded
         settings.ipv4Settings = ipv4
 
-        let dns = NEDNSSettings(servers: dnsServers)
+        let activeDNS = config.isRuleMode
+            ? [SplitRules.virtualDNSIP(for: config.tunAddr)]
+            : dnsServers
+        let dns = NEDNSSettings(servers: activeDNS)
         dns.matchDomains = [""]
         settings.dnsSettings = dns
         return settings

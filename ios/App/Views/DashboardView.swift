@@ -20,6 +20,7 @@ struct DashboardView: View {
             ScrollView {
                 VStack(spacing: 14) {
                     heroCard
+                    routingPolicyCard
                     scorecardCard
                     throughputChartCard
                     metricsGrid
@@ -129,6 +130,37 @@ struct DashboardView: View {
     private var heroButtonTitle: String {
         if vpn.isConnectedOrConnecting { return "断开连接" }
         return vpn.activeNode != nil ? "连接" : "添加节点"
+    }
+
+    private var routingPolicyCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("分流策略")
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+                Text(vpn.config.routingPolicy.title)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+            }
+            Picker("分流策略", selection: Binding(
+                get: { vpn.config.routingPolicy },
+                set: { policy in
+                    hapticCount += 1
+                    Task { await vpn.setRoutingPolicy(policy) }
+                }
+            )) {
+                ForEach(RoutingPolicy.allCases, id: \.self) { policy in
+                    Text(policy.title).tag(policy)
+                }
+            }
+            .pickerStyle(.segmented)
+            .disabled(vpn.isBusy)
+
+            Text(vpn.config.routingPolicy.subtitle)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .yamabikoContentCard()
     }
 
     private var heroButtonIcon: String {

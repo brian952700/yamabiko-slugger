@@ -86,6 +86,8 @@ class TsubasaEngine(
     private var allDeadSinceNanos: Long? = null
     private var consecutiveDeadUDPs = 0
     private var reconnecting = false
+    private var pendingPathChange = false
+    private var pathGeneration = 0L
     private var announcedHARQLinkID = -1L
 
     private var bytesUp = 0L
@@ -251,14 +253,23 @@ class TsubasaEngine(
         }
     }
 
-    /** Called by Android `ConnectivityManager.NetworkCallback` on Wi-Fi <-> 5G transition. */
+    /** Called by Android `ConnectivityManager` on Wi-Fi <-> 5G transition. */
     fun handleNetworkPathChange() {
-        val should = stateLock.withLock {
-            running && !reconnecting && (System.nanoTime() - lastHSNanos) * 1e-9 >= 1.5
+        val shouldStart = stateLock.withLock {
+            if (!running) return@withLock false
+            pathGeneration += 1L
+            if (reconnecting) {
+                pendingPathChange = true
+                return@withLock false
+            }
+            true
         }
-        if (!should) return
+        if (!shouldStart) {
+            logger.log("network path changed during reconnect -> interrupting stale attempt")
+            return
+        }
         logger.log("network path changed -> make-before-break reconnect")
-        triggerReconnect("network path transition", preferStream = false)
+        triggerReconnect("network path transition", preferStream = false, settleMs = 250L)
     }
 
     fun telemetrySnapshot(): TelemetrySnapshot {
@@ -315,8 +326,10 @@ class TsubasaEngine(
         hr: IntRange?,
         hi: Double,
         timeoutSec: Double,
-        sched: ScheduledExecutorService
+        sched: ScheduledExecutorService,
+        cancelCheck: (() -> Boolean)? = null
     ) {
+        val effectiveCancel: () -> Boolean = cancelCheck ?: { isStopped() }
         val res = UDPMultiPath.dialAndHandshake(
             endpoint = ep,
             psk = key,
@@ -325,7 +338,7 @@ class TsubasaEngine(
             hopRange = hr,
             hopIntervalSeconds = hi,
             timeoutSeconds = timeoutSec,
-            isCancelled = { isStopped() },
+            isCancelled = effectiveCancel,
             protector = udpProtector,
             scheduler = sched,
             logger = logger,
@@ -745,7 +758,7 @@ class TsubasaEngine(
         }
     }
 
-    private fun triggerReconnect(reason: String, preferStream: Boolean) {
+    private fun triggerReconnect(reason: String, preferStream: Boolean, settleMs: Long = 0L) {
         val snap = stateLock.withLock {
             if (!running || reconnecting) return@withLock null
             val cfg = config ?: return@withLock null
@@ -753,19 +766,43 @@ class TsubasaEngine(
             val key = psk ?: return@withLock null
             val sched = scheduler ?: return@withLock null
             reconnecting = true
-            ReconnectSnap(cfg, ep, key, obfuscator, hopRange, hopIntervalSec, sched)
+            pendingPathChange = false
+            ReconnectSnap(cfg, ep, key, obfuscator, hopRange, hopIntervalSec, sched, pathGeneration)
         } ?: return
 
         reconnectExec.execute {
             try {
-                var backoffMs = 250L
+                if (settleMs > 0L) {
+                    try { Thread.sleep(settleMs) } catch (_: InterruptedException) { return@execute }
+                }
+                var curGen = snap.initialGen
+                var backoffMs = 200L
                 val mode = snap.cfg.transport.lowercase()
                 var tryStreamFirst = preferStream && mode == "auto"
+                var udpFails = 0
+
                 while (!isStopped()) {
+                    val latestGen = stateLock.withLock {
+                        pendingPathChange = false
+                        pathGeneration
+                    }
+                    if (latestGen != curGen) {
+                        curGen = latestGen
+                        backoffMs = 200L
+                        udpFails = 0
+                        tryStreamFirst = false
+                        try { Thread.sleep(250L) } catch (_: InterruptedException) { return@execute }
+                    }
+
+                    val attemptGen = curGen
+                    val cancelled: () -> Boolean = {
+                        stateLock.withLock { !running || pathGeneration != attemptGen }
+                    }
+
                     try {
                         when (mode) {
                             "tcp" -> establishStream(snap.ep, snap.key, snap.cfg, snap.sched)
-                            "udp" -> establishUDP(snap.ep, snap.key, snap.cfg, snap.obf, snap.hr, snap.hi, 5.0, snap.sched)
+                            "udp" -> establishUDP(snap.ep, snap.key, snap.cfg, snap.obf, snap.hr, snap.hi, 3.5, snap.sched, cancelled)
                             else -> {
                                 if (tryStreamFirst) {
                                     try {
@@ -774,30 +811,53 @@ class TsubasaEngine(
                                         if (isStopped()) return@execute
                                         logger.log("reconnect: TCP/TLS escalation failed (${e.message}), retrying UDP")
                                         tryStreamFirst = false
-                                        establishUDP(snap.ep, snap.key, snap.cfg, snap.obf, snap.hr, snap.hi, 5.0, snap.sched)
+                                        establishUDP(snap.ep, snap.key, snap.cfg, snap.obf, snap.hr, snap.hi, 3.5, snap.sched, cancelled)
                                     }
                                 } else {
                                     try {
-                                        establishUDP(snap.ep, snap.key, snap.cfg, snap.obf, snap.hr, snap.hi, 5.0, snap.sched)
+                                        establishUDP(snap.ep, snap.key, snap.cfg, snap.obf, snap.hr, snap.hi, 3.5, snap.sched, cancelled)
                                     } catch (e: Exception) {
                                         if (isStopped()) return@execute
-                                        logger.log("reconnect: UDP failed (${e.message}), trying TCP/TLS")
-                                        establishStream(snap.ep, snap.key, snap.cfg, snap.sched)
+                                        if (cancelled()) continue
+                                        udpFails += 1
+                                        if (udpFails >= 2 && snap.cfg.tcpSNI.isNotBlank()) {
+                                            logger.log("reconnect: UDP failed (${e.message}), trying TCP/TLS")
+                                            establishStream(snap.ep, snap.key, snap.cfg, snap.sched)
+                                        } else {
+                                            throw e
+                                        }
                                     }
                                 }
                             }
+                        }
+                        val needsAnotherPass = stateLock.withLock { pendingPathChange || pathGeneration != attemptGen }
+                        if (needsAnotherPass) {
+                            logger.log("path changed during handshake -> refreshing on newest interface")
+                            continue
                         }
                         logger.log("reconnected ($reason)")
                         return@execute
                     } catch (e: Exception) {
                         if (isStopped()) return@execute
+                        if (cancelled()) {
+                            backoffMs = 200L
+                            continue
+                        }
                         logger.log("reconnect retry failed: ${e.message}")
-                        try { Thread.sleep(backoffMs) } catch (_: InterruptedException) { return@execute }
-                        backoffMs = minOf(backoffMs * 2L, 5000L)
+                        var rem = backoffMs
+                        while (rem > 0L && !isStopped() && !cancelled()) {
+                            val step = minOf(100L, rem)
+                            try { Thread.sleep(step) } catch (_: InterruptedException) { return@execute }
+                            rem -= step
+                        }
+                        backoffMs = minOf(backoffMs * 2L, 2000L)
                     }
                 }
             } finally {
-                stateLock.withLock { reconnecting = false }
+                stateLock.withLock {
+                    reconnecting = false
+                    pendingPathChange = false
+                }
             }
         }
     }
@@ -837,6 +897,7 @@ class TsubasaEngine(
         val obf: Obfuscator?,
         val hr: IntRange?,
         val hi: Double,
-        val sched: ScheduledExecutorService
+        val sched: ScheduledExecutorService,
+        val initialGen: Long
     )
 }

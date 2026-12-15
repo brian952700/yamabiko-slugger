@@ -230,6 +230,15 @@ struct MacMenuBarContent: View {
             }
         }
 
+        Picker("分流策略", selection: Binding(
+            get: { state.config.routingPolicy },
+            set: { policy in Task { await state.switchRoutingPolicy(policy) } }
+        )) {
+            ForEach(RoutingPolicy.allCases, id: \.self) { p in
+                Text(p.title).tag(p)
+            }
+        }
+
         if state.prefs.routingMode == .proxy {
             Toggle("系统代理", isOn: Binding(
                 get: { state.systemProxyEnabled },

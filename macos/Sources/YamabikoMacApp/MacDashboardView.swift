@@ -157,6 +157,33 @@ struct MacDashboardView: View {
 
             Divider().opacity(0.55)
 
+            HStack(alignment: .center, spacing: 14) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("分流策略")
+                        .font(.subheadline.weight(.semibold))
+                    Text(state.config.routingPolicy.subtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 12)
+
+                Picker("", selection: Binding(
+                    get: { state.config.routingPolicy },
+                    set: { policy in Task { await state.switchRoutingPolicy(policy) } }
+                )) {
+                    ForEach(RoutingPolicy.allCases, id: \.self) { p in
+                        Text(p.title).tag(p)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .frame(width: 204)
+            }
+
+            Divider().opacity(0.55)
+
             if state.prefs.routingMode == .proxy {
                 HStack(spacing: 10) {
                     portBadge(label: "SOCKS5", port: String(state.prefs.socksPort))
@@ -194,7 +221,7 @@ struct MacDashboardView: View {
                     Image(systemName: "network.badge.shield.half.filled")
                         .font(.body)
                         .foregroundStyle(accent)
-                    Text(state.utunName.isEmpty ? "连接后自动创建虚拟网卡并接管系统流量" : "已通过 \(state.utunName) 接管系统全局流量")
+                    Text(state.utunName.isEmpty ? "连接后自动创建虚拟网卡并接管系统流量" : "已通过 \(state.utunName) 接管系统流量（\(state.config.routingPolicy.title)）")
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(.primary)
                         .lineLimit(1)

@@ -33,8 +33,11 @@ data class TunnelConfig(
     val reorder: Boolean = true,
     val keepalive: String = "15s",
     val dns: List<String> = listOf("1.1.1.1", "8.8.8.8"),
-    @SerialName("max_wire") val maxWire: Int = 1360
-)
+    @SerialName("max_wire") val maxWire: Int = 1360,
+    @SerialName("routing_policy") val routingPolicy: String = "rule"
+) {
+    val isRuleMode: Boolean get() = !routingPolicy.equals("global", ignoreCase = true)
+}
 
 data class ServerEndpoint(val host: String, val port: Int) {
     companion object {

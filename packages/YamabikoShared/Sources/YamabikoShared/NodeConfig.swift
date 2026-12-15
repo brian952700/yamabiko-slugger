@@ -287,7 +287,11 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
         return n
     }
 
-    public func toTunnelConfig(pskHex: String, deviceTunAddr: String) -> TunnelConfig {
+    public func toTunnelConfig(
+        pskHex: String,
+        deviceTunAddr: String,
+        routingPolicy: RoutingPolicy = .rule
+    ) -> TunnelConfig {
         let effectiveTun = tunAddr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? deviceTunAddr
             : tunAddr.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -314,8 +318,28 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
             reorder: reorder,
             keepalive: keepalive,
             dns: dns,
-            maxWire: 1360
+            maxWire: 1360,
+            routingPolicy: routingPolicy.rawValue
         )
+    }
+}
+
+public enum RoutingPolicy: String, Codable, CaseIterable, Sendable {
+    case rule
+    case global
+
+    public var title: String {
+        switch self {
+        case .rule: return "规则模式"
+        case .global: return "全局模式"
+        }
+    }
+
+    public var subtitle: String {
+        switch self {
+        case .rule: return "智能分流本地直连与远端隧道流量"
+        case .global: return "所有公网流量均经隧道传输"
+        }
     }
 }
 
@@ -360,12 +384,14 @@ public struct LookTheme: Codable, Equatable, Sendable {
 public struct AppConfig: Codable, Equatable, Sendable {
     public var activeID: String = ""
     public var deviceTunAddr: String = AppConfig.generateDeviceTunAddr()
+    public var routingPolicy: RoutingPolicy = .rule
     public var nodes: [NodeConfig] = []
     public var look: LookTheme = LookTheme()
 
     enum CodingKeys: String, CodingKey {
         case activeID = "active_id"
         case deviceTunAddr = "device_tun_addr"
+        case routingPolicy = "routing_policy"
         case nodes
         case look
     }
@@ -373,13 +399,24 @@ public struct AppConfig: Codable, Equatable, Sendable {
     public init(
         activeID: String = "",
         deviceTunAddr: String = AppConfig.generateDeviceTunAddr(),
+        routingPolicy: RoutingPolicy = .rule,
         nodes: [NodeConfig] = [],
         look: LookTheme = LookTheme()
     ) {
         self.activeID = activeID
         self.deviceTunAddr = deviceTunAddr
+        self.routingPolicy = routingPolicy
         self.nodes = nodes
         self.look = look
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        activeID = try c.decodeIfPresent(String.self, forKey: .activeID) ?? ""
+        deviceTunAddr = try c.decodeIfPresent(String.self, forKey: .deviceTunAddr) ?? AppConfig.generateDeviceTunAddr()
+        routingPolicy = try c.decodeIfPresent(RoutingPolicy.self, forKey: .routingPolicy) ?? .rule
+        nodes = try c.decodeIfPresent([NodeConfig].self, forKey: .nodes) ?? []
+        look = try c.decodeIfPresent(LookTheme.self, forKey: .look) ?? LookTheme()
     }
 
     /// Allocates a persistent per-device inner IP in 10.9.0.16–250/24 so multiple

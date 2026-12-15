@@ -29,6 +29,11 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
     public var keepalive: String
     public var dns: [String]
     public var maxWire: Int
+    public var routingPolicy: String    // "rule" | "global"
+
+    public var isRuleMode: Bool {
+        routingPolicy.lowercased() != "global"
+    }
 
     enum CodingKeys: String, CodingKey {
         case name
@@ -54,6 +59,7 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         case keepalive
         case dns
         case maxWire = "max_wire"
+        case routingPolicy = "routing_policy"
     }
 
     public init(
@@ -79,7 +85,8 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         reorder: Bool = true,
         keepalive: String = "15s",
         dns: [String] = ["1.1.1.1", "8.8.8.8"],
-        maxWire: Int = 1360
+        maxWire: Int = 1360,
+        routingPolicy: String = "rule"
     ) {
         self.name = name
         self.server = server
@@ -104,6 +111,7 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         self.keepalive = keepalive
         self.dns = dns
         self.maxWire = maxWire
+        self.routingPolicy = routingPolicy
     }
 
     public init(from decoder: Decoder) throws {
@@ -131,6 +139,7 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         keepalive = try c.decodeIfPresent(String.self, forKey: .keepalive) ?? "15s"
         dns = try c.decodeIfPresent([String].self, forKey: .dns) ?? ["1.1.1.1", "8.8.8.8"]
         maxWire = try c.decodeIfPresent(Int.self, forKey: .maxWire) ?? 1360
+        routingPolicy = try c.decodeIfPresent(String.self, forKey: .routingPolicy) ?? "rule"
     }
 }
 
