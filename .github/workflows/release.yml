@@ -186,7 +186,7 @@ jobs:
 
           ### 附件说明
           - **macOS（Apple Silicon `arm64`，macOS 14+）**：下载 `Yamabiko-macOS-{tag}-arm64.dmg`，双击挂载后把 `Yamabiko.app` 拖入 `Applications`。
-            - 支持 **代理模式**（SOCKS5 `:1080` / HTTP `:1081` + 系统代理一键开关 + 规则模式/全局模式）与 **全局 TUN 模式**（`PF_ROUTE` 毫秒级批量直连路由 + Smart-DNS）。
+            - 支持 **代理模式**（点击连接自动托管系统代理、断开自动还原，轻量化免改路由）与 **TUN 模式**（虚拟网卡 + `PF_ROUTE` 毫秒级批量直连路由 + Smart-DNS，接管终端与全机流量）。
             - 首次打开若 macOS 提示未公证，终端执行一次 `xattr -cr /Applications/Yamabiko.app` 即可。
           - **Android（Android 8.0+ / API 26–35，全架构通用）**：下载 `Yamabiko-Android-{tag}.apk` 直接安装（纯 Kotlin + Jetpack Compose Material 3 + 原生 `VpnService` + 分应用直连 + 快捷开关磁贴，正式 Release Keystore 签名支持无缝覆盖升级）。
           - **iOS（iOS 17+）**：为避免暴露个人签名配置，不在 Release 附带 Ad-Hoc `.ipa`；请通过 **TestFlight** 安装，或使用本仓库 `.github/workflows/build-ios.yml` 配合自己的开发者账号自签构建。
