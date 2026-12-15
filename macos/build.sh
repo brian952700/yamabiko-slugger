@@ -86,12 +86,26 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
-echo "[4/4] Codesigning (ad-hoc) & packaging..."
+echo "[4/4] Codesigning (ad-hoc) & packaging DMG..."
 codesign --force --deep --sign - "$APP_BUNDLE"
 codesign --verify --deep --strict "$APP_BUNDLE"
-(cd "$OUT_DIR" && rm -f "Yamabiko-macOS-${VERSION}.zip" && ditto -c -k --sequesterRsrc --keepParent Yamabiko.app "Yamabiko-macOS-${VERSION}.zip")
 
-du -sh "$APP_BUNDLE" "$APP_BUNDLE/Contents/MacOS/Yamabiko" "$APP_BUNDLE/Contents/MacOS/YamabikoDaemon" "$OUT_DIR/Yamabiko-macOS-${VERSION}.zip"
+ARCH="$(uname -m)"
+DMG_NAME="Yamabiko-macOS-v${VERSION}-${ARCH}.dmg"
+DMG_PATH="$OUT_DIR/$DMG_NAME"
+DMG_STAGE="$TMP/dmg-stage"
+mkdir -p "$DMG_STAGE"
+cp -R "$APP_BUNDLE" "$DMG_STAGE/Yamabiko.app"
+ln -s /Applications "$DMG_STAGE/Applications"
+rm -f "$DMG_PATH"
+hdiutil create \
+  -volname "Yamabiko ${VERSION}" \
+  -srcfolder "$DMG_STAGE" \
+  -ov \
+  -format UDZO \
+  "$DMG_PATH" >/dev/null
+
+du -sh "$APP_BUNDLE" "$APP_BUNDLE/Contents/MacOS/Yamabiko" "$APP_BUNDLE/Contents/MacOS/YamabikoDaemon" "$DMG_PATH"
 
 if [ "$INSTALL_APP" = "true" ]; then
   echo "Installing to /Applications/Yamabiko.app..."

@@ -69,5 +69,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: Yamabiko-macOS-v2-Swift
-          path: macos/dist/Yamabiko-macOS-*.zip
+          path: macos/dist/Yamabiko-macOS-*.dmg
           retention-days: 30

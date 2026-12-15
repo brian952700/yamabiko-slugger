@@ -42,11 +42,20 @@ jobs:
         env:
           INPUT_BUILD_NUM: ${{ github.event.inputs.build_number }}
           RUN_NUMBER: ${{ github.run_number }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
+          set -euo pipefail
           BUILD_NUM="${INPUT_BUILD_NUM:-$RUN_NUMBER}"
+          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/yamabiko-release.jks"
+            export ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/yamabiko-release.jks"
+          fi
           YAMABIKO_BUILD="$BUILD_NUM" ./gradlew :app:assembleRelease --no-daemon --console=plain
           mkdir -p dist
-          cp app/build/outputs/apk/release/app-release.apk "dist/Yamabiko-Android-2.0.0-b${BUILD_NUM}.apk"
+          cp app/build/outputs/apk/release/app-release.apk "dist/Yamabiko-Android-v2.0.0-b${BUILD_NUM}.apk"
           ls -lh dist/
 
       - name: Upload Android APK Artifact

@@ -14,10 +14,24 @@ android {
         minSdk = 26
         targetSdk = 35
         versionCode = (System.getenv("YAMABIKO_BUILD")?.toIntOrNull() ?: 1)
-        versionName = "2.0.0"
+        versionName = System.getenv("YAMABIKO_VERSION")?.takeIf { it.isNotBlank() } ?: "2.0.0"
 
         vectorDrawables {
             useSupportLibrary = true
+        }
+    }
+
+    val releaseKeystorePath = System.getenv("ANDROID_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }
+    val hasReleaseKeystore = releaseKeystorePath != null && file(releaseKeystorePath).exists()
+
+    signingConfigs {
+        if (hasReleaseKeystore) {
+            create("release") {
+                storeFile = file(releaseKeystorePath!!)
+                storePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD") ?: ""
+                keyAlias = System.getenv("ANDROID_KEY_ALIAS") ?: "yamabiko"
+                keyPassword = System.getenv("ANDROID_KEY_PASSWORD") ?: (System.getenv("ANDROID_KEYSTORE_PASSWORD") ?: "")
+            }
         }
     }
 
@@ -29,8 +43,12 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            // Use debug signing fallback for sideloadable CI builds when no release keystore is provided.
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = if (hasReleaseKeystore) {
+                signingConfigs.getByName("release")
+            } else {
+                // Fallback for local/unsigned sideloadable dev builds when no release keystore is provided.
+                signingConfigs.getByName("debug")
+            }
         }
         debug {
             isMinifyEnabled = false
