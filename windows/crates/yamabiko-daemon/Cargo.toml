@@ -1,0 +1,28 @@
+[package]
+name = "yamabiko-daemon"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+parking_lot = "0.12"
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+smoltcp = { version = "0.12", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "socket-tcp", "socket-tcp-cubic", "socket-udp", "assembler-max-segment-count-16"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "signal"] }
+tsubasa-core = { path = "../tsubasa-core" }
+url = "2"
+
+[target.'cfg(windows)'.dependencies]
+wintun = "0.5"
+windows-service = "0.8"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+    "Win32_Networking_WinInet",
+    "Win32_System_Registry",
+    "Win32_Security",
+    "Win32_System_Threading",
+] }

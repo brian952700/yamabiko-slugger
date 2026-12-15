@@ -1,0 +1,80 @@
+name: Build Windows (Pure Rust + GPUI)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "windows/**"
+      - ".github/workflows/build-windows.yml"
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: windows
+
+      - name: Set up Go (for live Rust <-> Go tsubasa-stealth interop test)
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: third_party/tsubasa/go.mod
+
+      - name: Run Pure Rust TsubasaCore unit & live Go interop tests
+        working-directory: windows
+        shell: pwsh
+        run: |
+          cargo test --release -p tsubasa-core -- --nocapture
+
+      - name: Build Yamabiko.exe and yamabiko-daemon.exe (x86_64 MSVC)
+        working-directory: windows
+        shell: pwsh
+        run: |
+          cargo build --release --workspace
+          Get-Item target/release/Yamabiko.exe, target/release/yamabiko-daemon.exe | Format-Table Name, Length
+
+      - name: Download official WHQL-signed WinTun driver (0.14.1 amd64)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $zipPath = "$env:RUNNER_TEMP\wintun-0.14.1.zip"
+          Invoke-WebRequest -Uri "https://www.wintun.net/builds/wintun-0.14.1.zip" -OutFile $zipPath
+          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()
+          if ($hash -ne "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51") {
+            throw "WinTun SHA256 mismatch: $hash"
+          }
+          Expand-Archive -Path $zipPath -DestinationPath "$env:RUNNER_TEMP\wintun" -Force
+          New-Item -ItemType Directory -Force -Path "windows\dist\portable" | Out-Null
+          Copy-Item "windows\target\release\Yamabiko.exe" "windows\dist\portable\"
+          Copy-Item "windows\target\release\yamabiko-daemon.exe" "windows\dist\portable\"
+          Copy-Item "$env:RUNNER_TEMP\wintun\wintun\bin\amd64\wintun.dll" "windows\dist\portable\"
+          Get-ChildItem "windows\dist\portable" | Format-Table Name, Length
+
+      - name: Package Portable ZIP and Inno Setup Installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          Compress-Archive -Path "windows\dist\portable\*" -DestinationPath "windows\dist\Yamabiko-Windows-x64-Portable.zip" -Force
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue
+          if (-not $iscc) {
+            $iscc = Get-Item "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" -ErrorAction Stop
+          }
+          & $iscc.Source /DMyAppVersion=2.2.0 /DOutputName=Yamabiko-Windows-x64-Setup "windows\installer\yamabiko.iss"
+          Get-ChildItem "windows\dist\Yamabiko-Windows-*" | Format-Table Name, Length
+
+      - name: Upload Windows x64 artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: yamabiko-windows-x64
+          path: |
+            windows/dist/Yamabiko-Windows-x64-Portable.zip
+            windows/dist/Yamabiko-Windows-x64-Setup.exe
+          retention-days: 14

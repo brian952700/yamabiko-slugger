@@ -1,4 +1,4 @@
-name: Release (macOS DMG + Android APK)
+name: Release (macOS DMG + Windows x64 + Android APK)
 
 on:
   push:
@@ -136,8 +136,78 @@ jobs:
           path: android/dist/Yamabiko-Android-*.apk
           retention-days: 7
 
+  build-windows:
+    needs: meta
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.meta.outputs.tag }}
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: windows
+
+      - name: Set up Go (for live Rust <-> Go tsubasa-stealth interop test)
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: third_party/tsubasa/go.mod
+
+      - name: Run TsubasaCore Rust tests & live Go interop suite
+        working-directory: windows
+        shell: pwsh
+        run: |
+          cargo test --release -p tsubasa-core
+
+      - name: Build Windows x64 binaries, Portable ZIP, and Setup Installer
+        shell: pwsh
+        env:
+          TAG: ${{ needs.meta.outputs.tag }}
+          YAMABIKO_VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          Push-Location windows
+          cargo build --release --workspace
+          Pop-Location
+
+          $zipPath = "$env:RUNNER_TEMP\wintun-0.14.1.zip"
+          Invoke-WebRequest -Uri "https://www.wintun.net/builds/wintun-0.14.1.zip" -OutFile $zipPath
+          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()
+          if ($hash -ne "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51") {
+            throw "WinTun SHA256 mismatch: $hash"
+          }
+          Expand-Archive -Path $zipPath -DestinationPath "$env:RUNNER_TEMP\wintun" -Force
+
+          New-Item -ItemType Directory -Force -Path "windows\dist\portable" | Out-Null
+          Copy-Item "windows\target\release\Yamabiko.exe" "windows\dist\portable\"
+          Copy-Item "windows\target\release\yamabiko-daemon.exe" "windows\dist\portable\"
+          Copy-Item "$env:RUNNER_TEMP\wintun\wintun\bin\amd64\wintun.dll" "windows\dist\portable\"
+
+          Compress-Archive -Path "windows\dist\portable\*" -DestinationPath "windows\dist\Yamabiko-Windows-$($env:TAG)-x64-Portable.zip" -Force
+
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue
+          if (-not $iscc) {
+            $iscc = Get-Item "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" -ErrorAction Stop
+          }
+          & $iscc.Source "/DMyAppVersion=$($env:YAMABIKO_VERSION)" "/DOutputName=Yamabiko-Windows-$($env:TAG)-x64-Setup" "windows\installer\yamabiko.iss"
+          Get-ChildItem "windows\dist\Yamabiko-Windows-*" | Format-Table Name, Length
+
+      - name: Upload Windows x64 artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-x64
+          path: |
+            windows/dist/Yamabiko-Windows-*-x64-Portable.zip
+            windows/dist/Yamabiko-Windows-*-x64-Setup.exe
+          retention-days: 7
+
   publish-release:
-    needs: [meta, build-macos, build-android]
+    needs: [meta, build-macos, build-android, build-windows]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -171,7 +241,7 @@ jobs:
           notes = textwrap.dedent(f"""\
           ## Yamabiko {tag} — Pure Native Multi-Platform Release
 
-          面向 `tsubasa-stealth` 抗丢包多路径伪装协议的三端纯原生客户端：**iOS + macOS（100% Pure Swift）** 与 **Android（100% Pure Kotlin）**，零 Go 运行时、零 WebView、零内置节点。
+          面向 `tsubasa-stealth` 抗丢包多路径伪装协议的四端纯原生客户端：**iOS + macOS（100% Pure Swift）**、**Windows（100% Pure Rust + GPUI）** 与 **Android（100% Pure Kotlin）**，零 Go 运行时、零 Electron / WebView、零内置节点。
 
           ---
 
@@ -188,6 +258,8 @@ jobs:
           - **macOS（Apple Silicon `arm64`，macOS 14+）**：下载 `Yamabiko-macOS-{tag}-arm64.dmg`，双击挂载后把 `Yamabiko.app` 拖入 `Applications`。
             - 支持 **代理模式**（点击连接自动托管系统代理、断开自动还原，轻量化免改路由）与 **TUN 模式**（虚拟网卡 + `PF_ROUTE` 毫秒级批量直连路由 + Smart-DNS，接管终端与全机流量）。
             - 首次打开若 macOS 提示未公证，终端执行一次 `xattr -cr /Applications/Yamabiko.app` 即可。
+          - **Windows（Windows 10 / 11 / Server 2025 `x64`）**：下载安装版 `Yamabiko-Windows-{tag}-x64-Setup.exe` 或绿色便携版 `Yamabiko-Windows-{tag}-x64-Portable.zip`。
+            - **100% 纯 Rust + GPUI GPU 加速桌面端**：代理模式免管理员权限即开即用（自动托管并还原 Windows 系统代理）；TUN 模式按需一键安装 `YamabikoService` 后台服务 + 官方 WHQL 签名 `wintun.dll` 虚拟网卡，支持智能分流与切网无感重连。
           - **Android（Android 8.0+ / API 26–35，全架构通用）**：下载 `Yamabiko-Android-{tag}.apk` 直接安装（纯 Kotlin + Jetpack Compose Material 3 + 原生 `VpnService` + 分应用直连 + 快捷开关磁贴，正式 Release Keystore 签名支持无缝覆盖升级）。
           - **iOS（iOS 17+）**：为避免暴露个人签名配置，不在 Release 附带 Ad-Hoc `.ipa`；请通过 **TestFlight** 安装，或使用本仓库 `.github/workflows/build-ios.yml` 配合自己的开发者账号自签构建。
           - **校验文件**：`SHA256SUMS.txt`

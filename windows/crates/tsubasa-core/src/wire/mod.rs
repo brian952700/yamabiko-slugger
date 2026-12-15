@@ -1,0 +1,885 @@
+use std::collections::{HashMap, VecDeque};
+use thiserror::Error;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum FrameType {
+    Data = 0x01,
+    Frag = 0x02,
+    Keepalive = 0x03,
+    ProbeReq = 0x04,
+    Probe = 0x05,
+    ShapeCfg = 0x06,
+    FecData = 0x07,
+    FecRepair = 0x08,
+    FecCfg = 0x09,
+    Ack = 0x0A,
+    Status = 0x0B,
+    FecDataR = 0x0C,
+    Nack = 0x0D,
+    Kem = 0x0E,
+}
+
+impl FrameType {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0x01 => Some(Self::Data),
+            0x02 => Some(Self::Frag),
+            0x03 => Some(Self::Keepalive),
+            0x04 => Some(Self::ProbeReq),
+            0x05 => Some(Self::Probe),
+            0x06 => Some(Self::ShapeCfg),
+            0x07 => Some(Self::FecData),
+            0x08 => Some(Self::FecRepair),
+            0x09 => Some(Self::FecCfg),
+            0x0A => Some(Self::Ack),
+            0x0B => Some(Self::Status),
+            0x0C => Some(Self::FecDataR),
+            0x0D => Some(Self::Nack),
+            0x0E => Some(Self::Kem),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum FrameError {
+    #[error("frame: truncated")]
+    Truncated,
+    #[error("frame: unknown type 0x{0:02x}")]
+    UnknownType(u8),
+    #[error("frame: field out of bounds")]
+    OutOfBounds,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProbeSpec {
+    pub size: u16,
+    pub count: u8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NackEntry {
+    pub gen: u32,
+    pub have: u16,
+    pub try_num: u8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AckPayload {
+    pub path: u8,
+    pub ctr: u64,
+    pub packets: u64,
+    pub bytes: u64,
+    pub recv_at_micros: u64,
+    pub hold_micros: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct ParsedFrame {
+    pub frame_type: FrameType,
+    pub data: Vec<u8>,
+    pub seq: u32,
+    pub msg_id: u16,
+    pub off: u16,
+    pub total: u16,
+
+    // Control
+    pub gen: u32,
+    pub probe_size: u16,
+    pub specs: Vec<ProbeSpec>,
+    pub win_lo: u16,
+    pub win_hi: u16,
+    pub max_wire: u16,
+
+    // FEC
+    pub fec_gen: u32,
+    pub fec_idx: u16,
+    pub fec_k: u16,
+    pub fec_e: u16,
+    pub fec_seed: u32,
+    pub fec_r_gen: u32,
+    pub repair: Vec<u8>,
+    pub redundancy: u16,
+    pub fec_loss_q16: u16,
+    pub fec_flags: u8,
+    pub nacks: Vec<NackEntry>,
+
+    // ACK
+    pub ack: Option<AckPayload>,
+
+    // STATUS
+    pub hop: u8,
+    pub min_rtt_ms: u16,
+    pub loss_q16: u16,
+    pub btl_bw_kbps: u32,
+}
+
+impl ParsedFrame {
+    fn new(frame_type: FrameType) -> Self {
+        Self {
+            frame_type,
+            data: Vec::new(),
+            seq: 0,
+            msg_id: 0,
+            off: 0,
+            total: 0,
+            gen: 0,
+            probe_size: 0,
+            specs: Vec::new(),
+            win_lo: 0,
+            win_hi: 0,
+            max_wire: 0,
+            fec_gen: 0,
+            fec_idx: 0,
+            fec_k: 0,
+            fec_e: 0,
+            fec_seed: 0,
+            fec_r_gen: 0,
+            repair: Vec::new(),
+            redundancy: 0,
+            fec_loss_q16: 0,
+            fec_flags: 0,
+            nacks: Vec::new(),
+            ack: None,
+            hop: 0,
+            min_rtt_ms: 0,
+            loss_q16: 0,
+            btl_bw_kbps: 0,
+        }
+    }
+}
+
+pub struct FrameCodec;
+
+impl FrameCodec {
+    pub const DATA_HDR: usize = 7;
+    pub const FRAG_HDR: usize = 13;
+    pub const PROBE_REQ_HDR: usize = 6;
+    pub const PROBE_HDR: usize = 7;
+    pub const SHAPE_CFG_LEN: usize = 7;
+    pub const FEC_DATA_HDR: usize = 7;
+    pub const FEC_REPAIR_HDR: usize = 13;
+    pub const FEC_CFG_LEN: usize = 5;
+    pub const FEC_CFG_FLAGS_LEN: usize = 6;
+    pub const ACK_LEN: usize = 38;
+    pub const STATUS_LEN: usize = 14;
+    pub const FEC_DATA_R_HDR: usize = 9;
+    pub const EMB_REPAIR_HDR: usize = 12;
+    pub const NACK_HDR: usize = 2;
+    pub const NACK_ENTRY_LEN: usize = 7;
+    pub const KEM_HDR: usize = 9;
+
+    pub const FEC_CFG_HARQ: u8 = 1 << 0;
+
+    pub fn build_data(data: &[u8], seq: u32, pad_to: usize) -> Result<Vec<u8>, FrameError> {
+        if data.len() > 0xFFFF {
+            return Err(FrameError::OutOfBounds);
+        }
+        let need = Self::DATA_HDR + data.len();
+        let mut out = vec![0u8; need.max(pad_to)];
+        out[0] = FrameType::Data as u8;
+        out[1..3].copy_from_slice(&(data.len() as u16).to_be_bytes());
+        out[3..7].copy_from_slice(&seq.to_be_bytes());
+        out[Self::DATA_HDR..need].copy_from_slice(data);
+        Ok(out)
+    }
+
+    pub fn build_frag(
+        msg_id: u16,
+        seq: u32,
+        off: u16,
+        total: u16,
+        data: &[u8],
+        pad_to: usize,
+    ) -> Result<Vec<u8>, FrameError> {
+        if data.len() > 0xFFFF || (off as usize) + data.len() > (total as usize) {
+            return Err(FrameError::OutOfBounds);
+        }
+        let need = Self::FRAG_HDR + data.len();
+        let mut out = vec![0u8; need.max(pad_to)];
+        out[0] = FrameType::Frag as u8;
+        out[1..3].copy_from_slice(&msg_id.to_be_bytes());
+        out[3..7].copy_from_slice(&seq.to_be_bytes());
+        out[7..9].copy_from_slice(&off.to_be_bytes());
+        out[9..11].copy_from_slice(&total.to_be_bytes());
+        out[11..13].copy_from_slice(&(data.len() as u16).to_be_bytes());
+        out[Self::FRAG_HDR..need].copy_from_slice(data);
+        Ok(out)
+    }
+
+    pub fn build_keepalive(pad_to: usize) -> Vec<u8> {
+        let mut out = vec![0u8; pad_to.max(1)];
+        out[0] = FrameType::Keepalive as u8;
+        out
+    }
+
+    pub fn build_probe_req(gen: u32, specs: &[ProbeSpec], pad_to: usize) -> Result<Vec<u8>, FrameError> {
+        if specs.len() > 255 {
+            return Err(FrameError::OutOfBounds);
+        }
+        let need = Self::PROBE_REQ_HDR + 3 * specs.len();
+        let mut out = vec![0u8; need.max(pad_to)];
+        out[0] = FrameType::ProbeReq as u8;
+        out[1..5].copy_from_slice(&gen.to_be_bytes());
+        out[5] = specs.len() as u8;
+        for (i, sp) in specs.iter().enumerate() {
+            let o = Self::PROBE_REQ_HDR + 3 * i;
+            out[o..o + 2].copy_from_slice(&sp.size.to_be_bytes());
+            out[o + 2] = sp.count;
+        }
+        Ok(out)
+    }
+
+    pub fn build_probe(gen: u32, size: u16, pad_to: usize) -> Vec<u8> {
+        let mut out = vec![0u8; Self::PROBE_HDR.max(pad_to)];
+        out[0] = FrameType::Probe as u8;
+        out[1..5].copy_from_slice(&gen.to_be_bytes());
+        out[5..7].copy_from_slice(&size.to_be_bytes());
+        out
+    }
+
+    pub fn build_shape_cfg(win_lo: u16, win_hi: u16, max_wire: u16, pad_to: usize) -> Vec<u8> {
+        let mut out = vec![0u8; Self::SHAPE_CFG_LEN.max(pad_to)];
+        out[0] = FrameType::ShapeCfg as u8;
+        out[1..3].copy_from_slice(&win_lo.to_be_bytes());
+        out[3..5].copy_from_slice(&win_hi.to_be_bytes());
+        out[5..7].copy_from_slice(&max_wire.to_be_bytes());
+        out
+    }
+
+    pub fn build_fec_data(gen: u32, idx: u16, inner: &[u8]) -> Vec<u8> {
+        let mut out = vec![0u8; Self::FEC_DATA_HDR + inner.len()];
+        out[0] = FrameType::FecData as u8;
+        out[1..5].copy_from_slice(&gen.to_be_bytes());
+        out[5..7].copy_from_slice(&idx.to_be_bytes());
+        out[Self::FEC_DATA_HDR..].copy_from_slice(inner);
+        out
+    }
+
+    pub fn build_fec_repair(
+        gen: u32,
+        k: u16,
+        e: u16,
+        seed: u32,
+        coded: &[u8],
+        pad_to: usize,
+    ) -> Vec<u8> {
+        let need = Self::FEC_REPAIR_HDR + coded.len();
+        let mut out = vec![0u8; need.max(pad_to)];
+        out[0] = FrameType::FecRepair as u8;
+        out[1..5].copy_from_slice(&gen.to_be_bytes());
+        out[5..7].copy_from_slice(&k.to_be_bytes());
+        out[7..9].copy_from_slice(&e.to_be_bytes());
+        out[9..13].copy_from_slice(&seed.to_be_bytes());
+        out[Self::FEC_REPAIR_HDR..need].copy_from_slice(coded);
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_fec_data_r(
+        gen: u32,
+        idx: u16,
+        inner: &[u8],
+        r_gen: u32,
+        r_k: u16,
+        r_e: u16,
+        r_seed: u32,
+        coded: &[u8],
+        pad_to: usize,
+    ) -> Result<Vec<u8>, FrameError> {
+        if inner.len() > 0xFFFF || coded.len() != r_e as usize {
+            return Err(FrameError::OutOfBounds);
+        }
+        let off = Self::FEC_DATA_R_HDR + inner.len();
+        let need = off + Self::EMB_REPAIR_HDR + coded.len();
+        let mut out = vec![0u8; need.max(pad_to)];
+        out[0] = FrameType::FecDataR as u8;
+        out[1..5].copy_from_slice(&gen.to_be_bytes());
+        out[5..7].copy_from_slice(&idx.to_be_bytes());
+        out[7..9].copy_from_slice(&(inner.len() as u16).to_be_bytes());
+        out[Self::FEC_DATA_R_HDR..off].copy_from_slice(inner);
+        out[off..off + 4].copy_from_slice(&r_gen.to_be_bytes());
+        out[off + 4..off + 6].copy_from_slice(&r_k.to_be_bytes());
+        out[off + 6..off + 8].copy_from_slice(&r_e.to_be_bytes());
+        out[off + 8..off + 12].copy_from_slice(&r_seed.to_be_bytes());
+        out[off + Self::EMB_REPAIR_HDR..need].copy_from_slice(coded);
+        Ok(out)
+    }
+
+    pub fn build_ack(a: AckPayload, pad_to: usize) -> Vec<u8> {
+        let mut out = vec![0u8; Self::ACK_LEN.max(pad_to)];
+        out[0] = FrameType::Ack as u8;
+        out[1] = a.path;
+        out[2..10].copy_from_slice(&a.ctr.to_be_bytes());
+        out[10..18].copy_from_slice(&a.packets.to_be_bytes());
+        out[18..26].copy_from_slice(&a.bytes.to_be_bytes());
+        out[26..34].copy_from_slice(&a.recv_at_micros.to_be_bytes());
+        out[34..38].copy_from_slice(&a.hold_micros.to_be_bytes());
+        out
+    }
+
+    pub fn build_fec_cfg(redundancy: u16, loss_q16: u16, flags: u8, pad_to: usize) -> Vec<u8> {
+        let mut out = vec![0u8; Self::FEC_CFG_FLAGS_LEN.max(pad_to)];
+        out[0] = FrameType::FecCfg as u8;
+        out[1..3].copy_from_slice(&redundancy.to_be_bytes());
+        out[3..5].copy_from_slice(&loss_q16.to_be_bytes());
+        out[5] = flags;
+        out
+    }
+
+    pub fn build_nack(entries: &[NackEntry], pad_to: usize) -> Result<Vec<u8>, FrameError> {
+        if entries.len() > 255 {
+            return Err(FrameError::OutOfBounds);
+        }
+        let need = Self::NACK_HDR + Self::NACK_ENTRY_LEN * entries.len();
+        let mut out = vec![0u8; need.max(pad_to)];
+        out[0] = FrameType::Nack as u8;
+        out[1] = entries.len() as u8;
+        for (i, e) in entries.iter().enumerate() {
+            let o = Self::NACK_HDR + Self::NACK_ENTRY_LEN * i;
+            out[o..o + 4].copy_from_slice(&e.gen.to_be_bytes());
+            out[o + 4..o + 6].copy_from_slice(&e.have.to_be_bytes());
+            out[o + 6] = e.try_num;
+        }
+        Ok(out)
+    }
+
+    pub fn parse(plain: &[u8]) -> Result<ParsedFrame, FrameError> {
+        if plain.is_empty() {
+            return Err(FrameError::Truncated);
+        }
+        let ft = FrameType::from_u8(plain[0]).ok_or(FrameError::UnknownType(plain[0]))?;
+        match ft {
+            FrameType::Data => {
+                if plain.len() < Self::DATA_HDR {
+                    return Err(FrameError::Truncated);
+                }
+                let n = read_be16(plain, 1) as usize;
+                if Self::DATA_HDR + n > plain.len() {
+                    return Err(FrameError::OutOfBounds);
+                }
+                let mut f = ParsedFrame::new(FrameType::Data);
+                f.seq = read_be32(plain, 3);
+                f.data = plain[Self::DATA_HDR..Self::DATA_HDR + n].to_vec();
+                Ok(f)
+            }
+            FrameType::Frag => {
+                if plain.len() < Self::FRAG_HDR {
+                    return Err(FrameError::Truncated);
+                }
+                let msg_id = read_be16(plain, 1);
+                let seq = read_be32(plain, 3);
+                let off = read_be16(plain, 7);
+                let total = read_be16(plain, 9);
+                let n = read_be16(plain, 11) as usize;
+                if Self::FRAG_HDR + n > plain.len() || (off as usize) + n > (total as usize) {
+                    return Err(FrameError::OutOfBounds);
+                }
+                let mut f = ParsedFrame::new(FrameType::Frag);
+                f.msg_id = msg_id;
+                f.seq = seq;
+                f.off = off;
+                f.total = total;
+                f.data = plain[Self::FRAG_HDR..Self::FRAG_HDR + n].to_vec();
+                Ok(f)
+            }
+            FrameType::Keepalive => Ok(ParsedFrame::new(FrameType::Keepalive)),
+            FrameType::ProbeReq => {
+                if plain.len() < Self::PROBE_REQ_HDR {
+                    return Err(FrameError::Truncated);
+                }
+                let gen = read_be32(plain, 1);
+                let n = plain[5] as usize;
+                if Self::PROBE_REQ_HDR + 3 * n > plain.len() {
+                    return Err(FrameError::OutOfBounds);
+                }
+                let mut specs = Vec::with_capacity(n);
+                for i in 0..n {
+                    let o = Self::PROBE_REQ_HDR + 3 * i;
+                    specs.push(ProbeSpec {
+                        size: read_be16(plain, o),
+                        count: plain[o + 2],
+                    });
+                }
+                let mut f = ParsedFrame::new(FrameType::ProbeReq);
+                f.gen = gen;
+                f.specs = specs;
+                Ok(f)
+            }
+            FrameType::Probe => {
+                if plain.len() < Self::PROBE_HDR {
+                    return Err(FrameError::Truncated);
+                }
+                let mut f = ParsedFrame::new(FrameType::Probe);
+                f.gen = read_be32(plain, 1);
+                f.probe_size = read_be16(plain, 5);
+                Ok(f)
+            }
+            FrameType::ShapeCfg => {
+                if plain.len() < Self::SHAPE_CFG_LEN {
+                    return Err(FrameError::Truncated);
+                }
+                let mut f = ParsedFrame::new(FrameType::ShapeCfg);
+                f.win_lo = read_be16(plain, 1);
+                f.win_hi = read_be16(plain, 3);
+                f.max_wire = read_be16(plain, 5);
+                Ok(f)
+            }
+            FrameType::FecData => {
+                if plain.len() < Self::FEC_DATA_HDR {
+                    return Err(FrameError::Truncated);
+                }
+                let mut f = ParsedFrame::new(FrameType::FecData);
+                f.fec_gen = read_be32(plain, 1);
+                f.fec_idx = read_be16(plain, 5);
+                f.data = plain[Self::FEC_DATA_HDR..].to_vec();
+                Ok(f)
+            }
+            FrameType::FecDataR => {
+                if plain.len() < Self::FEC_DATA_R_HDR {
+                    return Err(FrameError::Truncated);
+                }
+                let inner_len = read_be16(plain, 7) as usize;
+                let off = Self::FEC_DATA_R_HDR + inner_len;
+                if off + Self::EMB_REPAIR_HDR > plain.len() {
+                    return Err(FrameError::OutOfBounds);
+                }
+                let r_e = read_be16(plain, off + 6) as usize;
+                if off + Self::EMB_REPAIR_HDR + r_e > plain.len() {
+                    return Err(FrameError::OutOfBounds);
+                }
+                let mut f = ParsedFrame::new(FrameType::FecDataR);
+                f.fec_gen = read_be32(plain, 1);
+                f.fec_idx = read_be16(plain, 5);
+                f.data = plain[Self::FEC_DATA_R_HDR..off].to_vec();
+                f.fec_r_gen = read_be32(plain, off);
+                f.fec_k = read_be16(plain, off + 4);
+                f.fec_e = r_e as u16;
+                f.fec_seed = read_be32(plain, off + 8);
+                f.repair = plain[off + Self::EMB_REPAIR_HDR..off + Self::EMB_REPAIR_HDR + r_e].to_vec();
+                Ok(f)
+            }
+            FrameType::FecRepair => {
+                if plain.len() < Self::FEC_REPAIR_HDR {
+                    return Err(FrameError::Truncated);
+                }
+                let e = read_be16(plain, 7) as usize;
+                if Self::FEC_REPAIR_HDR + e > plain.len() {
+                    return Err(FrameError::OutOfBounds);
+                }
+                let mut f = ParsedFrame::new(FrameType::FecRepair);
+                f.fec_gen = read_be32(plain, 1);
+                f.fec_k = read_be16(plain, 5);
+                f.fec_e = e as u16;
+                f.fec_seed = read_be32(plain, 9);
+                f.data = plain[Self::FEC_REPAIR_HDR..Self::FEC_REPAIR_HDR + e].to_vec();
+                Ok(f)
+            }
+            FrameType::FecCfg => {
+                if plain.len() < Self::FEC_CFG_LEN {
+                    return Err(FrameError::Truncated);
+                }
+                let mut f = ParsedFrame::new(FrameType::FecCfg);
+                f.redundancy = read_be16(plain, 1);
+                f.fec_loss_q16 = read_be16(plain, 3);
+                if plain.len() >= Self::FEC_CFG_FLAGS_LEN {
+                    f.fec_flags = plain[5];
+                }
+                Ok(f)
+            }
+            FrameType::Nack => {
+                if plain.len() < Self::NACK_HDR {
+                    return Err(FrameError::Truncated);
+                }
+                let n = plain[1] as usize;
+                if Self::NACK_HDR + Self::NACK_ENTRY_LEN * n > plain.len() {
+                    return Err(FrameError::OutOfBounds);
+                }
+                let mut nacks = Vec::with_capacity(n);
+                for i in 0..n {
+                    let o = Self::NACK_HDR + Self::NACK_ENTRY_LEN * i;
+                    nacks.push(NackEntry {
+                        gen: read_be32(plain, o),
+                        have: read_be16(plain, o + 4),
+                        try_num: plain[o + 6],
+                    });
+                }
+                let mut f = ParsedFrame::new(FrameType::Nack);
+                f.nacks = nacks;
+                Ok(f)
+            }
+            FrameType::Ack => {
+                if plain.len() < Self::ACK_LEN {
+                    return Err(FrameError::Truncated);
+                }
+                let mut f = ParsedFrame::new(FrameType::Ack);
+                f.ack = Some(AckPayload {
+                    path: plain[1],
+                    ctr: read_be64(plain, 2),
+                    packets: read_be64(plain, 10),
+                    bytes: read_be64(plain, 18),
+                    recv_at_micros: read_be64(plain, 26),
+                    hold_micros: read_be32(plain, 34),
+                });
+                Ok(f)
+            }
+            FrameType::Status => {
+                if plain.len() < Self::STATUS_LEN {
+                    return Err(FrameError::Truncated);
+                }
+                let mut f = ParsedFrame::new(FrameType::Status);
+                f.hop = plain[1];
+                f.min_rtt_ms = read_be16(plain, 2);
+                f.loss_q16 = read_be16(plain, 4);
+                f.btl_bw_kbps = read_be32(plain, 6);
+                f.win_lo = read_be16(plain, 10);
+                f.win_hi = read_be16(plain, 12);
+                Ok(f)
+            }
+            FrameType::Kem => {
+                if plain.len() < Self::KEM_HDR {
+                    return Err(FrameError::Truncated);
+                }
+                let n = plain[8] as usize;
+                if Self::KEM_HDR + n > plain.len() {
+                    return Err(FrameError::OutOfBounds);
+                }
+                Ok(ParsedFrame::new(FrameType::Kem))
+            }
+        }
+    }
+}
+
+#[inline]
+fn read_be16(b: &[u8], off: usize) -> u16 {
+    u16::from_be_bytes([b[off], b[off + 1]])
+}
+
+#[inline]
+fn read_be32(b: &[u8], off: usize) -> u32 {
+    u32::from_be_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+}
+
+#[inline]
+fn read_be64(b: &[u8], off: usize) -> u64 {
+    u64::from_be_bytes([
+        b[off],
+        b[off + 1],
+        b[off + 2],
+        b[off + 3],
+        b[off + 4],
+        b[off + 5],
+        b[off + 6],
+        b[off + 7],
+    ])
+}
+
+// MARK: - Reassembler
+
+struct PartialMsg {
+    seq: u32,
+    buf: Vec<u8>,
+    covered: Vec<bool>,
+    got: usize,
+}
+
+pub struct Reassembler {
+    msgs: HashMap<u16, PartialMsg>,
+    order: VecDeque<u16>,
+    cap: usize,
+}
+
+impl Reassembler {
+    pub fn new(max_in_flight: usize) -> Self {
+        Self {
+            msgs: HashMap::new(),
+            order: VecDeque::new(),
+            cap: max_in_flight.max(1),
+        }
+    }
+
+    pub fn push(&mut self, f: &ParsedFrame) -> Option<Vec<u8>> {
+        if f.frame_type != FrameType::Frag {
+            return None;
+        }
+        if f.total == 0 {
+            self.msgs.remove(&f.msg_id);
+            return Some(Vec::new());
+        }
+        let total = f.total as usize;
+        let need_new = match self.msgs.get(&f.msg_id) {
+            Some(p) => p.seq != f.seq || p.buf.len() != total,
+            None => true,
+        };
+        if need_new {
+            self.msgs.insert(
+                f.msg_id,
+                PartialMsg {
+                    seq: f.seq,
+                    buf: vec![0u8; total],
+                    covered: vec![false; total],
+                    got: 0,
+                },
+            );
+            self.order.push_back(f.msg_id);
+            while self.msgs.len() > self.cap {
+                if let Some(ev) = self.order.pop_front() {
+                    self.msgs.remove(&ev);
+                } else {
+                    break;
+                }
+            }
+        }
+
+        let start = f.off as usize;
+        let p = self.msgs.get_mut(&f.msg_id)?;
+        if start + f.data.len() > p.buf.len() {
+            return None;
+        }
+        for (i, &b) in f.data.iter().enumerate() {
+            let pos = start + i;
+            if !p.covered[pos] {
+                p.buf[pos] = b;
+                p.covered[pos] = true;
+                p.got += 1;
+            }
+        }
+        if p.got >= total {
+            let done = self.msgs.remove(&f.msg_id)?;
+            return Some(done.buf);
+        }
+        None
+    }
+}
+
+// MARK: - Sizing
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum SizingError {
+    #[error("sizing: MaxWire {0} exceeds max IPv4 UDP payload")]
+    MaxWireTooLarge(usize),
+    #[error("sizing: MaxWire {max_wire} too small for overhead {overhead} + fragHdr {frag_hdr}")]
+    MaxWireTooSmall {
+        max_wire: usize,
+        overhead: usize,
+        frag_hdr: usize,
+    },
+    #[error("sizing: window [{lo},{hi}] swallows every legal size up to {max_wire}")]
+    WindowSwallowsAll {
+        lo: usize,
+        hi: usize,
+        max_wire: usize,
+    },
+    #[error("sizing: pad-up impossible, window [{lo},{hi}] reaches MaxWire {max_wire}")]
+    PadUpImpossible {
+        lo: usize,
+        hi: usize,
+        max_wire: usize,
+    },
+    #[error("sizing: no legal chunk size (target={target} overhead={overhead} fragHdr={frag_hdr})")]
+    NoLegalChunkSize {
+        target: usize,
+        overhead: usize,
+        frag_hdr: usize,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SizingPolicy {
+    Auto,
+    PadUp,
+    Split,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DropWindow {
+    pub lo: usize,
+    pub hi: usize,
+}
+
+impl DropWindow {
+    pub fn new(lo: usize, hi: usize) -> Self {
+        Self { lo, hi }
+    }
+
+    pub fn is_active(self) -> bool {
+        self.hi >= self.lo && self.hi > 0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SizingChunk {
+    pub offset: usize,
+    pub length: usize,
+    pub is_frag: bool,
+    pub pad_to: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SizingParams {
+    pub overhead: usize,
+    pub data_hdr: usize,
+    pub frag_hdr: usize,
+    pub max_wire: usize,
+    pub win: DropWindow,
+    pub policy: SizingPolicy,
+}
+
+impl SizingParams {
+    pub const MAX_UDP_PAYLOAD: usize = 65507;
+
+    pub fn new(
+        overhead: usize,
+        data_hdr: usize,
+        frag_hdr: usize,
+        max_wire: usize,
+        win: DropWindow,
+        policy: SizingPolicy,
+    ) -> Self {
+        Self {
+            overhead,
+            data_hdr,
+            frag_hdr,
+            max_wire,
+            win,
+            policy,
+        }
+    }
+
+    #[inline]
+    pub fn wire_length(&self, plaintext: usize) -> usize {
+        self.overhead + plaintext
+    }
+
+    #[inline]
+    pub fn in_window(&self, wire: usize) -> bool {
+        self.win.is_active() && wire >= self.win.lo && wire <= self.win.hi
+    }
+
+    pub fn validate(&self) -> Result<(), SizingError> {
+        if self.max_wire > Self::MAX_UDP_PAYLOAD {
+            return Err(SizingError::MaxWireTooLarge(self.max_wire));
+        }
+        if self.max_wire <= self.overhead + self.frag_hdr {
+            return Err(SizingError::MaxWireTooSmall {
+                max_wire: self.max_wire,
+                overhead: self.overhead,
+                frag_hdr: self.frag_hdr,
+            });
+        }
+        if self.win.is_active()
+            && self.win.lo <= self.overhead + self.frag_hdr
+            && self.win.hi >= self.max_wire
+        {
+            return Err(SizingError::WindowSwallowsAll {
+                lo: self.win.lo,
+                hi: self.win.hi,
+                max_wire: self.max_wire,
+            });
+        }
+        Ok(())
+    }
+
+    pub fn plan(&self, app_len: usize) -> Result<Vec<SizingChunk>, SizingError> {
+        let plain = self.data_hdr + app_len;
+        let wire = self.wire_length(plain);
+        if wire <= self.max_wire && !self.in_window(wire) {
+            return Ok(vec![SizingChunk {
+                offset: 0,
+                length: app_len,
+                is_frag: false,
+                pad_to: plain,
+            }]);
+        }
+
+        let pad_target_wire = self.win.hi + 1;
+        let can_pad_up = self.win.is_active() && pad_target_wire <= self.max_wire;
+
+        if self.in_window(wire) && wire <= self.max_wire {
+            match self.policy {
+                SizingPolicy::Split => return self.split(app_len),
+                SizingPolicy::PadUp => {
+                    if !can_pad_up {
+                        return Err(SizingError::PadUpImpossible {
+                            lo: self.win.lo,
+                            hi: self.win.hi,
+                            max_wire: self.max_wire,
+                        });
+                    }
+                    let pad_plain = plain.max(pad_target_wire.saturating_sub(self.overhead));
+                    return Ok(vec![SizingChunk {
+                        offset: 0,
+                        length: app_len,
+                        is_frag: false,
+                        pad_to: pad_plain,
+                    }]);
+                }
+                SizingPolicy::Auto => {
+                    if can_pad_up {
+                        let pad_plain = plain.max(pad_target_wire.saturating_sub(self.overhead));
+                        return Ok(vec![SizingChunk {
+                            offset: 0,
+                            length: app_len,
+                            is_frag: false,
+                            pad_to: pad_plain,
+                        }]);
+                    }
+                    return self.split(app_len);
+                }
+            }
+        }
+
+        self.split(app_len)
+    }
+
+    fn split(&self, app_len: usize) -> Result<Vec<SizingChunk>, SizingError> {
+        let target = if self.win.is_active() && self.win.hi < self.max_wire {
+            self.max_wire
+        } else if self.win.is_active() {
+            self.win.lo.saturating_sub(1)
+        } else {
+            self.max_wire
+        };
+        if target <= self.overhead + self.frag_hdr {
+            return Err(SizingError::NoLegalChunkSize {
+                target,
+                overhead: self.overhead,
+                frag_hdr: self.frag_hdr,
+            });
+        }
+        let per_chunk = target - self.overhead - self.frag_hdr;
+        let mut chunks = Vec::new();
+        let mut off = 0usize;
+        while off < app_len {
+            let n = per_chunk.min(app_len - off);
+            let plain = self.frag_hdr + n;
+            chunks.push(SizingChunk {
+                offset: off,
+                length: n,
+                is_frag: true,
+                pad_to: self.frag_pad_to(plain),
+            });
+            off += per_chunk;
+        }
+        if chunks.is_empty() {
+            chunks.push(SizingChunk {
+                offset: 0,
+                length: 0,
+                is_frag: true,
+                pad_to: self.frag_pad_to(self.frag_hdr),
+            });
+        }
+        Ok(chunks)
+    }
+
+    fn frag_pad_to(&self, plain: usize) -> usize {
+        if self.in_window(self.wire_length(plain)) && self.win.hi + 1 <= self.max_wire {
+            let up = (self.win.hi + 1).saturating_sub(self.overhead);
+            if up > plain {
+                return up;
+            }
+        }
+        plain
+    }
+}

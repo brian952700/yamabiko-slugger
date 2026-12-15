@@ -1,0 +1,31 @@
+[package]
+name = "yamabiko-app"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "Yamabiko"
+path = "src/main.rs"
+
+[dependencies]
+gpui = "0.3.0"
+gpui_platform = { version = "0.3.0", features = ["runtime_shaders"] }
+parking_lot = "0.12"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots-no-provider", "charset"] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
+tsubasa-core = { path = "../tsubasa-core" }
+unicode-segmentation = "1"
+
+[target.'cfg(windows)'.dependencies]
+single-instance = "0.3"
+tray-icon = "0.28"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Networking_WinInet",
+    "Win32_System_Registry",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }

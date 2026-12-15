@@ -21,18 +21,18 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Refresh Swift & Kotlin rule tables
+      - name: Refresh Swift, Kotlin & Rust rule tables
         run: python3 scripts/update-rules.py
 
       - name: Commit & push if changed
         run: |
           set -euo pipefail
-          if git diff --quiet packages/TsubasaCore/Sources/TsubasaCore/Routing/SplitRuleData.swift android/tsubasa-core/src/main/kotlin/com/theslugger/tsubasa/routing/SplitRuleData.kt; then
+          if git diff --quiet packages/TsubasaCore/Sources/TsubasaCore/Routing/SplitRuleData.swift android/tsubasa-core/src/main/kotlin/com/theslugger/tsubasa/routing/SplitRuleData.kt windows/crates/tsubasa-core/src/routing/split_rule_data.rs; then
             echo "Rules already up to date."
             exit 0
           fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add packages/TsubasaCore/Sources/TsubasaCore/Routing/SplitRuleData.swift android/tsubasa-core/src/main/kotlin/com/theslugger/tsubasa/routing/SplitRuleData.kt
+          git add packages/TsubasaCore/Sources/TsubasaCore/Routing/SplitRuleData.swift android/tsubasa-core/src/main/kotlin/com/theslugger/tsubasa/routing/SplitRuleData.kt windows/crates/tsubasa-core/src/routing/split_rule_data.rs
           git commit -m "chore(rules): weekly sync Loyalsoldier geoip baseline"
           git push origin HEAD

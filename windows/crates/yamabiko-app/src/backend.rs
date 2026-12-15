@@ -1,0 +1,913 @@
+use crate::win_platform;
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::process::Child;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tsubasa_core::{
+    derive_psk_hex, parse_port_range, AppConfig, AppearancePreference, LogsSnapshot, NodeConfig,
+    RoutingPolicy, Scorecard, ScorecardEvaluator, ServerEndpoint, SplitRules, TelemetrySnapshot,
+    TunnelConfig,
+};
+
+pub const SERVICE_PORT: u16 = 19301;
+pub const USER_DAEMON_PORT: u16 = 19302;
+pub const SOCKS_PORT: u16 = 1080;
+pub const HTTP_PORT: u16 = 1081;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WinRoutingMode {
+    Proxy,
+    Tun,
+}
+
+impl Default for WinRoutingMode {
+    fn default() -> Self {
+        Self::Proxy
+    }
+}
+
+impl WinRoutingMode {
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Proxy => "代理模式",
+            Self::Tun => "TUN 模式",
+        }
+    }
+
+    pub fn subtitle(self) -> &'static str {
+        match self {
+            Self::Proxy => "自动配置系统代理，轻量化接管浏览器与系统应用",
+            Self::Tun => "系统级虚拟网卡，接管终端与全机应用流量",
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Proxy => "proxy",
+            Self::Tun => "tun",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct WinPrefs {
+    #[serde(default)]
+    pub routing_mode: WinRoutingMode,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedRulePack {
+    version: String,
+    updated_at: f64,
+    packed_base64: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct DaemonStatusDTO {
+    #[allow(dead_code)]
+    ok: bool,
+    running: bool,
+    mode: String,
+    #[serde(rename = "routingPolicy")]
+    routing_policy: Option<String>,
+    #[serde(rename = "tunName")]
+    tun_name: Option<String>,
+    #[serde(rename = "isService")]
+    is_service: Option<bool>,
+    #[allow(dead_code)]
+    version: String,
+    telemetry: TelemetrySnapshot,
+}
+
+#[derive(Debug, Deserialize)]
+struct DaemonErrDTO {
+    error: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct DaemonConnectDTO {
+    tunnel: TunnelConfig,
+    mode: String,
+    socks_port: u16,
+    http_port: u16,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ThroughputSample {
+    pub down_mbps: f64,
+    pub up_mbps: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct UiSnapshot {
+    pub config: AppConfig,
+    pub routing_mode: WinRoutingMode,
+    pub is_connected: bool,
+    pub is_busy: bool,
+    #[allow(dead_code)]
+    pub daemon_online: bool,
+    pub service_installed: bool,
+    pub tun_name: String,
+    pub telemetry: TelemetrySnapshot,
+    pub scorecard: Scorecard,
+    pub down_mbps: f64,
+    pub up_mbps: f64,
+    pub throughput_history: Vec<ThroughputSample>,
+    pub logs: Vec<String>,
+    pub log_cap: usize,
+    pub rule_version: String,
+    pub rule_count: usize,
+    pub is_updating_rules: bool,
+    pub toast: Option<String>,
+}
+
+struct SharedState {
+    config: AppConfig,
+    prefs: WinPrefs,
+    is_connected: bool,
+    is_busy: bool,
+    daemon_online: bool,
+    service_installed: bool,
+    active_daemon_port: u16,
+    tun_name: String,
+    telemetry: TelemetrySnapshot,
+    scorecard: Scorecard,
+    evaluator: ScorecardEvaluator,
+    last_bytes_down: u64,
+    last_bytes_up: u64,
+    last_sample_at: Option<Instant>,
+    down_mbps: f64,
+    up_mbps: f64,
+    throughput_history: VecDeque<ThroughputSample>,
+    logs: Vec<String>,
+    log_cap: usize,
+    rule_version: String,
+    rule_count: usize,
+    is_updating_rules: bool,
+    toast: Option<(String, Instant)>,
+    psk_cache: HashMap<String, String>,
+    child_daemon: Option<Child>,
+}
+
+pub struct Backend {
+    rt: tokio::runtime::Runtime,
+    http: reqwest::Client,
+    state: Arc<Mutex<SharedState>>,
+    config_path: PathBuf,
+    prefs_path: PathBuf,
+    rules_cache_path: PathBuf,
+}
+
+impl Backend {
+    pub fn new() -> Arc<Self> {
+        win_platform::recover_system_proxy_if_dirty();
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+
+        let dir = win_platform::app_data_dir();
+        let config_path = dir.join("config.json");
+        let prefs_path = dir.join("prefs.json");
+        let rules_cache_path = dir.join("rules-cache.json");
+
+        let config: AppConfig = std::fs::read(&config_path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        let prefs: WinPrefs = std::fs::read(&prefs_path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+
+        if let Ok(raw) = std::fs::read(&rules_cache_path) {
+            if let Ok(pack) = serde_json::from_slice::<CachedRulePack>(&raw) {
+                let _ = SplitRules::shared().apply_packed_base64(&pack.packed_base64, &pack.version);
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+
+        let http = reqwest::Client::builder()
+            .no_proxy() // NEVER route 127.0.0.1 control API through system proxy!
+            .timeout(Duration::from_secs(20))
+            .build()
+            .expect("reqwest client");
+
+        let state = Arc::new(Mutex::new(SharedState {
+            config,
+            prefs,
+            is_connected: false,
+            is_busy: false,
+            daemon_online: false,
+            service_installed: false,
+            active_daemon_port: USER_DAEMON_PORT,
+            tun_name: String::new(),
+            telemetry: TelemetrySnapshot::default(),
+            scorecard: Scorecard::default(),
+            evaluator: ScorecardEvaluator::default(),
+            last_bytes_down: 0,
+            last_bytes_up: 0,
+            last_sample_at: None,
+            down_mbps: 0.0,
+            up_mbps: 0.0,
+            throughput_history: VecDeque::with_capacity(64),
+            logs: Vec::new(),
+            log_cap: 120,
+            rule_version: SplitRules::shared().rule_version(),
+            rule_count: SplitRules::shared().cidr_count(),
+            is_updating_rules: false,
+            toast: None,
+            psk_cache: HashMap::new(),
+            child_daemon: None,
+        }));
+
+        let backend = Arc::new(Self {
+            rt,
+            http,
+            state,
+            config_path,
+            prefs_path,
+            rules_cache_path,
+        });
+
+        // Start 1 Hz telemetry poller + 7-day auto rule updater
+        let b_poll = Arc::clone(&backend);
+        backend.rt.spawn(async move {
+            b_poll.auto_refresh_rules_if_needed().await;
+        });
+        let b_loop = Arc::clone(&backend);
+        backend.rt.spawn(async move {
+            let mut iv = tokio::time::interval(Duration::from_secs(1));
+            iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                iv.tick().await;
+                b_loop.poll_once().await;
+            }
+        });
+
+        backend
+    }
+
+    pub fn snapshot(&self) -> UiSnapshot {
+        let mut st = self.state.lock();
+        if let Some((_, at)) = &st.toast {
+            if at.elapsed() > Duration::from_secs(3) {
+                st.toast = None;
+            }
+        }
+        UiSnapshot {
+            config: st.config.clone(),
+            routing_mode: st.prefs.routing_mode,
+            is_connected: st.is_connected,
+            is_busy: st.is_busy,
+            daemon_online: st.daemon_online,
+            service_installed: st.service_installed,
+            tun_name: st.tun_name.clone(),
+            telemetry: st.telemetry.clone(),
+            scorecard: st.scorecard.clone(),
+            down_mbps: st.down_mbps,
+            up_mbps: st.up_mbps,
+            throughput_history: st.throughput_history.iter().copied().collect(),
+            logs: st.logs.clone(),
+            log_cap: st.log_cap,
+            rule_version: st.rule_version.clone(),
+            rule_count: st.rule_count,
+            is_updating_rules: st.is_updating_rules,
+            toast: st.toast.as_ref().map(|(m, _)| m.clone()),
+        }
+    }
+
+    pub fn show_toast(&self, msg: impl Into<String>) {
+        self.state.lock().toast = Some((msg.into(), Instant::now()));
+    }
+
+    fn save_config(&self) {
+        let cfg = self.state.lock().config.clone();
+        if let Ok(bytes) = serde_json::to_vec_pretty(&cfg) {
+            let _ = std::fs::write(&self.config_path, bytes);
+        }
+    }
+
+    fn save_prefs(&self) {
+        let p = self.state.lock().prefs.clone();
+        if let Ok(bytes) = serde_json::to_vec_pretty(&p) {
+            let _ = std::fs::write(&self.prefs_path, bytes);
+        }
+    }
+
+    pub fn set_appearance(&self, pref: AppearancePreference) {
+        self.state.lock().config.look.appearance = pref;
+        self.save_config();
+    }
+
+    pub fn set_shinkansen_line(&self, line: usize) {
+        self.state.lock().config.look.line = line;
+        self.save_config();
+    }
+
+    pub fn import_node(&self, raw: &str, custom_name: &str) -> Result<NodeConfig, String> {
+        let node = NodeConfig::parse_import(raw, custom_name)?;
+        {
+            let mut st = self.state.lock();
+            st.config.active_id = node.id.clone();
+            st.config.nodes.push(node.clone());
+        }
+        self.save_config();
+        self.show_toast(format!("已导入「{}」", node.name));
+        Ok(node)
+    }
+
+    pub fn save_node(&self, mut node: NodeConfig) -> Result<(), String> {
+        node.server = node.server.trim().to_string();
+        node.password = node.password.trim().to_string();
+        node.name = node.name.trim().to_string();
+        node.tcp_sni = node.tcp_sni.trim().to_string();
+        node.port_hop = node.port_hop.trim().to_string();
+
+        let ep = ServerEndpoint::parse(&node.server)
+            .ok_or_else(|| "服务器地址必须为 主机:端口".to_string())?;
+        if node.password.is_empty() {
+            return Err("请填写连接密钥".into());
+        }
+        parse_port_range(&node.port_hop).map_err(|e| e.to_string())?;
+        if node.name.is_empty() {
+            node.name = ep.host;
+        }
+        node.paths = node.paths.clamp(1, 8);
+
+        let name = node.name.clone();
+        {
+            let mut st = self.state.lock();
+            if let Some(pos) = st.config.nodes.iter().position(|n| n.id == node.id) {
+                st.config.nodes[pos] = node;
+            } else {
+                st.config.active_id = node.id.clone();
+                st.config.nodes.push(node);
+            }
+        }
+        self.save_config();
+        self.show_toast(format!("已保存「{name}」"));
+        Ok(())
+    }
+
+    pub fn delete_node(self: &Arc<Self>, id: &str) {
+        let was_connected_active = {
+            let mut st = self.state.lock();
+            let active = st.is_connected && st.config.active_id == id;
+            st.config.nodes.retain(|n| n.id != id);
+            if st.config.active_id == id {
+                st.config.active_id = st.config.nodes.first().map(|n| n.id.clone()).unwrap_or_default();
+            }
+            active
+        };
+        self.save_config();
+        self.show_toast("已删除节点");
+        if was_connected_active {
+            self.trigger_disconnect();
+        }
+    }
+
+    pub fn switch_node(self: &Arc<Self>, node: NodeConfig) {
+        let (was_diff, connected) = {
+            let mut st = self.state.lock();
+            let diff = st.config.active_id != node.id;
+            st.config.active_id = node.id.clone();
+            (diff, st.is_connected)
+        };
+        self.save_config();
+        if was_diff && connected {
+            self.show_toast(format!("正在切换到「{}」…", node.name));
+            self.trigger_connect(Some(node));
+        } else {
+            self.show_toast(format!("已切换到「{}」", node.name));
+        }
+    }
+
+    pub fn trigger_toggle_connection(self: &Arc<Self>) {
+        let (connected, node) = {
+            let st = self.state.lock();
+            (st.is_connected, st.config.active_node().cloned())
+        };
+        if connected {
+            self.trigger_disconnect();
+        } else if let Some(n) = node {
+            self.trigger_connect(Some(n));
+        } else {
+            self.show_toast("请先前往「节点」导入或添加服务器");
+        }
+    }
+
+    pub fn trigger_connect(self: &Arc<Self>, override_node: Option<NodeConfig>) {
+        let me = Arc::clone(self);
+        self.rt.spawn(async move {
+            me.connect_async(override_node).await;
+        });
+    }
+
+    pub fn trigger_disconnect(self: &Arc<Self>) {
+        let me = Arc::clone(self);
+        self.rt.spawn(async move {
+            me.disconnect_async().await;
+        });
+    }
+
+    pub fn trigger_switch_routing_mode(self: &Arc<Self>, mode: WinRoutingMode) {
+        let connected = {
+            let mut st = self.state.lock();
+            if st.prefs.routing_mode == mode {
+                return;
+            }
+            st.prefs.routing_mode = mode;
+            st.is_connected
+        };
+        self.save_prefs();
+        if !connected {
+            self.show_toast(format!("已切换为{}", mode.title()));
+            return;
+        }
+        let me = Arc::clone(self);
+        self.rt.spawn(async move {
+            // Re-connect cleanly on the appropriate daemon (service vs user-mode) & update sysproxy.
+            let node = me.state.lock().config.active_node().cloned();
+            if let Some(n) = node {
+                me.connect_async(Some(n)).await;
+            }
+        });
+    }
+
+    pub fn trigger_switch_routing_policy(self: &Arc<Self>, policy: RoutingPolicy) {
+        let connected = {
+            let mut st = self.state.lock();
+            if st.config.routing_policy == policy {
+                return;
+            }
+            st.config.routing_policy = policy;
+            st.is_connected
+        };
+        self.save_config();
+        if !connected {
+            self.show_toast(format!("已切换为{}", policy.title()));
+            return;
+        }
+        let me = Arc::clone(self);
+        self.rt.spawn(async move {
+            let port = me.state.lock().active_daemon_port;
+            let url = format!("http://127.0.0.1:{port}/policy");
+            let body = serde_json::json!({ "policy": policy.as_str() });
+            match me.http.post(url).json(&body).send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    if let Ok(st_dto) = resp.json::<DaemonStatusDTO>().await {
+                        me.apply_status(st_dto);
+                    }
+                    me.show_toast(format!("已切换为{}", policy.title()));
+                }
+                _ => me.show_toast("切换分流策略失败"),
+            }
+        });
+    }
+
+    pub fn trigger_refresh_rules(self: &Arc<Self>) {
+        let me = Arc::clone(self);
+        self.rt.spawn(async move {
+            me.refresh_rules_async(false).await;
+        });
+    }
+
+    pub fn trigger_refresh_logs(self: &Arc<Self>) {
+        let me = Arc::clone(self);
+        self.rt.spawn(async move {
+            me.refresh_logs_async().await;
+        });
+    }
+
+    pub fn trigger_install_service(self: &Arc<Self>) {
+        let me = Arc::clone(self);
+        self.rt.spawn(async move {
+            match win_platform::install_windows_service_uac() {
+                Ok(()) => {
+                    me.show_toast("正在启动 TUN 系统服务…");
+                    for _ in 0..16 {
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        if me.ping_port(SERVICE_PORT).await {
+                            me.state.lock().service_installed = true;
+                            me.show_toast("TUN 系统服务已就绪");
+                            return;
+                        }
+                    }
+                    me.show_toast("服务安装已提交，请稍候片刻重试");
+                }
+                Err(e) => me.show_toast(e),
+            }
+        });
+    }
+
+    pub fn shutdown_cleanly(&self) {
+        let _ = win_platform::set_system_proxy(false, HTTP_PORT);
+        let (port, mut child) = {
+            let mut st = self.state.lock();
+            (st.active_daemon_port, st.child_daemon.take())
+        };
+        let http = self.http.clone();
+        self.rt.block_on(async move {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(2),
+                http.post(format!("http://127.0.0.1:{port}/disconnect")).send(),
+            )
+            .await;
+            if port == USER_DAEMON_PORT {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(1),
+                    http.post(format!("http://127.0.0.1:{port}/shutdown")).send(),
+                )
+                .await;
+            }
+        });
+        if let Some(ref mut c) = child {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+
+    async fn ping_port(&self, port: u16) -> bool {
+        self.http
+            .get(format!("http://127.0.0.1:{port}/health"))
+            .timeout(Duration::from_millis(600))
+            .send()
+            .await
+            .is_ok_and(|r| r.status().is_success())
+    }
+
+    async fn ensure_daemon_for_mode(&self, mode: WinRoutingMode) -> Result<u16, String> {
+        // Prefer running Windows Service (port 19301) whenever available.
+        if self.ping_port(SERVICE_PORT).await {
+            self.state.lock().service_installed = true;
+            return Ok(SERVICE_PORT);
+        }
+
+        if mode == WinRoutingMode::Tun {
+            // TUN mode requires elevated YamabikoService; trigger one-time UAC install.
+            win_platform::install_windows_service_uac()?;
+            for _ in 0..20 {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                if self.ping_port(SERVICE_PORT).await {
+                    self.state.lock().service_installed = true;
+                    return Ok(SERVICE_PORT);
+                }
+            }
+            return Err("TUN 系统服务启动超时，请确认已允许管理员授权".into());
+        }
+
+        // Proxy mode: zero-UAC user-mode daemon on port 19302!
+        if self.ping_port(USER_DAEMON_PORT).await {
+            return Ok(USER_DAEMON_PORT);
+        }
+        let child = win_platform::spawn_user_daemon(USER_DAEMON_PORT)?;
+        self.state.lock().child_daemon = Some(child);
+        for _ in 0..20 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            if self.ping_port(USER_DAEMON_PORT).await {
+                return Ok(USER_DAEMON_PORT);
+            }
+        }
+        Err("本地代理引擎启动超时".into())
+    }
+
+    async fn connect_async(&self, override_node: Option<NodeConfig>) {
+        let (node, mode, policy, device_tun_addr) = {
+            let mut st = self.state.lock();
+            if st.is_busy {
+                return;
+            }
+            let Some(n) = override_node.or_else(|| st.config.active_node().cloned()) else {
+                st.toast = Some(("请先前往「节点」添加服务器".into(), Instant::now()));
+                return;
+            };
+            st.is_busy = true;
+            (
+                n,
+                st.prefs.routing_mode,
+                st.config.routing_policy,
+                st.config.device_tun_addr.clone(),
+            )
+        };
+
+        struct BusyReset<'a>(&'a Mutex<SharedState>);
+        impl Drop for BusyReset<'_> {
+            fn drop(&mut self) {
+                self.0.lock().is_busy = false;
+            }
+        }
+        let _busy = BusyReset(&self.state);
+
+        // Disconnect previous daemon cleanly if switching between user-mode and service ports.
+        let prev_port = self.state.lock().active_daemon_port;
+        let target_port = match self.ensure_daemon_for_mode(mode).await {
+            Ok(p) => p,
+            Err(e) => {
+                self.show_toast(format!("启动失败：{e}"));
+                return;
+            }
+        };
+        if prev_port != target_port {
+            let _ = self
+                .http
+                .post(format!("http://127.0.0.1:{prev_port}/disconnect"))
+                .send()
+                .await;
+        }
+        self.state.lock().active_daemon_port = target_port;
+
+        // Sync latest rule pack to daemon
+        self.push_rules_to_daemon(target_port).await;
+
+        // Derive Argon2id PSK off UI thread with cache
+        let cached_psk = self.state.lock().psk_cache.get(&node.password).cloned();
+        let psk_hex = if let Some(h) = cached_psk {
+            h
+        } else {
+            let pw = node.password.clone();
+            let h = tokio::task::spawn_blocking(move || derive_psk_hex(&pw))
+                .await
+                .unwrap_or_default();
+            self.state.lock().psk_cache.insert(node.password.clone(), h.clone());
+            h
+        };
+
+        let tunnel_cfg = node.to_tunnel_config(psk_hex, &device_tun_addr, policy);
+        let req_body = DaemonConnectDTO {
+            tunnel: tunnel_cfg,
+            mode: mode.as_str().to_string(),
+            socks_port: SOCKS_PORT,
+            http_port: HTTP_PORT,
+        };
+
+        let url = format!("http://127.0.0.1:{target_port}/connect");
+        match self.http.post(url).json(&req_body).send().await {
+            Ok(resp) if resp.status().is_success() => {
+                if let Ok(dto) = resp.json::<DaemonStatusDTO>().await {
+                    self.reset_metrics();
+                    self.apply_status(dto);
+                }
+                if mode == WinRoutingMode::Proxy {
+                    if let Err(e) = win_platform::set_system_proxy(true, HTTP_PORT) {
+                        self.show_toast(format!("已连接，但系统代理设置失败：{e}"));
+                        return;
+                    }
+                } else {
+                    let _ = win_platform::set_system_proxy(false, HTTP_PORT);
+                }
+                self.show_toast(format!("已连接到「{}」", node.name));
+            }
+            Ok(resp) => {
+                let err_msg = resp
+                    .json::<DaemonErrDTO>()
+                    .await
+                    .ok()
+                    .and_then(|d| d.error)
+                    .unwrap_or_else(|| "连接失败".into());
+                self.show_toast(format!("连接失败：{err_msg}"));
+            }
+            Err(e) => {
+                self.show_toast(format!("连接失败：{e}"));
+            }
+        }
+    }
+
+    async fn disconnect_async(&self) {
+        {
+            let mut st = self.state.lock();
+            if st.is_busy {
+                return;
+            }
+            st.is_busy = true;
+        }
+        let _ = win_platform::set_system_proxy(false, HTTP_PORT);
+        let port = self.state.lock().active_daemon_port;
+        let _ = self
+            .http
+            .post(format!("http://127.0.0.1:{port}/disconnect"))
+            .send()
+            .await;
+        {
+            let mut st = self.state.lock();
+            st.is_connected = false;
+            st.is_busy = false;
+            st.tun_name.clear();
+            st.telemetry = TelemetrySnapshot::default();
+            st.scorecard = Scorecard::default();
+            st.evaluator.reset();
+            st.down_mbps = 0.0;
+            st.up_mbps = 0.0;
+            st.throughput_history.clear();
+            st.last_sample_at = None;
+        }
+        self.show_toast("已断开连接");
+    }
+
+    async fn poll_once(&self) {
+        let svc_up = self.ping_port(SERVICE_PORT).await;
+        let port = {
+            let mut st = self.state.lock();
+            st.service_installed = svc_up;
+            if svc_up && !st.is_connected {
+                st.active_daemon_port = SERVICE_PORT;
+            }
+            st.active_daemon_port
+        };
+        let url = format!("http://127.0.0.1:{port}/status");
+        match self
+            .http
+            .get(url)
+            .timeout(Duration::from_millis(800))
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => {
+                if let Ok(dto) = resp.json::<DaemonStatusDTO>().await {
+                    self.apply_status(dto);
+                }
+            }
+            _ => {
+                let mut st = self.state.lock();
+                st.daemon_online = false;
+                if st.is_connected {
+                    st.is_connected = false;
+                    let _ = win_platform::set_system_proxy(false, HTTP_PORT);
+                }
+            }
+        }
+    }
+
+    fn reset_metrics(&self) {
+        let mut st = self.state.lock();
+        st.evaluator.reset();
+        st.scorecard = Scorecard::default();
+        st.throughput_history.clear();
+        st.last_bytes_down = 0;
+        st.last_bytes_up = 0;
+        st.last_sample_at = None;
+        st.down_mbps = 0.0;
+        st.up_mbps = 0.0;
+    }
+
+    fn apply_status(&self, dto: DaemonStatusDTO) {
+        let mut st = self.state.lock();
+        st.daemon_online = true;
+        if let Some(svc) = dto.is_service {
+            if svc {
+                st.service_installed = true;
+            }
+        }
+        st.is_connected = dto.running;
+        st.tun_name = dto.tun_name.unwrap_or_default();
+        if let Some(ref pol) = dto.routing_policy {
+            if dto.running {
+                st.config.routing_policy = if pol == "global" {
+                    RoutingPolicy::Global
+                } else {
+                    RoutingPolicy::Rule
+                };
+            }
+        }
+        if dto.running {
+            st.prefs.routing_mode = if dto.mode == "tun" {
+                WinRoutingMode::Tun
+            } else {
+                WinRoutingMode::Proxy
+            };
+        }
+
+        let now = Instant::now();
+        let down = dto.telemetry.stats.bytes_down;
+        let up = dto.telemetry.stats.bytes_up;
+        if dto.running {
+            if let Some(prev_at) = st.last_sample_at {
+                let dt = now.saturating_duration_since(prev_at).as_secs_f64();
+                if dt >= 0.2 {
+                    let dd = down.saturating_sub(st.last_bytes_down) as f64;
+                    let du = up.saturating_sub(st.last_bytes_up) as f64;
+                    let down_mbps = (dd * 8.0) / (dt * 1_000_000.0);
+                    let up_mbps = (du * 8.0) / (dt * 1_000_000.0);
+                    st.down_mbps = down_mbps;
+                    st.up_mbps = up_mbps;
+                    st.throughput_history.push_back(ThroughputSample {
+                        down_mbps,
+                        up_mbps,
+                    });
+                    while st.throughput_history.len() > 60 {
+                        st.throughput_history.pop_front();
+                    }
+                }
+            }
+            st.last_bytes_down = down;
+            st.last_bytes_up = up;
+            st.last_sample_at = Some(now);
+            st.scorecard = st.evaluator.push(&dto.telemetry);
+        } else {
+            st.down_mbps = 0.0;
+            st.up_mbps = 0.0;
+            st.last_sample_at = None;
+            st.scorecard = Scorecard::default();
+            st.evaluator.reset();
+        }
+        st.log_cap = dto.telemetry.log_cap.max(120);
+        st.telemetry = dto.telemetry;
+    }
+
+    async fn refresh_logs_async(&self) {
+        let port = self.state.lock().active_daemon_port;
+        let url = format!("http://127.0.0.1:{port}/logs");
+        if let Ok(resp) = self.http.get(url).send().await {
+            if let Ok(snap) = resp.json::<LogsSnapshot>().await {
+                let mut st = self.state.lock();
+                st.logs = snap.logs;
+                st.log_cap = snap.log_cap;
+            }
+        }
+    }
+
+    async fn auto_refresh_rules_if_needed(&self) {
+        let week_secs = 7.0 * 24.0 * 3600.0;
+        let now_ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        let needs = match std::fs::read(&self.rules_cache_path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<CachedRulePack>(&b).ok())
+        {
+            Some(p) => (now_ts - p.updated_at) >= week_secs,
+            None => true,
+        };
+        if needs {
+            self.refresh_rules_async(true).await;
+        }
+    }
+
+    async fn refresh_rules_async(&self, silent: bool) {
+        {
+            let mut st = self.state.lock();
+            if st.is_updating_rules {
+                return;
+            }
+            st.is_updating_rules = true;
+        }
+        let res = SplitRules::shared().refresh_from_remote().await;
+        self.state.lock().is_updating_rules = false;
+
+        match res {
+            Ok((ver, count, b64)) => {
+                let now_ts = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs_f64())
+                    .unwrap_or(0.0);
+                let pack = CachedRulePack {
+                    version: ver.clone(),
+                    updated_at: now_ts,
+                    packed_base64: b64,
+                };
+                if let Ok(bytes) = serde_json::to_vec(&pack) {
+                    let _ = std::fs::write(&self.rules_cache_path, bytes);
+                }
+                {
+                    let mut st = self.state.lock();
+                    st.rule_version = ver.clone();
+                    st.rule_count = count;
+                }
+                let port = self.state.lock().active_daemon_port;
+                self.push_rules_to_daemon(port).await;
+                if !silent {
+                    self.show_toast(format!("规则库已更新至 {ver}（{count} 条）"));
+                }
+            }
+            Err(e) => {
+                if !silent {
+                    self.show_toast(format!("规则更新失败：{e}"));
+                }
+            }
+        }
+    }
+
+    async fn push_rules_to_daemon(&self, port: u16) {
+        if !self.ping_port(port).await {
+            return;
+        }
+        let body = serde_json::json!({
+            "version": SplitRules::shared().rule_version(),
+            "packedBase64": SplitRules::shared().current_packed_base64(),
+        });
+        let _ = self
+            .http
+            .post(format!("http://127.0.0.1:{port}/rules"))
+            .json(&body)
+            .send()
+            .await;
+    }
+}
