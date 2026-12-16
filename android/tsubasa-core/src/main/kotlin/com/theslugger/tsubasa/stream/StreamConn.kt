@@ -73,9 +73,10 @@ class StreamConfig(
 class TsubasaStream internal constructor(
     private val conn: StreamConn,
     val id: Long,
-    val addr: String,
+    @Volatile var addr: String,
     internal val local: Boolean
 ) {
+    internal var accepted: Boolean = false
     sealed class NonBlockingReadResult {
         class Data(val bytes: ByteArray) : NonBlockingReadResult()
         object WouldBlock : NonBlockingReadResult()
@@ -895,7 +896,7 @@ class StreamConn(val cfg: StreamConfig) {
                 }
 
                 StreamFrameType.STREAM -> {
-                    val s = streamFor(f.id)
+                    val s = peerStream(f.id)
                     if (s != null) {
                         val res = s.ingestData(f.off, f.data, f.fin)
                         connRecvd += res.deltaHigh
@@ -930,16 +931,17 @@ class StreamConn(val cfg: StreamConfig) {
                 StreamFrameType.OPEN -> {
                     val acceptor = cfg.onAccept
                     if (acceptor != null) {
-                        val created = sharedLock.withLock {
-                            if (closed || streams.containsKey(f.id)) null
-                            else {
-                                val st = TsubasaStream(this, f.id, f.addr, local = false)
-                                streams[f.id] = st
-                                st
+                        val st = peerStream(f.id)
+                        if (st != null) {
+                            val announce = st.withLock {
+                                val first = !st.accepted
+                                st.addr = f.addr
+                                st.accepted = true
+                                first
                             }
-                        }
-                        if (created != null) {
-                            notifyList.add { acceptor(created) }
+                            if (announce) {
+                                notifyList.add { acceptor(st) }
+                            }
                         }
                     }
                 }
@@ -957,6 +959,16 @@ class StreamConn(val cfg: StreamConfig) {
     }
 
     private fun streamFor(id: Long): TsubasaStream? = sharedLock.withLock { streams[id] }
+
+    private fun peerStream(id: Long): TsubasaStream? = sharedLock.withLock {
+        streams[id]?.let { return@withLock it }
+        if (cfg.onAccept == null || closed || id == 0L || (id and 1L) != 1L) {
+            return@withLock null
+        }
+        val st = TsubasaStream(this, id, "", local = false)
+        streams[id] = st
+        st
+    }
 
     private fun allStreamsSnapshot(): List<TsubasaStream> = sharedLock.withLock { ArrayList(streams.values) }
 

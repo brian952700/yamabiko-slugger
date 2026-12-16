@@ -605,7 +605,7 @@ class TsubasaCoreTest {
         try {
             val reader = proc.inputStream.bufferedReader()
             val lineFuture = java.util.concurrent.CompletableFuture.supplyAsync { reader.readLine() }
-            val jsonLine = lineFuture.get(25, java.util.concurrent.TimeUnit.SECONDS)
+            val jsonLine = lineFuture.get(60, java.util.concurrent.TimeUnit.SECONDS)
             assertNotNull(jsonLine, "Go interopserver failed to emit ports JSON")
 
             val jsonObj = kotlinx.serialization.json.Json.parseToJsonElement(jsonLine) as kotlinx.serialization.json.JsonObject
