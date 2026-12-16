@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
-//go:build !linux && !windows
+//go:build !linux && !windows && !freebsd
 
 // Package netcfg — stub for platforms without a host-networking backend (only
 // Linux and Windows are implemented). Lets the tree build everywhere; the VPN
@@ -24,3 +24,8 @@ func SetupSplitRoutes([]string, string, []*net.UDPAddr) (func(), error) {
 func SinkIPv6(string) (func(), error)               { return nil, errUnsupported }
 func SetupDNS(string, []netip.Addr) (func(), error) { return nil, errUnsupported }
 func NewHostRoutes(string) (*HostRoutes, error)     { return nil, errUnsupported }
+
+// SetupLANGateway is Linux's alone for now.
+func SetupLANGateway([]string, string, netip.Addr) (func(), error) {
+	return nil, errors.New("netcfg: the LAN gateway (gateway.enabled) runs on Linux only")
+}

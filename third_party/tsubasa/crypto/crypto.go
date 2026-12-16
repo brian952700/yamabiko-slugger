@@ -93,8 +93,18 @@ type Caps uint64
 // (Session.Upgrade). Until they have, no application data crosses.
 const CapPQ Caps = 1 << 0
 
+// CapStream: the session carries reliable streams (frame.TypeStream). A client
+// announces it when it can open them; a server, only when it is set to take
+// them and open the connections they ask for.
+const CapStream Caps = 1 << 1
+
+// CapDatagram: streams may be opened to "udp:host:port" and carry datagrams
+// (stream DATAGRAM frames), the server keeping a UDP socket to there. Only
+// with CapStream.
+const CapDatagram Caps = 1 << 2
+
 // Capabilities is what this build announces.
-const Capabilities Caps = CapPQ
+const Capabilities Caps = CapPQ | CapStream | CapDatagram
 
 // Optional handshake fields.
 const (
@@ -789,7 +799,7 @@ func (replayTooOldError) Unwrap() error { return ErrReplay }
 // The anti-replay window has to be wide enough for the path, not just for an
 // attacker. A counter older than the window remembers is refused, and on a path
 // that reorders more deeply than the window that refusal throws away ordinary
-// traffic that did arrive. The real Shanghai<->Tokyo path reordered echoed
+// traffic that did arrive. A real international path reordered echoed
 // datagrams up to 190 packets deep at 10k pps, so the previous 64-counter window
 // refused every one of those. 8128 counters leaves two orders of magnitude of
 // headroom for 1 KiB per session; every counter is still accepted at most once,

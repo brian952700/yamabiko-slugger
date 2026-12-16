@@ -2,8 +2,9 @@
 
 > **适用对象**：安装了 **Yamabiko**（iOS / macOS / Android / Windows 全平台客户端）后，希望在自己的 Linux VPS 上搭建专属 Tsubasa 抗丢包、低功耗加密节点的用户。
 >
-> **协议特点**：
-> - **多路径并发 + FEC / HARQ 前向纠错**：在跨国高丢包、晚高峰拥塞或弱网蜂窝下，可将 10%+ 的公网丢包压到应用层接近 0%；
+> **协议特点（v1.2 / Yamabiko v2.2+）**：
+> - **端到端 BBR + Tail-FEC 可靠流加速（`-streams`）**：TCP 业务直接在加密隧道之上运行独立的 BBR 拥塞控制与尾部前向纠错（Tail-FEC），彻底消除“TCP over TCP”的丢包降速与队头阻塞；UDP/DNS 流量同时走多路径 GF(256) FEC + HARQ 纠错；
+> - **Linux 批量收发与 SplitMix64 FEC 增强**：基于 `tsubasa v1.0.0-rc.2.1`，服务端支持 Linux `recvmmsg`/`sendmmsg` + UDP GSO 批量发包，并修复了大包生成矩阵线性相关问题；
 > - **外层流混淆 + UDP 端口跳跃**：默认支持 `QUIC` / `DTLS` / `随机流` 外层混淆与后台多端口轮换，降低单端口 UDP 限速与特征识别风险；
 > - **移动端空闲静默省电（Idle Quiesce）**：无业务流量超过 5 秒后自动停止服务端主动探测与周期 `FECCFG` 推送，仅对客户端保活单次 ACK，让手机 5G/LTE 基带稳定进入 `RRC_IDLE` 深度休眠，有流量到来时 1-RTT 瞬间唤醒；
 > - **TCP/TLS 自动回落**：遇到彻底封锁 UDP 的网络（如部分公司/酒店 Wi-Fi）时，自动回落至真实 CA 证书保护的 TCP/TLS 隧道；
@@ -25,7 +26,7 @@
 
 ---
 
-## 二、安装 `tsubasa-tun` 服务端（含移动端低功耗空闲静默补丁）
+## 二、安装 `tsubasa-tun` 服务端（rc.2.1 Streams + 移动端低功耗补丁）
 
 登录 VPS（以 `root` 执行），安装基础工具与 Go（`1.24+`）：
 
@@ -64,13 +65,16 @@ def patch(rel, replacements):
         s = s.replace(old, new, 1)
     p.write_text(s)
 
-# 1. link/link.go: 单路径与多路径均记录最近一次真实应用数据时间戳
-patch("link/link.go", [
-    ("\tif l.ps.multi.Load() {\n\t\tl.ps.lastData.Store(time.Now().UnixNano())\n\t}",
-     "\tl.ps.lastData.Store(time.Now().UnixNano())"),
-    ("\t\tif perr == nil && l.ps.multi.Load() {",
-     "\t\tif perr == nil {"),
-])
+# 1. link/link.go: 单路径与多路径（含 EncodeStream）均记录最近一次真实应用数据时间戳
+p_link = Path("link/link.go")
+s_link = p_link.read_text()
+old_ld = "\tif l.ps.multi.Load() {\n\t\tl.ps.lastData.Store(time.Now().UnixNano())\n\t}"
+assert s_link.count(old_ld) >= 2, f"expected >=2 lastData blocks, got {s_link.count(old_ld)}"
+s_link = s_link.replace(old_ld, "\tl.ps.lastData.Store(time.Now().UnixNano())")
+old_rx = "\t\tif perr == nil && l.ps.multi.Load() {"
+assert old_rx in s_link, "missing rx lastData anchor"
+s_link = s_link.replace(old_rx, "\t\tif perr == nil {", 1)
+p_link.write_text(s_link)
 
 # 2. link/paths.go: 新增 SetQuietIdle()，空闲超过阈值后停止服务端主动 PathProbes
 patch("link/paths.go", [
@@ -106,7 +110,7 @@ print("Idle-quiesce patch applied cleanly.")
 PY
 
 CGO_ENABLED=0 go build -trimpath \
-  -ldflags "-s -w -X github.com/AFK-in-RL/tsubasa/version.Version=1.1.0-idle-quiesce" \
+  -ldflags "-s -w -X github.com/AFK-in-RL/tsubasa/version.Version=1.2.0-idle-quiesce" \
   -o /usr/local/bin/tsubasa-tun ./cmd/tsubasa-tun
 chmod 755 /usr/local/bin/tsubasa-tun
 rm -rf /tmp/tsubasa
@@ -114,14 +118,14 @@ rm -rf /tmp/tsubasa
 /usr/local/bin/tsubasa-tun -version
 ```
 
-> **开发 / 本地交叉编译提示**：若你持有 Yamabiko 仓库源码，其内置的 `third_party/tsubasa` 已集成该低功耗空闲静默补丁（以及 `-tcp-masquerade` / `-obfs-prefix quic|dtls` 增强，版本号 `1.1.0-yamabiko`），也可在本地直接执行：
+> **开发 / 本地交叉编译提示**：若你持有 Yamabiko 仓库源码，其内置的 `third_party/tsubasa` 已集成 `v1.0.0-rc.2.1`（`-streams` BBR + Tail-FEC + SplitMix64 FEC + Linux `recvmmsg`/`sendmmsg`）与低功耗空闲静默补丁（以及 `-tcp-masquerade` / `-obfs-prefix quic|dtls` 增强，版本号 `1.2.0-yamabiko`），也可在本地直接执行：
 > ```bash
 > cd third_party/tsubasa
 > GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o tsubasa-tun ./cmd/tsubasa-tun
 > ```
 > 再将产物上传至 VPS 的 `/usr/local/bin/tsubasa-tun` 即可。
 >
-> **兼容性说明**：低功耗空闲静默补丁严格保持 Wire Protocol v1，对未升级的旧版客户端同样可显著降低待机耗电；搭配新版 Yamabiko（v2.1+）的 0 Hz 空闲定时器可实现待机窗口 **0 控制包唤醒**。
+> **兼容性说明**：服务端完全保持 Wire Protocol v1，新旧客户端无缝互通；新版客户端（Yamabiko v2.2+）会自动通过握手能力位（`CapStream`）协商启用 **BBR + Tail-FEC 流加速**，旧版客户端则透明回退到经典 FEC 分组模式，同时所有版本均享受待机 **0 控制包唤醒** 省电优化。
 
 ---
 
@@ -179,7 +183,7 @@ echo "你的连接密钥（请妥善保存）: ${PSK}"
 mkdir -p /etc/tsubasa
 cat <<EOF > /etc/tsubasa/tun.env
 TSUBASA_PASSWORD=${PSK}
-TSUBASA_FLAGS=-mode server -listen :15300 -tun-addr 10.9.0.1/24 -gateway -multi -fec -obfs -obfs-prefix none
+TSUBASA_FLAGS=-mode server -listen :15300 -tun-addr 10.9.0.1/24 -gateway -multi -streams -fec -obfs -obfs-prefix none
 EOF
 chmod 600 /etc/tsubasa/tun.env
 ```
@@ -193,7 +197,7 @@ DOMAIN="<YOUR_DOMAIN>"
 mkdir -p /etc/tsubasa
 cat <<EOF > /etc/tsubasa/tun.env
 TSUBASA_PASSWORD=${PSK}
-TSUBASA_FLAGS=-mode server -listen :15300 -tcp-listen :15300 -tcp-cert /etc/letsencrypt/live/${DOMAIN}/fullchain.pem -tcp-key /etc/letsencrypt/live/${DOMAIN}/privkey.pem -tun-addr 10.9.0.1/24 -gateway -multi -fec -obfs -obfs-prefix none
+TSUBASA_FLAGS=-mode server -listen :15300 -tcp-listen :15300 -tcp-cert /etc/letsencrypt/live/${DOMAIN}/fullchain.pem -tcp-key /etc/letsencrypt/live/${DOMAIN}/privkey.pem -tun-addr 10.9.0.1/24 -gateway -multi -streams -fec -obfs -obfs-prefix none
 EOF
 chmod 600 /etc/tsubasa/tun.env
 ```
@@ -202,7 +206,8 @@ chmod 600 /etc/tsubasa/tun.env
 > - `-tun-addr 10.9.0.1/24`：服务端隧道网关地址（客户端自动在 `10.9.0.0/24` 内分配地址）。
 > - `-gateway`：自动开启 NAT 出口转发，服务停止时自动清理防火墙表。
 > - `-multi`：支持多台客户端同时在线。
-> - `-fec`：开启前向纠错 + HARQ 重传补包。
+> - `-streams`：开启 BBR + Tail-FEC 可靠流加速（强烈推荐，大幅提升高丢包/高延迟链路下 TCP 下载与流媒体速度；对旧客户端 100% 向下兼容）。
+> - `-fec`：开启前向纠错 + HARQ 重传补包（保护 UDP/DNS 等数据报流量）。
 > - `-obfs`：开启外层密钥流混淆（服务端无感知解码客户端发送的 `quic` / `dtls` / `tls` / `none` 任意伪装前缀）。
 
 ### 5.3 创建 systemd 服务
@@ -278,7 +283,7 @@ systemctl enable --now tsubasa-porthop.service
 ## 七、服务端验收检查
 
 ```bash
-# 1. 确认已运行低功耗版本（应输出 1.1.0-idle-quiesce 或 1.1.0-yamabiko）
+# 1. 确认已运行最新版本（应输出 1.2.0-idle-quiesce 或 1.2.0-yamabiko）
 /usr/local/bin/tsubasa-tun -version
 
 # 2. 查看服务运行状态与日志
@@ -332,15 +337,15 @@ nft list table ip tsubasa_hop
    - 检查云厂商控制台「安全组 / 防火墙」是否已放行 **UDP `15000-15999`**（以及 **TCP `15300`**）；
    - 在 VPS 上执行 `journalctl -u tsubasa-tun -f` 观察是否收到握手包；如果完全无日志，说明端口被防火墙拦截或端口跳跃网卡 `<WAN_IF>` 填错；
    - 如果报认证失败，检查客户端与 `/etc/tsubasa/tun.env` 中的 `TSUBASA_PASSWORD` 是否完全一致。
-2. **老节点如何无损升级到低功耗空闲静默版？**
-   - 原配置 `/etc/tsubasa/tun.env`、证书与端口跳跃规则**完全无需改动**；
-   - 直接重新执行本文 **第二节** 编译新二进制覆盖 `/usr/local/bin/tsubasa-tun`（建议先 `cp -a /usr/local/bin/tsubasa-tun /usr/local/bin/tsubasa-tun.bak` 备份），然后执行：
+2. **老节点如何无损升级到 v1.2（Streams BBR + 低功耗空闲静默版）？**
+   - 重新执行本文 **第二节** 编译新二进制覆盖 `/usr/local/bin/tsubasa-tun`（建议先 `cp -a /usr/local/bin/tsubasa-tun /usr/local/bin/tsubasa-tun.bak` 备份）；
+   - 在 `/etc/tsubasa/tun.env` 的 `TSUBASA_FLAGS` 中追加 `-streams`（证书与端口跳跃规则无需改动），然后执行：
      ```bash
      systemctl restart tsubasa-tun.service
      /usr/local/bin/tsubasa-tun -version
      systemctl is-active tsubasa-tun tsubasa-porthop
      ```
-   - 重启后客户端会在 1–2 秒内自动无感重连。
+   - 重启后客户端会在 1–2 秒内自动无感重连并自动切换至 **`UDP+BBR`** 流加速模式。
 3. **证书自动续签后如何生效？**
    - Certbot 续签证书后，可添加续签钩子自动重启生效：
      ```bash
@@ -354,5 +359,8 @@ nft list table ip tsubasa_hop
 4. **多人共用一台 VPS 时如何隔离权限？**
    - 默认单密钥模式下，所有客户端共享同一 `TSUBASA_PASSWORD`，由客户端自动分配不同内网 IP；
    - 如需给不同朋友分配**独立密钥**并支持随时吊销单个用户，可使用 `-peers /etc/tsubasa/peers.toml`（为每个用户配置独立 `password` 与固定 `ips`，并在对方客户端的「高级网络选项 → 自定义内网地址」填入对应 IP 即可）。
-5. **如何确认自己用的是 UDP 还是回落到了 TCP/TLS？**
-   - 连接成功后在 Yamabiko 首页 **「传输通道 / 传输模式」** 卡片查看：正常显示 **`UDP`**（速度最快、支持多路径与抗丢包），若所在网络封锁 UDP 会自动切换显示 **`TCP/TLS`** 保持不断网。
+5. **如何确认自己用的是 BBR 流加速、经典 UDP 还是回落到了 TCP/TLS？**
+   - 连接成功后在 Yamabiko 首页 **「传输通道 / 传输模式」** 卡片查看：
+     - 显示 **`UDP+BBR`**：已与服务端协商成功启用 **BBR + Tail-FEC 可靠流加速**（TCP 走端到端 BBR 流，UDP 走多路径 FEC）；
+     - 显示 **`UDP`**：已连接经典多路径 FEC 隧道（服务端未开启 `-streams` 时自动兼容回退）；
+     - 显示 **`TCP/TLS`**：当前网络封锁 UDP，已自动回落至 TLS 隧道保持不断网。

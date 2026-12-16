@@ -25,6 +25,73 @@ final class TunnelDNSResolver: @unchecked Sendable {
 
     private let cacheLock = OSAllocatedUnfairLock<[CacheKey: CacheEntry]>(initialState: [:])
 
+    private struct DirectDecisionEntry {
+        let ip: in_addr? // nil means "use remote tunnel stream directly"
+        let expiresAt: ContinuousClock.Instant
+    }
+    private let directCacheLock = OSAllocatedUnfairLock<[CacheKey: DirectDecisionEntry]>(initialState: [:])
+
+    /// Fast Rule/Global routing decision when `TsubasaStream` (server-side DNS) is active.
+    /// Returns a direct IPv4 if the host should connect directly on the Mac; returns `nil` if
+    /// the proxy should open a `TsubasaStream` directly to `host:port` (0-RTT remote DNS!).
+    func tryResolveDirectForStream(host rawHost: String, ruleMode: Bool) -> in_addr? {
+        let host = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !host.isEmpty else { return nil }
+
+        if host == "localhost" || host.hasSuffix(".localhost") {
+            return in_addr(s_addr: UInt32(0x7F00_0001).bigEndian)
+        }
+        var literal = in_addr()
+        if host.withCString({ inet_pton(AF_INET, $0, &literal) == 1 }) {
+            let isDirect = Self.isLocalOrPrivateIPv4(literal)
+                || (ruleMode && SplitRules.shared.isDirectPublicIPv4(networkOrder: literal))
+            return isDirect ? literal : nil
+        }
+        if host.hasSuffix(".local") || !host.contains(".") {
+            return resolveSystemIPv4(host: host)
+        }
+        // Global mode: send domain straight to server in 1-RTT OPEN without any local DNS query!
+        guard ruleMode else { return nil }
+
+        let cKey = CacheKey(host: host, ruleMode: true)
+        let now: ContinuousClock.Instant = .now
+        if let cached = directCacheLock.withLock({ $0[cKey] }), cached.expiresAt > now {
+            return cached.ip
+        }
+
+        if SplitRules.shared.isDirectDomain(host) {
+            for domDNS in SplitRules.domesticDNSServers {
+                if let (ip, ttl) = queryADirect(host: host, dnsServer: domDNS, timeoutMs: 800) {
+                    storeDirectCache(key: cKey, ip: ip, ttl: ttl, now: now)
+                    return ip
+                }
+            }
+            if let sysIP = resolveSystemIPv4(host: host) {
+                storeDirectCache(key: cKey, ip: sysIP, ttl: 60, now: now)
+                return sysIP
+            }
+            return nil
+        }
+
+        // Unknown domain in Rule Mode: fast domestic Smart-DNS probe (~15ms).
+        // ONLY direct if domestic returns a strict public CN IPv4; otherwise open remote stream immediately!
+        if let (domIP, domTTL) = queryADirect(host: host, dnsServer: SplitRules.domesticDNSServers[0], timeoutMs: 300),
+           SplitRules.shared.isDirectPublicIPv4(networkOrder: domIP) {
+            storeDirectCache(key: cKey, ip: domIP, ttl: domTTL, now: now)
+            return domIP
+        }
+        storeDirectCache(key: cKey, ip: nil, ttl: 120, now: now)
+        return nil
+    }
+
+    private func storeDirectCache(key: CacheKey, ip: in_addr?, ttl: Int, now: ContinuousClock.Instant) {
+        let clampTTL = max(15, min(300, ttl))
+        directCacheLock.withLock { map in
+            if map.count > 1024 { map.removeAll() }
+            map[key] = DirectDecisionEntry(ip: ip, expiresAt: now + .seconds(clampTTL))
+        }
+    }
+
     func resolveWithPolicy(
         host rawHost: String,
         ifIndex: UInt32,
@@ -172,6 +239,7 @@ final class TunnelDNSResolver: @unchecked Sendable {
 
     func clearCache() {
         cacheLock.withLock { $0.removeAll() }
+        directCacheLock.withLock { $0.removeAll() }
     }
 
     private func queryA(host: String, dnsServer: String, ifIndex: UInt32, bindIP: String) -> (in_addr, Int)? {

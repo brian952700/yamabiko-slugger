@@ -6,30 +6,16 @@ package relay
 
 import "net"
 
-// udpSocketBufferFallbacks are the SO_RCVBUF/SO_SNDBUF sizes tried in descending
-// order on non-Linux systems (on macOS, requesting 8 MiB above kern.ipc.maxsockbuf
-// fails with ENOBUFS and leaves SO_SNDBUF at Darwin's tiny 9,216-byte default!).
-var udpSocketBufferFallbacks = []int{
-	4 << 20,
-	2 << 20,
-	1 << 20,
-	512 << 10,
-	256 << 10,
-}
+// udpSocketBuffer is the SO_RCVBUF/SO_SNDBUF we request on every wire UDP socket;
+// see the Linux build for why a high-BDP path needs far more than the OS default.
+const udpSocketBuffer = 8 << 20 // 8 MiB
 
-// setUDPBuffers enlarges a wire socket's send/receive buffers to the largest
-// size the OS kernel accepts.
+// setUDPBuffers enlarges a wire socket's send/receive buffers. Off Linux there is
+// no privileged override, so this is the largest the system will give (Windows
+// honours large UDP buffers without a low default cap).
 func setUDPBuffers(c *net.UDPConn) {
-	for _, sz := range udpSocketBufferFallbacks {
-		if c.SetReadBuffer(sz) == nil {
-			break
-		}
-	}
-	for _, sz := range udpSocketBufferFallbacks {
-		if c.SetWriteBuffer(sz) == nil {
-			break
-		}
-	}
+	growBuffer(c.SetReadBuffer)
+	growBuffer(c.SetWriteBuffer)
 }
 
 // ListenUDP opens a UDP socket on addr. SO_REUSEPORT multi-worker receive is

@@ -1,0 +1,44 @@
+#!/bin/sh
+
+# PROVIDE: tsubasa_tun
+# REQUIRE: LOGIN NETWORKING
+# KEYWORD: shutdown
+#
+# tsubasa-tun as a VPN server. In /etc/rc.conf:
+#
+# tsubasa_tun_enable (bool):	Set to "YES" to run it.		Default: "NO"
+# tsubasa_tun_flags (str):	Its flags.
+#				Default: "-mode server -tun-addr 10.9.0.1/24 -gateway -fec -obfs"
+# tsubasa_tun_env_file (str):	A file setting TSUBASA_PASSWORD=..., readable
+#				by root alone.	Default: "%%PREFIX%%/etc/tsubasa/tun.env"
+#
+# With -gateway it NATs the clients out with pf: if pf already has rules,
+# add  nat-anchor "tsubasa"  to /etc/pf.conf (see tsubasa-tun's log).
+
+. /etc/rc.subr
+
+name=tsubasa_tun
+rcvar=tsubasa_tun_enable
+
+load_rc_config $name
+
+: ${tsubasa_tun_enable:="NO"}
+: ${tsubasa_tun_flags:="-mode server -tun-addr 10.9.0.1/24 -gateway -fec -obfs"}
+: ${tsubasa_tun_env_file:="%%PREFIX%%/etc/tsubasa/tun.env"}
+
+pidfile="/var/run/${name}.pid"
+procname="%%PREFIX%%/bin/tsubasa-tun"
+command="/usr/sbin/daemon"
+command_args="-f -t ${name} -p ${pidfile} -o /var/log/${name}.log ${procname} ${tsubasa_tun_flags}"
+# daemon's own flags take the place of the program's here.
+tsubasa_tun_flags=""
+start_precmd="${name}_precmd"
+
+tsubasa_tun_precmd()
+{
+	if [ ! -r "${tsubasa_tun_env_file}" ]; then
+		err 1 "${tsubasa_tun_env_file} is missing: it sets TSUBASA_PASSWORD=..."
+	fi
+}
+
+run_rc_command "$1"

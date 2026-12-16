@@ -43,6 +43,8 @@ public enum TsubasaCrypto {
     public static let minProtocolVersion: UInt8 = 1
 
     public static let capPQ: UInt64 = 1 << 0
+    public static let capStream: UInt64 = 1 << 1
+    public static let capDatagram: UInt64 = 1 << 2
 
     static let pubSize = 32
     static let nonceSize = 12
@@ -299,6 +301,10 @@ public final class TsubasaSession: @unchecked Sendable {
         self.caps = caps
         self.sendKey = initiator ? kC2S : kS2C
         self.recvKey = initiator ? kS2C : kC2S
+    }
+
+    public func hasCapability(_ cap: UInt64) -> Bool {
+        (caps & cap) == cap
     }
 
     public func seal(path: UInt8 = 0, plaintext: Data) -> Data {

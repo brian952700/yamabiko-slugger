@@ -143,9 +143,14 @@ func newKeyring(cfg Config) *keyring {
 		add(p.Name, p.PSK, p.AllowedIPs, p.Refuse)
 	}
 	k.resp = crypto.NewMultiResponder(psks)
+	caps := crypto.Capabilities
 	if cfg.noPQ {
-		k.resp.Announce(crypto.Capabilities &^ crypto.CapPQ)
+		caps &^= crypto.CapPQ
 	}
+	if !cfg.Streams {
+		caps &^= crypto.CapStream | crypto.CapDatagram // a server takes streams only when told to
+	}
+	k.resp.Announce(caps)
 	return k
 }
 

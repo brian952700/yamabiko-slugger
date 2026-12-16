@@ -54,24 +54,54 @@ func normalizeIPv4CIDRs(cidrs []string) ([]string, error) {
 	return out, nil
 }
 
-func serverIPv4Prefixes(servers []*net.UDPAddr) ([]string, error) {
-	out := make([]string, 0, len(servers))
+// serverPrefixes are the servers as host routes, each once: IPv4 /32s and
+// IPv6 /128s (an IPv4-mapped IPv6 address is its IPv4 one).
+func serverPrefixes(servers []*net.UDPAddr) (v4, v6 []string, err error) {
 	seen := make(map[string]bool, len(servers))
 	for _, s := range servers {
 		if s == nil {
 			continue
 		}
-		ip4 := s.IP.To4()
-		if ip4 == nil {
-			return nil, fmt.Errorf("netcfg: server address %q is not IPv4", s.IP)
+		a, ok := netip.AddrFromSlice(s.IP)
+		if !ok || a.Unmap().IsUnspecified() {
+			return nil, nil, fmt.Errorf("netcfg: server address %q is not an address", s.IP)
 		}
-		prefix := net.IP(ip4).String() + "/32"
-		if !seen[prefix] {
-			seen[prefix] = true
-			out = append(out, prefix)
+		a = a.Unmap()
+		p := netip.PrefixFrom(a, a.BitLen()).String()
+		if seen[p] {
+			continue
+		}
+		seen[p] = true
+		if a.Is4() {
+			v4 = append(v4, p)
+		} else {
+			v6 = append(v6, p)
 		}
 	}
-	return out, nil
+	return v4, v6, nil
+}
+
+// splitRouteSpecs is a split tunnel: the servers and the direct set out the
+// physical gateways, the rest of IPv4 into tun as the two halves 0.0.0.0/1 and
+// 128.0.0.0/1 (more specific than the real default route, which stays as a
+// fallback). IPv6 servers are pinned too, out the IPv6 gateway: the host's
+// IPv6 may be routed into the tunnel (SinkIPv6), and the tunnel's own
+// packets to such a server with it.
+func splitRouteSpecs(direct, servers4, servers6 []string, tun, wan4, gw4, wan6, gw6 string) []routeSpec {
+	var routes []routeSpec
+	for _, pfx := range servers4 { // server IPs direct (no wire loop)
+		routes = append(routes, routeSpec{pfx, wan4, gw4})
+	}
+	for _, pfx := range servers6 {
+		routes = append(routes, routeSpec{pfx, wan6, gw6})
+	}
+	for _, c := range direct { // the direct set (China etc.) via the old gateway
+		routes = append(routes, routeSpec{c, wan4, gw4})
+	}
+	for _, half := range []string{"0.0.0.0/1", "128.0.0.0/1"} { // default via tunnel
+		routes = append(routes, routeSpec{half, tun, ""})
+	}
+	return routes
 }
 
 func parseLinuxDefaultRoute(out string) (gw, iface string, err error) {

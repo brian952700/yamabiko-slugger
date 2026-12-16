@@ -165,4 +165,32 @@ enum GF256 {
         }
         return out
     }
+
+    /// Deterministically derives `n` non-zero GF(256) coefficients via SplitMix64,
+    /// eliminating xorshift's GF(2) linear dependence limit, matching Go's `genCoeffsMixed`.
+    static func genCoeffsMixed(seed: UInt32, count n: Int) -> [UInt8] {
+        var x: UInt64 = UInt64(seed) &* 0x9e37_79b9_7f4a_7c15
+        var out = [UInt8](repeating: 0, count: n)
+        var i = 0
+        while i < n {
+            x &+= 0x9e37_79b9_7f4a_7c15
+            var z = x
+            z = (z ^ (z >> 30)) &* 0xbf58_476d_1ce4_e5b9
+            z = (z ^ (z >> 27)) &* 0x94d0_49bb_1331_11eb
+            z ^= z >> 31
+            var j = 0
+            while j < 8 && i + j < n {
+                let c = UInt8(truncatingIfNeeded: z >> UInt64(8 * j))
+                out[i + j] = c == 0 ? 1 : c
+                j += 1
+            }
+            i += 8
+        }
+        return out
+    }
+
+    @inline(__always)
+    static func coeffsFor(seed: UInt32, count n: Int, mixed: Bool) -> [UInt8] {
+        mixed ? genCoeffsMixed(seed: seed, count: n) : genCoeffs(seed: seed, count: n)
+    }
 }

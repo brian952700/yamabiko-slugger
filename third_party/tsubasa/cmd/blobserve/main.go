@@ -3,6 +3,7 @@
 // Command blobserve is a throwaway HTTP sink for proxy throughput/latency tests.
 //
 //	GET /blob?mb=N   streams N MiB of zeros (Content-Length set) — bulk download
+//	GET /blob?kb=N   N KiB of zeros — an object the size of a web page's parts
 //	GET /tiny        returns 3 bytes — a tiny request for latency-under-load
 //
 // It exists so the same `curl --socks5-hostname ... http://SINK/blob` command can
@@ -47,6 +48,14 @@ func main() {
 			mb = 100
 		}
 		total := int64(mb) << 20
+		if raw := r.URL.Query().Get("kb"); raw != "" {
+			n, err := strconv.Atoi(raw)
+			if err != nil || n <= 0 || n > maxBlobMiB<<10 {
+				http.Error(w, fmt.Sprintf("kb must be in 1..%d", maxBlobMiB<<10), http.StatusBadRequest)
+				return
+			}
+			total = int64(n) << 10
+		}
 		w.Header().Set("Content-Type", "application/octet-stream")
 		w.Header().Set("Content-Length", strconv.FormatInt(total, 10))
 		w.WriteHeader(http.StatusOK)
@@ -70,7 +79,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("blobserve: listen %s: %v", *addr, err)
 	}
-	log.Printf("blobserve: http sink on %s (/blob?mb=N, /tiny)", *addr)
+	log.Printf("blobserve: http sink on %s (/blob?mb=N, /blob?kb=N, /tiny)", *addr)
 	srv := &http.Server{
 		Handler:           mux,
 		ReadHeaderTimeout: 5 * time.Second,

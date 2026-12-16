@@ -80,6 +80,15 @@ func scale(v []byte, c byte) {
 // genCoeffs deterministically derives n non-zero GF(256) coefficients from a
 // seed. Encoder and decoder call this with the same (seed, n), so repair
 // coefficients need not be transmitted.
+//
+// xorshift is linear over GF(2): the coefficients of seeds a^b are those of a
+// plus those of b, byte by byte -- which is addition in GF(256). Repairs whose
+// seeds are dependent over GF(2) are dependent equations, and no more than 33
+// seeds can be independent: a generation that needs more repairs than that
+// never decodes, and one that needs a score of them decodes only if its seeds
+// happen to be independent. Seeds spread by a hash (repairSeed) make the
+// latter likely; genCoeffsMixed, which peers must agree to use, removes the
+// limit.
 func genCoeffs(seed uint32, n int) []byte {
 	s := uint64(seed)<<1 | 1
 	out := make([]byte, n)
@@ -94,4 +103,35 @@ func genCoeffs(seed uint32, n int) []byte {
 		out[i] = c
 	}
 	return out
+}
+
+// genCoeffsMixed derives n non-zero coefficients through splitmix64, whose
+// multiplications make them no linear function of the seed: repairs behave as
+// random equations, as many as a generation needs.
+func genCoeffsMixed(seed uint32, n int) []byte {
+	x := uint64(seed) * 0x9e3779b97f4a7c15
+	out := make([]byte, n)
+	for i := 0; i < n; i += 8 {
+		x += 0x9e3779b97f4a7c15
+		z := x
+		z = (z ^ z>>30) * 0xbf58476d1ce4e5b9
+		z = (z ^ z>>27) * 0x94d049bb133111eb
+		z ^= z >> 31
+		for j := 0; j < 8 && i+j < n; j++ {
+			c := byte(z >> (8 * j))
+			if c == 0 {
+				c = 1
+			}
+			out[i+j] = c
+		}
+	}
+	return out
+}
+
+// coeffsFor is the coefficient row of a repair under either scheme.
+func coeffsFor(seed uint32, n int, mixed bool) []byte {
+	if mixed {
+		return genCoeffsMixed(seed, n)
+	}
+	return genCoeffs(seed, n)
 }

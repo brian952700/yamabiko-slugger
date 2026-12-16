@@ -72,10 +72,13 @@ func main() {
 	portHopInterval := flag.Duration("port-hop-interval", 120*time.Second, "client (UDP): average interval between port hops")
 	paths := flag.Int("paths", 1, "client: sockets to open to the server, each a path of the one session with a source port of its own. Routers send different source ports over different links, which lose differently: each end measures every path and sends on those that lose least. 1 = one path. UDP transport only")
 	reorder := flag.Bool("reorder", true, "client: resequence the received inner stream so path reordering doesn't make the inner TCP false-retransmit (receiver-local; in-order traffic is unaffected)")
+	reorderHold := flag.Duration("reorder-hold", 0, "how long the receiver holds the datagrams behind a missing one before giving the gap up (0 = the default, 40ms)")
 	transport := flag.String("transport", "udp", "wire transport: udp | faketcp | auto. faketcp carries the wire under TCP headers, for paths that discard UDP (Linux, root). auto (client) starts on UDP and switches to faketcp when UDP looks scrubbed — the server should then be listening faketcp too. faketcp is incompatible with -tcp-listen.")
 	keepalive := flag.Duration("keepalive", 15*time.Second, "client: keepalive interval (0 disables)")
 	metricsAddr := flag.String("metrics", "", "client: serve metrics at this address (JSON at /, Prometheus at /metrics)")
 	idle := flag.Duration("idle", 2*time.Minute, "server: drop sessions idle longer than this")
+	tailRepair := flag.Bool("tail-repair", true, "server, with -streams: protect the ends of what streams send with a few repair packets, so that loss there is rebuilt on arrival instead of sent again a round trip later")
+	streams := flag.Bool("streams", false, "server: take TCP connections from clients as reliable streams and open them here, resolving names here too (yamabiko's SOCKS mode uses them when this is on); off, TCP is carried inside the tunnel")
 	gateway := flag.Bool("gateway", false, "server: act as an internet gateway (enable ip_forward + NAT the tunnel subnet; auto-reverted on exit)")
 	multi := flag.Bool("multi", false, "server: serve many clients over one TUN, demuxed by inner address (each client needs a distinct tun-addr)")
 	peersPath := flag.String("peers", "", "server: file giving each client a password of its own and the inner addresses it may use (one [name] section each: password, ips); implies -multi. Without it every client shares the one password, and any of them can take over another's inner address. With it, the shared password may be left out, and then only the listed clients are served")
@@ -151,10 +154,13 @@ func main() {
 		Autotune: *autotune, Obfs: *obfsOn, ObfsPrefix: *obfsPrefix,
 		PortHopLo: hopLo, PortHopHi: hopHi, PortHopInterval: *portHopInterval,
 		TCPMasquerade: *tcpMasquerade,
-		Reorder: *reorder, Transport: *transport, Idle: *idle,
+		Reorder: *reorder, ReorderHold: *reorderHold, Transport: *transport, Idle: *idle,
 	}
 	if *mode != "server" {
 		cfg.Paths = *paths
+	} else {
+		cfg.Streams = *streams
+		cfg.NoTailRepair = !*tailRepair
 	}
 	if *verbose {
 		cfg.Logger = log.New(os.Stderr, "tsubasa-tun ", log.LstdFlags|log.Lmsgprefix)
@@ -166,7 +172,7 @@ func main() {
 
 	dev, err := tun.Open(*ifname)
 	if err != nil {
-		log.Fatalf("tsubasa-tun: open TUN (needs root on Linux / Administrator on Windows): %v", err)
+		log.Fatalf("tsubasa-tun: open TUN (needs root on Linux and FreeBSD, Administrator on Windows): %v", err)
 	}
 	defer dev.Close()
 	if err := netcfg.SetupTun(dev.Name(), *tunAddr, *tunMTU); err != nil {

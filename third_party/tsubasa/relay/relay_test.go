@@ -22,18 +22,19 @@ import (
 	"github.com/AFK-in-RL/tsubasa/sizing"
 )
 
-func udpListen(t *testing.T) *net.UDPConn {
+func udpListen(t testing.TB) *net.UDPConn {
 	t.Helper()
 	c, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)
 	}
+	setUDPBuffers(c) // as ListenUDP gives the commands' wire sockets
 	return c
 }
 
 // startEcho launches a UDP echo server that mirrors every datagram back to its
 // sender until ctx is cancelled.
-func startEcho(ctx context.Context, t *testing.T) *net.UDPAddr {
+func startEcho(ctx context.Context, t testing.TB) *net.UDPAddr {
 	t.Helper()
 	c, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
@@ -1128,6 +1129,9 @@ func TestFECSurvivesLoss(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer app.Close()
+	// All N are sent before any echo is read: the socket has to hold them,
+	// which a default buffer does on Linux and not on FreeBSD (42 KB).
+	setUDPBuffers(app)
 
 	const N = 240
 	for i := 0; i < N; i++ {
@@ -1210,6 +1214,9 @@ func TestUnifiedChainFECReport(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer app.Close()
+	// All N are sent before any echo is read: the socket has to hold them,
+	// which a default buffer does on Linux and not on FreeBSD (42 KB).
+	setUDPBuffers(app)
 
 	time.Sleep(1500 * time.Millisecond) // let the chain build across the lossy segment
 

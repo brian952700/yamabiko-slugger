@@ -106,6 +106,7 @@ type pathSet struct {
 	mu         sync.Mutex
 	send       [crypto.MaxPaths]pathSend
 	active     atomic.Pointer[[]uint8] // never empty
+	steady     atomic.Uint32           // the one path a stream connection's packets keep to (pickSteady)
 	turn       atomic.Uint32
 	multi      atomic.Bool // more than one path is open
 	heard      [crypto.MaxPaths]atomic.Bool
@@ -129,6 +130,37 @@ func (ps *pathSet) pick() uint8 {
 		return a[0]
 	}
 	return a[int(ps.turn.Add(1))%len(a)]
+}
+
+// pickSteady is the path a stream connection's packets go on: one, not each
+// active path in turn. A stream connection has one congestion controller and
+// one round trip: spread over paths of different delay, its packets arrived
+// out of their order and took its measures with them -- over four source
+// ports of a real path, 220 to 234 ms apart, it carried half the rate of one
+// port and 64 kB responses took 650-710 ms against 290. The path is the best
+// measured one, kept while it stays active (steadyLocked).
+func (ps *pathSet) pickSteady() uint8 {
+	return uint8(ps.steady.Load())
+}
+
+// steadyLocked chooses the steady path again from the candidates and the new
+// active set: the one in use while it is still active, else the active one
+// that loses least, then has the shortest round trip.
+func (ps *pathSet) steadyLocked(cands []candidate, active []uint8) {
+	if isActive(active, uint8(ps.steady.Load())) {
+		return
+	}
+	best, found := active[0], false
+	var bc candidate
+	for _, c := range cands {
+		if !isActive(active, c.id) || !c.known {
+			continue
+		}
+		if !found || c.loss < bc.loss || (c.loss == bc.loss && c.rtt < bc.rtt) {
+			best, bc, found = c.id, c, true
+		}
+	}
+	ps.steady.Store(uint32(best))
 }
 
 func isActive(active []uint8, id uint8) bool {
@@ -327,6 +359,7 @@ func (l *Link) evaluatePaths(now time.Time) {
 	}
 	next := choose(cands, current)
 	ps.active.Store(&next)
+	ps.steadyLocked(cands, next)
 }
 
 // deadLocked reports whether a path has been sent on and not heard of: enough

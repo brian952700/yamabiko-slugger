@@ -10,6 +10,7 @@
 package netcfg
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -17,6 +18,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"golang.org/x/sys/windows"
 )
 
 func netshRun(args ...string) error {
@@ -123,14 +126,10 @@ func SetupGateway(string) (func(), error) {
 	return nil, fmt.Errorf("netcfg: -gateway is not supported on Windows; run the gateway server on Linux")
 }
 
-// winRouter accumulates add/delete netsh route commands.
+// winRouter holds the routes of one tunnel adapter, to install together.
 type winRouter struct {
 	tun    string // the tunnel adapter these routes are for: names their journal
 	routes []routeSpec
-}
-
-func (r *winRouter) route(prefix, iface, nexthop string) {
-	r.routes = append(r.routes, routeSpec{prefix, iface, nexthop})
 }
 
 func (r *winRouter) commit() (func(), error) {
@@ -173,7 +172,7 @@ func SetupSplitRoutes(directCIDRs []string, tunName string, servers []*net.UDPAd
 	if err != nil {
 		return nil, err
 	}
-	serverPrefixes, err := serverIPv4Prefixes(servers)
+	servers4, servers6, err := serverPrefixes(servers)
 	if err != nil {
 		return nil, err
 	}
@@ -185,15 +184,20 @@ func SetupSplitRoutes(directCIDRs []string, tunName string, servers []*net.UDPAd
 	if err != nil {
 		return nil, fmt.Errorf("split tunnel needs a default route: %w", err)
 	}
+	var gw6, wi6 string
+	if len(servers6) > 0 {
+		g, idx6, err := winDefaultGatewayOf(uint32(tunIdx), windows.AF_INET6)
+		if err != nil {
+			return nil, fmt.Errorf("an IPv6 server needs an IPv6 default route to reach it by: %w", err)
+		}
+		gw6, wi6 = g, strconv.Itoa(idx6)
+	}
 	wi, ti := strconv.Itoa(wanIdx), strconv.Itoa(tunIdx)
-	r := &winRouter{tun: tunName}
-	for _, pfx := range serverPrefixes { // server IPs direct (no wire loop)
-		r.route(pfx, wi, gw)
-	}
-	for _, c := range directCIDRs { // China etc. via the old gateway
-		r.route(c, wi, gw)
-	}
-	r.route("0.0.0.0/1", ti, "") // default via tunnel (on-link), two halves
-	r.route("128.0.0.0/1", ti, "")
+	r := &winRouter{tun: tunName, routes: splitRouteSpecs(directCIDRs, servers4, servers6, ti, wi, gw, wi6, gw6)}
 	return r.commit()
+}
+
+// SetupLANGateway is Linux's alone for now.
+func SetupLANGateway([]string, string, netip.Addr) (func(), error) {
+	return nil, errors.New("netcfg: the LAN gateway (gateway.enabled) runs on Linux only")
 }

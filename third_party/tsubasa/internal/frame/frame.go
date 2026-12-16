@@ -20,6 +20,7 @@
 //	NACK      type=0x0D | n u8 | n×(gen u32 | have u16 | try u8)               | pad[*]
 //	ACK       type=0x0A | path u8 | ctr u64 | packets u64 | bytes u64 | recvAt u64 | hold u32 | pad[*]
 //	KEM       type=0x0E | kind u8 | n u8 | idx u8 | seed u32 | len u8 | data[len] | pad[*]
+//	STREAM    type=0x0F | realLen u16 | token u32 | data[realLen]             | pad[*]
 package frame
 
 import (
@@ -51,6 +52,10 @@ const (
 	TypeNack Type = 0x0D // generations still short of symbols, and how many each holds
 	// Key encapsulation inside the session (crypto.CapPQ).
 	TypeKEM Type = 0x0E // one symbol of a key or a ciphertext too long for a datagram, or a count of those held
+	// Reliable streams (crypto.CapStream): one packet of the stream layer, which
+	// does its own acknowledgement and retransmission. Token names the client's
+	// stream connection, which outlives any one session.
+	TypeStream Type = 0x0F
 )
 
 // Header sizes, mirrored as DataHdr / FragHdr in a sizing.Params.
@@ -71,6 +76,7 @@ const (
 	NackHdr        = 2  // type + n
 	NackEntryLen   = 7  // gen(u32) + have(u16) + try(u8)
 	KEMHdr         = 9  // type + kind + n + idx + seed(u32) + len
+	StreamHdr      = 7  // type + realLen + token(u32)
 )
 
 // FECCFG capability flags.
@@ -137,6 +143,7 @@ type Frame struct {
 	Nacks                  []NackEntry // NACK
 	KEMKind, KEMN, KEMIdx  uint8       // KEM (Data holds the symbol)
 	KEMSeed                uint32      // KEM: a repair's coefficient seed
+	Token                  uint32      // STREAM: the client's stream connection
 	Ack                    Ack         // ACK
 	// STATUS fields (link-aware). WinLo/WinHi above carry the segment's window.
 	Hop       uint8  // segments upstream of the emitter (0 = the emitter's own upstream link)
@@ -337,6 +344,24 @@ func BuildFecCfg(redundancy, lossQ16 uint16, flags uint8, padTo int) []byte {
 	binary.BigEndian.PutUint16(b[3:5], lossQ16)
 	b[5] = flags
 	return zeroPad(b, padTo)
+}
+
+// BuildStream encodes one STREAM frame of plaintext length
+// max(padTo, StreamHdr+len(data)).
+func BuildStream(token uint32, data []byte, padTo int) ([]byte, error) {
+	need := StreamHdr + len(data)
+	if padTo < need {
+		padTo = need
+	}
+	if len(data) > 0xFFFF {
+		return nil, ErrBounds
+	}
+	b := make([]byte, StreamHdr, padTo)
+	b[0] = byte(TypeStream)
+	binary.BigEndian.PutUint16(b[1:3], uint16(len(data)))
+	binary.BigEndian.PutUint32(b[3:7], token)
+	b = append(b, data...)
+	return zeroPad(b, padTo), nil
 }
 
 // BuildKEM builds a KEM frame: see the KEM kinds for what n, idx and seed mean
@@ -554,6 +579,15 @@ func Parse(plain []byte) (Frame, error) {
 			Type: TypeKEM, KEMKind: plain[1], KEMN: plain[2], KEMIdx: plain[3],
 			KEMSeed: binary.BigEndian.Uint32(plain[4:8]), Data: plain[KEMHdr : KEMHdr+n],
 		}, nil
+	case TypeStream:
+		if len(plain) < StreamHdr {
+			return Frame{}, ErrShort
+		}
+		n := int(binary.BigEndian.Uint16(plain[1:3]))
+		if StreamHdr+n > len(plain) {
+			return Frame{}, ErrBounds
+		}
+		return Frame{Type: TypeStream, Token: binary.BigEndian.Uint32(plain[3:7]), Data: plain[StreamHdr : StreamHdr+n]}, nil
 	case TypeAck:
 		if len(plain) < ackLen {
 			return Frame{}, ErrShort

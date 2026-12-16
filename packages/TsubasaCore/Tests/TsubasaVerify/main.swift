@@ -76,22 +76,35 @@ private func runGoldenVectors() throws {
     _ = enc.addSource(s2)
     let (metas, coded) = enc.seal(repairs: 2)
     check(
-        metas[0] == RepairMeta(gen: 0, k: 3, e: 34, seed: 1)
-            && hex(coded[0]) == "00e6b2bc4db965742d2b60ba3c9c1cad6c323cde8547db428ad6136d8fde856d80a7",
-        "GF(256) FEC repair #0 matches Go bit-for-bit"
+        metas[0] == RepairMeta(gen: 0, k: 3, e: 34, seed: 0, mixed: false)
+            && hex(coded[0]) == "004971f5d5b10000003cf1be0f59dabe00320f6eadec9f1da3a22104526ead045c89",
+        "GF(256) SplitMix64 FEC repair #0 matches Go rc.2.1 bit-for-bit"
     )
     check(
-        metas[1] == RepairMeta(gen: 0, k: 3, e: 34, seed: 40504)
-            && hex(coded[1]) == "0099d618a786f1813bf78ef71efe8102afc71e86919cf9e310ec0ad76f8691d7eeb0",
-        "GF(256) FEC repair #1 matches Go bit-for-bit"
+        metas[1] == RepairMeta(gen: 0, k: 3, e: 34, seed: 885_181_228, mixed: false)
+            && hex(coded[1]) == "00ca85e85e095d3604573da1af654abefbfeafb5d0f3d59370be361f10b5d01fb037",
+        "GF(256) SplitMix64 FEC repair #1 matches Go rc.2.1 bit-for-bit"
+    )
+
+    // Mixed SplitMix64 coefficients (used by Tail-FEC)
+    let encM = FECEncoder()
+    encM.mixed = true
+    _ = encM.addSource(s0)
+    _ = encM.addSource(s1)
+    _ = encM.addSource(s2)
+    let (_, codedM) = encM.seal(repairs: 2)
+    check(
+        hex(codedM[0]) == "00614e40f2988e821c76e2c6d7dc179bdbfdd780ca07ec6b7e60f9781280ca78a655"
+            && hex(codedM[1]) == "0009c329485f6f8e80c57a35b05bfbf216c7b09256e187f469e31a127c92561243d4",
+        "GF(256) genCoeffsMixed (Tail-FEC) matches Go rc.2.1 bit-for-bit"
     )
 
     let df = try FrameCodec.buildData(Data("hello".utf8), seq: 42, padTo: 16)
     check(hex(df) == "0100050000002a68656c6c6f00000000", "FrameCodec DATA matches Go bit-for-bit")
     let rf = FrameCodec.buildFecRepair(gen: metas[0].gen, k: metas[0].k, e: metas[0].e, seed: metas[0].seed, coded: coded[0])
     check(
-        hex(rf) == "0800000000000300220000000100e6b2bc4db965742d2b60ba3c9c1cad6c323cde8547db428ad6136d8fde856d80a7",
-        "FrameCodec FECREPAIR matches Go bit-for-bit"
+        hex(rf) == "08000000000003002200000000004971f5d5b10000003cf1be0f59dabe00320f6eadec9f1da3a22104526ead045c89",
+        "FrameCodec FECREPAIR matches Go rc.2.1 bit-for-bit"
     )
 
     let dec = FECDecoder()
@@ -130,6 +143,57 @@ private struct InteropPorts: Decodable {
     let lossy_port: Int
     let tls_port: Int
     let sni: String
+    let tcp_echo_addr: String
+    let tcp_bulk_addr: String
+}
+
+private func makeSyntheticTCPPacket(
+    srcIP: UInt32,
+    srcPort: UInt16,
+    dstIP: UInt32,
+    dstPort: UInt16,
+    seq: UInt32,
+    ack: UInt32,
+    flags: UInt8,
+    window: UInt16 = 65535,
+    payload: Data = Data()
+) -> Data {
+    let tcpLen = 20 + payload.count
+    let totalLen = 20 + tcpLen
+    var buf = [UInt8](repeating: 0, count: totalLen)
+    buf[0] = 0x45
+    buf[2] = UInt8((totalLen >> 8) & 0xFF)
+    buf[3] = UInt8(totalLen & 0xFF)
+    buf[8] = 64
+    buf[9] = 6
+    buf[12] = UInt8((srcIP >> 24) & 0xFF)
+    buf[13] = UInt8((srcIP >> 16) & 0xFF)
+    buf[14] = UInt8((srcIP >> 8) & 0xFF)
+    buf[15] = UInt8(srcIP & 0xFF)
+    buf[16] = UInt8((dstIP >> 24) & 0xFF)
+    buf[17] = UInt8((dstIP >> 16) & 0xFF)
+    buf[18] = UInt8((dstIP >> 8) & 0xFF)
+    buf[19] = UInt8(dstIP & 0xFF)
+    buf[20] = UInt8(srcPort >> 8)
+    buf[21] = UInt8(srcPort & 0xFF)
+    buf[22] = UInt8(dstPort >> 8)
+    buf[23] = UInt8(dstPort & 0xFF)
+    buf[24] = UInt8((seq >> 24) & 0xFF)
+    buf[25] = UInt8((seq >> 16) & 0xFF)
+    buf[26] = UInt8((seq >> 8) & 0xFF)
+    buf[27] = UInt8(seq & 0xFF)
+    buf[28] = UInt8((ack >> 24) & 0xFF)
+    buf[29] = UInt8((ack >> 16) & 0xFF)
+    buf[30] = UInt8((ack >> 8) & 0xFF)
+    buf[31] = UInt8(ack & 0xFF)
+    buf[32] = 0x50
+    buf[33] = flags
+    buf[34] = UInt8(window >> 8)
+    buf[35] = UInt8(window & 0xFF)
+    if !payload.isEmpty {
+        payload.copyBytes(to: &buf[40], count: payload.count)
+    }
+    return Data(buf)
 }
 
 private func makeFakeIPv4Packet(seq: UInt32, payloadSize: Int = 180) -> Data {
@@ -267,8 +331,8 @@ private func runLiveGoInterop() throws {
         let exact = ok && got.count == 80 && sent.allSatisfy { got[$0.key] == $0.value }
         let snap = engine.telemetrySnapshot()
         check(
-            exact && snap.transport == "udp" && snap.paths.count == 4,
-            "UDP + QUIC obfs + 4-path + FEC: echoed 80/80 byte-exact IPv4 packets (paths=\(snap.paths.count), delivered=\(snap.stats.delivered))"
+            exact && snap.transport == "udp+bbr" && snap.paths.count == 4 && engine.streamsAvailable,
+            "UDP + QUIC obfs + 4-path + CapStream + FEC: echoed 80/80 byte-exact IPv4 packets (transport=\(snap.transport), paths=\(snap.paths.count), delivered=\(snap.stats.delivered))"
         )
     }
 
@@ -429,6 +493,188 @@ private func runLiveGoInterop() throws {
             ok1 && deltaSent <= 1 && deltaRecv <= 1 && ok2,
             "Idle quiescence (8s window): tx=\(deltaSent) pkt, rx=\(deltaRecv) pkt (<=1 each!), instant wake 16/16 echoed in \(wakeMs)ms"
         )
+    }
+
+    // 2E. Native Swift Streams (BBR + Tail-FEC) <-> Real Go rc.2.1 `-streams` over 14% Loss Proxy!
+    if !ports.tcp_echo_addr.isEmpty && !ports.tcp_bulk_addr.isEmpty {
+        let engine = TsubasaEngine()
+        defer { engine.stop() }
+        let cfg = TunnelConfig(
+            name: "Go-Streams-Lossy",
+            server: "127.0.0.1:\(ports.lossy_port)",
+            pskHex: pskHex,
+            transport: "udp",
+            portHop: "",
+            paths: 1,
+            obfsEnabled: true,
+            obfsPrefix: "quic",
+            fecEnabled: true,
+            fecGen: 8,
+            fecMin: 2,
+            fecMax: 4,
+            fecHARQ: true,
+            reorder: true
+        )
+        try engine.start(config: cfg) { _ in }
+        check(engine.streamsAvailable, "Streams CapStream negotiated against Go rc.2.1 lossy proxy")
+
+        // 2E-1: 1-RTT Stream echo
+        let echoStream = try engine.openStream(addr: ports.tcp_echo_addr)
+        let msg = Data("hello-tsubasa-rc21-streams-over-14pct-loss!".utf8)
+        try echoStream.write(msg)
+        echoStream.closeWrite()
+        var echoed = Data()
+        while true {
+            let chunk = try echoStream.read(maxBytes: 4096, timeoutSeconds: 5.0)
+            if chunk.isEmpty { break }
+            echoed.append(chunk)
+        }
+        echoStream.close()
+        check(echoed == msg, "Streams 1-RTT echo over 14% loss: byte-exact (\(echoed.count) B)")
+
+        // 2E-2: 2 MiB bulk download through Go rc.2.1 BBR + Tail-FEC under 14% packet loss!
+        let bulkSize = 2 * 1024 * 1024
+        let bulkStream = try engine.openStream(addr: ports.tcp_bulk_addr)
+        var sizeHdr = [UInt8](repeating: 0, count: 4)
+        sizeHdr[0] = UInt8((bulkSize >> 24) & 0xFF)
+        sizeHdr[1] = UInt8((bulkSize >> 16) & 0xFF)
+        sizeHdr[2] = UInt8((bulkSize >> 8) & 0xFF)
+        sizeHdr[3] = UInt8(bulkSize & 0xFF)
+        let t0 = ContinuousClock.now
+        try bulkStream.write(Data(sizeHdr))
+        bulkStream.closeWrite()
+        var received = Data()
+        received.reserveCapacity(bulkSize)
+        while received.count < bulkSize {
+            let chunk = try bulkStream.read(maxBytes: 65536, timeoutSeconds: 10.0)
+            if chunk.isEmpty { break }
+            received.append(chunk)
+        }
+        let bulkMs = max(1, elapsedMs(since: t0))
+        bulkStream.close()
+
+        var byteExact = (received.count == bulkSize)
+        if byteExact {
+            received.withUnsafeBytes { raw in
+                guard let p = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+                    byteExact = false
+                    return
+                }
+                for i in 0..<bulkSize {
+                    if p[i] != UInt8((i &* 31 &+ 17) & 0xFF) {
+                        byteExact = false
+                        break
+                    }
+                }
+            }
+        }
+        let st = engine.streamStats()
+        let mbps = (Double(received.count) * 8.0) / (Double(bulkMs) * 1000.0)
+        check(
+            byteExact,
+            String(format: "Streams 2 MiB bulk download over 14%% loss: %d/%d B byte-exact in %dms (%.1f Mbps, rebuilt=%llu, lost=%llu)", received.count, bulkSize, bulkMs, mbps, st?.tailRebuilt ?? 0, st?.lost ?? 0)
+        )
+    }
+
+    // 2F. LocalTCPBridge Raw IPv4 TCP -> TsubasaStream -> Real Go rc.2.1 `-streams` Echo Server!
+    if !ports.tcp_echo_addr.isEmpty {
+        let parts = ports.tcp_echo_addr.split(separator: ":")
+        if parts.count == 2,
+           let dstIP = SplitRules.parseIPv4HostOrder(String(parts[0])),
+           let dstPort = UInt16(parts[1])
+        {
+            let engine = TsubasaEngine()
+            defer { engine.stop() }
+            let srcIP: UInt32 = 0x0A09_002A // 10.9.0.42
+            let srcPort: UInt16 = 54321
+            let clientISN: UInt32 = 1000
+
+            struct BridgeState {
+                var synAckSeq: UInt32?
+                var receivedPayload = Data()
+                var sawFin = false
+            }
+            let bLock = OSAllocatedUnfairLock(initialState: BridgeState())
+            let synSem = DispatchSemaphore(value: 0)
+            let dataSem = DispatchSemaphore(value: 0)
+            let expectedPayload = Data("LocalTCPBridge-TUN-to-BBR-Stream-100%-Native-Swift!".utf8)
+
+            let cfg = TunnelConfig(
+                name: "Go-TCPBridge",
+                server: "127.0.0.1:\(ports.udp_port)",
+                pskHex: pskHex,
+                transport: "udp",
+                portHop: "",
+                paths: 2,
+                obfsEnabled: true,
+                obfsPrefix: "quic",
+                fecEnabled: true,
+                fecGen: 8,
+                fecMin: 1,
+                fecMax: 4,
+                fecHARQ: true,
+                reorder: true
+            )
+            try engine.start(config: cfg) { pkts in
+                for pkt in pkts {
+                    guard pkt.count >= 40, (pkt[pkt.startIndex] >> 4) == 4, pkt[pkt.startIndex + 9] == 6 else { continue }
+                    let ihl = Int(pkt[pkt.startIndex] & 0x0F) * 4
+                    let tcpHdr = Int((pkt[pkt.startIndex + ihl + 12] >> 4) & 0x0F) * 4
+                    let flags = pkt[pkt.startIndex + ihl + 13]
+                    let seq = (UInt32(pkt[pkt.startIndex + ihl + 4]) << 24)
+                        | (UInt32(pkt[pkt.startIndex + ihl + 5]) << 16)
+                        | (UInt32(pkt[pkt.startIndex + ihl + 6]) << 8)
+                        | UInt32(pkt[pkt.startIndex + ihl + 7])
+                    let ipTotal = Int((UInt16(pkt[pkt.startIndex + 2]) << 8) | UInt16(pkt[pkt.startIndex + 3]))
+                    let payOff = ihl + tcpHdr
+                    let payload = (ipTotal > payOff) ? Data(pkt[(pkt.startIndex + payOff)..<(pkt.startIndex + ipTotal)]) : Data()
+
+                    let (sigSyn, sigData) = bLock.withLock { st -> (Bool, Bool) in
+                        var s1 = false
+                        var s2 = false
+                        if (flags & 0x12) == 0x12 && st.synAckSeq == nil {
+                            st.synAckSeq = seq
+                            s1 = true
+                        }
+                        if !payload.isEmpty {
+                            let prev = st.receivedPayload.count
+                            st.receivedPayload.append(payload)
+                            if prev < expectedPayload.count && st.receivedPayload.count >= expectedPayload.count {
+                                s2 = true
+                            }
+                        }
+                        if (flags & 0x01) != 0 {
+                            st.sawFin = true
+                        }
+                        return (s1, s2)
+                    }
+                    if sigSyn { synSem.signal() }
+                    if sigData { dataSem.signal() }
+                }
+            }
+
+            // 1. Send SYN into engine.pushPackets (intercepted by LocalTCPBridge -> opens TsubasaStream!)
+            engine.pushPackets([makeSyntheticTCPPacket(
+                srcIP: srcIP, srcPort: srcPort, dstIP: dstIP, dstPort: dstPort,
+                seq: clientISN, ack: 0, flags: 0x02
+            )])
+            let gotSynAck = synSem.wait(timeout: .now() + 3.0) == .success
+            let srvSeq = bLock.withLock { $0.synAckSeq } ?? 0
+
+            // 2. Send ACK + PSH(expectedPayload) + FIN
+            if gotSynAck {
+                engine.pushPackets([makeSyntheticTCPPacket(
+                    srcIP: srcIP, srcPort: srcPort, dstIP: dstIP, dstPort: dstPort,
+                    seq: clientISN &+ 1, ack: srvSeq &+ 1, flags: 0x19, payload: expectedPayload
+                )])
+            }
+            let gotEcho = gotSynAck && (dataSem.wait(timeout: .now() + 5.0) == .success)
+            let gotPayload = bLock.withLock { $0.receivedPayload }
+            check(
+                gotSynAck && gotEcho && gotPayload == expectedPayload,
+                "LocalTCPBridge (TUN IPv4 TCP -> TsubasaStream -> Go rc.2.1): SYN-ACK + byte-exact echo (\(gotPayload.count) B)"
+            )
+        }
     }
     #endif
 }

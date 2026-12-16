@@ -62,14 +62,45 @@ func TestGatewayNftCommands(t *testing.T) {
 		lines = append(lines, strings.Join(a, " "))
 	}
 	want := []string{
-		"add table ip tsubasa_gw",
-		"add chain ip tsubasa_gw postrouting { type nat hook postrouting priority 100 ; }",
-		"add rule ip tsubasa_gw postrouting ip saddr 10.9.0.0/24 oifname eth0 masquerade",
+		"add table ip tsubasa_gw_10_9_0_0_24",
+		"add chain ip tsubasa_gw_10_9_0_0_24 postrouting { type nat hook postrouting priority 100 ; }",
+		"add rule ip tsubasa_gw_10_9_0_0_24 postrouting ip saddr 10.9.0.0/24 oifname eth0 masquerade",
 	}
 	if strings.Join(lines, "\n") != strings.Join(want, "\n") {
 		t.Fatalf("add commands:\n%s\nwant:\n%s", strings.Join(lines, "\n"), strings.Join(want, "\n"))
 	}
-	if got := strings.Join(del, " "); got != "delete table ip tsubasa_gw" {
+	if got := strings.Join(del, " "); got != "delete table ip tsubasa_gw_10_9_0_0_24" {
 		t.Fatalf("removal is %q", got)
+	}
+	// A second gateway on the host, with another subnet, has another table:
+	// neither's start or stop removes the other's.
+	_, del2 := gatewayNftCommands("10.10.0.0/24", "eth0")
+	if del2[len(del2)-1] == del[len(del)-1] {
+		t.Fatalf("two gateways share the table %s", del2[len(del2)-1])
+	}
+}
+
+// Forwarding stays on while another gateway's rules are on the host.
+func TestOtherGateways(t *testing.T) {
+	ipt := "-P POSTROUTING ACCEPT\n-A POSTROUTING -s 10.9.0.0/24 -o eth0 -m comment --comment tsubasa-gw -j MASQUERADE\n"
+	lan := "-A POSTROUTING -o yamabiko0 -m comment --comment yamabiko-lan -j MASQUERADE\n"
+	nft := "table ip filter\ntable ip tsubasa_gw_10_10_0_0_24\ntable inet firewalld\n"
+	old := "table ip tsubasa_gw\n"
+	for _, c := range []struct {
+		name     string
+		ipt, nft string
+		want     bool
+	}{
+		{"nothing of ours", "-P POSTROUTING ACCEPT\n-A POSTROUTING -o eth0 -j MASQUERADE\n", "table ip filter\ntable ip nat\n", false},
+		{"an iptables gateway", ipt, "", true},
+		{"yamabiko's gateway for a LAN", lan, "", true},
+		{"an nft gateway", "", nft, true},
+		{"an nft gateway of an older build", "", old, true},
+		{"a table that only resembles one", "", "table ip not_tsubasa_gw\n", false},
+		{"no output at all", "", "", false},
+	} {
+		if got := otherGateways(c.ipt, c.nft); got != c.want {
+			t.Errorf("%s: %v, want %v", c.name, got, c.want)
+		}
 	}
 }

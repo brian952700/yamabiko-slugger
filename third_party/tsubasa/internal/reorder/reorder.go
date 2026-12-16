@@ -5,7 +5,7 @@
 //
 // tsubasa carries the application's own transport (often TCP) end-to-end over an
 // unreliable UDP wire. When the path reorders wire datagrams — common on long
-// China↔overseas routes that spray packets across multiple links — the inner
+// international routes that spread packets across several links — the inner
 // TCP sees out-of-order segments, emits duplicate ACKs, and the sender triggers
 // spurious fast-retransmits that collapse its congestion window. (QUIC-based
 // transports tolerate reordering natively; an IP/TCP-carrying tunnel must

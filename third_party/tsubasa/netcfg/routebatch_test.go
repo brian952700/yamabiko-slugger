@@ -78,7 +78,7 @@ func TestRouteSnapshots(t *testing.T) {
 	if !win[routeSpec{"0.0.0.0/0", "14", "192.168.1.1"}] || !win[routeSpec{"192.168.1.0/24", "14", ""}] {
 		t.Fatalf("Windows routes: %v", win)
 	}
-	linux, err := parseLinuxRoutes([]byte(`[{"dst":"default","gateway":"192.168.1.1","dev":"eth0"},{"dst":"203.0.113.9","dev":"tun0"}]`))
+	linux, err := parseLinuxRoutes([]byte(`[{"dst":"default","gateway":"192.168.1.1","dev":"eth0"},{"dst":"203.0.113.9","dev":"tun0"}]`), false)
 	if err != nil || !linux[routeSpec{"0.0.0.0/0", "eth0", "192.168.1.1"}] || !linux[routeSpec{"203.0.113.9/32", "tun0", ""}] {
 		t.Fatalf("Linux routes: %v, %v", linux, err)
 	}

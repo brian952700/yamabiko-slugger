@@ -1,0 +1,11 @@
+tsubasa carries UDP, or all IP traffic as a VPN, across paths that lose and
+reorder packets: forward error correction sized to the measured loss,
+retransmission of what correction cannot cover, several paths at once, outer
+obfuscation, and a post-quantum hybrid handshake.
+
+tsubasa-client and tsubasa-server carry one application's UDP (WireGuard's,
+for example); tsubasa-tun is the VPN, and as a server with -gateway it NATs
+its clients out with pf; tsubasa-middle relays a session on to the next hop.
+
+It is under the PolyForm Noncommercial License 1.0.0: free to use, change
+and pass on for any noncommercial purpose.

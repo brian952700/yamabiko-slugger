@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/netip"
 	"strconv"
+	"strings"
 )
 
 // GlobalIPv6 is the IPv6 global unicast space: everything a host reaches beyond
@@ -35,9 +36,38 @@ func windowsIPv6SinkArgs(tunIndex int, add bool) []string {
 	return []string{"interface", "ipv6", "delete", "route", "prefix=" + GlobalIPv6, "interface=" + strconv.Itoa(tunIndex), "store=active"}
 }
 
-// gatewayNftTable is the nft table a gateway's NAT rule lives in: a table of its
-// own, so that taking it out again is one command and touches nothing else.
-const gatewayNftTable = "tsubasa_gw"
+// gatewayNftTable is the nft table one gateway's NAT rule lives in: a table of
+// its own, so that taking it out again is one command and touches nothing
+// else, and named for the subnet, so that a second gateway on the host (with
+// another tunnel subnet) has a table of its own too. Under one name for all,
+// a gateway that started removed the table of the one already running.
+func gatewayNftTable(tunSubnet string) string {
+	return gatewayNftPrefix + "_" + strings.NewReplacer(".", "_", "/", "_").Replace(tunSubnet)
+}
+
+// gatewayNftPrefix begins every such table's name, and is the whole name of
+// the table of a build before the tables were named for their subnets.
+const gatewayNftPrefix = "tsubasa_gw"
+
+// gatewayIptTag marks a gateway's iptables rules.
+const gatewayIptTag = "tsubasa-gw"
+
+// otherGateways reports whether the host still has the rules of a gateway of
+// tsubasa's or yamabiko's -- another process's, once this one has taken its
+// own out -- in iptables' NAT rules (`iptables -t nat -S`) or among nft's
+// tables (`nft list tables`). IP forwarding, which every gateway needs and
+// the first one turned on, is not turned off under the ones still running.
+func otherGateways(iptNat, nftTables string) bool {
+	if strings.Contains(iptNat, gatewayIptTag) || strings.Contains(iptNat, lanTag) {
+		return true
+	}
+	for _, line := range strings.Split(nftTables, "\n") {
+		if f := strings.Fields(line); len(f) >= 3 && f[0] == "table" && strings.HasPrefix(f[2], gatewayNftPrefix) {
+			return true
+		}
+	}
+	return false
+}
 
 // gatewayNftCommands are the nft invocations that masquerade tunSubnet out of
 // wan, and the one that undoes them, for a host without the iptables command
@@ -45,7 +75,7 @@ const gatewayNftTable = "tsubasa_gw"
 // another table's forward chain: where a firewall drops forwarded packets, its
 // own rules have to let the subnet through.
 func gatewayNftCommands(tunSubnet, wan string) (add [][]string, del []string) {
-	t := gatewayNftTable
+	t := gatewayNftTable(tunSubnet)
 	return [][]string{
 		{"add", "table", "ip", t},
 		{"add", "chain", "ip", t, "postrouting", "{ type nat hook postrouting priority 100 ; }"},
@@ -87,4 +117,65 @@ func windowsDNSCommands(tun string, servers []netip.Addr) [][]string {
 		}
 	}
 	return append(out, []string{"interface", "ipv4", "set", "interface", "interface=" + tun, "metric=1"})
+}
+
+// lanTag marks the rules a LAN gateway adds, so that they and nothing else
+// are taken out again.
+const lanTag = "yamabiko-lan"
+
+// lanGatewayRules are the iptables invocations (each with -A or -I: swap in
+// -D to undo) that make this machine a gateway into the tunnel for the
+// devices of lans: what they send is forwarded and masqueraded out of the
+// tunnel or, for addresses outside it, the WAN interface; their DNS, to
+// whatever server, goes to dns through the tunnel, where the names desk
+// reads it; TCP into the tunnel has its MSS clamped to the path; and the
+// forwarding is accepted ahead of a FORWARD policy of DROP.
+func lanGatewayRules(lans []string, tun, wan string, dns netip.Addr) [][]string {
+	c := []string{"-m", "comment", "--comment", lanTag}
+	var r [][]string
+	for _, lan := range lans {
+		r = append(r,
+			append([]string{"-t", "nat", "-A", "POSTROUTING", "-s", lan, "-o", tun, "-j", "MASQUERADE"}, c...),
+			append([]string{"-t", "nat", "-A", "POSTROUTING", "-s", lan, "-o", wan, "-j", "MASQUERADE"}, c...),
+			append([]string{"-t", "nat", "-A", "PREROUTING", "-s", lan, "-p", "udp", "--dport", "53", "-j", "DNAT", "--to-destination", dns.String() + ":53"}, c...),
+			append([]string{"-t", "nat", "-A", "PREROUTING", "-s", lan, "-p", "tcp", "--dport", "53", "-j", "DNAT", "--to-destination", dns.String() + ":53"}, c...),
+			append([]string{"-I", "FORWARD", "-s", lan, "-j", "ACCEPT"}, c...),
+			append([]string{"-I", "FORWARD", "-d", lan, "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"}, c...),
+		)
+	}
+	r = append(r, append([]string{"-t", "mangle", "-A", "FORWARD", "-o", tun, "-p", "tcp", "--tcp-flags", "SYN,RST", "SYN", "-j", "TCPMSS", "--clamp-mss-to-pmtu"}, c...))
+	return r
+}
+
+// undoRule is an iptables invocation with its -A or -I made a -D.
+func undoRule(r []string) []string {
+	d := append([]string(nil), r...)
+	for i := range d {
+		if d[i] == "-A" || d[i] == "-I" {
+			d[i] = "-D"
+			break
+		}
+	}
+	return d
+}
+
+// LANGatewayNets picks the networks a LAN gateway serves: those given, or
+// else the private IPv4 networks this machine is on but for the tunnel's own.
+func LANGatewayNets(given []netip.Prefix, onLink []netip.Prefix, tunSubnet netip.Prefix) []string {
+	src := given
+	if len(src) == 0 {
+		src = onLink
+	}
+	var out []string
+	for _, p := range src {
+		p = p.Masked()
+		if !p.Addr().Is4() || (tunSubnet.IsValid() && p.Overlaps(tunSubnet)) {
+			continue
+		}
+		if len(given) == 0 && !p.Addr().IsPrivate() {
+			continue // a public network on a link is other people's
+		}
+		out = append(out, p.String())
+	}
+	return out
 }

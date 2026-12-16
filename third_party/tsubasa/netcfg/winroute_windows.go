@@ -27,24 +27,34 @@ var (
 	procDeleteIpForwardEntry2    = iphlpapi.NewProc("DeleteIpForwardEntry2")
 )
 
-func sockaddr4(a netip.Addr) (s windows.RawSockaddrInet) {
-	in := (*windows.RawSockaddrInet4)(unsafe.Pointer(&s))
-	in.Family = windows.AF_INET
-	in.Addr = a.As4()
+func sockaddrOf(a netip.Addr) (s windows.RawSockaddrInet) {
+	if a.Is4() {
+		in := (*windows.RawSockaddrInet4)(unsafe.Pointer(&s))
+		in.Family = windows.AF_INET
+		in.Addr = a.As4()
+		return s
+	}
+	in := (*windows.RawSockaddrInet6)(unsafe.Pointer(&s))
+	in.Family = windows.AF_INET6
+	in.Addr = a.As16()
 	return s
 }
 
-func addr4Of(s *windows.RawSockaddrInet) (netip.Addr, bool) {
-	if s.Family != windows.AF_INET {
-		return netip.Addr{}, false
+func addrOf(s *windows.RawSockaddrInet) (netip.Addr, bool) {
+	switch s.Family {
+	case windows.AF_INET:
+		return netip.AddrFrom4((*windows.RawSockaddrInet4)(unsafe.Pointer(s)).Addr), true
+	case windows.AF_INET6:
+		return netip.AddrFrom16((*windows.RawSockaddrInet6)(unsafe.Pointer(s)).Addr), true
 	}
-	return netip.AddrFrom4((*windows.RawSockaddrInet4)(unsafe.Pointer(s)).Addr), true
+	return netip.Addr{}, false
 }
 
-// winForwardRows returns a copy of the IPv4 routing table.
-func winForwardRows() ([]windows.MibIpForwardRow2, error) {
+// winForwardRows returns a copy of the routing table of one family (AF_INET,
+// AF_INET6).
+func winForwardRows(family uint16) ([]windows.MibIpForwardRow2, error) {
 	var table *windows.MibIpForwardTable2
-	if err := windows.GetIpForwardTable2(windows.AF_INET, &table); err != nil {
+	if err := windows.GetIpForwardTable2(family, &table); err != nil {
 		return nil, fmt.Errorf("netcfg: read the routing table: %w", err)
 	}
 	defer windows.FreeMibTable(unsafe.Pointer(table))
@@ -54,7 +64,7 @@ func winForwardRows() ([]windows.MibIpForwardRow2, error) {
 // specOf is a table row as a routeSpec: prefix, interface index, and the gateway,
 // empty for an on-link route.
 func specOf(row *windows.MibIpForwardRow2) (routeSpec, bool) {
-	dst, ok := addr4Of(&row.DestinationPrefix.Prefix)
+	dst, ok := addrOf(&row.DestinationPrefix.Prefix)
 	if !ok || row.InterfaceIndex == 0 {
 		return routeSpec{}, false
 	}
@@ -63,16 +73,21 @@ func specOf(row *windows.MibIpForwardRow2) (routeSpec, bool) {
 		return routeSpec{}, false
 	}
 	gateway := ""
-	if gw, ok := addr4Of(&row.NextHop); ok && !gw.IsUnspecified() {
+	if gw, ok := addrOf(&row.NextHop); ok && !gw.IsUnspecified() {
 		gateway = gw.String()
 	}
 	return routeSpec{p.String(), strconv.FormatUint(uint64(row.InterfaceIndex), 10), gateway}, true
 }
 
+// winRouteSnapshot reads both families; a host without IPv6 has an IPv4
+// table alone.
 func winRouteSnapshot() (map[routeSpec]bool, error) {
-	rows, err := winForwardRows()
+	rows, err := winForwardRows(windows.AF_INET)
 	if err != nil {
 		return nil, err
+	}
+	if rows6, err := winForwardRows(windows.AF_INET6); err == nil {
+		rows = append(rows, rows6...)
 	}
 	routes := make(map[routeSpec]bool, len(rows))
 	for i := range rows {
@@ -92,23 +107,26 @@ func rowFor(r routeSpec) (windows.MibIpForwardRow2, error) {
 	var row windows.MibIpForwardRow2
 	_, _, _ = procInitializeIpForwardEntry.Call(uintptr(unsafe.Pointer(&row)))
 	p, err := netip.ParsePrefix(r.prefix)
-	if err != nil || !p.Addr().Is4() {
-		return row, fmt.Errorf("netcfg: route prefix %q is not an IPv4 prefix", r.prefix)
+	if err != nil || p.Addr().Zone() != "" {
+		return row, fmt.Errorf("netcfg: route prefix %q is not a prefix", r.prefix)
 	}
 	idx, err := strconv.ParseUint(r.iface, 10, 32)
 	if err != nil || idx == 0 {
 		return row, fmt.Errorf("netcfg: route interface %q is not an interface index", r.iface)
 	}
 	gw := netip.IPv4Unspecified() // on-link
+	if p.Addr().Is6() {
+		gw = netip.IPv6Unspecified()
+	}
 	if r.gateway != "" {
-		if gw, err = netip.ParseAddr(r.gateway); err != nil || !gw.Is4() {
-			return row, fmt.Errorf("netcfg: route gateway %q is not an IPv4 address", r.gateway)
+		if gw, err = netip.ParseAddr(r.gateway); err != nil || gw.Is4() != p.Addr().Is4() || gw.Zone() != "" {
+			return row, fmt.Errorf("netcfg: route gateway %q is not an address of the prefix's family", r.gateway)
 		}
 	}
 	row.InterfaceIndex = uint32(idx)
-	row.DestinationPrefix.Prefix = sockaddr4(p.Masked().Addr())
+	row.DestinationPrefix.Prefix = sockaddrOf(p.Masked().Addr())
 	row.DestinationPrefix.PrefixLength = uint8(p.Bits())
-	row.NextHop = sockaddr4(gw)
+	row.NextHop = sockaddrOf(gw)
 	row.Metric = 0
 	return row, nil
 }
@@ -147,52 +165,49 @@ func winWriteRoutes(routes []routeSpec, del bool) error {
 
 // winDefaultGateway returns the gateway and interface index of the default route
 // the physical network is reached by: among the default routes with a gateway,
-// those on hardware interfaces come before any on a virtual one (another VPN's
+// those on connected interfaces come before any on one that is not, then
+// those on hardware interfaces before any on a virtual one (another VPN's
 // adapter, a virtual switch), and within either group the one Windows itself
 // would use, lowest route metric plus interface metric. skip, when non-zero, is
 // an interface never to choose: the tunnel's own.
 func winDefaultGateway(skip uint32) (gw string, idx int, err error) {
-	rows, err := winForwardRows()
+	return winDefaultGatewayOf(skip, windows.AF_INET)
+}
+
+// winDefaultGatewayOf is winDefaultGateway for a family (AF_INET, AF_INET6).
+func winDefaultGatewayOf(skip uint32, family uint16) (gw string, idx int, err error) {
+	rows, err := winForwardRows(family)
 	if err != nil {
 		return "", 0, err
 	}
-	ifMetric := make(map[uint32]uint32)
-	var ipTable *windows.MibIpInterfaceTable
-	if err := windows.GetIpInterfaceTable(windows.AF_INET, &ipTable); err == nil {
-		for _, r := range unsafe.Slice(&ipTable.Table[0], ipTable.NumEntries) {
-			ifMetric[r.InterfaceIndex] = r.Metric
-		}
-		windows.FreeMibTable(unsafe.Pointer(ipTable))
-	}
-	hardware := make(map[uint32]bool)
-	var ifTable *windows.MibIfTable2
-	if err := windows.GetIfTable2Ex(windows.MibIfTableNormal, &ifTable); err == nil {
-		for i := range unsafe.Slice(&ifTable.Table[0], ifTable.NumEntries) {
-			r := &unsafe.Slice(&ifTable.Table[0], ifTable.NumEntries)[i]
-			hardware[r.InterfaceIndex] = r.InterfaceAndOperStatusFlags&1 != 0 // HardwareInterface
-		}
-		windows.FreeMibTable(unsafe.Pointer(ifTable))
-	}
+	ifMetric := winInterfaceMetrics(family)
+	hardware, up := winInterfaceStates()
 	type cand struct {
 		gw     netip.Addr
 		idx    uint32
+		up     bool
 		hw     bool
 		metric uint64
 	}
 	var cands []cand
 	for i := range rows {
 		r := &rows[i]
-		dst, ok := addr4Of(&r.DestinationPrefix.Prefix)
-		next, ok2 := addr4Of(&r.NextHop)
+		dst, ok := addrOf(&r.DestinationPrefix.Prefix)
+		next, ok2 := addrOf(&r.NextHop)
 		if !ok || !ok2 || r.DestinationPrefix.PrefixLength != 0 || !dst.IsUnspecified() || next.IsUnspecified() || r.InterfaceIndex == skip {
 			continue
 		}
-		cands = append(cands, cand{next, r.InterfaceIndex, hardware[r.InterfaceIndex], uint64(r.Metric) + uint64(ifMetric[r.InterfaceIndex])})
+		cands = append(cands, cand{next, r.InterfaceIndex, up[r.InterfaceIndex], hardware[r.InterfaceIndex], uint64(r.Metric) + uint64(ifMetric[r.InterfaceIndex])})
 	}
 	if len(cands) == 0 {
 		return "", 0, errors.New("no default route")
 	}
 	sort.SliceStable(cands, func(a, b int) bool {
+		// A default route can outlive its interface's connection (Wi-Fi
+		// switched off): one on a connected interface comes first.
+		if cands[a].up != cands[b].up {
+			return cands[a].up
+		}
 		if cands[a].hw != cands[b].hw {
 			return cands[a].hw
 		}

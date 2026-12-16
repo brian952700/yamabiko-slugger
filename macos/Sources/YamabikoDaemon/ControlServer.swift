@@ -106,7 +106,14 @@ final class DaemonController: @unchecked Sendable {
                         ifIndex: utun.ifIndex,
                         bindIP: utun.tunIP,
                         dnsServers: req.tunnel.dns,
-                        ruleMode: ruleMode
+                        ruleMode: ruleMode,
+                        streamsAvailable: { [weak self] in
+                            self?.engine.streamsAvailable ?? false
+                        },
+                        openStream: { [weak self] addr in
+                            guard let self else { throw StreamError.closed }
+                            return try self.engine.openStream(addr: addr)
+                        }
                     )
                 )
 

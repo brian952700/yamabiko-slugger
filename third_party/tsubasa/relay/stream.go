@@ -13,6 +13,7 @@ import (
 	"net/netip"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/AFK-in-RL/tsubasa/crypto"
@@ -40,11 +41,11 @@ var (
 )
 
 // The stream transport carries tsubasa sessions over a reliable, ordered byte
-// stream (TCP, usually wrapped in TLS on :443) — the fallback for when UDP is
-// blocked or throttled, which is common in China. The same sealed frames ride
+// stream (TCP, usually wrapped in TLS on :443) — the fallback for a path that
+// does not carry UDP, or carries it badly. The same sealed frames ride
 // the stream, length-delimited (streamconn). FEC, congestion control
 // and drop-window padding are all OFF here: the stream is already reliable and
-// ordered, and TLS provides the camouflage the obfs layer gives on UDP. Each
+// ordered, and TLS leaves no fixed bytes of ours on the wire. Each
 // connection is exactly one session, so there is no per-address demux.
 //
 // Trade-off: this is TCP-over-TCP for inner TCP flows, so it can suffer the
@@ -502,8 +503,8 @@ func NewStreamClient(app appPort, dial func(context.Context) (net.Conn, error), 
 }
 
 // NewStreamTunClient is the VPN-mode stream client: it carries a TUN device's IP
-// packets over a stream-transport session — the fallback used when UDP is
-// blocked. Pair it with StreamDialer (TLS for :443 camouflage).
+// packets over a stream-transport session — the fallback used where UDP does
+// not get through. Pair it with StreamDialer (TLS on :443).
 func NewStreamTunClient(dev *tun.Device, dial func(context.Context) (net.Conn, error), cfg Config) *StreamClient {
 	var app appPort = newTunApp(dev, cfg)
 	if cfg.Router != nil { // per-app routing works on the stream path too
@@ -741,10 +742,16 @@ func (c *StreamClient) SwitchTo(i int) error {
 // StreamDialer builds the dial func for a stream server at addr, optionally over
 // TLS (pass nil for plain TCP). Use streamconn.ClientTLSConfig to build tlsConf.
 func StreamDialer(addr string, tlsConf *tls.Config) func(context.Context) (net.Conn, error) {
+	return StreamDialerControl(addr, tlsConf, nil)
+}
+
+// StreamDialerControl is StreamDialer with control run on each socket before
+// it connects (see Config.Control).
+func StreamDialerControl(addr string, tlsConf *tls.Config, control func(network, address string, c syscall.RawConn) error) func(context.Context) (net.Conn, error) {
 	// Kernel keepalives are what notices a dead idle stream when the server
 	// predates the stream's own (see streamPulse): half a minute, not the two
 	// and a half of the defaults.
-	d := &net.Dialer{KeepAliveConfig: net.KeepAliveConfig{Enable: true, Idle: 15 * time.Second, Interval: 5 * time.Second, Count: 3}}
+	d := &net.Dialer{Control: control, KeepAliveConfig: net.KeepAliveConfig{Enable: true, Idle: 15 * time.Second, Interval: 5 * time.Second, Count: 3}}
 	return func(ctx context.Context) (net.Conn, error) {
 		ctx, cancel := context.WithTimeout(ctx, streamHandshakeTimeout)
 		defer cancel()

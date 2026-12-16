@@ -15,6 +15,7 @@ public enum FrameType: UInt8, Sendable {
     case fecDataR = 0x0C
     case nack = 0x0D
     case kem = 0x0E
+    case stream = 0x0F
 }
 
 public enum FrameError: Error, LocalizedError {
@@ -106,6 +107,9 @@ public struct ParsedFrame: Sendable {
     public var minRTTms: UInt16 = 0
     public var lossQ16: UInt16 = 0
     public var btlBwKbps: UInt32 = 0
+
+    // STREAM
+    public var token: UInt32 = 0
 }
 
 public enum FrameCodec {
@@ -125,6 +129,7 @@ public enum FrameCodec {
     public static let nackHdr = 2
     public static let nackEntryLen = 7
     public static let kemHdr = 9
+    public static let streamHdr = 7
 
     public static let fecCfgHARQ: UInt8 = 1 << 0
 
@@ -350,6 +355,23 @@ public enum FrameCodec {
         return out
     }
 
+    public static func buildStream(token: UInt32, data: Data, padTo: Int = 0) throws -> Data {
+        guard data.count <= 0xFFFF else { throw FrameError.outOfBounds }
+        let need = streamHdr + data.count
+        let totalLen = max(padTo, need)
+        var out = Data(count: totalLen)
+        out.withUnsafeMutableBytes { raw in
+            let p = raw.bindMemory(to: UInt8.self)
+            p[0] = FrameType.stream.rawValue
+            putBE16(p, 1, UInt16(data.count))
+            putBE32(p, 3, token)
+        }
+        if !data.isEmpty {
+            out.replaceSubrange(streamHdr..<(streamHdr + data.count), with: data)
+        }
+        return out
+    }
+
     public static func parse(_ plain: Data) throws -> ParsedFrame {
         let count = plain.count
         guard count >= 1 else { throw FrameError.truncated }
@@ -516,6 +538,15 @@ public enum FrameCodec {
             let n = Int(plain[base + 8])
             guard kemHdr + n <= count else { throw FrameError.outOfBounds }
             return ParsedFrame(type: .kem)
+
+        case .stream:
+            guard count >= streamHdr else { throw FrameError.truncated }
+            let n = Int(readBE16(plain, base + 1))
+            guard streamHdr + n <= count else { throw FrameError.outOfBounds }
+            var f = ParsedFrame(type: .stream)
+            f.token = readBE32(plain, base + 3)
+            f.data = Data(plain[(base + streamHdr)..<(base + streamHdr + n)])
+            return f
         }
     }
 

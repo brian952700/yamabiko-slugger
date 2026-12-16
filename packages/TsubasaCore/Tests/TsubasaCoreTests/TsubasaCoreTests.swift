@@ -37,14 +37,31 @@ final class TsubasaCoreTests: XCTestCase {
         _ = enc.addSource(s1)
         _ = enc.addSource(s2)
         let (metas, coded) = enc.seal(repairs: 2)
-        XCTAssertEqual(coded[0].map { String(format: "%02x", $0) }.joined(), "00e6b2bc4db965742d2b60ba3c9c1cad6c323cde8547db428ad6136d8fde856d80a7")
-        XCTAssertEqual(coded[1].map { String(format: "%02x", $0) }.joined(), "0099d618a786f1813bf78ef71efe8102afc71e86919cf9e310ec0ad76f8691d7eeb0")
+        XCTAssertEqual(metas[0], RepairMeta(gen: 0, k: 3, e: 34, seed: 0, mixed: false))
+        XCTAssertEqual(metas[1], RepairMeta(gen: 0, k: 3, e: 34, seed: 885_181_228, mixed: false))
+        XCTAssertEqual(coded[0].map { String(format: "%02x", $0) }.joined(), "004971f5d5b10000003cf1be0f59dabe00320f6eadec9f1da3a22104526ead045c89")
+        XCTAssertEqual(coded[1].map { String(format: "%02x", $0) }.joined(), "00ca85e85e095d3604573da1af654abefbfeafb5d0f3d59370be361f10b5d01fb037")
 
         let dec = FECDecoder()
         _ = dec.addSource(gen: 0, idx: 1, payload: s1)
         _ = dec.addRepair(metas[0], coded: coded[0])
         let rec = dec.addRepair(metas[1], coded: coded[1])
         XCTAssertEqual(rec.count, 2)
+
+        // SplitMix64 mixed coefficients (used by Tail-FEC in Streams)
+        let encMixed = FECEncoder()
+        encMixed.mixed = true
+        _ = encMixed.addSource(s0)
+        _ = encMixed.addSource(s1)
+        _ = encMixed.addSource(s2)
+        let (mMixed, cMixed) = encMixed.seal(repairs: 2)
+        XCTAssertEqual(cMixed[0].map { String(format: "%02x", $0) }.joined(), "00614e40f2988e821c76e2c6d7dc179bdbfdd780ca07ec6b7e60f9781280ca78a655")
+        XCTAssertEqual(cMixed[1].map { String(format: "%02x", $0) }.joined(), "0009c329485f6f8e80c57a35b05bfbf216c7b09256e187f469e31a127c92561243d4")
+        let decMixed = FECDecoder()
+        _ = decMixed.addSource(gen: 0, idx: 2, payload: s2)
+        _ = decMixed.addRepair(mMixed[0], coded: cMixed[0])
+        let recMixed = decMixed.addRepair(mMixed[1], coded: cMixed[1])
+        XCTAssertEqual(recMixed.count, 2)
     }
 
     func testSizeWindowCalibratorDiscoversDropWindow() {

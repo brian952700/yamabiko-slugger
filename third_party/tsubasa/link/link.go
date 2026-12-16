@@ -65,6 +65,7 @@ const (
 	EventNack                       // the peer is short of symbols for generations (Nacks): answer with AnswerNack
 	EventKeepalive                  // the peer's keepalive: nothing to deliver, but it is there
 	EventReply                      // datagrams to send back to the peer at once (Reply): the post-quantum exchange
+	EventStream                     // a packet of the reliable stream layer (Data) for stream connection Token
 )
 
 // HopStatus is one chain segment's measured quality. Hop counts segments upstream
@@ -98,6 +99,7 @@ type Event struct {
 	Status     HopStatus         // EventStatus
 	Nacks      []frame.NackEntry // EventNack
 	Reply      [][]byte          // EventReply: sealed, ready for the wire
+	Token      uint32            // EventStream: the client's stream connection
 }
 
 // pathState is what a link knows about one path: what it measured of its own
@@ -364,7 +366,7 @@ func (l *Link) SetWindow(win sizing.Window, maxWire int) error {
 
 // SetCompetitive toggles the congestion controller's competitive mode: against
 // buffer-filling cross-traffic it lowers delta to hold its share instead of being
-// starved (off by default; best on a contended public path, not a private IPLC).
+// starved (off by default; best on a contended public path, not a private line).
 func (l *Link) SetCompetitive(on bool) {
 	l.ccmu.Lock()
 	for _, p := range l.paths {
@@ -564,6 +566,55 @@ func (l *Link) Encode(app []byte) ([][]byte, error) {
 	}
 	l.mu.Unlock()
 	return out, nil
+}
+
+// Has says whether both ends of the session announced a capability.
+func (l *Link) Has(c crypto.Caps) bool { return l.sess.Has(c) }
+
+// streamParams is the sizing for a STREAM frame: never coded for FEC, so the
+// whole datagram the path takes is its own.
+func (l *Link) streamParams() sizing.Params {
+	l.pmu.RLock()
+	p := l.p
+	p.MaxWire = l.baseMaxWire
+	p.Overhead = crypto.Overhead + l.obfsOverhead // not the FEC wrapper's
+	l.pmu.RUnlock()
+	p.DataHdr = frame.StreamHdr
+	return p
+}
+
+// MaxStreamPayload is the largest stream-layer packet one datagram carries:
+// up to the path's MTU, or below the forbidden window when the window reaches it.
+func (l *Link) MaxStreamPayload() int {
+	p := l.streamParams()
+	top := p.MaxWire
+	if p.Win.Hi >= p.Win.Lo && p.Win.Hi > 0 && p.Win.Hi >= top {
+		top = p.Win.Lo - 1
+	}
+	return top - p.Overhead - frame.StreamHdr
+}
+
+// EncodeStream seals one stream-layer packet as a single datagram, its size
+// clear of the forbidden window. It bypasses FEC and the resequencing of
+// application datagrams: the stream layer repairs and orders its own.
+func (l *Link) EncodeStream(token uint32, pkt []byte) ([]byte, error) {
+	if l.PQPending() {
+		return nil, ErrNotReady
+	}
+	p := l.streamParams()
+	chunks, err := p.Plan(len(pkt))
+	if err != nil {
+		return nil, err
+	}
+	if len(chunks) != 1 || chunks[0].Frag {
+		return nil, fmt.Errorf("link: stream packet of %d B does not fit one datagram", len(pkt))
+	}
+	f, err := frame.BuildStream(token, pkt, chunks[0].PadTo)
+	if err != nil {
+		return nil, err
+	}
+	l.ps.lastData.Store(time.Now().UnixNano())
+	return l.sealOn(l.ps.pickSteady(), f), nil
 }
 
 // tryEmbedLocked attaches the front pending repair to a source as a FECDATAR,
@@ -1088,7 +1139,7 @@ func (l *Link) decode(wire []byte) ([]Event, crypto.Packet, error) {
 		l.pathHeard(pk.Path)
 		if perr == nil {
 			switch f.Type {
-			case frame.TypeData, frame.TypeFrag, frame.TypeFecData, frame.TypeFecDataR, frame.TypeFecRepair:
+			case frame.TypeData, frame.TypeFrag, frame.TypeFecData, frame.TypeFecDataR, frame.TypeFecRepair, frame.TypeStream:
 				// The peer's traffic makes this a link in use as much as this end's
 				// own does: what this end sends back for it -- repairs, requests for
 				// repairs, how much redundancy to add -- should go on good paths too.
@@ -1157,6 +1208,8 @@ func (l *Link) route(f frame.Frame) []Event {
 		return nil
 	case frame.TypeKeepalive:
 		return []Event{{Type: EventKeepalive}}
+	case frame.TypeStream:
+		return []Event{{Type: EventStream, Data: append([]byte(nil), f.Data...), Token: f.Token}}
 	case frame.TypeFecData:
 		l.diag.GenSeen(f.FecGen)
 		if l.dec == nil {

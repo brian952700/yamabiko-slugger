@@ -294,3 +294,33 @@ func TestIdleLinkKeepsItsActivePaths(t *testing.T) {
 		}
 	}
 }
+
+// A stream connection's packets keep to one path: the active one that loses
+// least, then has the shortest round trip, and they stay on it while it is
+// active rather than follow every small change in which is best.
+func TestSteadyPathStaysWhileActive(t *testing.T) {
+	var ps pathSet
+	ps.init()
+	cands := []candidate{
+		{id: 0, loss: 0.05, known: true, rtt: 230 * time.Millisecond},
+		{id: 1, loss: 0.02, known: true, rtt: 235 * time.Millisecond},
+		{id: 2, loss: 0.02, known: true, rtt: 221 * time.Millisecond},
+		{id: 3, loss: 0.01, known: false, rtt: 200 * time.Millisecond}, // not measured enough
+	}
+	ps.steady.Store(9) // none in use yet
+	ps.steadyLocked(cands, []uint8{1, 2})
+	if got := ps.pickSteady(); got != 2 {
+		t.Fatalf("steady path %d, want 2 (least loss, then the shorter round trip)", got)
+	}
+	// Path 1 becomes a little better: path 2 is still active, so it stays.
+	cands[1].loss = 0.015
+	ps.steadyLocked(cands, []uint8{1, 2})
+	if got := ps.pickSteady(); got != 2 {
+		t.Fatalf("steady path moved to %d while 2 was still active", got)
+	}
+	// Path 2 is dropped from the active set: the best of the rest takes over.
+	ps.steadyLocked(cands, []uint8{0, 1})
+	if got := ps.pickSteady(); got != 1 {
+		t.Fatalf("steady path %d, want 1", got)
+	}
+}

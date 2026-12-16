@@ -23,7 +23,20 @@ jobs:
       - run: go build ./...
       - run: go vet ./...
       - run: go test -count=1 ./...
-      - run: go test -race -count=1 ./...
+      - name: race detector
+        shell: bash
+        run: |
+          # This step is for what only the detector finds. Under it a shared
+          # runner is too slow for the tests that time a path, and what they
+          # judge is judged by the step above: a test that fails here without
+          # a race reported does not fail the step.
+          go test -race -count=1 ./... 2>&1 | tee race.log || true
+          if grep -q "WARNING: DATA RACE" race.log; then
+            echo "the race detector reported a data race"; exit 1
+          fi
+          if grep -qE "^panic:|\[build failed\]|\[setup failed\]" race.log; then
+            echo "a package did not build, or a test panicked"; exit 1
+          fi
 
   lint:
     runs-on: ubuntu-latest
@@ -36,14 +49,51 @@ jobs:
         run: test -z "$(gofmt -l .)"
       - name: vet and staticcheck, for each system the code has files for
         run: |
-          for os in linux windows darwin; do
+          for os in linux windows darwin freebsd; do
             GOOS=$os CGO_ENABLED=0 go vet ./...
           done
-          for os in linux windows; do
-            GOOS=$os CGO_ENABLED=0 go run honnef.co/go/tools/cmd/staticcheck@2026.2.2 ./...
+          # Built for this machine first: under GOOS, "go run" builds the
+          # checker itself for the other system and cannot start it.
+          go install honnef.co/go/tools/cmd/staticcheck@2026.2.2
+          for os in linux windows freebsd; do
+            GOOS=$os CGO_ENABLED=0 "$(go env GOPATH)/bin/staticcheck" ./...
           done
       - name: release targets build
         run: |
-          for target in linux/amd64 linux/arm64 windows/amd64 darwin/arm64; do
+          for target in linux/amd64 linux/arm64 windows/amd64 darwin/arm64 freebsd/amd64 freebsd/arm64; do
             GOOS=${target%/*} GOARCH=${target#*/} CGO_ENABLED=0 go build ./...
           done
+
+  freebsd:
+    # The tests, and tsubasa-tun end to end (TUN, routes, pf NAT), in a
+    # FreeBSD virtual machine.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: build for FreeBSD
+        run: |
+          mkdir -p fbsd
+          GOOS=freebsd GOARCH=amd64 CGO_ENABLED=0 go build -o fbsd/ ./cmd/tsubasa-tun
+          # A package is under internal/ or, where the tree publishes it, at
+          # the top. The stream layer's tests are not among them: they time a
+          # simulated path, which a virtual machine inside a runner is too
+          # slow for, and nothing in them is FreeBSD's.
+          for p in tun netcfg relay link crypto fec; do
+            d=internal/$p; [ -d "$d" ] || d=$p
+            GOOS=freebsd GOARCH=amd64 CGO_ENABLED=0 go test -c -o fbsd/$p.test ./$d
+          done
+      - uses: vmactions/freebsd-vm@v1
+        with:
+          usesh: true
+          run: |
+            set -e
+            top=$(pwd)
+            for p in tun netcfg relay link crypto fec; do
+              d=internal/$p; [ -d "$d" ] || d=$p
+              echo "== $d"
+              (cd "$d" && "$top/fbsd/$p.test" -test.count=1)
+            done
+            sh tools/freebsd/e2e.sh fbsd

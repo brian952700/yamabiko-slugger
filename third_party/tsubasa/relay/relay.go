@@ -47,33 +47,38 @@ const maxDatagram = 65535
 // Win/MaxWire are the *starting* shaping parameters; with Calibrate set, the
 // client discovers the real window at runtime and pushes it to the server.
 type Config struct {
-	PSK          []byte
-	Win          sizing.Window
-	MaxWire      int
-	Policy       sizing.Policy
-	Idle         time.Duration      // Server: reap sessions idle this long (0 -> 120s)
-	Calibrate    bool               // Client: run self-calibration after handshake
-	Calib        calib.Settings     // Client: calibration tuning (MaxWire/Logger filled in if unset)
-	FEC          FECConfig          // forward error correction
-	Measure      bool               // send periodic ACKs so RTT/bandwidth can be estimated
-	CC           bool               // pace egress with the Copa controller (implies Measure)
-	CCCompete    bool               // CC: compete with buffer-filling cross-traffic instead of yielding
-	Report       time.Duration      // Client: emit a scorecard every interval (0 = off)
-	OnReport     func(string)       // Client: sink for rendered scorecards (default: Logger)
-	Failover     time.Duration      // Client: fail over to the next server after this much inbound silence (0 -> 5s)
-	Workers      int                // Server: parallel receive workers via SO_REUSEPORT (Linux; <=1 -> single)
-	Autotune     time.Duration      // Client: sweep CC/FEC configs by scorecard, re-tune this often (0 = off)
-	Obfs         bool               // wrap the wire in the PSK-keyed obfuscation layer (set on both ends)
-	ObfsPrefix   string             // obfs prefix: "" / "none" (random), "tls", "quic" (RFC 9000 1-RTT), or "dtls" (DTLS 1.2)
-	Transport    string             // datagram wire: "" / "udp" (default), "faketcp", or "auto" (UDP with fake-TCP fallback)
+	PSK             []byte
+	Win             sizing.Window
+	MaxWire         int
+	Policy          sizing.Policy
+	Idle            time.Duration      // Server: reap sessions idle this long (0 -> 120s)
+	Calibrate       bool               // Client: run self-calibration after handshake
+	Calib           calib.Settings     // Client: calibration tuning (MaxWire/Logger filled in if unset)
+	FEC             FECConfig          // forward error correction
+	Measure         bool               // send periodic ACKs so RTT/bandwidth can be estimated
+	CC              bool               // pace egress with the Copa controller (implies Measure)
+	CCCompete       bool               // CC: compete with buffer-filling cross-traffic instead of yielding
+	Report          time.Duration      // Client: emit a scorecard every interval (0 = off)
+	OnReport        func(string)       // Client: sink for rendered scorecards (default: Logger)
+	Failover        time.Duration      // Client: fail over to the next server after this much inbound silence (0 -> 5s)
+	Workers         int                // Server: parallel receive workers via SO_REUSEPORT (Linux; <=1 -> single)
+	Autotune        time.Duration      // Client: sweep CC/FEC configs by scorecard, re-tune this often (0 = off)
+	Obfs            bool               // wrap the wire in the PSK-keyed obfuscation layer (set on both ends)
+	ObfsPrefix      string             // obfs prefix: "" / "none" (random), "tls", "quic" (RFC 9000 1-RTT), or "dtls" (DTLS 1.2)
+	Transport       string             // datagram wire: "" / "udp" (default), "faketcp", or "auto" (UDP with fake-TCP fallback)
 	PortHopLo       int                // Client (UDP): optional port-hopping range low bound (0 = off)
 	PortHopHi       int                // Client (UDP): optional port-hopping range high bound
 	PortHopInterval time.Duration      // Client (UDP): how often to rotate a path to a fresh hopped port (0 -> 120s)
 	TCPMasquerade   string             // Server (TCP/TLS): optional HTTP reverse-proxy target URL for non-tsubasa probes
-	Diag         *lossdiag.Recorder // Client: optional receive-path loss diagnosis (nil = off)
-	Reorder      bool               // resequence the received inner stream (undo path reordering so inner TCP doesn't false-retransmit); receiver-local, no peer agreement needed
-	ReorderDepth int                // max out-of-order packets held before skipping a gap (default 256)
-	ReorderHold  time.Duration      // max hold for a missing packet before treating it as lost (default 40ms; kept above the FEC flush interval so a reconstructed packet fills the gap before it is skipped)
+	Diag            *lossdiag.Recorder // Client: optional receive-path loss diagnosis (nil = off)
+	// Control, if set, is run on every socket a client opens to its server,
+	// before it is connected (as net.Dialer.Control). A client that routes the
+	// host's traffic into its own tunnel binds its wire to the physical
+	// interface with it, so that the wire never rides in the tunnel.
+	Control      func(network, address string, c syscall.RawConn) error
+	Reorder      bool          // resequence the received inner stream (undo path reordering so inner TCP doesn't false-retransmit); receiver-local, no peer agreement needed
+	ReorderDepth int           // max out-of-order packets held before skipping a gap (default 256)
+	ReorderHold  time.Duration // max hold for a missing packet before treating it as lost (default 40ms; kept above the FEC flush interval so a reconstructed packet fills the gap before it is skipped)
 	Logger       *log.Logger
 	Paths        int          // Client: sockets to the server, each a path of the session with a source port of its own (0 or 1: one); UDP transport only
 	NoPQ         bool         // Client: skip the 28-packet ML-KEM-768 post-quantum burst (1-RTT X25519+PSK handshake, friendly to mobile CGNAT/5GA)
@@ -88,6 +93,14 @@ type Config struct {
 	// routed into the TUN, IPv6 then fails at once and applications fall back to
 	// IPv4, where before it left by the physical interface, outside the tunnel.
 	BlockIPv6 bool
+	// Streams (Server) takes reliable streams from clients and opens the TCP
+	// connections they ask for (crypto.CapStream). Off, the server does not
+	// announce it and clients carry TCP inside the tunnel as before.
+	Streams bool
+	// NoTailRepair turns off the repair symbols that protect the ends of a
+	// stream connection's bursts (internal/stream, tail.go) on what this end
+	// sends.
+	NoTailRepair bool
 }
 
 func (c Config) reorderDepth() int {
@@ -480,14 +493,28 @@ type Server struct {
 	single     bool
 	current    atomic.Pointer[serverSession]
 	singleOnce sync.Once
+
+	streamMu    sync.Mutex
+	streamConns map[streamKey]*serverStreams                             // each client's stream connection (Streams)
+	streamDial  func(ctx context.Context, addr string) (net.Conn, error) // tests: in place of dialStreamTarget
+	udpDial     func(ctx context.Context, addr string) (net.Conn, error) // tests: in place of dialUDPTarget
+	udpIdle     time.Duration                                            // tests: in place of udpFlowIdle
+	streamFails eventLog
+	pathMem     map[pathKey]pathMemory // each client's path, as its last stream connection measured it
 }
 
 // writeTo sends one wire datagram to a session's peer, applying the outer
 // obfuscation layer -- keyed as the session's key is -- when enabled. All server
 // egress goes through here.
 func (s *Server) writeTo(ss *serverSession, b []byte, addr *net.UDPAddr) (int, error) {
-	// A packet of the session sealed for another path than the first goes to
-	// that path's address: the client's other socket.
+	b, addr = s.outbound(ss, b, addr)
+	return s.conn.WriteToUDP(b, addr)
+}
+
+// outbound is a sealed datagram as it goes on the wire, and where: a packet of
+// the session sealed for another path than the first goes to that path's
+// address (the client's other socket), and the outer obfuscation wraps it.
+func (s *Server) outbound(ss *serverSession, b []byte, addr *net.UDPAddr) ([]byte, *net.UDPAddr) {
 	if ss.link != nil && len(b) >= 12 && binary.BigEndian.Uint32(b[0:4]) == ss.link.ID() {
 		if path := b[4] & 0x7f; path != 0 && path < crypto.MaxPaths {
 			if a := ss.pathAddr(path); a != nil {
@@ -498,7 +525,7 @@ func (s *Server) writeTo(ss *serverSession, b []byte, addr *net.UDPAddr) (int, e
 	if ss.key != nil && ss.key.obf != nil {
 		b = ss.key.obf.Wrap(b)
 	}
-	return s.conn.WriteToUDP(b, addr)
+	return b, addr
 }
 
 type serverSession struct {
@@ -731,6 +758,7 @@ func (s *Server) Run(ctx context.Context) error {
 		}
 	}
 	wg.Wait()
+	s.closeStreams()
 	s.closeAllSessions()
 	if ctx.Err() != nil {
 		return ctx.Err()
@@ -815,6 +843,8 @@ func (s *Server) handle(ctx context.Context, pkt []byte, addr *net.UDPAddr, key 
 					break
 				}
 			}
+		case link.EventStream:
+			s.onStream(ctx, ss, ev)
 		}
 	}
 }
@@ -1433,6 +1463,9 @@ type Client struct {
 
 	strays strayLog // datagrams on the wire that did not authenticate
 
+	streamMu sync.Mutex
+	streams  *clientStreams // the stream connection, once a stream was opened
+
 	traffic // the application's bytes in and out
 }
 
@@ -1451,8 +1484,8 @@ func NewClient(local *net.UDPConn, server *net.UDPAddr, cfg Config, keepalive ti
 	return &Client{app: &udpApp{conn: local}, servers: cloneServers([]*net.UDPAddr{server}), cfg: cfg, keepalive: keepalive, obf: cfg.newObf()}
 }
 
-// NewMultiClient is like NewClient but takes several server addresses (e.g. an
-// IPLC entry and an AWS entry to the same landing). The client uses one at a
+// NewMultiClient is like NewClient but takes several server addresses (e.g. one
+// that reaches the exit over a leased line and one over the public internet). The client uses one at a
 // time and fails over to the next when the current path goes silent for
 // cfg.Failover. A single end-to-end flow can't split its bytes across two egress
 // IPs, so this buys resilience (failover) rather than aggregate bandwidth.
@@ -1673,6 +1706,7 @@ func (c *Client) Wait() {
 
 func (c *Client) closeWireOnDone(ctx context.Context) {
 	<-ctx.Done()
+	c.closeStreams()
 	// Serialize with all make-before-break handshakes. The application side is
 	// caller-owned (and may be reused by a TCP fallback), so only close the wire
 	// this client opened.
@@ -2190,6 +2224,20 @@ func handshakeOver(tun wireConn, cfg Config) (*crypto.Session, time.Duration, er
 	}
 }
 
+// dialUDP opens a client's socket to its server, through Control if there is
+// one.
+func (c Config) dialUDP(addr *net.UDPAddr) (*net.UDPConn, error) {
+	if c.Control == nil {
+		return net.DialUDP("udp", nil, addr)
+	}
+	d := net.Dialer{Control: c.Control}
+	conn, err := d.Dial("udp", addr.String())
+	if err != nil {
+		return nil, err
+	}
+	return conn.(*net.UDPConn), nil
+}
+
 // dialHandshake dials addr and completes the initiator side of the handshake,
 // returning the connected socket and an established, cfg-shaped link. Shared by
 // the Client and by a Middle's upstream segment. obf, when non-nil, is the
@@ -2208,7 +2256,7 @@ func dialHandshake(addr *net.UDPAddr, cfg Config, obf *obfs.Obfuscator) (wireCon
 		if cfg.PortHopLo > 0 && cfg.PortHopHi >= cfg.PortHopLo {
 			dialDst = hopUDPAddr(addr, cfg.PortHopLo, cfg.PortHopHi)
 		}
-		udp, derr := net.DialUDP("udp", nil, dialDst)
+		udp, derr := cfg.dialUDP(dialDst)
 		if derr != nil {
 			return nil, nil, derr
 		}
@@ -2275,7 +2323,7 @@ func dialHandshake(addr *net.UDPAddr, cfg Config, obf *obfs.Obfuscator) (wireCon
 			if useHop {
 				dst = hopUDPAddr(addr, cfg.PortHopLo, cfg.PortHopHi)
 			}
-			udp, derr := net.DialUDP("udp", nil, dst)
+			udp, derr := cfg.dialUDP(dst)
 			if derr != nil {
 				for _, w := range more {
 					w.Close()
@@ -2337,6 +2385,11 @@ func (c *Client) handshake() error {
 	haveCalib, calWin, calMaxW, calFakeTCP := c.haveCalib, c.calWin, c.calMaxW, c.calFakeTCP
 	c.mu.Unlock()
 	if old != nil {
+		// pumpWire may sit in a read of the old wire, which the server no longer
+		// answers on, for up to its read deadline (a second) while the new
+		// wire's datagrams wait unread: end that read now, and let drainOld take
+		// the old wire over.
+		_ = old.SetReadDeadline(time.Now())
 		// Make-before-break: the new session is already serving, so instead of
 		// slamming the old wire shut (and losing whatever replies were still in
 		// flight on it), keep draining it to the app for a short grace period,
@@ -2354,6 +2407,7 @@ func (c *Client) handshake() error {
 		}
 	}
 	c.cfg.logf("tunnel up, session %d -> %v", l.ID(), server)
+	c.streamsAfterHandshake()
 	return nil
 }
 
@@ -2387,8 +2441,11 @@ func (c *Client) drainOld(w wireConn, l *link.Link) {
 			continue
 		}
 		for _, ev := range evs {
-			if ev.Type == link.EventData {
+			switch ev.Type {
+			case link.EventData:
 				_ = c.handUp(ev.Data)
+			case link.EventStream:
+				c.onStream(ev)
 			}
 		}
 	}
@@ -2690,6 +2747,8 @@ func (c *Client) pumpWire(ctx context.Context) {
 				// Our direct peer reports its own upstream segment as Hop 0; that
 				// segment is one hop past our own (Hop 0), so it is absolute hop 1+.
 				c.recordHop(1+ev.Status.Hop, ev.Status)
+			case link.EventStream:
+				c.onStream(ev)
 			}
 		}
 	}

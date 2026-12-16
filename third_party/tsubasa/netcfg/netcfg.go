@@ -37,9 +37,36 @@ func IptRun(args ...string) error {
 	return nil
 }
 
+// restoreForwarding puts net.ipv4.ip_forward back to what a gateway found, once
+// the gateway has taken its own rules out -- unless another gateway of
+// tsubasa's or yamabiko's is still on the host, which needs it on. (That one
+// found it on and leaves it on: after gateways that overlapped, forwarding
+// stays on until the host turns it off.)
+func restoreForwarding(prev string) {
+	if prev == "1" {
+		return
+	}
+	ipt, _ := exec.Command("iptables", "-w", "-t", "nat", "-S").Output()
+	nft, _ := exec.Command("nft", "list", "tables").Output()
+	if otherGateways(string(ipt), string(nft)) {
+		log.Printf("netcfg: IP forwarding is left on: another gateway is still running on this host")
+		return
+	}
+	_ = exec.Command("sysctl", "-w", "net.ipv4.ip_forward="+prev).Run()
+}
+
 // DefaultRoute returns the current default gateway IP and WAN interface.
 func DefaultRoute() (gw, iface string, err error) {
 	out, e := exec.Command("ip", "route", "show", "default").Output()
+	if e != nil {
+		return "", "", e
+	}
+	return parseLinuxDefaultRoute(string(out))
+}
+
+// defaultRoute6 is DefaultRoute for IPv6.
+func defaultRoute6() (gw, iface string, err error) {
+	out, e := exec.Command("ip", "-6", "route", "show", "default").Output()
 	if e != nil {
 		return "", "", e
 	}
@@ -144,13 +171,13 @@ func SetupGateway(tunSubnet string) (func(), error) {
 	if _, e := exec.LookPath("iptables"); e != nil {
 		// No iptables command here: the same NAT with nft, in a table of its own.
 		if _, e := exec.LookPath("nft"); e != nil {
-			_ = exec.Command("sysctl", "-w", "net.ipv4.ip_forward="+prevFwd).Run()
+			restoreForwarding(prevFwd)
 			return nil, fmt.Errorf("netcfg: -gateway needs iptables or nft, and this host has neither")
 		}
 		add, del := gatewayNftCommands(tunSubnet, wan)
 		revert := func() {
 			_ = exec.Command("nft", del...).Run()
-			_ = exec.Command("sysctl", "-w", "net.ipv4.ip_forward="+prevFwd).Run()
+			restoreForwarding(prevFwd)
 		}
 		_ = exec.Command("nft", del...).Run() // a table left by a run that was killed
 		for _, a := range add {
@@ -159,10 +186,10 @@ func SetupGateway(tunSubnet string) (func(), error) {
 				return nil, fmt.Errorf("nft %s: %v (%s)", strings.Join(a, " "), e, strings.TrimSpace(string(out)))
 			}
 		}
-		log.Printf("netcfg: gateway on — NAT %s out %s, by nft table %s (will revert on exit)", tunSubnet, wan, gatewayNftTable)
+		log.Printf("netcfg: gateway on — NAT %s out %s, by nft table %s (will revert on exit)", tunSubnet, wan, gatewayNftTable(tunSubnet))
 		return revert, nil
 	}
-	const tag = "tsubasa-gw"
+	const tag = gatewayIptTag
 	adds := [][]string{
 		{"-t", "nat", "-A", "POSTROUTING", "-s", tunSubnet, "-o", wan, "-j", "MASQUERADE", "-m", "comment", "--comment", tag},
 		{"-A", "FORWARD", "-s", tunSubnet, "-j", "ACCEPT", "-m", "comment", "--comment", tag},
@@ -178,7 +205,7 @@ func SetupGateway(tunSubnet string) (func(), error) {
 			}
 			_ = IptRun(d...)
 		}
-		_ = exec.Command("sysctl", "-w", "net.ipv4.ip_forward="+prevFwd).Run()
+		restoreForwarding(prevFwd)
 	}
 	for _, a := range adds {
 		if e := IptRun(a...); e != nil {
@@ -257,7 +284,7 @@ func SetupSplitRoutes(directCIDRs []string, tunName string, servers []*net.UDPAd
 	if err != nil {
 		return nil, err
 	}
-	serverPrefixes, err := serverIPv4Prefixes(servers)
+	servers4, servers6, err := serverPrefixes(servers)
 	if err != nil {
 		return nil, err
 	}
@@ -265,25 +292,35 @@ func SetupSplitRoutes(directCIDRs []string, tunName string, servers []*net.UDPAd
 	if err != nil || gw == "" {
 		return nil, fmt.Errorf("split tunnel needs a default gateway: %v", err)
 	}
-	var routes []routeSpec
-	for _, pfx := range serverPrefixes { // server IPs direct (no wire loop)
-		routes = append(routes, routeSpec{pfx, wan, gw})
+	var gw6, wan6 string
+	if len(servers6) > 0 {
+		if gw6, wan6, err = defaultRoute6(); err != nil || wan6 == "" {
+			return nil, fmt.Errorf("an IPv6 server needs an IPv6 default route to reach it by: %v", err)
+		}
 	}
-	for _, c := range directCIDRs { // direct set (China etc.) via the old gateway
-		routes = append(routes, routeSpec{c, wan, gw})
-	}
-	for _, half := range []string{"0.0.0.0/1", "128.0.0.0/1"} { // default via tunnel
-		routes = append(routes, routeSpec{half, tunName, ""})
-	}
+	routes := splitRouteSpecs(directCIDRs, servers4, servers6, tunName, wan, gw, wan6, gw6)
 	return installRoutesJournaled(newRouteJournal(tunName), routes, linuxRouteSnapshot, writeLinuxRoutes)
 }
 
+// linuxRouteSnapshot reads the main table, both families. A host without IPv6
+// has an IPv4 table alone.
 func linuxRouteSnapshot() (map[routeSpec]bool, error) {
 	out, err := exec.Command("ip", "-4", "-j", "route", "show", "table", "main").Output()
 	if err != nil {
 		return nil, err
 	}
-	return parseLinuxRoutes(out)
+	routes, err := parseLinuxRoutes(out, false)
+	if err != nil {
+		return nil, err
+	}
+	if out6, err := exec.Command("ip", "-6", "-j", "route", "show", "table", "main").Output(); err == nil {
+		if r6, err := parseLinuxRoutes(out6, true); err == nil {
+			for r := range r6 {
+				routes[r] = true
+			}
+		}
+	}
+	return routes, nil
 }
 
 func writeLinuxRoutes(routes []routeSpec, del bool) error {
@@ -305,4 +342,51 @@ func writeLinuxRoutes(routes []routeSpec, del bool) error {
 		lines = append(lines, line)
 	}
 	return ipBatch(del, lines)
+}
+
+// SetupLANGateway makes this machine the gateway into the tunnel for the
+// devices of lans (lanGatewayRules), and returns a func that takes it all out
+// again and puts IPv4 forwarding back as it was. It needs iptables.
+func SetupLANGateway(lans []string, tunName string, dns netip.Addr) (func(), error) {
+	if err := validateInterfaceName(tunName); err != nil {
+		return nil, err
+	}
+	if len(lans) == 0 {
+		return nil, fmt.Errorf("netcfg: no network to be a gateway for")
+	}
+	if !dns.Is4() {
+		return nil, fmt.Errorf("netcfg: the gateway's DNS server %v is not IPv4", dns)
+	}
+	if _, err := exec.LookPath("iptables"); err != nil {
+		return nil, fmt.Errorf("netcfg: the LAN gateway needs iptables")
+	}
+	_, wan, err := DefaultRoute()
+	if err != nil {
+		return nil, err
+	}
+	prevFwd := "0"
+	if b, e := os.ReadFile("/proc/sys/net/ipv4/ip_forward"); e == nil {
+		prevFwd = strings.TrimSpace(string(b))
+	}
+	if e := exec.Command("sysctl", "-w", "net.ipv4.ip_forward=1").Run(); e != nil {
+		return nil, fmt.Errorf("enable ip_forward: %w", e)
+	}
+	rules := lanGatewayRules(lans, tunName, wan, dns)
+	var added [][]string
+	revert := func() {
+		for i := len(added) - 1; i >= 0; i-- {
+			_ = IptRun(undoRule(added[i])...)
+		}
+		restoreForwarding(prevFwd)
+	}
+	for _, r := range rules {
+		_ = IptRun(undoRule(r)...) // one left by a run that was killed
+		if err := IptRun(r...); err != nil {
+			revert()
+			return nil, err
+		}
+		added = append(added, r)
+	}
+	log.Printf("netcfg: gateway for %v — forwarded into %s (DNS to %v) or out %s (will revert on exit)", lans, tunName, dns, wan)
+	return revert, nil
 }

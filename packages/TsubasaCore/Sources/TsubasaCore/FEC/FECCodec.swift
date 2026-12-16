@@ -22,12 +22,14 @@ public struct RepairMeta: Equatable, Sendable {
     public let k: UInt16
     public let e: UInt16
     public let seed: UInt32
+    public let mixed: Bool
 
-    public init(gen: UInt32, k: UInt16, e: UInt16, seed: UInt32) {
+    public init(gen: UInt32, k: UInt16, e: UInt16, seed: UInt32, mixed: Bool = false) {
         self.gen = gen
         self.k = k
         self.e = e
         self.seed = seed
+        self.mixed = mixed
     }
 }
 
@@ -112,6 +114,7 @@ public final class FECEncoder {
 
     private var gen: UInt32 = 0
     private var cur: [Data] = []
+    public var mixed: Bool = false
 
     private var keepGens: Int = 0
     private var keepBytes: Int = 0
@@ -254,7 +257,13 @@ public final class FECEncoder {
     }
 
     static func repairSeed(gen: UInt32, r: Int) -> UInt32 {
-        gen &* 2654435761 &+ UInt32(truncatingIfNeeded: r) &* 40503 &+ 1
+        // SplitMix64 finalizer (matching Go `internal/fec/fec.go`): eliminates GF(2)
+        // arithmetic-progression linear dependence between consecutive repair seeds.
+        var z: UInt64 = (UInt64(gen) << 32) | UInt64(UInt32(truncatingIfNeeded: r))
+        z = (z ^ (z >> 33)) &* 0xff51_afd7_ed55_8ccd
+        z = (z ^ (z >> 33)) &* 0xc4ce_b9fe_1a85_ec53
+        z ^= z >> 33
+        return UInt32(truncatingIfNeeded: z)
     }
 
     private func encodeRepair(
@@ -267,7 +276,7 @@ public final class FECEncoder {
         let k = src.count
         let seed = Self.repairSeed(gen: gen, r: r)
         var c = [UInt8](repeating: 0, count: e)
-        let coeffs = GF256.genCoeffs(seed: seed, count: k)
+        let coeffs = GF256.coeffsFor(seed: seed, count: k, mixed: mixed)
         for i in 0..<k {
             let s = src[i]
             let sLen = s.count
@@ -290,7 +299,7 @@ public final class FECEncoder {
             }
             GF256.addMul(dst: &c, src: tmp, c: coeffs[i])
         }
-        return (RepairMeta(gen: gen, k: UInt16(k), e: UInt16(e), seed: seed), c)
+        return (RepairMeta(gen: gen, k: UInt16(k), e: UInt16(e), seed: seed, mixed: mixed), c)
     }
 }
 
@@ -299,6 +308,7 @@ public final class FECEncoder {
 public final class FECDecoder {
     private struct RepairRow {
         let seed: UInt32
+        let mixed: Bool
         let coded: Data
     }
 
@@ -542,7 +552,7 @@ public final class FECDecoder {
         }
         gs.repairIDs.insert(m.seed)
         let storedCoded = Data(coded)
-        gs.repairs.append(RepairRow(seed: m.seed, coded: storedCoded))
+        gs.repairs.append(RepairRow(seed: m.seed, mixed: m.mixed, coded: storedCoded))
         gs.bytesHeld += storedCoded.count
         heldBytes += storedCoded.count
         gs.last = now
@@ -708,7 +718,7 @@ public final class FECDecoder {
             rowIdx += 1
         }
         for rp in gs.repairs {
-            let coeffs = GF256.genCoeffs(seed: rp.seed, count: k)
+            let coeffs = GF256.coeffsFor(seed: rp.seed, count: k, mixed: rp.mixed)
             let aOff = rowIdx * k
             for col in 0..<k {
                 a[aOff + col] = coeffs[col]

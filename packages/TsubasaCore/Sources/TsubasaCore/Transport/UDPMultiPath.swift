@@ -317,7 +317,7 @@ final class UDPMultiPath: @unchecked Sendable {
         while ContinuousClock.now < deadline {
             if isCancelled() { throw TsubasaEngineError.cancelled }
 
-            let initiator = try TsubasaInitiator(psk: psk, caps: 0)
+            let initiator = try TsubasaInitiator(psk: psk, caps: TsubasaCrypto.capStream)
             let hello = try initiator.makeHello()
             let wireHello = obfuscator?.wrap(hello) ?? hello
             let sendRes = wireHello.withUnsafeBytes { raw in

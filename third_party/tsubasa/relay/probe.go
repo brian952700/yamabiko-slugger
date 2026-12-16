@@ -44,7 +44,7 @@ func Probe(ctx context.Context, addr string, cfg Config, transport string, tlsCo
 	if transport == "tcp" {
 		network = "tcp"
 	}
-	raw, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+	raw, err := (&net.Dialer{Control: cfg.Control}).DialContext(ctx, network, addr)
 	if err != nil {
 		return 0, err
 	}

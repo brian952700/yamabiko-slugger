@@ -31,16 +31,16 @@ not have.
 tsubasa does not wait for retransmissions. It sends a little extra so that
 the far end can rebuild what was lost, spreads a session over several routes
 and keeps to those that lose least, and puts packets back in order before
-handing them on. Measured on a real path from China to Japan:
+handing them on. Measured on a real international path that was losing a
+fifth of its packets:
 
 | | without | with |
 |---|---|---|
 | packets lost, echo test at 200 packets a second | 21.3 % | 0.033 % |
-| median round trip, same test | 123 ms | 56 ms |
 | TCP download inside the tunnel | ≈ 11 Mbit/s | ≈ 105 Mbit/s |
 
-The first two rows compare one route without error correction against eight
-routes with it; the third compares the tunnel without and with error
+The first row compares one route without error correction against eight
+routes with it; the second compares the tunnel without and with error
 correction. The single route in that test was a poor one, and routes change:
 three quarters of an hour later, to the same server, one route lost 7.2 % and
 four lost 3.4 %. How each number was measured is in
@@ -51,8 +51,8 @@ four lost 3.4 %. How each number was measured is in
 - **Rebuilds lost packets instead of waiting for them.** Packets go out in
   small groups followed by a few repair packets (forward error correction),
   more when the path loses more. What still cannot be rebuilt is asked for
-  again and answered with fresh repairs. Between Shanghai and Tokyo at 1000
-  packets a second, asking again took loss from 0.87 % to 0.001 %.
+  again and answered with fresh repairs. On a real international path at
+  1000 packets a second, asking again took loss from 0.87 % to 0.001 %.
 - **Uses several routes at once.** Routers send different ports down
   different links, and those links lose differently. With `-paths N` the
   client opens N sockets in one session; each end measures every route and
@@ -67,9 +67,16 @@ four lost 3.4 %. How each number was measured is in
 - **Works where UDP does not.** On Linux it can send the same packets under
   TCP headers, and switch to that by itself when UDP stops getting through;
   the VPN server also accepts a TLS stream over TCP.
-- **Is a full VPN.** `tsubasa-tun` carries all IP traffic on Linux and
-  Windows, can make the server an internet gateway, and serves up to 64
+- **Is a full VPN.** `tsubasa-tun` carries all IP traffic on Linux, Windows
+  and FreeBSD, can make the server an internet gateway, and serves up to 64
   clients, each with a password and addresses of its own.
+- **Carries TCP as streams instead of packets** (`-streams` on the VPN
+  server). TCP inside a tunnel puts one retransmitting layer on top of
+  another. With streams, a connection ends at the client, crosses the tunnel
+  as a reliable stream paced by the rate the path was measured to carry, and
+  is opened again by the server. In a controlled test at 7.5 % loss each way,
+  with error correction on in both cases, that took a download through
+  yamabiko from about 10 to about 32 Mbit/s.
 - **Relays through other hosts.** `tsubasa-middle` passes a session on to the
   next hop. Each hop repairs its own loss, and the client sees how every hop
   is doing.
@@ -150,9 +157,17 @@ builds release archives.
   quarter more at 8 % loss.
 - **A rebuilt packet arrives late**, up to a few hundred milliseconds after
   its neighbours. For real-time traffic, that can be as bad as lost.
+- **Putting packets back in order costs time when packets are lost.** A
+  packet behind a lost one waits up to 40 ms at each end, in case the lost one
+  is only late. At 20 % loss without error correction, in a controlled test,
+  that took the median round trip from 80 to 120 ms; with `-fec` it was 83 ms.
+  For real-time UDP on one route without `-fec`, turn it off with
+  `-reorder=false`.
 - **Obfuscation removes fixed bytes; it does not imitate any protocol.**
-- **`tsubasa-tun` routes IPv4 only**, on Linux and Windows. Sending under TCP
-  headers needs Linux and root. Pacing (`-cc`) is experimental.
+- **`tsubasa-tun` routes IPv4 only**, on Linux, Windows and FreeBSD. Sending
+  under TCP headers needs Linux and root. Pacing (`-cc`) is experimental.
+- **Streams are used by yamabiko**, not by `tsubasa-tun` as a client, and
+  carry TCP only: UDP stays in packets, where error correction protects it.
 
 The full list is at the end of [How it works](docs/how-it-works.md#limitations).
 

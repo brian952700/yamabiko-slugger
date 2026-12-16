@@ -2,9 +2,9 @@
 
 // Package streamconn carries tsubasa's datagrams over a reliable byte stream
 // (TCP, optionally wrapped in TLS) by length-delimiting them. It is the
-// foundation of the TCP/TLS fallback transport: when UDP is blocked or throttled
-// — common in China — the same sealed frames ride a stream instead, ideally on
-// :443 behind TLS so they look like ordinary HTTPS.
+// foundation of the TCP/TLS fallback transport: when a path does not carry UDP,
+// or carries it badly, the same sealed frames ride a stream instead, usually on
+// :443 behind TLS.
 //
 // Over a reliable, ordered stream the UDP-era machinery (FEC, the drop-window
 // padding, delay-based pacing) is meaningless or harmful, so the fallback path
@@ -111,7 +111,7 @@ func (s *Conn) Close() error                       { return s.c.Close() }
 
 // ClientTLSConfig builds a client TLS config presenting sni as the server name.
 // insecure skips certificate verification (for a self-signed fallback server);
-// for real camouflage point sni at a plausible host with a valid certificate.
+// with a host name of the server's own and a valid certificate, leave it off.
 func ClientTLSConfig(sni string, insecure bool) *tls.Config {
 	return &tls.Config{
 		ServerName:         sni,

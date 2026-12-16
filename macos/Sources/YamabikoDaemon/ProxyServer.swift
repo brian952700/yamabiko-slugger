@@ -12,6 +12,20 @@ final class LocalProxyServer: @unchecked Sendable {
         let bindIP: String
         let dnsServers: [String]
         var ruleMode: Bool
+        let streamsAvailable: @Sendable () -> Bool
+        let openStream: @Sendable (String) throws -> TsubasaStream
+    }
+
+    private enum OutboundConn {
+        case fd(Int32)
+        case stream(TsubasaStream)
+
+        func close() {
+            switch self {
+            case .fd(let fd): Darwin.close(fd)
+            case .stream(let s): s.close()
+            }
+        }
     }
 
     private let resolver = TunnelDNSResolver()
@@ -201,8 +215,10 @@ final class LocalProxyServer: @unchecked Sendable {
         enum ResolvedTarget {
             case ipv4(in_addr, direct: Bool)
             case ipv6Direct(in6_addr)
+            case remoteStream(String)
         }
 
+        let useStreams = binding.streamsAvailable()
         let target: ResolvedTarget
         switch atyp {
         case 0x01: // IPv4
@@ -212,33 +228,56 @@ final class LocalProxyServer: @unchecked Sendable {
             let addr = in_addr(s_addr: raw.bigEndian)
             let direct = TunnelDNSResolver.isLocalOrPrivateIPv4(addr)
                 || (binding.ruleMode && SplitRules.shared.isDirectPublicIPv4(raw))
-            target = .ipv4(addr, direct: direct)
+            if !direct && useStreams {
+                let ipStr = "\(ipBytes[0]).\(ipBytes[1]).\(ipBytes[2]).\(ipBytes[3])"
+                target = .remoteStream(ipStr)
+            } else {
+                target = .ipv4(addr, direct: direct)
+            }
         case 0x03: // DomainName
             guard let lenByte = readExact(clientFD, count: 1),
                   let domainBytes = readExact(clientFD, count: Int(lenByte[0])),
                   let host = String(bytes: domainBytes, encoding: .utf8) else { return }
-            guard let resolved = resolver.resolveWithPolicy(
-                host: host,
-                ifIndex: binding.ifIndex,
-                bindIP: binding.bindIP,
-                dnsServers: binding.dnsServers,
-                ruleMode: binding.ruleMode
-            ) else {
-                _ = writeAll(clientFD, bytes: [0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
-                return
+            if useStreams {
+                if let directIP = resolver.tryResolveDirectForStream(host: host, ruleMode: binding.ruleMode) {
+                    target = .ipv4(directIP, direct: true)
+                } else {
+                    target = .remoteStream(host)
+                }
+            } else {
+                guard let resolved = resolver.resolveWithPolicy(
+                    host: host,
+                    ifIndex: binding.ifIndex,
+                    bindIP: binding.bindIP,
+                    dnsServers: binding.dnsServers,
+                    ruleMode: binding.ruleMode
+                ) else {
+                    _ = writeAll(clientFD, bytes: [0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                    return
+                }
+                target = .ipv4(resolved.ip, direct: resolved.direct)
             }
-            target = .ipv4(resolved.ip, direct: resolved.direct)
-        case 0x04: // IPv6 (allow direct loopback/LAN; reject public IPv6 over IPv4-only tunnel)
+        case 0x04: // IPv6 (allow direct loopback/LAN; over Streams let server dial IPv6 too)
             guard let ip6Bytes = readExact(clientFD, count: 16) else { return }
             var addr6 = in6_addr()
             withUnsafeMutableBytes(of: &addr6) { dst in
                 for i in 0..<16 { dst[i] = ip6Bytes[i] }
             }
-            guard TunnelDNSResolver.isLocalOrPrivateIPv6(addr6) else {
+            if TunnelDNSResolver.isLocalOrPrivateIPv6(addr6) {
+                target = .ipv6Direct(addr6)
+            } else if useStreams {
+                var cbuf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+                var copy = addr6
+                if inet_ntop(AF_INET6, &copy, &cbuf, socklen_t(INET6_ADDRSTRLEN)) != nil {
+                    target = .remoteStream("[\(String(cString: cbuf))]")
+                } else {
+                    _ = writeAll(clientFD, bytes: [0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                    return
+                }
+            } else {
                 _ = writeAll(clientFD, bytes: [0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
                 return
             }
-            target = .ipv6Direct(addr6)
         default:
             _ = writeAll(clientFD, bytes: [0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
             return
@@ -247,21 +286,32 @@ final class LocalProxyServer: @unchecked Sendable {
         guard let portBytes = readExact(clientFD, count: 2) else { return }
         let port = (UInt16(portBytes[0]) << 8) | UInt16(portBytes[1])
 
-        let remoteFD: Int32?
+        let outbound: OutboundConn?
         switch target {
         case .ipv4(let ip, let direct):
-            remoteFD = dialTCP(target: ip, port: port, binding: binding, forceDirect: direct)
+            outbound = dialTCP(target: ip, port: port, binding: binding, forceDirect: direct).map { .fd($0) }
         case .ipv6Direct(let ip6):
-            remoteFD = dialDirectIPv6TCP(target: ip6, port: port)
+            outbound = dialDirectIPv6TCP(target: ip6, port: port).map { .fd($0) }
+        case .remoteStream(let host):
+            if let s = try? binding.openStream("\(host):\(port)") {
+                outbound = .stream(s)
+            } else {
+                outbound = nil
+            }
         }
-        guard let remoteFD else {
+        guard let outbound else {
             _ = writeAll(clientFD, bytes: [0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
             return
         }
-        defer { Darwin.close(remoteFD) }
+        defer { outbound.close() }
 
         guard writeAll(clientFD, bytes: [0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]) else { return }
-        spliceBidirectional(clientFD, remoteFD, session: session)
+        switch outbound {
+        case .fd(let remoteFD):
+            spliceBidirectional(clientFD, remoteFD, session: session)
+        case .stream(let stream):
+            spliceClientAndStream(clientFD, stream, session: session)
+        }
     }
 
     // MARK: - HTTP CONNECT & Plain HTTP Proxy
@@ -279,13 +329,18 @@ final class LocalProxyServer: @unchecked Sendable {
         if method == "CONNECT" {
             let (host, port) = splitHostPort(target, defaultPort: 443)
             guard !host.isEmpty,
-                  let remoteFD = dialHost(host: host, port: port, binding: binding) else {
+                  let outbound = dialOutbound(host: host, port: port, binding: binding) else {
                 _ = writeAll(clientFD, bytes: Array("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n".utf8))
                 return
             }
-            defer { Darwin.close(remoteFD) }
+            defer { outbound.close() }
             guard writeAll(clientFD, bytes: Array("HTTP/1.1 200 Connection Established\r\n\r\n".utf8)) else { return }
-            spliceBidirectional(clientFD, remoteFD, session: session)
+            switch outbound {
+            case .fd(let remoteFD):
+                spliceBidirectional(clientFD, remoteFD, session: session)
+            case .stream(let stream):
+                spliceClientAndStream(clientFD, stream, session: session)
+            }
             return
         }
 
@@ -295,11 +350,11 @@ final class LocalProxyServer: @unchecked Sendable {
             return
         }
         let port = UInt16(url.port ?? 80)
-        guard let remoteFD = dialHost(host: host, port: port, binding: binding) else {
+        guard let outbound = dialOutbound(host: host, port: port, binding: binding) else {
             _ = writeAll(clientFD, bytes: Array("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n".utf8))
             return
         }
-        defer { Darwin.close(remoteFD) }
+        defer { outbound.close() }
 
         var path = url.path.isEmpty ? "/" : url.path
         if let q = url.query, !q.isEmpty { path += "?\(q)" }
@@ -309,20 +364,49 @@ final class LocalProxyServer: @unchecked Sendable {
             rebuilt += "\(line)\r\n"
         }
         rebuilt += "\r\n"
-        guard writeAll(remoteFD, bytes: Array(rebuilt.utf8)) else { return }
-        spliceBidirectional(clientFD, remoteFD, session: session)
+        let headerBytes = Array(rebuilt.utf8)
+        switch outbound {
+        case .fd(let remoteFD):
+            guard writeAll(remoteFD, bytes: headerBytes) else { return }
+            spliceBidirectional(clientFD, remoteFD, session: session)
+        case .stream(let stream):
+            do {
+                try stream.write(Data(headerBytes))
+            } catch {
+                return
+            }
+            spliceClientAndStream(clientFD, stream, session: session)
+        }
     }
 
-    // MARK: - Outbound Socket (Direct for Loopback/LAN, IP_BOUND_IF -> utun for Public Internet)
+    // MARK: - Outbound Socket / Direct BBR Stream
 
-    private func dialHost(host rawHost: String, port: UInt16, binding: TargetBinding) -> Int32? {
+    private func dialOutbound(host rawHost: String, port: UInt16, binding: TargetBinding) -> OutboundConn? {
         let host = rawHost.trimmingCharacters(in: CharacterSet(charactersIn: "[] \t\r\n"))
         guard !host.isEmpty else { return nil }
+        let useStreams = binding.streamsAvailable()
+
         var addr6 = in6_addr()
         if host.contains(":"), host.withCString({ inet_pton(AF_INET6, $0, &addr6) == 1 }) {
-            guard TunnelDNSResolver.isLocalOrPrivateIPv6(addr6) else { return nil }
-            return dialDirectIPv6TCP(target: addr6, port: port)
+            if TunnelDNSResolver.isLocalOrPrivateIPv6(addr6) {
+                return dialDirectIPv6TCP(target: addr6, port: port).map { .fd($0) }
+            }
+            if useStreams, let s = try? binding.openStream("[\(host)]:\(port)") {
+                return .stream(s)
+            }
+            return nil
         }
+
+        if useStreams {
+            if let directIP = resolver.tryResolveDirectForStream(host: host, ruleMode: binding.ruleMode) {
+                return dialTCP(target: directIP, port: port, binding: binding, forceDirect: true).map { .fd($0) }
+            }
+            if let s = try? binding.openStream("\(host):\(port)") {
+                return .stream(s)
+            }
+            return nil
+        }
+
         guard let resolved = resolver.resolveWithPolicy(
             host: host,
             ifIndex: binding.ifIndex,
@@ -332,7 +416,7 @@ final class LocalProxyServer: @unchecked Sendable {
         ) else {
             return nil
         }
-        return dialTCP(target: resolved.ip, port: port, binding: binding, forceDirect: resolved.direct)
+        return dialTCP(target: resolved.ip, port: port, binding: binding, forceDirect: resolved.direct).map { .fd($0) }
     }
 
     private func dialTCP(target: in_addr, port: UInt16, binding: TargetBinding, forceDirect: Bool) -> Int32? {
@@ -456,6 +540,89 @@ final class LocalProxyServer: @unchecked Sendable {
 
         if flags >= 0 { _ = fcntl(fd, F_SETFL, flags & ~O_NONBLOCK) }
         return fd
+    }
+
+    // MARK: - High-Speed Bidirectional Splice (Direct BBR Stream <-> Local POSIX Socket)
+
+    private func spliceClientAndStream(_ clientFD: Int32, _ stream: TsubasaStream, session: SessionToken) {
+        var zeroTV = timeval(tv_sec: 0, tv_usec: 0)
+        var sndTV = timeval(tv_sec: 30, tv_usec: 0)
+        setsockopt(clientFD, SOL_SOCKET, SO_RCVTIMEO, &zeroTV, socklen_t(MemoryLayout<timeval>.size))
+        setsockopt(clientFD, SOL_SOCKET, SO_SNDTIMEO, &sndTV, socklen_t(MemoryLayout<timeval>.size))
+
+        let downDone = DispatchSemaphore(value: 0)
+        let spawned = spawnDetachedThread(stackSize: 256 * 1024) {
+            defer { downDone.signal() }
+            while !session.isStopped {
+                do {
+                    let chunk = try stream.read(maxBytes: 65536, timeoutSeconds: 2.0)
+                    if chunk.isEmpty {
+                        Darwin.shutdown(clientFD, SHUT_WR)
+                        return
+                    }
+                    let ok = chunk.withUnsafeBytes { raw -> Bool in
+                        guard let base = raw.baseAddress else { return true }
+                        var sent = 0
+                        while sent < raw.count {
+                            let n = Darwin.send(clientFD, base.advanced(by: sent), raw.count - sent, 0)
+                            if n <= 0 {
+                                if n < 0 && errno == EINTR { continue }
+                                return false
+                            }
+                            sent += n
+                        }
+                        return true
+                    }
+                    if !ok {
+                        stream.reset(code: 4)
+                        return
+                    }
+                } catch StreamError.timeout {
+                    continue
+                } catch {
+                    Darwin.shutdown(clientFD, SHUT_RDWR)
+                    return
+                }
+            }
+            stream.close()
+            Darwin.shutdown(clientFD, SHUT_RDWR)
+        }
+        if !spawned {
+            stream.close()
+            return
+        }
+
+        // Upstream loop: clientFD -> TsubasaStream
+        var buf = [UInt8](repeating: 0, count: 65536)
+        while !session.isStopped {
+            var pfd = pollfd(fd: clientFD, events: Int16(POLLIN), revents: 0)
+            let ready = Darwin.poll(&pfd, 1, 2_000)
+            if ready < 0 {
+                if errno == EINTR { continue }
+                break
+            }
+            if ready == 0 { continue }
+            if (pfd.revents & Int16(POLLNVAL)) != 0 { break }
+            let n = buf.withUnsafeMutableBytes { Darwin.recv(clientFD, $0.baseAddress, $0.count, 0) }
+            if n <= 0 {
+                if n < 0 && errno == EINTR { continue }
+                if n == 0 {
+                    stream.closeWrite()
+                } else {
+                    stream.reset(code: 4)
+                }
+                break
+            }
+            do {
+                try stream.write(Data(bytes: buf, count: n))
+            } catch {
+                break
+            }
+        }
+        if session.isStopped {
+            stream.close()
+        }
+        downDone.wait()
     }
 
     // MARK: - High-Speed Bidirectional Splice

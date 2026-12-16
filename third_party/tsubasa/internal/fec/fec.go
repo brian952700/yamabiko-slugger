@@ -35,6 +35,9 @@ type RepairMeta struct {
 	K    uint16 // number of source symbols in the generation
 	E    uint16 // coded symbol size (bytes)
 	Seed uint32 // coefficient seed
+	// Mixed says the coefficients come from genCoeffsMixed, not genCoeffs:
+	// not carried on the wire, so both ends must have agreed on it.
+	Mixed bool
 }
 
 // Recovered is a source datagram emitted by the decoder. Reconstructed is true
@@ -62,6 +65,9 @@ type Encoder struct {
 	kept                []sealedGen   // kept generations, live from keptHead on, ids consecutive
 	keptHead, keptBytes int
 	now                 func() time.Time // clock; tests replace it
+	// Mixed makes repairs with genCoeffsMixed coefficients, for peers that
+	// decode them so (RepairMeta.Mixed).
+	Mixed bool
 }
 
 // sealedGen is a closed generation kept to answer requests for more repairs.
@@ -128,7 +134,7 @@ func (e *Encoder) Seal(n int) (metas []RepairMeta, coded [][]byte) {
 	if n > 0 {
 		tmp := make([]byte, E)
 		for r := 0; r < n; r++ {
-			m, c := encodeRepair(e.gen, r, e.cur, E, tmp)
+			m, c := encodeRepair(e.gen, r, e.cur, E, tmp, e.Mixed)
 			metas = append(metas, m)
 			coded = append(coded, c)
 		}
@@ -168,7 +174,7 @@ func (e *Encoder) MoreRepairs(gen uint32, n int) (metas []RepairMeta, coded [][]
 	}
 	tmp := make([]byte, sg.e)
 	for i := 0; i < n; i++ {
-		m, c := encodeRepair(sg.gen, sg.nextR, sg.src, sg.e, tmp)
+		m, c := encodeRepair(sg.gen, sg.nextR, sg.src, sg.e, tmp, e.Mixed)
 		sg.nextR++
 		metas = append(metas, m)
 		coded = append(coded, c)
@@ -234,18 +240,27 @@ func symbolSize(src [][]byte) int {
 	return E
 }
 
-// repairSeed is the coefficient seed of repair r of a generation; distinct r give
-// distinct seeds within a generation.
-func repairSeed(gen uint32, r int) uint32 { return gen*2654435761 + uint32(r)*40503 + 1 }
+// repairSeed is the coefficient seed of repair r of a generation: a hash of
+// the two, distinct for distinct r within a generation but in no arithmetic
+// progression, whose members are far from independent over GF(2) -- what
+// genCoeffs needs of its seeds (see there). Seeds travel with the repairs, so
+// a decoder takes whatever seeds an encoder chose.
+func repairSeed(gen uint32, r int) uint32 {
+	z := uint64(gen)<<32 | uint64(uint32(r))
+	z = (z ^ z>>33) * 0xff51afd7ed558ccd
+	z = (z ^ z>>33) * 0xc4ceb9fe1a85ec53
+	z ^= z >> 33
+	return uint32(z)
+}
 
 // encodeRepair builds repair r of a generation: a random linear combination of its
 // sources, each length-prefixed and zero-extended to E bytes. tmp is scratch space
 // of at least E bytes.
-func encodeRepair(gen uint32, r int, src [][]byte, E int, tmp []byte) (RepairMeta, []byte) {
+func encodeRepair(gen uint32, r int, src [][]byte, E int, tmp []byte, mixed bool) (RepairMeta, []byte) {
 	k := len(src)
 	seed := repairSeed(gen, r)
 	c := make([]byte, E)
-	coeffs := genCoeffs(seed, k)
+	coeffs := coeffsFor(seed, k, mixed)
 	tmp = tmp[:E]
 	for i, s := range src {
 		for j := range tmp {
@@ -255,7 +270,7 @@ func encodeRepair(gen uint32, r int, src [][]byte, E int, tmp []byte) (RepairMet
 		copy(tmp[symLenHdr:], s)
 		addMul(c, tmp, coeffs[i])
 	}
-	return RepairMeta{Gen: gen, K: uint16(k), E: uint16(E), Seed: seed}, c
+	return RepairMeta{Gen: gen, K: uint16(k), E: uint16(E), Seed: seed, Mixed: mixed}, c
 }
 
 // ---- Sizing protection for the tail ----------------------------------------
@@ -551,6 +566,7 @@ func (d *Decoder) observeK(k int) {
 type repairRow struct {
 	seed  uint32
 	coded []byte
+	mixed bool
 }
 
 // NewDecoder bounds the decoder to maxGens concurrent generations (<=0 -> 64).
@@ -751,7 +767,7 @@ func (d *Decoder) AddRepair(m RepairMeta, coded []byte) []Recovered {
 		}
 	}
 	gs.repairIDs[m.Seed] = struct{}{}
-	gs.repairs = append(gs.repairs, repairRow{seed: m.Seed, coded: append([]byte(nil), coded...)})
+	gs.repairs = append(gs.repairs, repairRow{seed: m.Seed, coded: append([]byte(nil), coded...), mixed: m.Mixed})
 	gs.last = d.now()
 	return d.trySolve(m.Gen, gs)
 }
@@ -787,7 +803,7 @@ func (d *Decoder) trySolve(gen uint32, gs *genState) []Recovered {
 		rhs = append(rhs, sym)
 	}
 	for _, rp := range gs.repairs {
-		rows = append(rows, genCoeffs(rp.seed, gs.k))
+		rows = append(rows, coeffsFor(rp.seed, gs.k, rp.mixed))
 		rhs = append(rhs, rp.coded)
 	}
 

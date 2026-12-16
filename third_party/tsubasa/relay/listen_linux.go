@@ -35,7 +35,8 @@ const udpSocketBuffer = 8 << 20 // 8 MiB
 // setUDPBuffers enlarges a wire socket's send/receive buffers. On Linux it first
 // tries the privileged *BUFFORCE setsockopts, which bypass net.core.{r,w}mem_max
 // when the process has CAP_NET_ADMIN (root) — so big buffers work without a sysctl
-// bump — and falls back to the capped setters otherwise.
+// bump — and falls back to the capped setters otherwise (which Linux clamps to
+// its limit rather than refuse).
 func setUDPBuffers(c *net.UDPConn) {
 	var forcedR, forcedW bool
 	if rc, err := c.SyscallConn(); err == nil {
@@ -45,10 +46,10 @@ func setUDPBuffers(c *net.UDPConn) {
 		})
 	}
 	if !forcedR {
-		_ = c.SetReadBuffer(udpSocketBuffer)
+		growBuffer(c.SetReadBuffer)
 	}
 	if !forcedW {
-		_ = c.SetWriteBuffer(udpSocketBuffer)
+		growBuffer(c.SetWriteBuffer)
 	}
 }
 

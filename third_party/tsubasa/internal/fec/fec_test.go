@@ -208,3 +208,66 @@ func TestDecoderDeduplicatesAndBoundsRepairs(t *testing.T) {
 		t.Fatalf("repair state grew past cap: got %d, want %d", len(gs.repairs), max)
 	}
 }
+
+// A generation decodes from exactly as many repairs as it lost symbols, however
+// many that is: repair equations are independent. Seeds in an arithmetic
+// progression with the GF(2)-linear coefficients of genCoeffs made a score of
+// repairs dependent more often than not, and more than 33 always; hashed seeds
+// keep genCoeffs independent up to some 30 repairs, and the mixed coefficients
+// beyond.
+func TestExactlyEnoughRepairsDecode(t *testing.T) {
+	cases := []struct {
+		mixed bool
+		lost  []int
+	}{
+		{false, []int{1, 4, 8, 16, 24}},
+		{true, []int{1, 8, 24, 48, 80}},
+	}
+	for _, cs := range cases {
+		for _, m := range cs.lost {
+			const k, trials = 100, 200
+			rng := rand.New(rand.NewSource(int64(m)))
+			ok := 0
+			for trial := 0; trial < trials; trial++ {
+				src := make([][]byte, k)
+				for i := range src {
+					src[i] = make([]byte, 100+rng.Intn(600))
+					rng.Read(src[i])
+				}
+				enc := NewEncoder()
+				enc.Mixed = cs.mixed
+				for _, s := range src {
+					enc.AddSource(s)
+				}
+				metas, coded := enc.Seal(m)
+				lost := rng.Perm(k)[:m]
+				gone := make(map[int]bool, m)
+				for _, i := range lost {
+					gone[i] = true
+				}
+				dec := NewDecoder(1)
+				for i, s := range src {
+					if !gone[i] {
+						dec.AddSource(0, i, s)
+					}
+				}
+				got := 0
+				for r := range metas {
+					for _, rec := range dec.AddRepair(metas[r], coded[r]) {
+						if rec.Reconstructed && bytes.Equal(rec.Payload, src[rec.Idx]) {
+							got++
+						}
+					}
+				}
+				if got == m {
+					ok++
+				}
+			}
+			// Random equations over GF(256) are dependent some 0.4 % of the time.
+			t.Logf("mixed %v, %d of %d lost: decoded %d of %d from exactly %d repairs", cs.mixed, m, k, ok, trials, m)
+			if ok < trials*97/100 {
+				t.Errorf("mixed %v, %d of %d lost: decoded %d of %d generations from exactly enough repairs", cs.mixed, m, k, ok, trials)
+			}
+		}
+	}
+}

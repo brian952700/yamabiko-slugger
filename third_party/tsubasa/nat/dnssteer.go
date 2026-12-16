@@ -12,10 +12,11 @@ const maxDNSMappings = 1 << 16
 
 // DNSSteer implements the "smart" app bucket's DNS behaviour. A smart flow
 // rides the tunnel like a proxied flow, but its DNS queries are redirected to a
-// chosen overseas resolver: since the query egresses abroad AND is addressed to
-// a foreign resolver, the app gets geographically-correct foreign answers
-// (e.g. a game resolves to its overseas servers) instead of the China-tuned
-// result its configured resolver would return.
+// chosen resolver beyond the tunnel: since the query leaves from the server's
+// end AND is addressed to a resolver there, the app gets the answers a client
+// at the server's end would (e.g. a game resolves to the servers nearest the
+// exit) instead of the locally tuned result its configured resolver would
+// return.
 //
 // Query rewrites an outbound DNS packet's destination to the resolver and
 // remembers the address the app originally used; Reply restores that address on

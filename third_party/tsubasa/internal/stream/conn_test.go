@@ -1,0 +1,1551 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+package stream
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"io"
+	mrand "math/rand"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+// simLink is one direction of an emulated path: a rate it serialises packets
+// at, a queue that drops what would wait longer than queueLimit, a one-way
+// delay, random loss, and a hook to drop chosen packets. Packets arrive in the
+// order they were sent, as on a path that does not reorder.
+type simLink struct {
+	once       sync.Once
+	fifo       chan timedPacket
+	mu         sync.Mutex
+	rate       float64 // bytes per second; 0: no limit
+	delay      time.Duration
+	loss       float64
+	queueLimit time.Duration
+	rng        *mrand.Rand
+	nextFree   time.Time
+	drop       func(p []byte) bool
+	deliver    func([]byte)
+	sent, lost int
+	// slowShare of the packets take a second path, slowExtra longer than the
+	// first: reordering, as packets spread over source ports would see.
+	slowShare float64
+	slowExtra time.Duration
+	// hold, when set, keeps a packet back this much longer than the path would.
+	hold func(p []byte) time.Duration
+}
+
+func (l *simLink) send(p []byte) error {
+	l.mu.Lock()
+	l.sent++
+	if l.rng.Float64() < l.loss || (l.drop != nil && l.drop(p)) {
+		l.lost++
+		l.mu.Unlock()
+		return nil
+	}
+	now := time.Now()
+	start := now
+	if l.nextFree.After(start) {
+		start = l.nextFree
+	}
+	if l.queueLimit > 0 && start.Sub(now) > l.queueLimit {
+		l.lost++
+		l.mu.Unlock()
+		return nil
+	}
+	if l.rate > 0 {
+		start = start.Add(time.Duration(float64(len(p)) / l.rate * float64(time.Second)))
+	}
+	l.nextFree = start
+	arrive := start.Add(l.delay)
+	// Under the lock still: a test sets hold and the slow share under it.
+	extra := time.Duration(0)
+	if l.hold != nil {
+		extra = l.hold(p)
+	}
+	if extra == 0 && l.slowShare > 0 && l.rng.Float64() < l.slowShare {
+		extra = l.slowExtra
+	}
+	l.mu.Unlock()
+	if extra > 0 {
+		cp := append([]byte(nil), p...)
+		time.AfterFunc(time.Until(arrive.Add(extra)), func() {
+			l.mu.Lock()
+			d := l.deliver
+			l.mu.Unlock()
+			d(cp)
+		})
+		return nil
+	}
+	l.once.Do(func() {
+		l.fifo = make(chan timedPacket, 1<<16)
+		go l.run()
+	})
+	l.fifo <- timedPacket{append([]byte(nil), p...), arrive}
+	return nil
+}
+
+type timedPacket struct {
+	p      []byte
+	arrive time.Time
+}
+
+// run delivers in order, each packet at its time (or as soon after as the
+// clock allows: what is due together goes together).
+func (l *simLink) run() {
+	for tp := range l.fifo {
+		if d := time.Until(tp.arrive); d > 0 {
+			time.Sleep(d)
+		}
+		l.mu.Lock()
+		deliver := l.deliver
+		l.mu.Unlock()
+		deliver(tp.p)
+	}
+}
+
+type pathSpec struct {
+	rate       float64
+	delay      time.Duration
+	loss       float64
+	queueLimit time.Duration
+}
+
+// pair connects a client and a server over two simLinks.
+func pair(t testing.TB, p pathSpec, mut func(*Config)) (*Conn, *Conn, *simLink, *simLink) {
+	t.Helper()
+	up := &simLink{rate: p.rate, delay: p.delay, loss: p.loss, queueLimit: p.queueLimit, rng: mrand.New(mrand.NewSource(1))}
+	down := &simLink{rate: p.rate, delay: p.delay, loss: p.loss, queueLimit: p.queueLimit, rng: mrand.New(mrand.NewSource(2))}
+	ccfg := Config{Client: true, Send: up.send, MaxPacket: func() int { return 1300 }}
+	scfg := Config{Client: false, Send: down.send, MaxPacket: func() int { return 1300 }}
+	if mut != nil {
+		mut(&ccfg)
+		mut(&scfg)
+	}
+	cl, sv := New(ccfg), New(scfg)
+	up.deliver, down.deliver = sv.Receive, cl.Receive
+	t.Cleanup(func() { cl.Close(); sv.Close() })
+	return cl, sv, up, down
+}
+
+func randomBytes(n int) []byte {
+	b := make([]byte, n)
+	_, _ = rand.Read(b)
+	return b
+}
+
+func accept(t *testing.T, c *Conn, within time.Duration) *Stream {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), within)
+	defer cancel()
+	s, err := c.Accept(ctx)
+	if err != nil {
+		t.Fatalf("accept: %v", err)
+	}
+	return s
+}
+
+// timedAttempts is how often, at most, a measurement that depends on the
+// machine keeping time is tried.
+const timedAttempts = 3
+
+// timed runs a measurement of a simulated path. The paths here run in real
+// time: on a machine that is busy, or a small one shared with others, a path
+// delivers late what it was to deliver on time, and a rate or a count comes
+// out wrong for that reason alone. attempt says what it found wrong, or
+// nothing. The test passes once need attempts of timedAttempts have found
+// nothing, and fails, with what the others found, when that many no longer
+// can.
+//
+// need is 1 where the fault a test is for shows at every attempt, and 2
+// where a faulty build gets through an attempt now and then: tried with the
+// faults named at each test.
+func timed(t *testing.T, need int, attempt func() string) {
+	t.Helper()
+	var found []string
+	passed := 0
+	for i := 0; i < timedAttempts && passed+timedAttempts-i >= need; i++ {
+		why := attempt()
+		if why != "" {
+			found = append(found, why)
+			continue
+		}
+		if passed++; passed == need {
+			if len(found) > 0 {
+				t.Logf("%d of %d attempts passed; the others: %s", passed, i+1, strings.Join(found, "; "))
+			}
+			return
+		}
+	}
+	t.Fatalf("%d of %d attempts passed, %d needed: %s", passed, passed+len(found), need, strings.Join(found, "; "))
+}
+
+// A bulk transfer over a lossy, rate-limited path arrives whole and keeps most
+// of the rate: random loss must not slow the sender down.
+func TestBulkTransferUnderLossKeepsTheRate(t *testing.T) {
+	const size = 6 << 20
+	rate := 20e6 / 8 // 20 Mbit/s
+	cl, sv, up, down := pair(t, pathSpec{rate: rate, delay: 50 * time.Millisecond, loss: 0.05, queueLimit: 100 * time.Millisecond}, nil)
+	data := randomBytes(size)
+	st, err := cl.Open("bulk.test:80")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		_, _ = st.Write(data)
+		_ = st.CloseWrite()
+	}()
+	ss := accept(t, sv, 5*time.Second)
+	if ss.Addr() != "bulk.test:80" {
+		t.Fatalf("addr %q", ss.Addr())
+	}
+	start := time.Now()
+	got, err := io.ReadAll(ss)
+	took := time.Since(start)
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if !bytes.Equal(got, data) {
+		t.Fatalf("data differs: got %d bytes", len(got))
+	}
+	mbps := float64(size) * 8 / took.Seconds() / 1e6
+	up.mu.Lock()
+	down.mu.Lock()
+	t.Logf("%d MB in %v: %.1f Mbit/s of 20; up lost %d/%d, down lost %d/%d; %+v",
+		size>>20, took.Round(time.Millisecond), mbps, up.lost, up.sent, down.lost, down.sent, cl.Stats())
+	down.mu.Unlock()
+	up.mu.Unlock()
+	if mbps < 0.6*20 {
+		t.Fatalf("%.1f Mbit/s is under 60%% of the path's 20", mbps)
+	}
+}
+
+// Many streams at once, both ways: every byte comes back as it went.
+func TestManyStreamsEchoBothWays(t *testing.T) {
+	cl, sv, _, _ := pair(t, pathSpec{rate: 50e6 / 8, delay: 20 * time.Millisecond, loss: 0.03, queueLimit: 50 * time.Millisecond}, nil)
+	go func() {
+		for {
+			s, err := sv.Accept(context.Background())
+			if err != nil {
+				return
+			}
+			go func() {
+				_, _ = io.Copy(s, s)
+				_ = s.CloseWrite()
+			}()
+		}
+	}()
+	var wg sync.WaitGroup
+	errs := make(chan error, 40)
+	for i := 0; i < 40; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			data := randomBytes(mrand.Intn(300 << 10))
+			s, err := cl.Open("echo.test:7")
+			if err != nil {
+				errs <- err
+				return
+			}
+			go func() {
+				_, _ = s.Write(data)
+				_ = s.CloseWrite()
+			}()
+			got, err := io.ReadAll(s)
+			if err != nil {
+				errs <- err
+				return
+			}
+			if !bytes.Equal(got, data) {
+				errs <- errors.New("echo differs")
+			}
+		}(i)
+	}
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(30 * time.Second):
+		dump(t, "client", cl)
+		dump(t, "server", sv)
+		t.Fatal("echoes did not finish in 30 s")
+	}
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+}
+
+// What the opener writes at once reaches the far end in one trip, with the
+// address: nothing waits for an answer first.
+func TestOpenAndFirstBytesTakeOneTrip(t *testing.T) {
+	const oneWay = 100 * time.Millisecond
+	cl, sv, _, _ := pair(t, pathSpec{delay: oneWay}, nil)
+	start := time.Now()
+	s, err := cl.Open("example.com:443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Write([]byte("hello")); err != nil {
+		t.Fatal(err)
+	}
+	ss := accept(t, sv, 2*time.Second)
+	buf := make([]byte, 5)
+	if _, err := io.ReadFull(ss, buf); err != nil {
+		t.Fatal(err)
+	}
+	took := time.Since(start)
+	if string(buf) != "hello" || ss.Addr() != "example.com:443" {
+		t.Fatalf("got %q for %q", buf, ss.Addr())
+	}
+	if took > oneWay+60*time.Millisecond {
+		t.Fatalf("first bytes took %v over a %v one-way path", took, oneWay)
+	}
+}
+
+func TestResetReachesThePeer(t *testing.T) {
+	cl, sv, _, _ := pair(t, pathSpec{delay: 10 * time.Millisecond, loss: 0.1}, nil)
+	s, _ := cl.Open("x:1")
+	_, _ = s.Write([]byte("abc"))
+	ss := accept(t, sv, 2*time.Second)
+	buf := make([]byte, 3)
+	if _, err := io.ReadFull(ss, buf); err != nil {
+		t.Fatal(err)
+	}
+	s.Reset(9)
+	_ = ss.SetReadDeadline(time.Now().Add(3 * time.Second))
+	if _, err := ss.Read(buf); !errors.Is(err, ErrReset) {
+		t.Fatalf("read after the peer's reset: %v", err)
+	}
+}
+
+// A reader that stops holds the writer back at the window; once it reads, all of it comes.
+func TestFlowControlHoldsAndReleases(t *testing.T) {
+	small := func(c *Config) { c.StreamWindow, c.ConnWindow, c.SendBuffer = 64<<10, 256<<10, 64<<10 }
+	cl, sv, _, _ := pair(t, pathSpec{delay: 5 * time.Millisecond}, small)
+	data := randomBytes(1 << 20)
+	s, _ := cl.Open("x:1")
+	wrote := make(chan int, 1)
+	go func() {
+		n, _ := s.Write(data)
+		_ = s.CloseWrite()
+		wrote <- n
+	}()
+	ss := accept(t, sv, 2*time.Second)
+	select {
+	case n := <-wrote:
+		t.Fatalf("the writer finished (%d bytes) though nothing was read", n)
+	case <-time.After(500 * time.Millisecond):
+	}
+	got, err := io.ReadAll(ss)
+	if err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("read %d bytes, err %v", len(got), err)
+	}
+	if n := <-wrote; n != len(data) {
+		t.Fatalf("wrote %d", n)
+	}
+}
+
+// The packet with the FIN is lost: the probe timeout sends it again.
+func TestLostTailIsRecovered(t *testing.T) {
+	cl, sv, up, _ := pair(t, pathSpec{delay: 30 * time.Millisecond}, nil)
+	var once sync.Once
+	up.drop = func(p []byte) bool {
+		_, fs, err := parsePacket(p)
+		if err != nil {
+			return false
+		}
+		for _, f := range fs {
+			if f.typ == fStream && f.fin {
+				dropped := false
+				once.Do(func() { dropped = true })
+				return dropped
+			}
+		}
+		return false
+	}
+	s, _ := cl.Open("x:1")
+	_, _ = s.Write([]byte("the end"))
+	_ = s.CloseWrite()
+	ss := accept(t, sv, 2*time.Second)
+	start := time.Now()
+	got, err := io.ReadAll(ss)
+	if err != nil || string(got) != "the end" {
+		t.Fatalf("got %q, %v", got, err)
+	}
+	t.Logf("recovered the lost FIN in %v", time.Since(start).Round(time.Millisecond))
+	if time.Since(start) > 3*time.Second {
+		t.Fatal("too slow to recover the tail")
+	}
+}
+
+// Heavy loss both ways: still every byte, in order.
+func TestHeavyLossStillDelivers(t *testing.T) {
+	cl, sv, _, _ := pair(t, pathSpec{rate: 10e6 / 8, delay: 40 * time.Millisecond, loss: 0.2, queueLimit: 100 * time.Millisecond}, nil)
+	data := randomBytes(800 << 10)
+	s, _ := cl.Open("x:1")
+	go func() {
+		_, _ = s.Write(data)
+		_ = s.CloseWrite()
+	}()
+	ss := accept(t, sv, 5*time.Second)
+	got, err := io.ReadAll(ss)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sha256.Sum256(got) != sha256.Sum256(data) {
+		t.Fatalf("data differs (%d bytes)", len(got))
+	}
+}
+
+// dump logs a connection's streams, for a test that stalls.
+func dump(t *testing.T, name string, c *Conn) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	t.Logf("%s: inflight %d cwnd %d unacked %d ctrl %d connSent %d connPeerMax %d probes %d pto %d",
+		name, c.inflight, c.cc.cwnd(), len(c.unacked), len(c.ctrl), c.connSent, c.connPeerMax, c.probesDue, c.ptoCount)
+	for id, s := range c.streams {
+		s.mu.Lock()
+		t.Logf("  %s stream %d local %v addr %q: send base %d next %d buf %d wclosed %v finSent %v finAcked %v retx %v peerMax %d open %v/%v | recv next %d high %d max %d fin %v/%d segs %d readBuf %d consumed %d err %v",
+			name, id, s.local, s.addr, s.sendBase, s.sendNext, s.sendQ.len(), s.writeClosed, s.finSent, s.finAcked, s.retx.r, s.peerMax, s.openSent, s.openAcked,
+			s.recvNext, s.recvHigh, s.recvMax, s.finRecv, s.recvFinOff, len(s.segs), s.readQ.len(), s.consumed, s.err)
+		s.mu.Unlock()
+	}
+}
+
+// A FIN sent alone is lost while another stream keeps the connection busy, so
+// it is found lost by later packets, not by a timeout: it must go again.
+func TestLostLoneFINIsSentAgain(t *testing.T) {
+	cl, sv, up, _ := pair(t, pathSpec{rate: 20e6 / 8, delay: 20 * time.Millisecond, queueLimit: 50 * time.Millisecond}, nil)
+	var dropOnce sync.Once
+	var armed sync.Mutex
+	arm := false
+	up.drop = func(p []byte) bool {
+		armed.Lock()
+		a := arm
+		armed.Unlock()
+		if !a {
+			return false
+		}
+		_, fs, err := parsePacket(p)
+		if err != nil {
+			return false
+		}
+		for _, f := range fs {
+			if f.typ == fStream && f.fin && len(f.data) == 0 {
+				dropped := false
+				dropOnce.Do(func() { dropped = true })
+				return dropped
+			}
+		}
+		return false
+	}
+	a, _ := cl.Open("a:1")
+	_, _ = a.Write([]byte("short"))
+	sa := accept(t, sv, 2*time.Second)
+	buf := make([]byte, 5)
+	if _, err := io.ReadFull(sa, buf); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(100 * time.Millisecond) // the data is acknowledged: the FIN will go alone
+	b, _ := cl.Open("b:1")
+	go func() { _, _ = b.Write(randomBytes(4 << 20)) }()
+	sb := accept(t, sv, 2*time.Second)
+	go func() { _, _ = io.Copy(io.Discard, sb) }()
+	time.Sleep(200 * time.Millisecond)
+	armed.Lock()
+	arm = true
+	armed.Unlock()
+	_ = a.CloseWrite()
+	_ = sa.SetReadDeadline(time.Now().Add(3 * time.Second))
+	if n, err := sa.Read(buf); err != io.EOF {
+		t.Fatalf("read %d, %v: the FIN never came", n, err)
+	}
+}
+
+func TestIdleTimeoutClosesAndKeepaliveHolds(t *testing.T) {
+	cfg := func(c *Config) { c.IdleTimeout = 600 * time.Millisecond }
+	cl, sv, _, _ := pair(t, pathSpec{delay: 10 * time.Millisecond}, cfg)
+	s, _ := cl.Open("x:1")
+	_, _ = s.Write([]byte("hi"))
+	accept(t, sv, time.Second)
+	select {
+	case <-sv.Done():
+	case <-time.After(3 * time.Second):
+		t.Fatal("an idle connection did not close")
+	}
+
+	ka := func(c *Config) { c.IdleTimeout, c.Keepalive = 600*time.Millisecond, 150*time.Millisecond }
+	cl2, sv2, _, _ := pair(t, pathSpec{delay: 10 * time.Millisecond}, ka)
+	s2, _ := cl2.Open("x:1")
+	_, _ = s2.Write([]byte("hi"))
+	accept(t, sv2, time.Second)
+	select {
+	case <-sv2.Done():
+		t.Fatal("keepalives did not hold an open stream's connection")
+	case <-cl2.Done():
+		t.Fatal("keepalives did not hold an open stream's connection")
+	case <-time.After(2 * time.Second):
+	}
+}
+
+// After an idle spell with only pings crossing, a transfer goes at the path's
+// rate again: what pings measure must not stand for the path's rate.
+func TestRateRecoversAfterIdlePings(t *testing.T) {
+	cl, sv, _, _ := pair(t, pathSpec{rate: 40e6 / 8, delay: 2 * time.Millisecond, queueLimit: 20 * time.Millisecond}, nil)
+	s, _ := cl.Open("x:1")
+	ss := (*Stream)(nil)
+	transfer := func(n int) time.Duration {
+		data := randomBytes(n)
+		start := time.Now()
+		go func() { _, _ = s.Write(data) }()
+		if ss == nil {
+			ss = accept(t, sv, 2*time.Second)
+		}
+		got := make([]byte, n)
+		_ = ss.SetReadDeadline(time.Now().Add(20 * time.Second))
+		if _, err := io.ReadFull(ss, got); err != nil {
+			t.Fatalf("read: %v\nclient: %s", err, cl.Dump())
+		}
+		return time.Since(start)
+	}
+	first := transfer(2 << 20)
+	for i := 0; i < 30; i++ {
+		cl.Ping()
+		time.Sleep(20 * time.Millisecond)
+	}
+	second := transfer(2 << 20)
+	t.Logf("2 MB before the pings %v, after %v; %s", first.Round(time.Millisecond), second.Round(time.Millisecond), cl.Dump())
+	if second > 2*first+200*time.Millisecond {
+		t.Fatalf("after idle pings the transfer took %v, against %v before", second, first)
+	}
+}
+
+// Pings whose acknowledgements come back late (the path stalled) must not be
+// taken for the path's rate: a packet with no data in it measures the sender's
+// pause.
+func TestLatePingAcksDoNotLowerTheRate(t *testing.T) {
+	cl, sv, _, down := pair(t, pathSpec{rate: 40e6 / 8, delay: 2 * time.Millisecond, queueLimit: 20 * time.Millisecond}, nil)
+	s, _ := cl.Open("x:1")
+	data := randomBytes(2 << 20)
+	go func() { _, _ = s.Write(data) }()
+	ss := accept(t, sv, 2*time.Second)
+	if _, err := io.ReadFull(ss, make([]byte, len(data))); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	before := cl.Stats().Bandwidth
+	for i := 0; i < 15; i++ { // rounds go by with nothing but pings
+		cl.Ping()
+		time.Sleep(15 * time.Millisecond)
+	}
+	var stall sync.Mutex
+	var held [][]byte
+	holding := true
+	deliver := down.deliver
+	down.mu.Lock()
+	down.deliver = func(p []byte) {
+		stall.Lock()
+		defer stall.Unlock()
+		if holding {
+			held = append(held, p)
+			return
+		}
+		deliver(p)
+	}
+	down.mu.Unlock()
+	cl.Ping()
+	time.Sleep(800 * time.Millisecond) // the acknowledgements wait, as on a path that stalled
+	stall.Lock()
+	holding = false
+	for _, p := range held {
+		deliver(p)
+	}
+	stall.Unlock()
+	time.Sleep(50 * time.Millisecond)
+	after := cl.Stats().Bandwidth
+	t.Logf("rate estimate %.0f before, %.0f after %d late acknowledgements", before, after, len(held))
+	if after < before/2 {
+		t.Fatalf("late acknowledgements of pings cut the rate estimate from %.0f to %.0f", before, after)
+	}
+}
+
+// Which packets stand for the path's rate: one with stream data in it, sent
+// while the sender had more, does; a ping, probe or window update does not.
+func TestDatalessPacketsAreAppLimited(t *testing.T) {
+	c := newConn(Config{Client: true, Send: func([]byte) error { return nil }})
+	now := time.Now()
+	c.pingDue = true
+	if sent, _ := c.sendPacket(now, 1200, true); !sent {
+		t.Fatal("the ping did not go")
+	}
+	s, err := c.Open("x:1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.sendQ.push(randomBytes(4000)) // as Write leaves it
+	if sent, _ := c.sendPacket(now, 1200, true); !sent {
+		t.Fatal("the data did not go")
+	}
+	c.ctrl = append(c.ctrl, ctrlFrame{typ: fMaxData, id: 0, max: 1 << 30})
+	s.sendQ.reset()
+	s.sendNext = s.sendBase
+	s.openSent = true
+	if sent, _ := c.sendPacket(now, 1200, true); !sent {
+		t.Fatal("the window update did not go")
+	}
+	if len(c.unacked) != 3 {
+		t.Fatalf("%d packets tracked, want 3", len(c.unacked))
+	}
+	for i, want := range []bool{true, false, true} {
+		if c.unacked[i].appLimited != want {
+			t.Errorf("packet %d (%v): app-limited %v, want %v", i, c.unacked[i].frames, c.unacked[i].appLimited, want)
+		}
+	}
+}
+
+// With SendBatch, what a turn sends goes in one call, and a lossy transfer
+// still arrives whole at the path's rate.
+func TestBatchedSending(t *testing.T) {
+	spec := pathSpec{rate: 20e6 / 8, delay: 30 * time.Millisecond, loss: 0.05, queueLimit: 60 * time.Millisecond}
+	var calls, pkts atomic.Int64
+	batched := func(c *Config) {
+		send := c.Send
+		c.SendBatch = func(ps [][]byte) error {
+			calls.Add(1)
+			pkts.Add(int64(len(ps)))
+			for _, p := range ps {
+				_ = send(p)
+			}
+			return nil
+		}
+	}
+	cl, sv, _, _ := pair(t, spec, batched)
+	data := randomBytes(3 << 20)
+	s, _ := cl.Open("x:1")
+	go func() {
+		_, _ = s.Write(data)
+		_ = s.CloseWrite()
+	}()
+	ss := accept(t, sv, 2*time.Second)
+	got, err := io.ReadAll(ss)
+	if err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("got %d bytes, %v", len(got), err)
+	}
+	if calls.Load() == 0 || pkts.Load() <= calls.Load() {
+		t.Fatalf("%d packets in %d calls: nothing was batched", pkts.Load(), calls.Load())
+	}
+	t.Logf("%d packets in %d calls", pkts.Load(), calls.Load())
+}
+
+// A round trip shorter than the clock can tell is still one: before, a
+// sample of zero was thrown away and on a fast path none was ever taken.
+func TestRoundTripsBelowTheClocksResolutionCount(t *testing.T) {
+	c := newConn(Config{Client: true, Send: func([]byte) error { return nil }})
+	now := time.Now()
+	c.pingDue = true
+	if sent, _ := c.sendPacket(now, 1200, true); !sent {
+		t.Fatal("nothing sent")
+	}
+	f := frame{typ: fAck, ranges: []ackRange{{c.pn, c.pn}}}
+	c.onAck(&f, now) // acknowledged within the same clock reading
+	if c.srtt <= 0 {
+		t.Fatalf("srtt %v after an acknowledgement", c.srtt)
+	}
+}
+
+var lastTailDump [2]string
+
+// The last data packet of a burst is lost: with tail repairs the receiver
+// rebuilds it a one-way trip after the burst, where without them it waits
+// for the sender to find the loss and send it again, a round trip and more.
+func TestTailRepairRebuildsALostTail(t *testing.T) {
+	const oneWay = 40 * time.Millisecond
+	run := func(repair bool) (time.Duration, uint64) {
+		cfg := func(c *Config) { c.TailRepair = repair }
+		cl, sv, up, _ := pair(t, pathSpec{rate: 20e6 / 8, delay: oneWay, loss: 0.05, queueLimit: 100 * time.Millisecond}, cfg)
+		s, _ := cl.Open("x:1")
+		ss := (*Stream)(nil)
+		// Warm up: the loss rate is measured, and the path's round trip.
+		warm := randomBytes(1 << 20)
+		go func() { _, _ = s.Write(warm) }()
+		ss = accept(t, sv, 2*time.Second)
+		if _, err := io.ReadFull(ss, make([]byte, len(warm))); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(300 * time.Millisecond)
+		up.mu.Lock()
+		up.loss = 0
+		end := uint64(len(warm)) + 20000
+		var once sync.Once
+		up.drop = func(p []byte) bool {
+			_, fs, err := parsePacket(p)
+			if err != nil {
+				return false
+			}
+			for _, f := range fs {
+				if f.typ == fStream && len(f.data) > 0 && f.off+uint64(len(f.data)) == end {
+					dropped := false
+					once.Do(func() { dropped = true })
+					return dropped
+				}
+			}
+			return false
+		}
+		up.mu.Unlock()
+		start := time.Now()
+		if _, err := s.Write(randomBytes(20000)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.ReadFull(ss, make([]byte, 20000)); err != nil {
+			t.Fatal(err)
+		}
+		took := time.Since(start)
+		if repair {
+			lastTailDump = [2]string{cl.Dump(), sv.Dump()}
+		}
+		time.Sleep(20 * time.Millisecond) // for the loop to publish its counts
+		rebuilt := sv.Stats().TailRebuilt
+		cl.Close()
+		sv.Close()
+		return took, rebuilt
+	}
+	with, rebuilt := run(true)
+	without, _ := run(false)
+	t.Logf("burst with its last packet lost: %v with tail repairs (%d rebuilt), %v without", with, rebuilt, without)
+	// The burst takes 8 ms to serialise at 20 Mbit/s; then the quiet time and
+	// the repairs. Without them: the time threshold, 9/8 of a round trip, and
+	// the trip back.
+	if rebuilt == 0 || with > oneWay+45*time.Millisecond || with > without/2 {
+		t.Logf("sender: %s\nreceiver: %s", lastTailDump[0], lastTailDump[1])
+		t.Fatalf("with repairs the burst took %v (%d rebuilt), over a %v one-way path", with, rebuilt, oneWay)
+	}
+	if without < 2*oneWay {
+		t.Fatalf("without repairs the lost packet came back in %v: the test lost nothing", without)
+	}
+}
+
+// A reader that closes its end of a stream the peer is still sending on stops
+// the peer: its writes fail with a reset, as a TCP sender's would.
+func TestClosingStopsThePeersSending(t *testing.T) {
+	cl, sv, _, _ := pair(t, pathSpec{rate: 40e6 / 8, delay: 20 * time.Millisecond, queueLimit: 50 * time.Millisecond}, nil)
+	s, _ := cl.Open("x:1")
+	_, _ = s.Write([]byte("GET /big"))
+	ss := accept(t, sv, 2*time.Second)
+	werr := make(chan error, 1)
+	go func() {
+		buf := make([]byte, 256<<10)
+		for i := 0; i < 400; i++ { // 100 MB: far more than the test waits for
+			if _, err := ss.Write(buf); err != nil {
+				werr <- err
+				return
+			}
+		}
+		werr <- nil
+	}()
+	if _, err := io.ReadFull(s, make([]byte, 1<<20)); err != nil {
+		t.Fatal(err)
+	}
+	_ = s.Close()
+	select {
+	case err := <-werr:
+		if !errors.Is(err, ErrReset) {
+			t.Fatalf("the sender's write ended with %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the sender was still sending 5 s after the reader closed")
+	}
+}
+
+// Pieces of a stream that overlap, repeat and arrive in any order come out as
+// the stream, once.
+func TestReassemblyOfOverlappingPieces(t *testing.T) {
+	rng := mrand.New(mrand.NewSource(5))
+	for round := 0; round < 50; round++ {
+		c := newConn(Config{Send: func([]byte) error { return nil }})
+		s := newStream(c, 2, "x:1", false)
+		data := randomBytes(20000 + rng.Intn(80000))
+		type piece struct{ off, end int }
+		var pieces []piece
+		for covered := 0; covered < len(data); {
+			n := 1 + rng.Intn(3000)
+			start := max(0, covered-rng.Intn(1500)) // overlapping what came before
+			end := min(len(data), start+n)
+			pieces = append(pieces, piece{start, end})
+			covered = max(covered, end)
+		}
+		for i := 0; i < len(pieces)/4; i++ { // and some again
+			pieces = append(pieces, pieces[rng.Intn(len(pieces))])
+		}
+		rng.Shuffle(len(pieces), func(i, j int) { pieces[i], pieces[j] = pieces[j], pieces[i] })
+		for _, p := range pieces {
+			c.onStreamData(s, uint64(p.off), data[p.off:p.end], p.end == len(data))
+		}
+		got := s.readQ.appendAt(nil, 0, s.readQ.len())
+		if !bytes.Equal(got, data) || len(s.segs) != 0 {
+			t.Fatalf("round %d: %d bytes delivered of %d, %d segments left", round, len(got), len(data), len(s.segs))
+		}
+	}
+	// A retransmission that starts where a shorter piece did and goes further:
+	// the longer one is what fills the stream.
+	c := newConn(Config{Send: func([]byte) error { return nil }})
+	s := newStream(c, 2, "x:1", false)
+	data := randomBytes(3000)
+	for _, p := range [][2]int{{1000, 1500}, {1000, 2000}, {0, 1000}, {2000, 3000}} {
+		c.onStreamData(s, uint64(p[0]), data[p[0]:p[1]], p[1] == len(data))
+	}
+	if got := s.readQ.appendAt(nil, 0, s.readQ.len()); !bytes.Equal(got, data) {
+		t.Fatalf("a longer copy at the same offset was not kept: %d bytes of %d", len(got), len(data))
+	}
+}
+
+// Short responses on a lossy path, after a transfer that measured it: bursts
+// too short to fill the path measure how fast they were sent, not the path,
+// and the rate estimate must not shrink round after round on them.
+func TestShortBurstsDoNotShrinkTheRate(t *testing.T) {
+	cl, sv, _, _ := pair(t, pathSpec{rate: 20e6 / 8, delay: 30 * time.Millisecond, loss: 0.2, queueLimit: 60 * time.Millisecond}, nil)
+	s, _ := cl.Open("x:1")
+	_, _ = s.Write([]byte{1})
+	ss := accept(t, sv, 2*time.Second)
+	if _, err := io.ReadFull(ss, make([]byte, 1)); err != nil {
+		t.Fatal(err)
+	}
+	warm := randomBytes(3 << 20)
+	go func() { _, _ = ss.Write(warm) }()
+	if _, err := io.ReadFull(s, make([]byte, len(warm))); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	before := sv.Stats().Bandwidth
+	go func() {
+		buf := make([]byte, 1)
+		for {
+			if _, err := io.ReadFull(ss, buf); err != nil {
+				return
+			}
+			_, _ = ss.Write(make([]byte, 16<<10))
+		}
+	}()
+	for i := 0; i < 60; i++ {
+		_, _ = s.Write([]byte{1})
+		if _, err := io.ReadFull(s, make([]byte, 16<<10)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	time.Sleep(50 * time.Millisecond)
+	after := sv.Stats().Bandwidth
+	t.Logf("rate estimate %.0f after the transfer, %.0f after 60 short responses", before, after)
+	if after < before/2 {
+		t.Fatalf("short responses shrank the rate estimate from %.0f to %.0f", before, after)
+	}
+}
+
+// In ProbeRTT the sender holds itself to half the path's worth: what it sends
+// then says nothing of the path's rate.
+func TestProbeRTTPacketsAreAppLimited(t *testing.T) {
+	c := newConn(Config{Client: true, Send: func([]byte) error { return nil }})
+	s, _ := c.Open("x:1")
+	s.sendQ.push(randomBytes(4000))
+	c.cc.mode = bbrProbeRTT
+	if sent, _ := c.sendPacket(time.Now(), 1200, true); !sent {
+		t.Fatal("nothing sent")
+	}
+	if p := c.unacked[len(c.unacked)-1]; !p.appLimited {
+		t.Fatal("a data packet sent in ProbeRTT counted as a measure of the path")
+	}
+}
+
+// A burst of one small packet is protected even with the repair budget spent,
+// up to smallPerSec a second; a full-sized one is not.
+func TestSmallPacketsAreProtectedOutsideTheBudget(t *testing.T) {
+	burst := func(c *Conn, s *Stream, n int, now time.Time) uint64 {
+		before := c.tail.repairs
+		s.sendQ.push(randomBytes(n))
+		if sent, _ := c.sendPacket(now, 1300, true); !sent {
+			t.Fatal("nothing sent")
+		}
+		c.tail.budget = 0
+		c.tailOnIdle(now)
+		c.tailOnTimer(now.Add(time.Second), 1300)
+		return c.tail.repairs - before
+	}
+	c := newConn(Config{Client: true, TailRepair: true, Send: func([]byte) error { return nil }})
+	c.tail.lossEWMA = 0.1
+	s, _ := c.Open("x:1")
+	now := time.Now()
+	if got := burst(c, s, 60, now); got == 0 {
+		t.Fatal("a small request went unprotected with the budget spent")
+	}
+	if got := burst(c, s, 1200, now.Add(2*time.Second)); got != 0 {
+		t.Fatalf("a full-sized packet got %d repairs with the budget spent", got)
+	}
+	// The allowance: at most smallPerSec in a second.
+	at := now.Add(10 * time.Second)
+	protected := 0
+	for i := 0; i < 2*smallPerSec; i++ {
+		if burst(c, s, 60, at) > 0 {
+			protected++
+		}
+	}
+	if protected > smallPerSec+1 {
+		t.Fatalf("%d small bursts protected at one instant, over the %d a second allowed", protected, smallPerSec)
+	}
+}
+
+// Responses on a warm connection with a packet lost in the middle: the
+// repairs go out as the last of the data does -- also when pacing holds the
+// loop back at that moment, as it does for responses paced out slowly -- and
+// the response is whole in one round trip, not two.
+func TestRepairsFollowTheLastPacketAtOnce(t *testing.T) {
+	const oneWay = 60 * time.Millisecond
+	cfg := func(c *Config) { c.TailRepair = true }
+	cl, sv, _, down := pair(t, pathSpec{rate: 40e6 / 8, delay: oneWay, loss: 0.05, queueLimit: 100 * time.Millisecond}, cfg)
+	const size = 32 << 10
+	go func() {
+		s, err := sv.Accept(t.Context())
+		if err != nil {
+			return
+		}
+		buf := make([]byte, 1)
+		for {
+			if _, err := io.ReadFull(s, buf); err != nil {
+				return
+			}
+			_, _ = s.Write(make([]byte, size))
+		}
+	}()
+	s, _ := cl.Open("x:1")
+	get := func() time.Duration {
+		start := time.Now()
+		_, _ = s.Write([]byte{1})
+		if _, err := io.ReadFull(s, make([]byte, size)); err != nil {
+			t.Fatal(err)
+		}
+		return time.Since(start)
+	}
+	for i := 0; i < 20; i++ { // the loss rate and the round trip are measured
+		get()
+	}
+	time.Sleep(200 * time.Millisecond)
+	down.mu.Lock()
+	down.loss = 0
+	var mu sync.Mutex
+	n := 0
+	down.drop = func(p []byte) bool {
+		_, fs, err := parsePacket(p)
+		if err != nil {
+			return false
+		}
+		for _, f := range fs {
+			if f.typ == fStream && len(f.data) > 0 {
+				mu.Lock()
+				defer mu.Unlock()
+				n++
+				return n == 10
+			}
+		}
+		return false
+	}
+	down.mu.Unlock()
+	took := get()
+	t.Logf("a %d kB response with its 10th packet lost: %v over a %v round trip", size>>10, took, 2*oneWay)
+	if took > 2*oneWay+50*time.Millisecond {
+		t.Fatalf("the response took %v: the lost packet waited for a retransmission", took)
+	}
+}
+
+// A sender with data that the peer's window holds back is not
+// application-limited: it has data, and what it measures is the path. One
+// with nothing to send is.
+func TestFlowControlPausesAreNotAppLimited(t *testing.T) {
+	c := newConn(Config{Client: true, Send: func([]byte) error { return nil }})
+	s, _ := c.Open("x:1")
+	s.openSent = true
+	s.peerMax = 0 // the peer's window is closed
+	s.sendQ.push(randomBytes(4000))
+	c.sendAll(time.Now())
+	if c.appLimitedUntil != 0 {
+		t.Fatal("data held back by the peer's window counted as nothing to send")
+	}
+	idle := newConn(Config{Client: true, Send: func([]byte) error { return nil }})
+	is, _ := idle.Open("x:1")
+	is.openSent = true
+	idle.sendAll(time.Now())
+	if idle.appLimitedUntil == 0 {
+		t.Fatal("a sender with nothing to send was not application-limited")
+	}
+}
+
+// startWindow is the goodput of the first 2.5 s of a transfer over spec, with
+// the sender told r of the path (nil: nothing).
+func startWindow(t *testing.T, spec pathSpec, r *Resume) (float64, Stats) {
+	cl, sv, _, _ := pair(t, spec, func(c *Config) {
+		if c.Client {
+			c.Resume = r
+		}
+	})
+	s, _ := cl.Open("x:1")
+	stop := make(chan struct{})
+	defer close(stop)
+	go func() {
+		buf := make([]byte, 256<<10)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if _, err := s.Write(buf); err != nil {
+				return
+			}
+		}
+	}()
+	ss := accept(t, sv, 3*time.Second)
+	start := time.Now()
+	var got int64
+	buf := make([]byte, 64<<10)
+	for time.Since(start) < 2500*time.Millisecond {
+		n, err := ss.Read(buf)
+		got += int64(n)
+		if err != nil {
+			break
+		}
+	}
+	mbps := float64(got) * 8 / time.Since(start).Seconds() / 1e6
+	time.Sleep(10 * time.Millisecond)
+	return mbps, cl.Stats()
+}
+
+var resumePath = pathSpec{rate: 40e6 / 8, delay: 115 * time.Millisecond, loss: 0.075, queueLimit: 200 * time.Millisecond}
+
+// Told the path it is on, a connection starts near its rate: the first 2.5 s
+// of a transfer, which a cold start spends finding the rate, go at it.
+func TestResumeStartsNearTheRememberedRate(t *testing.T) {
+	timed(t, 1, func() string { return resumedStart(t) })
+}
+
+func resumedStart(t *testing.T) string {
+	cold, _ := startWindow(t, resumePath, nil)
+	warm, st := startWindow(t, resumePath, &Resume{Bandwidth: 5e6, MinRTT: 230 * time.Millisecond, Loss: 0.075})
+	t.Logf("first 2.5 s: %.1f Mbit/s cold, %.1f Mbit/s resumed (%s)", cold, warm, st.Resume)
+	if st.Resume != "validated" {
+		t.Fatalf("resume outcome %q, want validated", st.Resume)
+	}
+	// A round trip to confirm the path, one at half the rate to validate it:
+	// over 2.5 s on a 230 ms path, 1.4 times a cold start's is the least.
+	// (Six runs each: cold 9.7-12.1 Mbit/s, resumed 17.2-21.5, the ratio
+	// 1.48-2.2; it was 1.5 before a cold start stopped taking its first,
+	// application-limited samples for the path's rate and became faster.
+	// Resume not working gives about 1.)
+	if underRace {
+		return "" // both starts are held back by the detector, not by the path
+	}
+	if warm < 1.4*cold {
+		return fmt.Sprintf("resumed start %.1f Mbit/s, not 1.4 times the cold start's %.1f", warm, cold)
+	}
+	return ""
+}
+
+// Told ten times the path's rate, a connection finds out within the
+// validation round trip, retreats, and the transfer goes on. The round trip
+// it paced at half the told rate overflowed the path, and repairing that is a
+// cost of a memory this wrong (RFC 9959 accepts it): so what is checked is
+// that it retreats and that 4 MB still arrive in a bounded time, not how fast
+// the first seconds go.
+func TestResumeRetreatsFromAnOverstatedMemory(t *testing.T) {
+	cl, sv, _, _ := pair(t, resumePath, func(c *Config) {
+		if c.Client {
+			c.Resume = &Resume{Bandwidth: 50e6, MinRTT: 230 * time.Millisecond, Loss: 0.075}
+		}
+	})
+	data := randomBytes(4 << 20)
+	s, _ := cl.Open("x:1")
+	go func() { _, _ = s.Write(data) }()
+	ss := accept(t, sv, 3*time.Second)
+	start := time.Now()
+	got := make([]byte, len(data))
+	_ = ss.SetReadDeadline(time.Now().Add(20 * time.Second))
+	if _, err := io.ReadFull(ss, got); err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("4 MB after an overstated memory: %v", err)
+	}
+	took := time.Since(start)
+	time.Sleep(10 * time.Millisecond)
+	st := cl.Stats()
+	t.Logf("4 MB in %v after a memory ten times the path's rate (%s)", took.Round(time.Millisecond), st.Resume)
+	if st.Resume != "retreated" {
+		t.Fatalf("resume outcome %q, want retreated", st.Resume)
+	}
+	if took > 10*time.Second {
+		t.Fatalf("4 MB took %v at 40 Mbit/s", took)
+	}
+}
+
+// A memory of another path (a round trip a tenth of this one's) is not used.
+func TestResumeIgnoresAnotherPathsMemory(t *testing.T) {
+	_, st := startWindow(t, resumePath, &Resume{Bandwidth: 5e6, MinRTT: 23 * time.Millisecond, Loss: 0.075})
+	if st.Resume != "not used: the round trip differs" {
+		t.Fatalf("resume outcome %q", st.Resume)
+	}
+}
+
+// Packets spread over two paths, one 15 ms slower than the other, arrive out
+// of order: after the first ones found lost turn up, the thresholds widen and
+// data stops being sent again for nothing.
+func TestReorderingWidensTheLossThresholds(t *testing.T) {
+	timed(t, 1, func() string { return reorderedTransfer(t) })
+}
+
+func reorderedTransfer(t *testing.T) string {
+	cl, sv, up, _ := pair(t, pathSpec{rate: 40e6 / 8, delay: 30 * time.Millisecond, queueLimit: 60 * time.Millisecond}, nil)
+	up.mu.Lock()
+	up.slowShare, up.slowExtra = 0.5, 15*time.Millisecond
+	up.mu.Unlock()
+	data := randomBytes(8 << 20)
+	s, _ := cl.Open("x:1")
+	go func() { _, _ = s.Write(data); _ = s.CloseWrite() }()
+	ss := accept(t, sv, 2*time.Second)
+	start := time.Now()
+	got, err := io.ReadAll(ss)
+	if err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("read %d bytes: %v", len(got), err)
+	}
+	took := time.Since(start)
+	time.Sleep(20 * time.Millisecond)
+	st := cl.Stats()
+	up.mu.Lock()
+	sent, dropped := up.sent, up.lost
+	up.mu.Unlock()
+	t.Logf("8 MB over reordering paths in %v (%.1f Mbit/s); %d packets sent, %d dropped by the queue, %d found lost, %d of those arrived after all",
+		took.Round(time.Millisecond), float64(len(data))*8/took.Seconds()/1e6, sent, dropped, st.Lost, st.Spurious)
+	if st.Spurious == 0 {
+		t.Fatal("no packet found lost turned up: the test reordered nothing")
+	}
+	if float64(int64(st.Lost)-int64(dropped)) > 0.02*float64(sent) {
+		return fmt.Sprintf("%d of %d packets found lost beyond the %d the queue dropped", st.Lost, sent, dropped)
+	}
+	return ""
+}
+
+// The widened threshold narrows again once reordering stops, and the count
+// rule returns.
+func TestReorderThresholdNarrowsWhenQuiet(t *testing.T) {
+	var r reorder
+	t0 := time.Now()
+	r.declared(10, false)
+	r.declared(11, true) // a tail repair may rebuild it: not a sign of reordering
+	if n := r.acked([]ackRange{{lo: 9, hi: 12}}, t0); n != 1 {
+		t.Fatalf("%d late packets counted, want 1", n)
+	}
+	if r.countRule() || r.extra(100*time.Millisecond) != 25*time.Millisecond {
+		t.Fatalf("after one late packet: count rule %v, extra %v", r.countRule(), r.extra(100*time.Millisecond))
+	}
+	srtt := 50 * time.Millisecond
+	r.decay(t0.Add(reorderQuietRTTs*srtt-time.Millisecond), srtt)
+	if r.countRule() {
+		t.Fatal("narrowed before the quiet spell was over")
+	}
+	r.decay(t0.Add(reorderQuietRTTs*srtt), srtt)
+	if !r.countRule() || r.extra(100*time.Millisecond) != 0 {
+		t.Fatal("still widened after a quiet spell")
+	}
+}
+
+// Packets a tail repair rebuilt are acknowledged late, but nothing was
+// reordered: on a path that keeps order the loss rules stay as they are.
+func TestRebuiltPacketsAreNotTakenForReordering(t *testing.T) {
+	timed(t, 1, func() string { return rebuiltResponses(t) })
+}
+
+func rebuiltResponses(t *testing.T) string {
+	cl, sv, _, _ := pair(t, pathSpec{rate: 40e6 / 8, delay: 50 * time.Millisecond, loss: 0.15, queueLimit: 100 * time.Millisecond},
+		func(c *Config) { c.TailRepair = true })
+	s, _ := cl.Open("x:1")
+	_, _ = s.Write([]byte{1})
+	ss := accept(t, sv, 3*time.Second)
+	req := make([]byte, 1)
+	go func() {
+		for {
+			if _, err := io.ReadFull(ss, req); err != nil {
+				return
+			}
+			if _, err := ss.Write(randomBytes(64 << 10)); err != nil {
+				return
+			}
+		}
+	}()
+	for i := 0; i < 20; i++ {
+		if i > 0 {
+			_, _ = s.Write([]byte{1})
+		}
+		_ = s.SetReadDeadline(time.Now().Add(10 * time.Second))
+		if _, err := io.ReadFull(s, make([]byte, 64<<10)); err != nil {
+			t.Fatalf("response %d: %v", i, err)
+		}
+	}
+	time.Sleep(20 * time.Millisecond)
+	st, rebuilt := sv.Stats(), cl.Stats().TailRebuilt
+	t.Logf("20 responses of 64 kB at 15%% loss: %d found lost, %d rebuilt by repairs, %d taken for reordering", st.Lost, rebuilt, st.Spurious)
+	if rebuilt == 0 {
+		t.Fatal("no packet was rebuilt: the test checks nothing")
+	}
+	// Under the race detector an ACK is read late now and then, after the
+	// timer of a packet it acknowledges has run out: that packet is found
+	// lost and then seen to have arrived, with no repair in it. The fault
+	// this test is for takes every rebuilt packet so.
+	var allowed uint64
+	if underRace {
+		allowed = rebuilt / 10
+	}
+	if st.Spurious > allowed {
+		return fmt.Sprintf("%d packets taken for reordering on a path that keeps order (%d rebuilt)", st.Spurious, rebuilt)
+	}
+	return ""
+}
+
+// A response that lost twenty of its fifty-odd packets is rebuilt from its
+// repairs, and nothing is sent again: the repairs are
+// independent equations however many are needed (fec's mixed coefficients),
+// the receiver keeps a set it could not yet decode, and the sender waits for
+// the repairs' outcome before taking a covered packet for lost.
+func TestRepairsRebuildAHeavilyDamagedResponse(t *testing.T) {
+	// Two of three: a build whose sender does not wait for the repairs'
+	// outcome got through three of seventeen attempts.
+	timed(t, 2, func() string { return damagedResponse(t) })
+}
+
+func damagedResponse(t *testing.T) string {
+	const oneWay = 50 * time.Millisecond
+	cl, sv, up, down := pair(t, pathSpec{rate: 40e6 / 8, delay: oneWay, loss: 0.2, queueLimit: 100 * time.Millisecond},
+		func(c *Config) { c.TailRepair = true })
+	s, _ := cl.Open("x:1")
+	_, _ = s.Write([]byte{1})
+	ss := accept(t, sv, 3*time.Second)
+	go func() {
+		req := make([]byte, 1)
+		for {
+			if _, err := io.ReadFull(ss, req); err != nil {
+				return
+			}
+			if _, err := ss.Write(randomBytes(64 << 10)); err != nil {
+				return
+			}
+		}
+	}()
+	get := func() time.Duration {
+		start := time.Now()
+		_ = s.SetReadDeadline(time.Now().Add(10 * time.Second))
+		if _, err := io.ReadFull(s, make([]byte, 64<<10)); err != nil {
+			t.Fatalf("response: %v", err)
+		}
+		return time.Since(start)
+	}
+	get()
+	for i := 0; i < 30; i++ { // the loss rate is learned
+		_, _ = s.Write([]byte{1})
+		get()
+		time.Sleep(20 * time.Millisecond)
+	}
+	// Repairs may spend half the data sent, and one response at this loss
+	// rate needs a little more than its own half: a longer one first leaves
+	// the budget full, so that what is tested is the rebuilding.
+	_, _ = s.Write([]byte{1, 1, 1, 1})
+	for i := 0; i < 4; i++ {
+		get()
+	}
+	time.Sleep(300 * time.Millisecond)
+	// The acknowledgements come back whole but for the first that tells of
+	// the rebuilt packets: the next must tell again, or the sender takes
+	// them for lost a round trip after its repairs.
+	var reportsLost int
+	up.mu.Lock()
+	up.loss = 0
+	up.drop = func(p []byte) bool {
+		_, fs, err := parsePacket(p)
+		if err != nil {
+			return false
+		}
+		for _, f := range fs {
+			if f.typ == fRebuilt && reportsLost == 0 {
+				reportsLost++
+				return true
+			}
+		}
+		return false
+	}
+	up.mu.Unlock()
+	down.mu.Lock()
+	down.loss = 0
+	dropped, seen := 0, 0
+	down.drop = func(p []byte) bool {
+		_, fs, err := parsePacket(p)
+		if err != nil {
+			return false
+		}
+		for _, f := range fs {
+			if f.typ == fStream && len(f.data) > 0 {
+				seen++
+				if seen%2 == 1 && dropped < 20 {
+					dropped++
+					return true
+				}
+			}
+		}
+		return false
+	}
+	down.mu.Unlock()
+	lost0, rebuilt0 := sv.Stats().Lost, cl.Stats().TailRebuilt
+	_, _ = s.Write([]byte{1})
+	took := get()
+	time.Sleep(3 * oneWay)
+	lost, rebuilt := sv.Stats().Lost-lost0, cl.Stats().TailRebuilt-rebuilt0
+	down.mu.Lock()
+	n := dropped
+	down.mu.Unlock()
+	t.Logf("64 kB response with %d of its packets lost: %v, %d rebuilt, %d found lost", n, took.Round(time.Millisecond), rebuilt, lost)
+	// (A packet or two may be taken for lost when a loaded machine holds the
+	// ACK of its rebuilding back; taken for lost before the repairs could
+	// tell, all twenty were.)
+	up.mu.Lock()
+	rl := reportsLost
+	up.mu.Unlock()
+	if underRace {
+		// Under the detector the repairs and the ACKs of the rebuilding come
+		// too late for any of this to be told (on a small machine not one
+		// packet was rebuilt in time): that run is for the detector's own
+		// findings.
+		return ""
+	}
+	if n != 20 || rebuilt != 20 || lost >= 5 || rl != 1 {
+		t.Logf("server: %s\nclient: %s", sv.Dump(), cl.Dump())
+		return fmt.Sprintf("%d packets lost, %d rebuilt, %d found lost and sent again (reports lost: %d)", n, rebuilt, lost, rl)
+	}
+	return ""
+}
+
+// A receiver acknowledges every eighth packet, at a gap, or when its timer
+// runs out -- not each time it has read what arrived, which made one ACK for
+// every two packets.
+func TestAcknowledgementsAreSparse(t *testing.T) {
+	cl, sv, up, down := pair(t, pathSpec{rate: 40e6 / 8, delay: 20 * time.Millisecond, queueLimit: 50 * time.Millisecond}, nil)
+	data := randomBytes(4 << 20)
+	s, _ := cl.Open("x:1")
+	go func() { _, _ = s.Write(data); _ = s.CloseWrite() }()
+	ss := accept(t, sv, 2*time.Second)
+	got, err := io.ReadAll(ss)
+	if err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("read %d bytes: %v", len(got), err)
+	}
+	up.mu.Lock()
+	down.mu.Lock()
+	sent, back, dropped := up.sent, down.sent, up.lost
+	down.mu.Unlock()
+	up.mu.Unlock()
+	t.Logf("4 MB: %d packets sent, %d dropped by the queue, %d sent back", sent, dropped, back)
+	if back*5 > sent {
+		t.Fatalf("%d packets sent back for %d sent", back, sent)
+	}
+}
+
+// On a path whose window holds a handful of packets the sender asks for an
+// ACK every packet or two (fAckFreq), not every eighth: waiting for the ACK
+// timer every round trip held a 20 Mbit/s path of half a millisecond, whose
+// window is four packets, to under half its rate.
+//
+// What the receiver ends on follows the sender's window, and on a busy
+// machine ACKs come late and in clumps, the sender takes the path for a
+// larger one and asks for every third packet or so. So the path is held to
+// its rate and to an ACK asked for more often than the default, and the
+// quarter of the window is checked where nothing is timed
+// (TestAckEveryIsAQuarterOfTheWindow).
+func TestSmallWindowsAskForFrequentAcks(t *testing.T) {
+	timed(t, 1, func() string { return smallWindowTransfer(t) })
+}
+
+func smallWindowTransfer(t *testing.T) string {
+	cl, sv, _, _ := pair(t, pathSpec{rate: 20e6 / 8, delay: 250 * time.Microsecond, queueLimit: 5 * time.Millisecond}, nil)
+	data := randomBytes(4 << 20)
+	s, _ := cl.Open("x:1")
+	go func() { _, _ = s.Write(data); _ = s.CloseWrite() }()
+	ss := accept(t, sv, 2*time.Second)
+	start := time.Now()
+	got, err := io.ReadAll(ss)
+	if err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("read %d bytes: %v", len(got), err)
+	}
+	mbps := float64(len(data)) * 8 / time.Since(start).Seconds() / 1e6
+	t.Logf("4 MB at %.1f Mbit/s over a 20 Mbit/s path of 0.5 ms; the sender's window %d bytes, the receiver acknowledged every %d packets", mbps, cl.Stats().Cwnd, sv.ackThresh)
+	if mbps < 15 || sv.ackThresh >= ackEvery {
+		return fmt.Sprintf("%.1f Mbit/s over a 20 Mbit/s path, acknowledged every %d packets", mbps, sv.ackThresh)
+	}
+	return ""
+}
+
+func TestAckEveryIsAQuarterOfTheWindow(t *testing.T) {
+	const mp = 1200
+	for _, c := range []struct{ packets, want int }{
+		{0, 1}, {1, 1}, {4, 1}, {7, 1}, {8, 2}, {11, 2}, {12, 3}, {14, 3}, {31, 7}, {32, 8}, {400, 8},
+	} {
+		if got := ackEveryFor(c.packets*mp, mp); got != c.want {
+			t.Errorf("a window of %d packets: an ACK every %d, want every %d", c.packets, got, c.want)
+		}
+	}
+}
+
+// Data lost twice goes the third time in two copies: the one the path drops
+// leaves the other, and the receiver waits no fourth round trip.
+func TestTwiceLostDataGoesInCopies(t *testing.T) {
+	cl, sv, up, _ := pair(t, pathSpec{rate: 40e6 / 8, delay: 20 * time.Millisecond, queueLimit: 50 * time.Millisecond}, nil)
+	var target uint64
+	var seen []uint64 // packet numbers that carried the target's data, in order
+	up.mu.Lock()
+	up.drop = func(p []byte) bool {
+		pn, fs, err := parsePacket(p)
+		if err != nil {
+			return false
+		}
+		for _, f := range fs {
+			if f.typ != fStream || len(f.data) == 0 {
+				continue
+			}
+			if target == 0 && f.off >= 20000 {
+				target = f.off
+			}
+			if target != 0 && f.off == target {
+				seen = append(seen, pn)
+				return len(seen) <= 3 // the first, the first retransmission, and one copy of the next
+			}
+		}
+		return false
+	}
+	up.mu.Unlock()
+	data := randomBytes(64 << 10)
+	s, _ := cl.Open("x:1")
+	go func() { _, _ = s.Write(data); _ = s.CloseWrite() }()
+	ss := accept(t, sv, 2*time.Second)
+	_ = ss.SetReadDeadline(time.Now().Add(10 * time.Second))
+	got, err := io.ReadAll(ss)
+	if err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("read %d bytes: %v", len(got), err)
+	}
+	up.mu.Lock()
+	pns := append([]uint64(nil), seen...)
+	up.mu.Unlock()
+	t.Logf("the data at %d went in packets %v; %d copies", target, pns, cl.Stats().Copies)
+	// After its second loss the data went in a packet that was sent more than
+	// once. Which packet depends on what found that loss: acknowledgements
+	// (the data is sent again, in copies: [a b c c]) or a probe timeout (the
+	// probes carry it, each with its copy: [a b c d c d]).
+	copied := false
+	if len(pns) >= 4 {
+		times := map[uint64]int{}
+		for _, pn := range pns[2:] {
+			if times[pn]++; times[pn] >= 2 {
+				copied = true
+			}
+		}
+	}
+	if !copied || cl.Stats().Copies == 0 {
+		t.Fatalf("the data at %d went in packets %v: its third sending was not in copies", target, pns)
+	}
+}
+
+// A response one of whose packets is lost and twenty others held back past
+// its repairs -- as those sent on a slower path are -- is rebuilt once the
+// slow ones arrive, not a round trip later when the lost one has gone again:
+// counted missing while they were on their way, they made the repairs too few.
+func TestRepairsAreTriedAgainWhenSlowPacketsArrive(t *testing.T) {
+	const oneWay = 50 * time.Millisecond
+	cl, sv, up, down := pair(t, pathSpec{rate: 40e6 / 8, delay: oneWay, loss: 0.1, queueLimit: 100 * time.Millisecond},
+		func(c *Config) { c.TailRepair = true })
+	s, _ := cl.Open("x:1")
+	_, _ = s.Write([]byte{1})
+	ss := accept(t, sv, 3*time.Second)
+	go func() {
+		req := make([]byte, 1)
+		for {
+			if _, err := io.ReadFull(ss, req); err != nil {
+				return
+			}
+			if _, err := ss.Write(randomBytes(64 << 10)); err != nil {
+				return
+			}
+		}
+	}()
+	get := func() time.Duration {
+		start := time.Now()
+		_ = s.SetReadDeadline(time.Now().Add(10 * time.Second))
+		if _, err := io.ReadFull(s, make([]byte, 64<<10)); err != nil {
+			t.Fatalf("response: %v", err)
+		}
+		return time.Since(start)
+	}
+	get()
+	for i := 0; i < 20; i++ { // the loss rate is learned
+		_, _ = s.Write([]byte{1})
+		get()
+		time.Sleep(20 * time.Millisecond)
+	}
+	_, _ = s.Write([]byte{1, 1, 1, 1}) // and the repair budget filled
+	for i := 0; i < 4; i++ {
+		get()
+	}
+	time.Sleep(300 * time.Millisecond)
+	up.mu.Lock()
+	up.loss = 0
+	up.mu.Unlock()
+	down.mu.Lock()
+	down.loss = 0
+	seen := 0
+	down.drop = func(p []byte) bool { // the 10th data packet of the next response
+		if isData(p) {
+			seen++
+			return seen == 10
+		}
+		return false
+	}
+	down.hold = func(p []byte) time.Duration { // the 20th to the 39th, held past the repairs
+		if isData(p) && seen >= 20 && seen < 40 {
+			return 40 * time.Millisecond
+		}
+		return 0
+	}
+	down.mu.Unlock()
+	rebuilt0 := cl.Stats().TailRebuilt
+	_, _ = s.Write([]byte{1})
+	took := get()
+	time.Sleep(20 * time.Millisecond)
+	rebuilt := cl.Stats().TailRebuilt - rebuilt0
+	t.Logf("64 kB response, one packet lost and twenty held 40 ms: %v, %d rebuilt", took.Round(time.Millisecond), rebuilt)
+	// The held packets come 40 ms late (with the repairs, the last of them
+	// need not); the lost one, sent again, would take a round trip and more
+	// after the repairs.
+	late := took > 2*oneWay+100*time.Millisecond
+	if underRace {
+		late = false // how long it takes is the detector's doing there, not the path's
+	}
+	if rebuilt == 0 || late {
+		t.Fatalf("%v, %d rebuilt over a %v one-way path", took, rebuilt, oneWay)
+	}
+}
+
+// isData says whether a packet carries stream data.
+func isData(p []byte) bool {
+	_, fs, err := parsePacket(p)
+	if err != nil {
+		return false
+	}
+	for _, f := range fs {
+		if f.typ == fStream && len(f.data) > 0 {
+			return true
+		}
+	}
+	return false
+}

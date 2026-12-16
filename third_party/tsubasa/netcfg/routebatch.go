@@ -22,8 +22,9 @@ type routeSnapshot func() (map[routeSpec]bool, error)
 type routeWriter func([]routeSpec, bool) error // bool means delete
 
 // Server exceptions are needed for any covering tunnel route, not just /0.
+// The routes are IPv4: an IPv6 server is covered by none of them.
 func requiredServerPins(cidrs []string, servers []*net.UDPAddr) ([]string, error) {
-	servers4, err := serverIPv4Prefixes(servers)
+	servers4, _, err := serverPrefixes(servers)
 	if err != nil {
 		return nil, err
 	}
@@ -143,7 +144,8 @@ func parseWindowsRoutes(out string) map[routeSpec]bool {
 	return routes
 }
 
-func parseLinuxRoutes(out []byte) (map[routeSpec]bool, error) {
+// parseLinuxRoutes reads `ip -j route show` for one family: IPv6 with v6.
+func parseLinuxRoutes(out []byte, v6 bool) (map[routeSpec]bool, error) {
 	var rows []struct {
 		Dst     string `json:"dst"`
 		Dev     string `json:"dev"`
@@ -157,12 +159,15 @@ func parseLinuxRoutes(out []byte) (map[routeSpec]bool, error) {
 		prefix := row.Dst
 		if prefix == "default" {
 			prefix = "0.0.0.0/0"
+			if v6 {
+				prefix = "::/0"
+			}
 		}
-		if ip, err := netip.ParseAddr(prefix); err == nil && ip.Is4() {
-			prefix += "/32"
+		if ip, err := netip.ParseAddr(prefix); err == nil {
+			prefix = netip.PrefixFrom(ip, ip.BitLen()).String()
 		}
 		p, err := netip.ParsePrefix(prefix)
-		if err != nil || !p.Addr().Is4() {
+		if err != nil || p.Addr().Is4() == v6 {
 			continue
 		}
 		routes[routeSpec{p.Masked().String(), row.Dev, row.Gateway}] = true

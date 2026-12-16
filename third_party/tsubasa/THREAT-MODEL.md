@@ -39,7 +39,7 @@ that they matter.
 | Passive classification (entropy, fixed bytes) | obfs layer: constant-overhead XOR keystream, so no two datagrams share fixed bytes; `ModePlain` is uniformly random, `ModeTLS` begins each datagram like a TLS application-data record (`\x17\x03\x03` + length) for paths that treat traffic without a recognisable header differently | ✓ implemented |
 | Length/timing "drop window" | self-calibrated pad-up/split keeps wire datagrams out of a path's known drop range | ✓ implemented |
 | Untrusted-input parsing | the de-obfs, handshake, frame, IP, NAT, stream-framing and subscription parsers are fuzzed (no panic/OOB) | ✓ `*_fuzz_test.go` |
-| UDP blocked/throttled | TCP/TLS(:443) fallback to the same exit, plus optional fake-TCP header rewrite for UDP-scrubbing paths | TCP/TLS: implemented + live-tested; fake-TCP: implemented + live-tested on a real cross-border path (see below) |
+| UDP blocked/throttled | TCP/TLS(:443) fallback to the same exit, plus optional fake-TCP header rewrite for UDP-scrubbing paths | TCP/TLS: implemented + live-tested; fake-TCP: implemented + live-tested on a real international path (see below) |
 
 ## What is NOT defended (gaps)
 
@@ -55,7 +55,7 @@ that they matter.
   legitimate tsubasa datagrams through passive UDP scrubbing. It does not provide
   TCP reliability and does not borrow a real website handshake, so a middlebox
   doing stateful TCP analysis can still tell it apart. The raw wire itself is now
-  live-validated on a real Shanghai↔Tokyo path (both ends Linux/root, the client
+  live-validated on a real international path (both ends Linux/root, the client
   behind a cloud NAT): the fake handshake, BPF filter and scoped RST suppression
   all work, and `transport=auto` detected scrubbed UDP and converged onto
   fake-TCP in about 12 s with traffic fully restored. Still validate it on *your*

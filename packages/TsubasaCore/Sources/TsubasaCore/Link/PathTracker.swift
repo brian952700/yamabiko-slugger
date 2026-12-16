@@ -66,6 +66,7 @@ final class PathSet: @unchecked Sendable {
     struct State {
         var send: [PathSend]
         var active: [UInt8] = [0]
+        var steady: UInt8 = 0
         var turn: UInt32 = 0
         var multi: Bool = false
         var heard: [Bool]
@@ -122,6 +123,12 @@ final class PathSet: @unchecked Sendable {
             st.turn &+= 1
             return st.active[Int(st.turn) % st.active.count]
         }
+    }
+
+    /// Single lowest-loss / lowest-RTT active path dedicated to `StreamConn`,
+    /// avoiding cross-path delay jitter that disrupts BBR & reordering detection.
+    func pickSteady() -> UInt8 {
+        lock.withLock { $0.steady }
     }
 
     func activeIDs() -> [UInt8] {
@@ -293,6 +300,25 @@ final class PathSet: @unchecked Sendable {
             ))
         }
         st.active = choose(cands: cands, current: st.active)
+        steadyLocked(&st, cands: cands)
+    }
+
+    private func steadyLocked(_ st: inout State, cands: [Candidate]) {
+        if st.active.contains(st.steady) {
+            return
+        }
+        var best = st.active[0]
+        var found = false
+        var bestCand: Candidate?
+        for c in cands {
+            if !st.active.contains(c.id) || !c.known { continue }
+            if !found || c.loss < bestCand!.loss || (c.loss == bestCand!.loss && c.rtt < bestCand!.rtt) {
+                best = c.id
+                bestCand = c
+                found = true
+            }
+        }
+        st.steady = best
     }
 
     private func choose(cands: [Candidate], current: [UInt8]) -> [UInt8] {

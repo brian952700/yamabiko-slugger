@@ -15,6 +15,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/binary"
 	"encoding/json"
 	"encoding/pem"
 	"flag"
@@ -23,6 +24,7 @@ import (
 	"math/big"
 	"net"
 	"os"
+	"sync/atomic"
 	"time"
 
 	"github.com/AFK-in-RL/tsubasa/crypto"
@@ -99,8 +101,7 @@ func startLossyProxy(ctx context.Context, target *net.UDPAddr, dropEvery int) (i
 		_ = back.Close()
 	}()
 
-	clientCh := make(chan *net.UDPAddr, 1)
-	var clientAddr *net.UDPAddr
+	var clientAddr atomic.Pointer[net.UDPAddr]
 
 	go func() {
 		buf := make([]byte, 4096)
@@ -109,16 +110,12 @@ func startLossyProxy(ctx context.Context, target *net.UDPAddr, dropEvery int) (i
 			if err != nil {
 				return
 			}
-			if clientAddr == nil {
-				clientAddr = addr
-				clientCh <- addr
-			}
+			clientAddr.Store(addr)
 			_, _ = back.Write(buf[:n])
 		}
 	}()
 
 	go func() {
-		caddr := <-clientCh
 		buf := make([]byte, 4096)
 		count := 0
 		for {
@@ -126,8 +123,12 @@ func startLossyProxy(ctx context.Context, target *net.UDPAddr, dropEvery int) (i
 			if err != nil {
 				return
 			}
+			caddr := clientAddr.Load()
+			if caddr == nil {
+				continue
+			}
 			count++
-			// Pass handshake (count <= 2) untouched; then drop 1 out of every dropEvery datagrams (~14%)!
+			// Pass first 2 packets (handshake) untouched; then drop 1 out of every dropEvery datagrams (~14%)!
 			if dropEvery > 0 && count > 2 && count%dropEvery == 0 {
 				continue
 			}
@@ -136,6 +137,111 @@ func startLossyProxy(ctx context.Context, target *net.UDPAddr, dropEvery int) (i
 	}()
 
 	return front.LocalAddr().(*net.UDPAddr).Port, nil
+}
+
+func pickRoutableIPv4() string {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return ""
+	}
+	for _, ifc := range ifaces {
+		if ifc.Flags&net.FlagUp == 0 || ifc.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addrs, err := ifc.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			ipNet, ok := a.(*net.IPNet)
+			if !ok {
+				continue
+			}
+			ip4 := ipNet.IP.To4()
+			if ip4 == nil || ip4.IsLoopback() || ip4.IsLinkLocalUnicast() || ip4.IsMulticast() || ip4.IsUnspecified() {
+				continue
+			}
+			return ip4.String()
+		}
+	}
+	return ""
+}
+
+func startTCPEcho(ctx context.Context, bindIP string) (string, error) {
+	ln, err := net.Listen("tcp4", net.JoinHostPort(bindIP, "0"))
+	if err != nil {
+		return "", err
+	}
+	go func() {
+		<-ctx.Done()
+		_ = ln.Close()
+	}()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+				if tc, ok := conn.(*net.TCPConn); ok {
+					_ = tc.CloseWrite()
+				}
+			}(c)
+		}
+	}()
+	return ln.Addr().String(), nil
+}
+
+func startTCPBulk(ctx context.Context, bindIP string) (string, error) {
+	ln, err := net.Listen("tcp4", net.JoinHostPort(bindIP, "0"))
+	if err != nil {
+		return "", err
+	}
+	go func() {
+		<-ctx.Done()
+		_ = ln.Close()
+	}()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				var hdr [4]byte
+				if _, err := io.ReadFull(conn, hdr[:]); err != nil {
+					return
+				}
+				total := int(binary.BigEndian.Uint32(hdr[:]))
+				if total <= 0 || total > 32<<20 {
+					return
+				}
+				buf := make([]byte, 32768)
+				sent := 0
+				for sent < total {
+					n := total - sent
+					if n > len(buf) {
+						n = len(buf)
+					}
+					for i := 0; i < n; i++ {
+						pos := sent + i
+						buf[i] = byte((pos*31 + 17) & 0xFF)
+					}
+					if _, err := conn.Write(buf[:n]); err != nil {
+						return
+					}
+					sent += n
+				}
+				if tc, ok := conn.(*net.TCPConn); ok {
+					_ = tc.CloseWrite()
+				}
+			}(c)
+		}
+	}()
+	return ln.Addr().String(), nil
 }
 
 func main() {
@@ -175,10 +281,22 @@ func main() {
 			HARQ:           true,
 		},
 		Reorder: true,
+		Streams: true,
 	}
 
 	udpSrv := relay.NewServer(udpSock, echoAddr, cfg)
 	go func() { _ = udpSrv.Run(ctx) }()
+
+	tcpEchoAddr := ""
+	tcpBulkAddr := ""
+	if lanIP := pickRoutableIPv4(); lanIP != "" {
+		if addr, err := startTCPEcho(ctx, lanIP); err == nil {
+			tcpEchoAddr = addr
+		}
+		if addr, err := startTCPBulk(ctx, lanIP); err == nil {
+			tcpBulkAddr = addr
+		}
+	}
 
 	lossyPort, err := startLossyProxy(ctx, udpAddr, *dropEvery)
 	if err != nil {
@@ -204,10 +322,12 @@ func main() {
 	// bound to the SAME port as TCP! Wait: TCP and UDP have independent port spaces, so just listen
 	// on TCP without UDP on `tcpAddr.Port` -> UDP to `tcpAddr.Port` times out / fails -> auto falls back to TCP/TLS!
 	info := map[string]any{
-		"udp_port":   udpAddr.Port,
-		"lossy_port": lossyPort,
-		"tls_port":   tcpAddr.Port,
-		"sni":        *sni,
+		"udp_port":      udpAddr.Port,
+		"lossy_port":    lossyPort,
+		"tls_port":      tcpAddr.Port,
+		"sni":           *sni,
+		"tcp_echo_addr": tcpEchoAddr,
+		"tcp_bulk_addr": tcpBulkAddr,
 	}
 	raw, _ := json.Marshal(info)
 	fmt.Println(string(raw))

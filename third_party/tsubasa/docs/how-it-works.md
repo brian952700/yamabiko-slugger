@@ -1,9 +1,11 @@
 # How tsubasa works
 
 The long version of the [README](../README.md): each mechanism in turn, the
-options that control it, and what it measured. The numbers come from real
-paths between China, Japan and the US, and from loss emulated with netem in
-Linux network namespaces; each says which. Options go on the command line of
+options that control it, and what it measured. The numbers come from two real
+international paths that lose packets the way long public routes often do, a
+shorter one (round trips of 50 to 100 ms) and a longer one (above 200 ms),
+and from loss emulated with netem in Linux network namespaces; each says
+which. Options go on the command line of
 the programs named; "both ends" means the two ends must agree.
 
 - [Packet sizes a path drops](#packet-sizes-a-path-drops)
@@ -17,6 +19,7 @@ the programs named; "both ends" means the two ends must agree.
 - [Tuning itself](#tuning-itself)
 - [Obfuscation](#obfuscation)
 - [The VPN](#the-vpn)
+- [Streams](#streams)
 - [When UDP does not get through](#when-udp-does-not-get-through)
 - [Encryption](#encryption)
 - [Building and running](#building-and-running)
@@ -135,7 +138,7 @@ they never fragment. Enable it on **both** ends: `-fec` (tune with `-fec-gen`,
 
 ### What it measured
 
-On a real Shanghai↔Tokyo path that loses 8–20 % of bare UDP at every size (no
+On the shorter real path, which loses 8–20 % of bare UDP at every size (no
 drop window — just an ordinary bad international link), with configs interleaved
 so each saw the same stretch of a drifting path: **residual loss went from ~7 %
 to ~1 %**, and 800/1200-byte datagrams reached 100 %.
@@ -147,7 +150,7 @@ independent loss the residual fell from 0.10–4.2 % to 0.015–0.075 %, inside 
 0.1 % target at every level, for 6–30 % more wire bytes; at 8 % loss, 3.1 % →
 0.023 % for 321 → 401 bytes per datagram. Bursty loss stays out of reach of
 block FEC alone: a Gilbert-Elliott channel losing ~21 % in bursts went from
-12–13 % to 3.4–3.8 %. On two real Shanghai↔Tokyo paths (1000 pps, four
+12–13 % to 3.4–3.8 %. On two real international paths (1000 pps, four
 interleaved rounds each, 1.7–5.5 % loss on the wire) the tunnel's residual went
 from 1.0–1.9 % to 0.2–1.05 % and from 1.3–3.4 % to 0.3–1.05 %, only 2.5–3.5×
 less. Real loss comes in runs — up to six times as often as independent loss
@@ -160,7 +163,7 @@ and three arms interleaved — FEC alone, HARQ, and HARQ with a looser 1 % first
 target — the residual in namespaces went from 0.03–0.05 % to 0 at 3–12 %
 independent loss (nine runs), and under Gilbert-Elliott bursts from 1.2 %, 2.6 %
 and 3.5 % to 0, 0.009 % and 0.25 %, for wire bytes within 2 % of FEC alone. On
-Shanghai↔Tokyo paths at 1000 pps the tunnel lost 0.87 % of an echo run with FEC
+real international paths at 1000 pps the tunnel lost 0.87 % of an echo run with FEC
 alone and 0.001 % with HARQ (six rounds), and 0.28 % and 0.011 % on a second path
 whose 1-vCPU server lost up to 24 % of its CPU to steal (nine rounds). The price is
 lateness: a rebuilt datagram arrives when its fresh repair does, up to a few
@@ -199,6 +202,17 @@ arrived — is still delivered, once, up to a second late: to the transport insi
 late beats never. It is **receiver-local** — no server change and no negotiation
 — and in-order traffic is untouched.
 
+The hold is not free when packets are lost: every packet behind a lost one
+waits, at each end, until the gap is given up. Measured in network namespaces
+with 40 ms of delay and 11 % independent loss each way (about 20 % of round
+trips lost), 200 datagrams a second, two rounds each: the median round trip
+through the tunnel was 80.1 ms with `-reorder=false` and 120.5 ms with it (p99
+80.2 and 186 ms), against 80.0 ms with no tunnel at all; with `-fec`, which
+fills most gaps before the hold runs out, it was 83.2 ms (p99 114 ms). On the
+same path without loss every arm measured 80.1 ms. So for real-time UDP on one
+path without `-fec`, `-reorder=false` is the better choice; with `-paths`
+above 1 the receiver resequences regardless.
+
 ## Several routes at once
 
 *Option: `-paths N` on the client.*
@@ -207,10 +221,11 @@ Between two hosts there is usually more than one route, and which one a
 packet takes is decided by a hash of its addresses and ports: routers spread
 flows over parallel links that way. So two sockets of one client, talking to
 the same server port, can cross different links -- and those links are not
-alike. Measured from one host in China, sixteen source ports at the same
-moment: towards the US they lost between 9 % and 17 % of their datagrams, no
-port's losses related to another's; towards Japan between 12 % and 33 %, with
-three ports at twice the loss of the rest, and round trips from 53 to 102 ms.
+alike. Measured from one host, sixteen source ports at the same moment: on
+the longer of the two real paths they lost between 9 % and 17 % of their
+datagrams, no port's losses related to another's; on the shorter between
+12 % and 33 %, with three ports at twice the loss of the rest, and round
+trips from 53 to 102 ms.
 
 `-paths N` on the client opens N sockets to the server. All are one session:
 one handshake, one set of keys, and a number in each packet's header saying
@@ -220,7 +235,7 @@ how long they took -- and sends on the path that loses least and on every
 other that is nearly as good and not much slower, in turn. The rest carry a
 keepalive every tenth of a second while there is traffic, so that a path that
 improves is noticed, and one that stops answering is dropped within a second.
-Each end chooses for its own direction: on the path to Japan above it was the
+Each end chooses for its own direction: on the shorter path above it was the
 way back that lost, so it was the server's choice that mattered.
 
 Over that path, an echo test of 200 datagrams a second, each arm measured in
@@ -242,12 +257,21 @@ the gap was the ordinary one: 7.2 % lost on one path and 3.4 % on four; with
 several paths was found and fixed; the last row of the table predates it,
 and its 1.61 would be about 1.5 now.)
 
-Towards the US the same night, where no path stood out, there was less to
+The round trips in the table are not the routes' alone. Each is timed by the
+sender on its own clock, from send to echo, but the one-path arm lost a fifth
+of its datagrams, and every datagram behind a loss waited up to 40 ms at each
+end to be put back in order (see *Reordering*): in a controlled test at that
+loss, the hold alone took the median from 80 to 120 ms. The 123 ms of one
+path is therefore mostly that route's round trip plus the hold; the 56 ms of
+eight paths, with little loss to wait for, is close to the quickest of the
+routes measured that night (53 ms).
+
+On the longer path the same night, where no path stood out, there was less to
 gain and it was gained: one path lost 3.7 %, four 2.2 %, eight 2.0 %, for
 1.20, 1.23 and 1.25 wire bytes per application byte. The extra bytes are the
 reports and keepalives, a few kilobytes a second for eight paths whatever the
-traffic (this run had them four times a second per path; the run to Japan
-above still had ten); at megabits they vanish.
+traffic (this run had them four times a second per path; the run on the
+shorter path above still had ten); at megabits they vanish.
 
 The server needs no option: it learns a path when a packet arrives on it.
 Datagrams that took different paths arrive out of order, so `-paths` turns
@@ -319,20 +343,20 @@ traffic that never lets the queue drain. `-cc-compete` adds Copa's competitive
 mode: when the bottleneck queue stays full for several RTTs, tsubasa lowers its
 δ to hold a fair share, restoring the small-queue default the moment the queue
 drains again (signalling the cross-traffic is gone). Off by default — a private
-IPLC is best served by the low-latency default; turn it on for a contended path.
+line is best served by the low-latency default; turn it on for a contended path.
 
 ## Relaying through other hosts
 
 *Program: `tsubasa-middle`, with `-next`, `-up-password`, `-status`.*
 
-A real deployment is often a chain — e.g. a fronting node, an IPLC entry, and a
-landing node. `tsubasa-middle` is a relay that terminates a downstream tsubasa
-session and, per session, originates an upstream session to the next hop,
+A real deployment is often a chain — e.g. a host near the client, one at the
+near end of a leased line, and an exit at the far end. `tsubasa-middle` is a
+relay that terminates a downstream tsubasa session and, per session, originates an upstream session to the next hop,
 splicing the application payloads between them:
 
 ```
 app ─▶ tsubasa-client ─▶ tsubasa-middle ─▶ tsubasa-middle ─▶ tsubasa-server ─▶ upstream
-        (origin)          (front)           (ixp entry)        (landing)
+        (your machine)    (first relay)     (second relay)     (exit)
 ```
 
 Each segment keeps **its own** window calibration, FEC and congestion control, so
@@ -362,7 +386,7 @@ each hop discovered. Segments may use different PSKs (`-up-password` /
 *Options: `-server a,b,…` and `-failover` on the client.*
 
 A client may be given several server addresses (comma-separated `-server`, e.g.
-an IPLC entry and an AWS entry to the same landing). It uses one at a time and
+one that reaches the exit over a leased line and one over the public internet). It uses one at a time and
 fails over to the next when the active path goes silent — specifically when it is
 actively sending yet has received nothing for `-failover`, so an idle path is
 never rotated. A single end-to-end flow can't split its bytes across two egress
@@ -429,8 +453,8 @@ Enable `-obfs` on both ends; leave the prefix to `-autotune`, or pin it.
 The relays above carry UDP between two ports. `tsubasa-tun` instead attaches a
 TUN device at each end and carries **whole IP packets** — TCP, UDP, ICMP — over
 the same tsubasa wire, turning it into a point-to-point VPN. Linux uses
-`/dev/net/tun`; Windows uses Wintun (Administrator privileges and `wintun.dll`
-are required). Other platforms currently build an unsupported stub.
+`/dev/net/tun`, FreeBSD tun(4), and Windows Wintun (Administrator privileges
+and `wintun.dll` are required). Other platforms build an unsupported stub.
 
 Tunnelling TCP over a UDP transport is usually a trap (the "TCP-over-TCP
 meltdown": two reliable layers fighting over retransmits). tsubasa avoids it
@@ -439,12 +463,14 @@ owns reliability end-to-end exactly as it would on bare IP. And FEC turns the
 usual weakness of a lossy path into a strength: by masking loss it keeps the
 inner TCP's congestion window open (the Mathis bound is brutal — throughput falls
 with the square root of loss), so a tunnelled TCP flow on a lossy international
-path can run several times faster than the same flow run natively. Measured on a
-real China→Japan path, FEC lifted a tunnelled TCP transfer roughly 9× (≈11 → 105
+path can run several times faster than the same flow run natively. Measured on
+the shorter real path, FEC lifted a tunnelled TCP transfer roughly 9× (≈11 → 105
 Mbit/s).
 
-`-gateway` on a Linux server makes it a full internet gateway: it enables IP
-forwarding and NATs the tunnel subnet out the box's WAN interface. `-routes
+`-gateway` on a Linux or FreeBSD server makes it a full internet gateway: it
+enables IP forwarding and NATs the tunnel subnet out the box's WAN interface
+(with nft or iptables on Linux, a pf anchor on FreeBSD; the FreeBSD side was
+tried in a virtual machine, not on a server on the internet). `-routes
 a.b.c.d/n,…` on the client routes those CIDRs through the tunnel (`0.0.0.0/0`
 for everything, pinning each server IP via the old default route first so the
 wire packets don't loop). Both the server's NAT/forwarding and the client's
@@ -491,6 +517,63 @@ recovers loss with FEC, paces with `-cc`, and (with `-obfs`) obfuscates.
 `-tcp-cert`/`-tcp-key` for TLS) additionally accepts the TCP stream transport on
 the same TUN, which is the fallback for a path that blocks UDP outright.
 
+## Streams
+
+*Options: `-streams` and `-tail-repair` on a `tsubasa-tun` server; `[streams]`
+in yamabiko's config.*
+
+Everything above carries packets and leaves reliability to what is inside
+them. For a TCP connection that makes two layers doing parts of one job: the
+tunnel rebuilds what it can, and the TCP inside still finds its own losses
+over the whole round trip, with a congestion controller that takes every loss
+it sees for congestion.
+
+With `-streams` on the server, a client that has a TCP/IP stack of its own
+ends each TCP connection where it begins, carries its bytes across the tunnel
+as a reliable stream, and the server opens the connection to the destination,
+resolving the name itself. yamabiko is such a client, in both of its modes;
+`tsubasa-tun` as a client is not, and goes on carrying packets. One layer
+does the retransmitting, and it is the one that measures the path:
+
+- it paces by the rate the path was measured to deliver, and does not take
+  loss alone for congestion;
+- the last packets of a burst are followed by a few repair packets
+  (`-tail-repair`, on by default), so that a loss at the end of a response is
+  rebuilt on arrival instead of found by a timer a round trip later;
+- a path it has used before is taken up again at the rate it had, also by a
+  client that comes back from another address of the same network;
+- data lost twice is sent in copies.
+
+A stream's request travels with its opening, so a small request takes one
+round trip where a TCP connection inside the tunnel takes two.
+
+Measured in network namespaces through yamabiko's adapter, error correction
+on in both arms, the same server with and without `-streams`:
+
+| emulated path, each way | TCP carried as | download | small request | 64 kB response |
+|---|---|---|---|---|
+| 115 ms, 7.5 % loss, 40 Mbit/s | packets | 9.9–10.9 Mbit/s | 470 ms | 955 ms |
+| | streams | 30.6–33.1 Mbit/s | 231 ms | 246 ms |
+| 35 ms, 3 % loss, 100 Mbit/s | packets | 15.2 Mbit/s | 143 ms | 294 ms |
+| | streams | 89.1 Mbit/s | 71 ms | 77 ms |
+
+On a real path of the longer kind, one night, the median of three 10 MB
+downloads was 31.8 Mbit/s as streams and 16.5 Mbit/s as packets, measured a
+minute apart.
+
+**UDP stays in packets.** yamabiko can send UDP flows as datagrams on the
+stream connection (`streams.udp = true`), but a datagram there is sent once,
+while a packet in the tunnel has error correction behind it: on the first
+emulated path above an echo test lost 14–18 % of its datagrams that way and
+none as packets. It is off by default.
+
+**With several paths, a stream keeps to one**: the active path that loses
+least. Spread over paths of different delay its packets arrived out of order
+and took its measurements with them. Even so, on the longer real path
+streams over four paths were as fast as over one in one round of three and
+slower in the other two (4.1–4.2 against 6.9 Mbit/s), and why is not known
+yet; with streams, one path is the setting to start from.
+
 ## When UDP does not get through
 
 *Option: `-transport udp|faketcp|auto`.*
@@ -501,7 +584,7 @@ TCP flow for UDP-scrubbing paths; `auto` starts on UDP and switches to fake-TCP
 after probing. Server-side `auto` listens on both UDP and fake-TCP. The raw
 fake-TCP wire is Linux/root-only (CAP_NET_RAW + CAP_NET_ADMIN for the temporary
 RST-drop rule, which is comment-tagged, scoped to the one port, and removed on
-exit). It is live-validated on a real Shanghai↔Tokyo path with the client behind
+exit). It is live-validated on a real international path with the client behind
 a cloud NAT: the wire came up in ~1 s and carried 800/1200-byte datagrams at
 100 %, and with UDP scrubbed mid-session `auto` detected it in 4 s and converged
 onto fake-TCP in ~12 s with traffic fully restored. One caveat worth knowing:
@@ -551,8 +634,8 @@ datagrams -- which are that small so as to pass a path that drops by size
 before anything is known about it -- so each is cut into pieces that make
 datagrams of exactly the handshake's size, sent with as many repair pieces, so
 that any half of a flight rebuilds it. It costs one more round trip before
-data flows: on real paths, 224-268 ms more to the US and 55-103 ms more to
-Japan, in every one of 55 tunnels opened, none needing a resend.
+data flows: on the real paths, 224-268 ms more on the longer and 55-103 ms more on
+the shorter, in every one of 55 tunnels opened, none needing a resend.
 
 What that buys is narrower than "post-quantum security", and worth stating
 exactly. The first keys already mix in the pre-shared key, so a recorded
@@ -648,13 +731,13 @@ on each intermediate node (each `-next` pointing at the following hop), and a
 plain `tsubasa-server` on the landing:
 
 ```sh
-# origin
-tsubasa-client  -listen 127.0.0.1:15301 -server front.example:15300 -report 1h
-# fronting node
-tsubasa-middle  -listen :15300 -next ixp.example:15300
-# ixp entry
-tsubasa-middle  -listen :15300 -next landing.example:15300
-# landing
+# your machine
+tsubasa-client  -listen 127.0.0.1:15301 -server relay1.example:15300 -report 1h
+# first relay
+tsubasa-middle  -listen :15300 -next relay2.example:15300
+# second relay
+tsubasa-middle  -listen :15300 -next exit.example:15300
+# exit
 tsubasa-server  -listen :15300 -upstream 127.0.0.1:51820
 ```
 
@@ -739,7 +822,7 @@ UDP. Internally:
   `-cc` (or a self-pacing transport like WireGuard) rather than blasting unpaced.
 - **HARQ trades lateness for loss.** A datagram rebuilt from a retransmitted
   repair reaches the application a round trip or more after its neighbours, out of
-  order — up to ~350 ms late on the Tokyo path — and for a real-time stream that
+  order — up to ~350 ms late on the shorter real path — and for a real-time stream that
   can be as good as lost. A sender keeps each generation's sources for twice the
   receiver's deadline (800 ms by default, never more than 8 MiB) and spends at most
   half a repair per source it sends on answers.

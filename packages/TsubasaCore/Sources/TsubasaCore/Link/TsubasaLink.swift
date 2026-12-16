@@ -3,6 +3,7 @@ import os
 
 public enum LinkEvent: Sendable {
     case data(payload: Data, seq: UInt32, ordered: Bool)
+    case stream(token: UInt32, data: Data)
     case probeReq(gen: UInt32, specs: [ProbeSpec])
     case probe(gen: UInt32, size: Int)
     case shapeCfg(win: DropWindow, maxWire: Int)
@@ -141,6 +142,42 @@ public final class TsubasaLink: @unchecked Sendable {
     public var id: UInt32 { session.id }
 
     public var isMultipath: Bool { pathSet.isMultipath }
+
+    public func hasCapability(_ cap: UInt64) -> Bool {
+        session.hasCapability(cap)
+    }
+
+    private func streamParams() -> SizingParams {
+        paramsLock.withLock { ps in
+            var p = ps.params
+            p.maxWire = ps.baseMaxWire
+            p.overhead = TsubasaCrypto.overhead + ps.obfsOverhead
+            p.dataHdr = FrameCodec.streamHdr
+            return p
+        }
+    }
+
+    public func maxStreamPayload() -> Int {
+        let p = streamParams()
+        var top = p.maxWire
+        if p.win.isActive && p.win.hi >= top {
+            top = p.win.lo - 1
+        }
+        return max(0, top - p.overhead - FrameCodec.streamHdr)
+    }
+
+    /// Seals a stream-layer packet onto the steady single path, bypassing FEC/reordering
+    /// while respecting the calibrated forbidden drop-window.
+    public func encodeStream(token: UInt32, packet: Data) throws -> Data {
+        let p = streamParams()
+        let chunks = try p.plan(appLength: packet.count)
+        guard chunks.count == 1, !chunks[0].isFrag else {
+            throw FrameError.outOfBounds
+        }
+        let plain = try FrameCodec.buildStream(token: token, data: packet, padTo: chunks[0].padTo)
+        pathSet.noteDataActivity()
+        return sealOn(path: pathSet.pickSteady(), payload: plain)
+    }
 
     public func allPathsDead() -> Bool {
         pathSet.allPathsDead()
@@ -643,7 +680,7 @@ public final class TsubasaLink: @unchecked Sendable {
             }
             if let f = parsed {
                 switch f.type {
-                case .data, .frag, .fecData, .fecDataR, .fecRepair:
+                case .data, .frag, .fecData, .fecDataR, .fecRepair, .stream:
                     pathSet.noteDataActivity(now: now)
                 default:
                     break
@@ -761,6 +798,9 @@ public final class TsubasaLink: @unchecked Sendable {
 
         case .status, .kem:
             return []
+
+        case .stream:
+            return [.stream(token: f.token, data: f.data)]
         }
     }
 

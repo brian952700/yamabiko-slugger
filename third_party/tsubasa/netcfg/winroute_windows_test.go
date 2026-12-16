@@ -6,6 +6,7 @@ package netcfg
 
 import (
 	"errors"
+	"net/netip"
 	"os/exec"
 	"sort"
 	"testing"
@@ -20,9 +21,15 @@ import (
 func TestRouteTableFromTheAPIMatchesNetsh(t *testing.T) {
 	var onlyAPI, onlyNetsh []routeSpec
 	for attempt := 0; attempt < 3; attempt++ {
-		api, err := winRouteSnapshot()
+		both, err := winRouteSnapshot()
 		if err != nil {
 			t.Fatal(err)
+		}
+		api := map[routeSpec]bool{} // netsh shows IPv4 here: compare that
+		for r := range both {
+			if p, err := netip.ParsePrefix(r.prefix); err == nil && p.Addr().Is4() {
+				api[r] = true
+			}
 		}
 		out, err := exec.Command("netsh", "interface", "ipv4", "show", "route").Output()
 		if err != nil {
@@ -58,7 +65,7 @@ func TestDefaultGatewayIsOnHardware(t *testing.T) {
 	if err != nil {
 		t.Skipf("this machine has no default route: %v", err)
 	}
-	rows, err := winForwardRows()
+	rows, err := winForwardRows(windows.AF_INET)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -141,4 +148,29 @@ func itoa(n int) string {
 		b = append([]byte{byte('0' + n%10)}, b...)
 	}
 	return string(b)
+}
+
+// An IPv6 host route is a row of its family: the /128, its interface, and
+// a link-local gateway as IPv6 routers announce themselves; a gateway of the
+// other family is refused.
+func TestRowForIPv6(t *testing.T) {
+	row, err := rowFor(routeSpec{"2001:db8::1/128", "7", "fe80::1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dst, _ := addrOf(&row.DestinationPrefix.Prefix)
+	gw, _ := addrOf(&row.NextHop)
+	if row.DestinationPrefix.Prefix.Family != windows.AF_INET6 || dst.String() != "2001:db8::1" ||
+		row.DestinationPrefix.PrefixLength != 128 || gw.String() != "fe80::1" || row.InterfaceIndex != 7 {
+		t.Fatalf("row %v/%d via %v on %d", dst, row.DestinationPrefix.PrefixLength, gw, row.InterfaceIndex)
+	}
+	if spec, ok := specOf(&row); !ok || spec != (routeSpec{"2001:db8::1/128", "7", "fe80::1"}) {
+		t.Fatalf("read back as %v, %v", spec, ok)
+	}
+	if _, err := rowFor(routeSpec{"2001:db8::1/128", "7", "192.168.1.1"}); err == nil {
+		t.Fatal("an IPv4 gateway was taken for an IPv6 route")
+	}
+	if _, err := rowFor(routeSpec{"203.0.113.9/32", "7", "fe80::1"}); err == nil {
+		t.Fatal("an IPv6 gateway was taken for an IPv4 route")
+	}
 }
