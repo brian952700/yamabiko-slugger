@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import os
+import SystemConfiguration
 import TsubasaCore
 
 /// Pure Swift macOS `utun` virtual interface & route manager.
@@ -394,7 +395,7 @@ final class UTUNDevice: @unchecked Sendable {
     // MARK: - System Routing & Network Helpers
 
     private static func isPhysicalInterface(_ iface: String) -> Bool {
-        let ignored = ["utun", "lo", "gif", "stf", "awdl", "llw", "anpi", "ipsec", "ppp"]
+        let ignored = ["utun", "lo", "gif", "stf", "awdl", "llw", "anpi", "ipsec", "ppp", "bridge"]
         return !iface.isEmpty && !ignored.contains(where: { iface.hasPrefix($0) })
     }
 
@@ -403,8 +404,52 @@ final class UTUNDevice: @unchecked Sendable {
         return s.withCString { inet_pton(AF_INET, $0, &addr) == 1 }
     }
 
+    /// Instant, zero-subprocess lookup of the active physical IPv4 gateway, interface, and macOS service name
+    /// via `SCDynamicStore`. Immune to both VPN `utun` default routes and 4,500+ CN bypass routes in the routing table.
+    private static func queryPhysicalNetworkViaSCDynamicStore() -> (gateway: String, iface: String, serviceName: String?)? {
+        guard let store = SCDynamicStoreCreate(nil, "com.yamabiko.daemon" as CFString, nil, nil) else {
+            return nil
+        }
+
+        var orderedUUIDs: [String] = []
+        var seen = Set<String>()
+        if let globalSetup = SCDynamicStoreCopyValue(store, "Setup:/Network/Global/IPv4" as CFString) as? [String: Any],
+           let order = globalSetup["ServiceOrder"] as? [String] {
+            for u in order where seen.insert(u).inserted {
+                orderedUUIDs.append(u)
+            }
+        }
+        if let stateKeys = SCDynamicStoreCopyKeyList(store, "State:/Network/Service/.*/IPv4" as CFString) as? [String] {
+            let prefix = "State:/Network/Service/"
+            let suffix = "/IPv4"
+            for key in stateKeys where key.hasPrefix(prefix) && key.hasSuffix(suffix) {
+                let u = String(key.dropFirst(prefix.count).dropLast(suffix.count))
+                if !u.isEmpty, seen.insert(u).inserted {
+                    orderedUUIDs.append(u)
+                }
+            }
+        }
+
+        for uuid in orderedUUIDs {
+            guard let ipv4 = SCDynamicStoreCopyValue(store, "State:/Network/Service/\(uuid)/IPv4" as CFString) as? [String: Any],
+                  let iface = ipv4["InterfaceName"] as? String,
+                  let router = ipv4["Router"] as? String,
+                  isPhysicalInterface(iface),
+                  isIPv4Literal(router) else {
+                continue
+            }
+            let setup = SCDynamicStoreCopyValue(store, "Setup:/Network/Service/\(uuid)" as CFString) as? [String: Any]
+            let svcName = setup?["UserDefinedName"] as? String
+            return (router, iface, svcName)
+        }
+        return nil
+    }
+
     /// Finds the underlying physical default IPv4 gateway & interface even when a virtual VPN `utun` holds the top `default` route.
     private static func detectPhysicalDefaultRoute() -> (gateway: String, iface: String)? {
+        if let sc = queryPhysicalNetworkViaSCDynamicStore() {
+            return (sc.gateway, sc.iface)
+        }
         let netstat = runCmd("/usr/sbin/netstat", ["-rn", "-f", "inet"])
         if netstat.code == 0 {
             for line in netstat.out.components(separatedBy: .newlines) {
@@ -486,6 +531,9 @@ final class UTUNDevice: @unchecked Sendable {
     }
 
     private static func primaryNetworkService() -> String? {
+        if let svc = queryPhysicalNetworkViaSCDynamicStore()?.serviceName, !svc.isEmpty {
+            return svc
+        }
         guard let iface = detectPhysicalDefaultRoute()?.iface, !iface.isEmpty else { return nil }
         let order = runCmd("/usr/sbin/networksetup", ["-listnetworkserviceorder"])
         var lastService: String?
@@ -544,9 +592,21 @@ final class UTUNDevice: @unchecked Sendable {
         } catch {
             return (-1, "", error.localizedDescription)
         }
+        // Drain stdout and stderr concurrently BEFORE waitUntilExit() so outputs exceeding the
+        // 64 KB macOS pipe buffer (e.g., `netstat -rn` with 4,500+ CN bypass routes) never deadlock.
+        let outBox = OSAllocatedUnfairLock(initialState: Data())
+        let group = DispatchGroup()
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            let data = outPipe.fileHandleForReading.readDataToEndOfFile()
+            outBox.withLock { $0 = data }
+            group.leave()
+        }
+        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+        group.wait()
         proc.waitUntilExit()
-        let out = String(data: outPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-        let err = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        let out = String(data: outBox.withLock { $0 }, encoding: .utf8) ?? ""
+        let err = String(data: errData, encoding: .utf8) ?? ""
         return (proc.terminationStatus, out, err)
     }
 }

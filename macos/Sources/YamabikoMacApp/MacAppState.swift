@@ -1,7 +1,9 @@
 import AppKit
 import Foundation
 import Observation
+import os
 import SwiftUI
+import SystemConfiguration
 import TsubasaCore
 import YamabikoShared
 
@@ -146,8 +148,8 @@ final class MacAppState {
         loadConfigWithLegacyMigration()
         loadPrefs()
         loadCachedRules()
-        syncSystemProxyState()
         startPolling()
+        Task { await syncSystemProxyState() }
         Task { await autoRefreshRulesIfNeeded() }
     }
 
@@ -238,11 +240,9 @@ final class MacAppState {
             resetMetricsBuffers()
             applyDaemonStatus(status)
             if prefs.routingMode == .tun {
-                if systemProxyEnabled || lastProxiedService != nil || isLocalSystemProxyActive() {
-                    setSystemProxy(enabled: false, silent: true)
-                }
+                await disableSystemProxyIfNeeded()
             } else {
-                setSystemProxy(enabled: true, silent: true)
+                await setSystemProxy(enabled: true, silent: true)
             }
             showToast("已连接到「\(node.name)」")
         } catch {
@@ -255,9 +255,7 @@ final class MacAppState {
         isBusy = true
         defer { isBusy = false }
 
-        if systemProxyEnabled || lastProxiedService != nil || isLocalSystemProxyActive() {
-            setSystemProxy(enabled: false, silent: true)
-        }
+        await disableSystemProxyIfNeeded()
         _ = try? await postEmpty(path: "/disconnect")
         isConnected = false
         resetMetricsBuffers()
@@ -270,9 +268,7 @@ final class MacAppState {
         guard isConnected, daemonOnline else {
             activeMode = mode
             if mode == .tun {
-                if systemProxyEnabled || lastProxiedService != nil || isLocalSystemProxyActive() {
-                    setSystemProxy(enabled: false, silent: true)
-                }
+                await disableSystemProxyIfNeeded()
             }
             return
         }
@@ -282,11 +278,9 @@ final class MacAppState {
             let status: DaemonStatusDTO = try await postJSON(path: "/mode", body: DaemonModeDTO(mode: mode.rawValue))
             applyDaemonStatus(status)
             if mode == .tun {
-                if systemProxyEnabled || lastProxiedService != nil || isLocalSystemProxyActive() {
-                    setSystemProxy(enabled: false, silent: true)
-                }
+                await disableSystemProxyIfNeeded()
             } else {
-                setSystemProxy(enabled: true, silent: true)
+                await setSystemProxy(enabled: true, silent: true)
             }
             showToast("已切换为\(mode.title)")
         } catch {
@@ -424,9 +418,8 @@ final class MacAppState {
 
         // Stop legacy v1.0.x Go LaunchAgent if running so port 1080 is free.
         let uid = getuid()
-        _ = runShell("/bin/launchctl", ["bootout", "gui/\(uid)/com.yamabiko.client"])
-
         let ok = await Task.detached(priority: .userInitiated) {
+            _ = runShell("/bin/launchctl", ["bootout", "gui/\(uid)/com.yamabiko.client"])
             let res = runShell("/usr/bin/osascript", ["-e", appleScript])
             return res.code == 0
         }.value
@@ -488,58 +481,121 @@ final class MacAppState {
         "captive.apple.com",
     ]
 
-    func syncSystemProxyState() {
-        systemProxyEnabled = isLocalSystemProxyActive()
+    private func disableSystemProxyIfNeeded() async {
+        if systemProxyEnabled || lastProxiedService != nil {
+            await setSystemProxy(enabled: false, silent: true)
+            return
+        }
+        if await isLocalSystemProxyActive() {
+            await setSystemProxy(enabled: false, silent: true)
+        }
     }
 
-    private func isLocalSystemProxyActive() -> Bool {
-        guard let svc = primaryNetworkService() else { return false }
-        let web = runShell("/usr/sbin/networksetup", ["-getwebproxy", svc]).out
-        let socks = runShell("/usr/sbin/networksetup", ["-getsocksfirewallproxy", svc]).out
-        let webOn = web.contains("Enabled: Yes") && web.contains("Server: 127.0.0.1") && web.contains("Port: \(prefs.httpPort)")
-        let socksOn = socks.contains("Enabled: Yes") && socks.contains("Server: 127.0.0.1") && socks.contains("Port: \(prefs.socksPort)")
-        return webOn || socksOn
+    func syncSystemProxyState() async {
+        systemProxyEnabled = await isLocalSystemProxyActive()
     }
 
-    func setSystemProxy(enabled: Bool, silent: Bool = false) {
+    private func isLocalSystemProxyActive() async -> Bool {
+        let httpPort = prefs.httpPort
+        let socksPort = prefs.socksPort
+        return await Task.detached(priority: .userInitiated) {
+            guard let svc = Self.primaryNetworkServiceOffMain() else { return false }
+            let web = runShell("/usr/sbin/networksetup", ["-getwebproxy", svc]).out
+            let socks = runShell("/usr/sbin/networksetup", ["-getsocksfirewallproxy", svc]).out
+            let webOn = web.contains("Enabled: Yes") && web.contains("Server: 127.0.0.1") && web.contains("Port: \(httpPort)")
+            let socksOn = socks.contains("Enabled: Yes") && socks.contains("Server: 127.0.0.1") && socks.contains("Port: \(socksPort)")
+            return webOn || socksOn
+        }.value
+    }
+
+    func setSystemProxy(enabled: Bool, silent: Bool = false) async {
+        let prevSvc = lastProxiedService
+        let httpPort = prefs.httpPort
+        let socksPort = prefs.socksPort
+        let bypassDomains = Self.defaultProxyBypassDomains
+
         if enabled {
-            guard let svc = primaryNetworkService() else {
+            let appliedSvc: String? = await Task.detached(priority: .userInitiated) {
+                guard let svc = Self.primaryNetworkServiceOffMain() else { return nil }
+                if let prev = prevSvc, prev != svc {
+                    Self.disableSystemProxyOffMain(on: prev)
+                }
+                _ = runShell("/usr/sbin/networksetup", ["-setproxybypassdomains", svc] + bypassDomains)
+                _ = runShell("/usr/sbin/networksetup", ["-setwebproxy", svc, "127.0.0.1", "\(httpPort)"])
+                _ = runShell("/usr/sbin/networksetup", ["-setsecurewebproxy", svc, "127.0.0.1", "\(httpPort)"])
+                _ = runShell("/usr/sbin/networksetup", ["-setsocksfirewallproxy", svc, "127.0.0.1", "\(socksPort)"])
+                _ = runShell("/usr/sbin/networksetup", ["-setwebproxystate", svc, "on"])
+                _ = runShell("/usr/sbin/networksetup", ["-setsecurewebproxystate", svc, "on"])
+                _ = runShell("/usr/sbin/networksetup", ["-setsocksfirewallproxystate", svc, "on"])
+                return svc
+            }.value
+            guard let svc = appliedSvc else {
                 if !silent { showToast("未找到当前活跃网络接口") }
                 return
             }
-            if let prev = lastProxiedService, prev != svc {
-                disableSystemProxy(on: prev)
-            }
-            _ = runShell("/usr/sbin/networksetup", ["-setproxybypassdomains", svc] + Self.defaultProxyBypassDomains)
-            _ = runShell("/usr/sbin/networksetup", ["-setwebproxy", svc, "127.0.0.1", "\(prefs.httpPort)"])
-            _ = runShell("/usr/sbin/networksetup", ["-setsecurewebproxy", svc, "127.0.0.1", "\(prefs.httpPort)"])
-            _ = runShell("/usr/sbin/networksetup", ["-setsocksfirewallproxy", svc, "127.0.0.1", "\(prefs.socksPort)"])
-            _ = runShell("/usr/sbin/networksetup", ["-setwebproxystate", svc, "on"])
-            _ = runShell("/usr/sbin/networksetup", ["-setsecurewebproxystate", svc, "on"])
-            _ = runShell("/usr/sbin/networksetup", ["-setsocksfirewallproxystate", svc, "on"])
             lastProxiedService = svc
             systemProxyEnabled = true
             if !silent { showToast("已开启系统代理（\(svc)）") }
         } else {
-            var services = Set<String>()
-            if let prev = lastProxiedService { services.insert(prev) }
-            if let cur = primaryNetworkService() { services.insert(cur) }
-            for svc in services {
-                disableSystemProxy(on: svc)
-            }
+            await Task.detached(priority: .userInitiated) {
+                var services = Set<String>()
+                if let prev = prevSvc { services.insert(prev) }
+                if let cur = Self.primaryNetworkServiceOffMain() { services.insert(cur) }
+                for svc in services {
+                    Self.disableSystemProxyOffMain(on: svc)
+                }
+            }.value
             lastProxiedService = nil
             systemProxyEnabled = false
         }
     }
 
-    private func disableSystemProxy(on svc: String) {
+    private nonisolated static func disableSystemProxyOffMain(on svc: String) {
         _ = runShell("/usr/sbin/networksetup", ["-setwebproxystate", svc, "off"])
         _ = runShell("/usr/sbin/networksetup", ["-setsecurewebproxystate", svc, "off"])
         _ = runShell("/usr/sbin/networksetup", ["-setsocksfirewallproxystate", svc, "off"])
     }
 
-    private func primaryNetworkService() -> String? {
-        let ignored = ["utun", "lo", "gif", "stf", "awdl", "llw", "anpi", "ipsec", "ppp"]
+    private nonisolated static func primaryNetworkServiceOffMain() -> String? {
+        let ignored = ["utun", "lo", "gif", "stf", "awdl", "llw", "anpi", "ipsec", "ppp", "bridge"]
+
+        // Fast zero-subprocess lookup via SCDynamicStore (immune to 4,500+ TUN bypass routes & other VPN utun interfaces).
+        if let store = SCDynamicStoreCreate(nil, "com.yamabiko.app" as CFString, nil, nil) {
+            var orderedUUIDs: [String] = []
+            var seen = Set<String>()
+            if let globalSetup = SCDynamicStoreCopyValue(store, "Setup:/Network/Global/IPv4" as CFString) as? [String: Any],
+               let order = globalSetup["ServiceOrder"] as? [String] {
+                for u in order where seen.insert(u).inserted {
+                    orderedUUIDs.append(u)
+                }
+            }
+            if let stateKeys = SCDynamicStoreCopyKeyList(store, "State:/Network/Service/.*/IPv4" as CFString) as? [String] {
+                let prefix = "State:/Network/Service/"
+                let suffix = "/IPv4"
+                for key in stateKeys where key.hasPrefix(prefix) && key.hasSuffix(suffix) {
+                    let u = String(key.dropFirst(prefix.count).dropLast(suffix.count))
+                    if !u.isEmpty, seen.insert(u).inserted {
+                        orderedUUIDs.append(u)
+                    }
+                }
+            }
+            for uuid in orderedUUIDs {
+                guard let ipv4 = SCDynamicStoreCopyValue(store, "State:/Network/Service/\(uuid)/IPv4" as CFString) as? [String: Any],
+                      let iface = ipv4["InterfaceName"] as? String,
+                      !iface.isEmpty,
+                      !ignored.contains(where: { iface.hasPrefix($0) }),
+                      let router = ipv4["Router"] as? String,
+                      !router.isEmpty else {
+                    continue
+                }
+                if let setup = SCDynamicStoreCopyValue(store, "Setup:/Network/Service/\(uuid)" as CFString) as? [String: Any],
+                   let svcName = setup["UserDefinedName"] as? String,
+                   !svcName.isEmpty {
+                    return svcName
+                }
+            }
+        }
+
         var iface: String?
         let netstat = runShell("/usr/sbin/netstat", ["-rn", "-f", "inet"])
         if netstat.code == 0 {
@@ -941,8 +997,20 @@ private func runShell(_ path: String, _ args: [String]) -> (code: Int32, out: St
     } catch {
         return (-1, "", error.localizedDescription)
     }
+    // Drain stdout and stderr concurrently BEFORE waitUntilExit() so outputs exceeding the
+    // 64 KB macOS pipe buffer (e.g., `netstat -rn` with 4,500+ CN bypass routes) never deadlock.
+    let outBox = OSAllocatedUnfairLock(initialState: Data())
+    let group = DispatchGroup()
+    group.enter()
+    DispatchQueue.global(qos: .userInitiated).async {
+        let data = outPipe.fileHandleForReading.readDataToEndOfFile()
+        outBox.withLock { $0 = data }
+        group.leave()
+    }
+    let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+    group.wait()
     proc.waitUntilExit()
-    let out = String(data: outPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-    let err = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+    let out = String(data: outBox.withLock { $0 }, encoding: .utf8) ?? ""
+    let err = String(data: errData, encoding: .utf8) ?? ""
     return (proc.terminationStatus, out, err)
 }

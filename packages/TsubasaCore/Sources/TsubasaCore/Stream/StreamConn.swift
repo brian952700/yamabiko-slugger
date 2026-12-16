@@ -107,7 +107,7 @@ public final class TsubasaStream: @unchecked Sendable {
     public let addr: String
     let local: Bool
 
-    private unowned let conn: StreamConn
+    private weak var conn: StreamConn?
     private let cond = NSCondition()
     private let sendBufferLimit: Int
     private let refillWindow: UInt64
@@ -196,7 +196,10 @@ public final class TsubasaStream: @unchecked Sendable {
             let start = data.startIndex.advanced(by: offset)
             sendQ.push(Data(data[start..<start.advanced(by: take)]))
             offset += take
-            conn.signal()
+            guard let c = conn else {
+                throw StreamError.closed
+            }
+            c.signal()
         }
     }
 
@@ -211,7 +214,7 @@ public final class TsubasaStream: @unchecked Sendable {
                 let out = readQ.read(maxBytes: maxBytes)
                 consumed &+= UInt64(out.count)
                 if recvMax &- consumed < refillWindow / 2 {
-                    conn.signal()
+                    conn?.signal()
                 }
                 return out
             }
@@ -255,7 +258,7 @@ public final class TsubasaStream: @unchecked Sendable {
     public func writeNonBlocking(_ data: Data) -> Int {
         guard !data.isEmpty else { return 0 }
         cond.lock()
-        if streamErr != nil || writeClosed {
+        if streamErr != nil || writeClosed || conn == nil {
             cond.unlock()
             return -1
         }
@@ -271,7 +274,7 @@ public final class TsubasaStream: @unchecked Sendable {
         }
         cond.unlock()
         if take > 0 {
-            conn.signal()
+            conn?.signal()
         }
         return take
     }
@@ -298,7 +301,7 @@ public final class TsubasaStream: @unchecked Sendable {
         }
         cond.unlock()
         if needSignal {
-            conn.signal()
+            conn?.signal()
         }
         return result
     }
@@ -308,7 +311,7 @@ public final class TsubasaStream: @unchecked Sendable {
         writeClosed = true
         cond.broadcast()
         cond.unlock()
-        conn.signal()
+        conn?.signal()
     }
 
     public func close() {
@@ -322,7 +325,7 @@ public final class TsubasaStream: @unchecked Sendable {
         observer = nil
         cond.broadcast()
         cond.unlock()
-        conn.signal()
+        conn?.signal()
     }
 
     public func reset(code: UInt8 = 0) {
@@ -337,7 +340,7 @@ public final class TsubasaStream: @unchecked Sendable {
         let obs = observer
         cond.broadcast()
         cond.unlock()
-        conn.signal()
+        conn?.signal()
         obs?()
     }
 

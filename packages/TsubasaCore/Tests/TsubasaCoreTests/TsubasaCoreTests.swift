@@ -138,4 +138,24 @@ final class TsubasaCoreTests: XCTestCase {
         XCTAssertFalse(ps.allPathsDead(now: t0))
         XCTAssertTrue(ps.allPathsDead(now: t0 + .seconds(Int(PathSet.deadAfterSeconds) + 1)))
     }
+
+    func testStreamOutlivesDeallocatedConnWithoutCrashing() throws {
+        var stream: TsubasaStream?
+        do {
+            let conn = StreamConn(config: StreamConfig(
+                send: { _ in true },
+                maxPacket: { 1200 },
+                initialMSS: 1200
+            ))
+            stream = try conn.open(addr: "example.com:443")
+            conn.close()
+        }
+        // `StreamConn` is now deallocated; concurrent proxy threads calling closeWrite/close/reset/write must NEVER trap.
+        let s = try XCTUnwrap(stream)
+        s.closeWrite()
+        s.reset(code: 4)
+        s.close()
+        XCTAssertEqual(s.writeNonBlocking(Data([1, 2, 3])), -1)
+        XCTAssertThrowsError(try s.write(Data([1, 2, 3])))
+    }
 }

@@ -153,6 +153,7 @@ struct MacDashboardView: View {
                 .labelsHidden()
                 .pickerStyle(.segmented)
                 .frame(width: 204)
+                .disabled(state.isBusy)
             }
 
             Divider().opacity(0.55)
@@ -180,6 +181,7 @@ struct MacDashboardView: View {
                 .labelsHidden()
                 .pickerStyle(.segmented)
                 .frame(width: 204)
+                .disabled(state.isBusy)
             }
         }
         .macCard()
