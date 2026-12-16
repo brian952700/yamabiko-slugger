@@ -15,13 +15,14 @@ internal class SizeWindowCalibrator(
     maxWireInit: Int = 1360,
     private val sendReq: (Long, List<ProbeSpec>) -> Boolean,
     private val onResult: (DropWindow, Int) -> Unit,
+    private val shouldRunPeriodic: () -> Boolean = { true },
     private val log: (String) -> Unit
 ) {
     companion object {
         private const val REPEAT_COUNT = 3
         private const val ROUND_TIMEOUT_MS = 600L
         private const val INITIAL_DELAY_MS = 2000L
-        private const val INTERVAL_MS = 300_000L
+        private const val INTERVAL_MS = 1_800_000L
         private const val MIN_WIRE = 48
         private const val ASK_ATTEMPTS = 5
         private const val RETRY_AFTER_MS = 15_000L
@@ -84,10 +85,16 @@ internal class SizeWindowCalibrator(
     private fun runLoop() {
         if (!sleepOrStop(INITIAL_DELAY_MS)) return
         var retry = RETRY_AFTER_MS
+        var completedInitial = false
         while (!isStopped()) {
             var wait = INTERVAL_MS
+            if (completedInitial && !shouldRunPeriodic()) {
+                if (!sleepOrStop(wait)) return
+                continue
+            }
             val win = calibrateOnce()
             if (win != null) {
+                completedInitial = true
                 retry = RETRY_AFTER_MS
                 onResult(win, maxWire)
             } else {

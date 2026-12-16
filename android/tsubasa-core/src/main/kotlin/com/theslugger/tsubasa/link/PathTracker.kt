@@ -32,7 +32,7 @@ internal class PathSet {
         const val DEAD_PACKETS = 12L
         const val DEAD_AFTER_SECONDS = 4.0
         const val PROBE_BUSY_SECONDS = 0.250
-        const val PROBE_IDLE_SECONDS = 5.0
+        const val PROBE_IDLE_SECONDS = 30.0
         const val PROBE_DEAD_SECONDS = 1.5
         const val PROBE_NEW_SECONDS = 0.200
         const val PROBE_STAGGER_MS = 180L
@@ -98,7 +98,7 @@ internal class PathSet {
     fun activeIDs(): IntArray = lock.withLock { active.copyOf() }
 
     fun noteDataActivity(nowNanos: Long = System.nanoTime()) = lock.withLock {
-        if (multi) lastDataNanos = nowNanos
+        lastDataNanos = nowNanos
     }
 
     fun noteSend(path: Int, nowNanos: Long = System.nanoTime()) = lock.withLock {
@@ -143,6 +143,12 @@ internal class PathSet {
             if (readyAt != null && nowNanos < readyAt) continue
 
             val on = active.contains(i)
+            val isInitialProbe = s.lastProbeNanos == null
+            // Power-saving idle quiescence: once a standby path has registered via its
+            // initial probe, suppress idle & dead-path probes when no data is flowing so
+            // mobile 5G/LTE radios can drop into RRC_IDLE.
+            if (!busy && !isInitialProbe) continue
+
             val every = when {
                 deadLocked(s, nowNanos) -> PROBE_DEAD_SECONDS
                 busy && !on && estimators[i].lossSamples() < JOIN_SAMPLES -> PROBE_NEW_SECONDS

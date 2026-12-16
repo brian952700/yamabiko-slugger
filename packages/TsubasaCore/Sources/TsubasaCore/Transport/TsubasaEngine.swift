@@ -12,7 +12,12 @@ import os
 /// - Apple NE lifecycle hooks: `handleNetworkPathChange()`, `handleSleep()`, `handleWake()`
 /// - Fixed-cap 120-line circular ring logger + `os.Logger`, split telemetry vs logs IPC
 public final class TsubasaEngine: @unchecked Sendable {
-    public static let engineVersion = "2.0.0-swift"
+    public static let engineVersion = "2.1.0-swift"
+
+    /// Seconds of data silence before shifting the 25ms fast timer to 0 Hz (`.distantFuture`)
+    /// and pausing background port-hopping so iOS/macOS CPUs and 5G radios can deep-sleep.
+    /// Kept above `PathSet.busyForSeconds` (2s) and `onFailoverTick`'s active TX window (5s).
+    private static let idleQuietSeconds: Double = 5.5
 
     private enum ActiveTransport {
         case none
@@ -61,9 +66,15 @@ public final class TsubasaEngine: @unchecked Sendable {
         var bytesUp: UInt64 = 0
         var bytesDown: UInt64 = 0
 
-        // Timers (all driven on `timerQueue`)
-        var timers: [DispatchSourceTimer] = []
-        var ackTickCount: Int = 0
+        // Adaptive 2-timer scheduler (all driven on `controlQueue`):
+        // - `fastTimer`: 25ms when actively carrying traffic, disarmed (`.distantFuture`, 0 Hz) when idle.
+        // - `keepaliveTimer`: coarse NAT-pinhole keepalive (25s on iOS / 20s on macOS) with 2s coalescing leeway.
+        var fastTimer: DispatchSourceTimer?
+        var fastTimerSuspended: Bool = false
+        var keepaliveTimer: DispatchSourceTimer?
+        var lastDataActivity: ContinuousClock.Instant = .now
+        var lastFecAdaptData: ContinuousClock.Instant?
+        var fastTickCount: Int = 0
         var fecAdaptRounds: Int = 0
         var fecLastR: Int = 0
         var fecLogLinkID: UInt32 = 0
@@ -109,7 +120,14 @@ public final class TsubasaEngine: @unchecked Sendable {
         }
         let hopRange = try ConfigParsers.parsePortRange(cfg.portHop)
         let hopInterval = ConfigParsers.parseDurationSeconds(cfg.portHopInterval, defaultSeconds: 120.0)
-        let keepaliveSec = ConfigParsers.parseDurationSeconds(cfg.keepalive, defaultSeconds: 15.0)
+        let rawKeepaliveSec = ConfigParsers.parseDurationSeconds(cfg.keepalive, defaultSeconds: 15.0)
+        #if os(iOS)
+        // Mobile battery optimization: relax default 15s keepalive to 25s so 5G/LTE baseband
+        // gets uninterrupted RRC_IDLE sleep windows while staying well below NAT & server 120s reaper.
+        let keepaliveSec = rawKeepaliveSec > 0 ? max(25.0, rawKeepaliveSec) : 0
+        #else
+        let keepaliveSec = rawKeepaliveSec > 0 ? max(20.0, rawKeepaliveSec) : 0
+        #endif
         let obf: Obfuscator? = cfg.obfsEnabled
             ? Obfuscator(psk: psk, mode: ObfsMode(fromWireName: cfg.obfsPrefix))
             : nil
@@ -130,6 +148,8 @@ public final class TsubasaEngine: @unchecked Sendable {
             st.startedAt = Date()
             st.lastRX = .now
             st.lastProgressRX = .now
+            st.lastDataActivity = .now
+            st.lastFecAdaptData = nil
             st.lastTX = nil
             st.lastHS = .now
             st.allDeadSince = nil
@@ -139,6 +159,8 @@ public final class TsubasaEngine: @unchecked Sendable {
             st.calibMaxWire = cfg.maxWire
             st.reconnecting = false
             st.announcedHARQLinkID = 0
+            st.fastTimerSuspended = false
+            st.fastTickCount = 0
         }
 
         let mode = cfg.transport.lowercased()
@@ -183,23 +205,27 @@ public final class TsubasaEngine: @unchecked Sendable {
     }
 
     public func stop() {
-        let (oldTransport, timers, oldCalib) = stateLock.withLock { st -> (ActiveTransport, [DispatchSourceTimer], SizeWindowCalibrator?) in
+        let (oldTransport, fastTimer, kaTimer, oldCalib) = stateLock.withLock { st -> (ActiveTransport, DispatchSourceTimer?, DispatchSourceTimer?, SizeWindowCalibrator?) in
             st.running = false
             st.sleeping = false
             st.reconnecting = false
+            st.fastTimerSuspended = false
             let tr = st.transport
-            let tm = st.timers
+            let ft = st.fastTimer
+            let kt = st.keepaliveTimer
             let cal = st.calibrator
             st.transport = .none
             st.link = nil
             st.calibrator = nil
-            st.timers.removeAll()
-            return (tr, tm, cal)
+            st.fastTimer = nil
+            st.keepaliveTimer = nil
+            return (tr, ft, kt, cal)
         }
         oldCalib?.stop()
         reorderLock.withLock { $0 = nil }
         deliverLock.withLock { $0.callback = nil }
-        for t in timers { t.cancel() }
+        fastTimer?.cancel()
+        kaTimer?.cancel()
         switch oldTransport {
         case .udp(let w): w.close()
         case .stream(let s): s.close()
@@ -210,11 +236,15 @@ public final class TsubasaEngine: @unchecked Sendable {
     /// Feeds a burst of IPv4 packets read from `NEPacketTunnelFlow.readPackets`.
     public func pushPackets(_ packets: [Data]) {
         guard !packets.isEmpty else { return }
-        let (link, transport, isRunning) = stateLock.withLock { st -> (TsubasaLink?, ActiveTransport, Bool) in
-            guard st.running else { return (nil, .none, false) }
-            st.lastTX = .now
-            return (st.link, st.transport, true)
+        let now: ContinuousClock.Instant = .now
+        let (link, transport, isRunning, wireToWake) = stateLock.withLock { st -> (TsubasaLink?, ActiveTransport, Bool, UDPMultiPath?) in
+            guard st.running else { return (nil, .none, false, nil) }
+            st.lastTX = now
+            st.lastDataActivity = now
+            let wakeWire = Self.wakeFastTimerLocked(&st, resumePortHop: true)
+            return (st.link, st.transport, true, wakeWire)
         }
+        wireToWake?.setIdle(false)
         guard isRunning, let link else { return }
 
         var totalBytes: UInt64 = 0
@@ -254,31 +284,45 @@ public final class TsubasaEngine: @unchecked Sendable {
         triggerReconnect(reason: "network path transition", preferStream: false, settleMs: 250)
     }
 
-    /// Apple NE `sleep(completionHandler:)` hook: pauses periodic timers to preserve battery.
+    /// Apple NE `sleep(completionHandler:)` hook: pauses periodic timers, port hopping, and calibration to preserve battery.
     public func handleSleep() {
-        let timers = stateLock.withLock { st -> [DispatchSourceTimer] in
-            guard st.running, !st.sleeping else { return [] }
+        let (fastTimer, kaTimer, transport, calibrator) = stateLock.withLock { st -> (DispatchSourceTimer?, DispatchSourceTimer?, ActiveTransport, SizeWindowCalibrator?) in
+            guard st.running, !st.sleeping else { return (nil, nil, .none, nil) }
             st.sleeping = true
-            let tm = st.timers
-            st.timers.removeAll()
-            return tm
+            st.fastTimerSuspended = false
+            let ft = st.fastTimer
+            let kt = st.keepaliveTimer
+            st.fastTimer = nil
+            st.keepaliveTimer = nil
+            return (ft, kt, st.transport, st.calibrator)
         }
-        for t in timers { t.cancel() }
-        logger.log("device entering sleep -> paused background timers")
+        fastTimer?.cancel()
+        kaTimer?.cancel()
+        calibrator?.setPaused(true)
+        if case .udp(let wire) = transport {
+            wire.setSleeping(true)
+        }
+        logger.log("device entering sleep -> paused background timers, port-hop & calibration")
     }
 
-    /// Apple NE `wake()` hook: resumes timers and sends an immediate keepalive probe.
+    /// Apple NE `wake()` hook: resumes timers, port hopping, and sends an immediate keepalive probe.
     public func handleWake() {
-        let (resumed, link, transport) = stateLock.withLock { st -> (Bool, TsubasaLink?, ActiveTransport) in
-            guard st.running, st.sleeping else { return (false, nil, .none) }
+        let (resumed, link, transport, calibrator) = stateLock.withLock { st -> (Bool, TsubasaLink?, ActiveTransport, SizeWindowCalibrator?) in
+            guard st.running, st.sleeping else { return (false, nil, .none, nil) }
             st.sleeping = false
             let now: ContinuousClock.Instant = .now
             st.lastRX = now
             st.lastProgressRX = now
+            st.lastDataActivity = now
             st.allDeadSince = nil
-            return (true, st.link, st.transport)
+            return (true, st.link, st.transport, st.calibrator)
         }
         guard resumed else { return }
+        calibrator?.setPaused(false)
+        if case .udp(let wire) = transport {
+            wire.setSleeping(false)
+            wire.setIdle(false)
+        }
         logger.log("device woke -> resuming timers")
         installTimers()
         if let link {
@@ -409,6 +453,9 @@ public final class TsubasaEngine: @unchecked Sendable {
             onResult: { [weak self] win, maxWire in
                 self?.applyCalibration(win: win, maxWire: maxWire)
             },
+            shouldRunPeriodic: { [weak self] in
+                self?.isActiveForPeriodicWork() ?? false
+            },
             log: { [weak self] msg in
                 self?.logger.log(msg)
             }
@@ -424,8 +471,12 @@ public final class TsubasaEngine: @unchecked Sendable {
             st.lastHS = now
             st.lastRX = now
             st.lastProgressRX = now
+            st.lastDataActivity = now
+            st.lastFecAdaptData = nil
             st.allDeadSince = nil
             st.announcedHARQLinkID = 0
+            st.fastTickCount = 0
+            _ = Self.wakeFastTimerLocked(&st, resumePortHop: false)
             return (old, prevCal)
         }
         oldCalib?.stop()
@@ -607,7 +658,8 @@ public final class TsubasaEngine: @unchecked Sendable {
         guard anyDecoded else { return }
         let progress = sawRealProgress
         let gotData = sawData
-        stateLock.withLock { st in
+        let needsFastAck = !isStream && link.hasOwedAcks()
+        let wireToWake: UDPMultiPath? = stateLock.withLock { st in
             st.lastRX = now
             if progress {
                 st.lastProgressRX = now
@@ -615,8 +667,17 @@ public final class TsubasaEngine: @unchecked Sendable {
             }
             if gotData {
                 st.consecutiveDeadUDPs = 0
+                st.lastDataActivity = now
+                return Self.wakeFastTimerLocked(&st, resumePortHop: true)
             }
+            if needsFastAck {
+                // Wake fastTimer briefly (without resetting idle timer) so the owed ACK flushes
+                // and fastTimer immediately returns to 0 Hz sleep.
+                _ = Self.wakeFastTimerLocked(&st, resumePortHop: false)
+            }
+            return nil
         }
+        wireToWake?.setIdle(false)
 
         if isStream, case .stream(let s) = transport {
             s.noteAuthenticated(sawKeepalive: sawStreamKA)
@@ -670,80 +731,83 @@ public final class TsubasaEngine: @unchecked Sendable {
         }
     }
 
-    // MARK: - Protocol Timers
+    // MARK: - Adaptive 2-Gear Protocol Timers (Active 25ms / Idle 0 Hz)
 
-    private func installTimers() {
-        let (cfg, keepaliveSec) = stateLock.withLock { ($0.config, $0.keepaliveSec) }
-        guard let cfg else { return }
-        var created: [DispatchSourceTimer] = []
-
-        // 1. FEC flush (25ms) + HARQ NACK scan + Reorder buffer hold flush (40ms)
-        if cfg.fecEnabled || cfg.reorder || cfg.paths > 1 {
-            let t = DispatchSource.makeTimerSource(queue: controlQueue)
-            t.schedule(deadline: .now() + .milliseconds(25), repeating: .milliseconds(25), leeway: .milliseconds(5))
-            t.setEventHandler { [weak self] in
-                self?.onFastTick()
-            }
-            created.append(t)
+    /// Re-arms `fastTimer` under `stateLock` so disarm (`.distantFuture`) and re-arm are strictly ordered.
+    /// Returns the `UDPMultiPath` transport if port-hopping should also be resumed outside the lock.
+    private static func wakeFastTimerLocked(_ st: inout CoreState, resumePortHop: Bool) -> UDPMultiPath? {
+        guard st.running && !st.sleeping else { return nil }
+        guard st.fastTimerSuspended else { return nil }
+        st.fastTimerSuspended = false
+        st.fastTimer?.schedule(deadline: .now() + .milliseconds(25), repeating: .milliseconds(25), leeway: .milliseconds(5))
+        if resumePortHop, case .udp(let wire) = st.transport {
+            return wire
         }
+        return nil
+    }
 
-        // 2. FEC adapt (2s) with sampleN < 32 Wilson-upper guard & MaxRedundancy = cfg.fecMax (4)
-        if cfg.fecEnabled {
-            let t = DispatchSource.makeTimerSource(queue: controlQueue)
-            t.schedule(deadline: .now() + .seconds(2), repeating: .seconds(2), leeway: .milliseconds(100))
-            t.setEventHandler { [weak self] in
-                self?.onFECAdaptTick()
-            }
-            created.append(t)
-        }
-
-        // 3. Path probes (25ms tick) & ACKs (every 250ms = 10 ticks)
-        let ackTimer = DispatchSource.makeTimerSource(queue: controlQueue)
-        ackTimer.schedule(deadline: .now() + .milliseconds(25), repeating: .milliseconds(25), leeway: .milliseconds(5))
-        ackTimer.setEventHandler { [weak self] in
-            self?.onAckAndProbeTick()
-        }
-        created.append(ackTimer)
-
-        // 4. Keepalive timer
-        if keepaliveSec > 0 {
-            let ka = DispatchSource.makeTimerSource(queue: controlQueue)
-            let ms = max(1000, Int(keepaliveSec * 1000))
-            ka.schedule(deadline: .now() + .milliseconds(ms), repeating: .milliseconds(ms), leeway: .milliseconds(500))
-            ka.setEventHandler { [weak self] in
-                self?.onKeepaliveTick()
-            }
-            created.append(ka)
-        }
-
-        // 5. Failover / silent-path watchdog (1s tick, 5s threshold while actively sending)
-        let watch = DispatchSource.makeTimerSource(queue: controlQueue)
-        watch.schedule(deadline: .now() + .seconds(1), repeating: .seconds(1), leeway: .milliseconds(200))
-        watch.setEventHandler { [weak self] in
-            self?.onFailoverTick()
-        }
-        created.append(watch)
-
-        let newTimers = created
-        let installed = stateLock.withLock { st -> Bool in
-            guard st.running && !st.sleeping else { return false }
-            for old in st.timers { old.cancel() }
-            st.timers = newTimers
-            return true
-        }
-        if installed {
-            for t in created { t.resume() }
-        } else {
-            for t in created { t.cancel() }
+    private func isActiveForPeriodicWork() -> Bool {
+        let now: ContinuousClock.Instant = .now
+        return stateLock.withLock { st in
+            st.running && !st.sleeping && !st.fastTimerSuspended && durationSeconds(now - st.lastDataActivity) < 30.0
         }
     }
 
-    private func onFastTick() {
-        let (link, transport, cfg, announcedID) = stateLock.withLock {
-            ($0.link, $0.transport, $0.config, $0.announcedHARQLinkID)
+    private func installTimers() {
+        let (cfg, keepaliveSec) = stateLock.withLock { ($0.config, $0.keepaliveSec) }
+        guard cfg != nil else { return }
+
+        // 1. Consolidated adaptive fast timer:
+        //    - Active gear: 25ms repeating (FEC flush, HARQ NACK, reorder hold, path probes, ACKs, FEC adapt, failover).
+        //    - Idle gear: disarmed to `.distantFuture` (0 Hz CPU wakeups) once data is quiet >= 5.5s & queues are drained.
+        let fast = DispatchSource.makeTimerSource(queue: controlQueue)
+        fast.schedule(deadline: .now() + .milliseconds(25), repeating: .milliseconds(25), leeway: .milliseconds(5))
+        fast.setEventHandler { [weak self] in
+            self?.onConsolidatedFastTick()
         }
+
+        // 2. Coarse keepalive timer (the ONLY timer firing while idle, with generous 2s coalescing leeway).
+        let ka: DispatchSourceTimer? = keepaliveSec > 0 ? {
+            let t = DispatchSource.makeTimerSource(queue: controlQueue)
+            let ms = max(1000, Int(keepaliveSec * 1000))
+            t.schedule(deadline: .now() + .milliseconds(ms), repeating: .milliseconds(ms), leeway: .seconds(2))
+            t.setEventHandler { [weak self] in
+                self?.onKeepaliveTick()
+            }
+            return t
+        }() : nil
+
+        let (installed, oldFast, oldKA) = stateLock.withLock { st -> (Bool, DispatchSourceTimer?, DispatchSourceTimer?) in
+            guard st.running && !st.sleeping else { return (false, nil, nil) }
+            let pf = st.fastTimer
+            let pk = st.keepaliveTimer
+            st.fastTimer = fast
+            st.fastTimerSuspended = false
+            st.keepaliveTimer = ka
+            st.fastTickCount = 0
+            return (true, pf, pk)
+        }
+        oldFast?.cancel()
+        oldKA?.cancel()
+        if installed {
+            fast.resume()
+            ka?.resume()
+        } else {
+            fast.cancel()
+            ka?.cancel()
+        }
+    }
+
+    private func onConsolidatedFastTick() {
+        let now: ContinuousClock.Instant = .now
+        let snap = stateLock.withLock { st -> (TsubasaLink?, ActiveTransport, TunnelConfig?, UInt32, Int, ContinuousClock.Instant, ContinuousClock.Instant) in
+            st.fastTickCount &+= 1
+            return (st.link, st.transport, st.config, st.announcedHARQLinkID, st.fastTickCount, st.lastDataActivity, st.lastHS)
+        }
+        let (link, transport, cfg, announcedID, tick, lastData, lastHS) = snap
         guard let link, let cfg, case .udp(let wire) = transport else { return }
 
+        // 1. FEC flush + initial HARQ announce + HARQ NACK scan (25ms)
         if cfg.fecEnabled {
             for w in link.flush() {
                 wire.send(w)
@@ -757,18 +821,92 @@ public final class TsubasaEngine: @unchecked Sendable {
             }
         }
 
-        let flushed: [Data] = reorderLock.withLock { rb in
-            rb?.flush(now: .now) ?? []
+        // 2. Reorder buffer hold-window flush (25ms -> 40ms hold)
+        let (flushed, reorderPending): ([Data], Int) = reorderLock.withLock { rb in
+            guard let rb else { return ([], 0) }
+            let out = rb.flush(now: now)
+            return (out, rb.pendingCount)
         }
         if !flushed.isEmpty {
             deliverDown(flushed)
         }
+
+        // 3. Multi-path probes (active/initial only; idle & dead probes suppressed when !busy)
+        for w in link.pathProbes() {
+            wire.send(w)
+        }
+
+        // 4. ACKs every 10 ticks (~250ms), or immediately if woken specifically to flush an idle ACK.
+        let dataAge = durationSeconds(now - lastData)
+        let hsAge = durationSeconds(now - lastHS)
+        let idleAckFlush = dataAge >= Self.idleQuietSeconds && link.hasOwedAcks()
+        if (tick % 10 == 0 || idleAckFlush) && link.hasReceived() {
+            for w in link.encodeAcks() {
+                wire.send(w)
+            }
+        }
+
+        // 5. Failover watchdog every 40 ticks (~1.0s)
+        if tick % 40 == 0 {
+            onFailoverTick()
+        }
+
+        // 6. Adaptive FEC feedback every 80 ticks (~2.0s) — skipped when idle & unchanged
+        if cfg.fecEnabled && tick % 80 == 0 {
+            onFECAdaptTick(link: link, wire: wire, cfg: cfg, dataAge: dataAge, lastData: lastData)
+        }
+
+        // 7. Log path summary every 400 ticks (~10s) when changed
+        if link.isMultipath && tick % 400 == 0 {
+            let paths = link.pathsSnapshot()
+            let desc = paths.map { p -> String in
+                let star = p.active ? "*" : ""
+                if p.dead { return "\(p.id)\(star) dead" }
+                if let loss = p.loss {
+                    return String(format: "%d%@ %.1f%% %dms", p.id, star, loss * 100.0, p.rttMs)
+                }
+                return "\(p.id)\(star) measuring"
+            }.joined(separator: " | ")
+            let changed = stateLock.withLock { st -> Bool in
+                if st.lastPathsDesc == desc { return false }
+                st.lastPathsDesc = desc
+                return true
+            }
+            if changed {
+                logger.log("paths: \(desc)")
+            }
+        }
+
+        // 8. Auto-shift to 0 Hz IDLE gear once traffic has been quiet >= 5.5s and all queues are drained.
+        if dataAge >= Self.idleQuietSeconds
+            && hsAge >= Self.idleQuietSeconds
+            && reorderPending == 0
+            && !link.hasPendingFastWork()
+            && (!cfg.fecEnabled || !cfg.fecHARQ || announcedID == link.id)
+        {
+            let idleWire: UDPMultiPath? = stateLock.withLock { st in
+                guard st.running && !st.sleeping && !st.fastTimerSuspended else { return nil }
+                // Re-verify under lock that no packet arrived concurrently during this tick.
+                let freshAge = durationSeconds(ContinuousClock.now - st.lastDataActivity)
+                guard freshAge >= Self.idleQuietSeconds else { return nil }
+                st.fastTimerSuspended = true
+                st.fastTimer?.schedule(deadline: .distantFuture)
+                if case .udp(let w) = st.transport {
+                    return w
+                }
+                return nil
+            }
+            idleWire?.setIdle(true)
+        }
     }
 
-    private func onFECAdaptTick() {
-        let (link, transport, cfg) = stateLock.withLock { ($0.link, $0.transport, $0.config) }
-        guard let link, let cfg, case .udp(let wire) = transport else { return }
-
+    private func onFECAdaptTick(
+        link: TsubasaLink,
+        wire: UDPMultiPath,
+        cfg: TunnelConfig,
+        dataAge: Double,
+        lastData: ContinuousClock.Instant
+    ) {
         let (loss, symbols) = link.inboundLossSample()
         let peerK = Int(link.peerGenerationSize() + 0.5)
         let k = peerK >= 1 ? min(peerK, FECConstants.maxGenK) : cfg.fecGen
@@ -785,6 +923,16 @@ public final class TsubasaEngine: @unchecked Sendable {
             let p = FECMath.wilsonUpper(p: loss, n: symbols, z: 1.645)
             r = FECMath.repairsFor(p: p, k: k, target: cfg.fecTarget, minR: cfg.fecMin, maxR: cfg.fecMax)
         }
+
+        // Skip redundant FECCFG when idle and neither redundancy nor data activity changed.
+        let shouldSend: Bool = stateLock.withLock { st in
+            if dataAge >= 5.0 && st.fecLastR == r && st.lastFecAdaptData == lastData {
+                return false
+            }
+            st.lastFecAdaptData = lastData
+            return true
+        }
+        guard shouldSend else { return }
 
         wire.send(link.encodeFecCfg(redundancy: r, lossPPM: Int(loss * 1_000_000.0)))
 
@@ -820,47 +968,17 @@ public final class TsubasaEngine: @unchecked Sendable {
         }
     }
 
-    private func onAckAndProbeTick() {
-        let (link, transport, tick) = stateLock.withLock { st -> (TsubasaLink?, ActiveTransport, Int) in
-            st.ackTickCount &+= 1
-            return (st.link, st.transport, st.ackTickCount)
-        }
-        guard let link, case .udp(let wire) = transport else { return }
-
-        for w in link.pathProbes() {
-            wire.send(w)
-        }
-        // Send ACKs every 10 ticks (~250ms) when anything has arrived.
-        if tick % 10 == 0 && link.hasReceived() {
-            for w in link.encodeAcks() {
-                wire.send(w)
-            }
-        }
-        // Log path summary every ~10s when changed.
-        if link.isMultipath && tick % 400 == 0 {
-            let paths = link.pathsSnapshot()
-            let desc = paths.map { p -> String in
-                let star = p.active ? "*" : ""
-                if p.dead { return "\(p.id)\(star) dead" }
-                if let loss = p.loss {
-                    return String(format: "%d%@ %.1f%% %dms", p.id, star, loss * 100.0, p.rttMs)
-                }
-                return "\(p.id)\(star) measuring"
-            }.joined(separator: " | ")
-            let changed = stateLock.withLock { st -> Bool in
-                if st.lastPathsDesc == desc { return false }
-                st.lastPathsDesc = desc
-                return true
-            }
-            if changed {
-                logger.log("paths: \(desc)")
-            }
-        }
-    }
-
     private func onKeepaliveTick() {
-        let (link, transport) = stateLock.withLock { ($0.link, $0.transport) }
-        guard let link, case .udp(let wire) = transport else { return }
+        let now: ContinuousClock.Instant = .now
+        let (link, transport, shouldSend) = stateLock.withLock { st -> (TsubasaLink?, ActiveTransport, Bool) in
+            guard st.running && !st.sleeping else { return (nil, .none, false) }
+            // Active data traffic already keeps NAT mappings & server session alive; skip redundant keepalive.
+            if st.keepaliveSec > 0 && durationSeconds(now - st.lastDataActivity) < st.keepaliveSec * 0.6 {
+                return (nil, .none, false)
+            }
+            return (st.link, st.transport, true)
+        }
+        guard shouldSend, let link, case .udp(let wire) = transport else { return }
         wire.send(link.keepalive())
     }
 

@@ -257,6 +257,23 @@ class TsubasaLink(
 
     fun hasReceived(): Boolean = recvLock.withLock { recvPaths.any { it.pkts > 0L } }
 
+    fun hasOwedAcks(): Boolean {
+        if (!counterLock.withLock { acksOn }) return false
+        return recvLock.withLock { recvPaths.any { it.owed } }
+    }
+
+    fun hasPendingFastWork(): Boolean {
+        val hasSend = sendLock.withLock {
+            (enc?.pending ?: 0) > 0 || pendingRepairs.isNotEmpty()
+        }
+        if (hasSend) return true
+        val hasDecode = decodeLock.withLock {
+            nacks.isNotEmpty() || (dec?.shortfalls(1)?.isNotEmpty() == true)
+        }
+        if (hasDecode) return true
+        return hasOwedAcks()
+    }
+
     fun minRTTSeconds(): Double {
         var m = 0.0
         for (id in pathSet.activeIDs()) {

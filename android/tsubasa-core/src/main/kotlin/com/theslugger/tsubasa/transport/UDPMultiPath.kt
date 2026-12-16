@@ -134,6 +134,8 @@ internal class UDPMultiPath private constructor(
     private val slots: MutableList<UDPSocketSlot> = initialSlots
     private val draining = ArrayList<UDPSocketSlot>()
     private var closed = false
+    private var idle = false
+    private var lastHopNanos = System.nanoTime()
     private var hopFuture: ScheduledFuture<*>? = null
     private var nextHopPath = 0
 
@@ -179,19 +181,38 @@ internal class UDPMultiPath private constructor(
         for (s in toClose) s.close()
     }
 
+    fun setIdle(nowIdle: Boolean) {
+        var toCancel: ScheduledFuture<*>? = null
+        var needSchedule = false
+        lock.withLock {
+            if (closed || idle == nowIdle) return
+            idle = nowIdle
+            if (idle) {
+                toCancel = hopFuture
+                hopFuture = null
+            } else if (hopFuture == null && hopRange != null && hopIntervalSeconds > 0.0) {
+                needSchedule = true
+            }
+        }
+        toCancel?.cancel(false)
+        if (needSchedule) scheduleNextHop()
+    }
+
     private fun scheduleNextHop() {
         val range = hopRange ?: return
         val jitter = Random.nextDouble(0.75, 1.25)
-        val waitMs = maxOf(5000L, (hopIntervalSeconds * jitter * 1000.0).toLong())
+        val targetMs = maxOf(5000L, (hopIntervalSeconds * jitter * 1000.0).toLong())
+        val elapsedMs = lock.withLock { (System.nanoTime() - lastHopNanos) / 1_000_000L }
+        val waitMs = maxOf(5000L, targetMs - minOf(elapsedMs, targetMs - 5000L))
         lock.withLock {
-            if (closed) return
+            if (closed || idle) return
             hopFuture?.cancel(false)
             hopFuture = scheduler.schedule({ performHop(range) }, waitMs, TimeUnit.MILLISECONDS)
         }
     }
 
     private fun performHop(range: IntRange) {
-        if (lock.withLock { closed }) return
+        if (lock.withLock { closed || idle }) return
         val newPort = randomPort(range)
         try {
             val sock = UDPSocketSlot.dialRaw(baseAddr, newPort, protector)
@@ -200,6 +221,7 @@ internal class UDPMultiPath private constructor(
                 if (closed || slots.isEmpty()) return@withLock null
                 val idx = nextHopPath % slots.size
                 nextHopPath += 1
+                lastHopNanos = System.nanoTime()
                 val old = slots[idx]
                 slots[idx] = newSlot
                 draining.add(old)

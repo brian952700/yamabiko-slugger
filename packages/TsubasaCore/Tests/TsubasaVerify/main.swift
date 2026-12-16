@@ -362,6 +362,74 @@ private func runLiveGoInterop() throws {
             "TCP/TLS StreamServer fallback: echoed 40/40 byte-exact IPv4 packets over TLS (sni=\(ports.sni))"
         )
     }
+
+    // 2D. Full-Stack Idle Quiescence & Zero-Latency Wakeup (Swift 2.1 <-> Patched Go Server)
+    do {
+        let engine = TsubasaEngine()
+        defer { engine.stop() }
+        let recLock = OSAllocatedUnfairLock<Set<UInt32>>(initialState: [])
+        let phase1Done = DispatchSemaphore(value: 0)
+        let phase2Done = DispatchSemaphore(value: 0)
+        let cfg = TunnelConfig(
+            name: "Go-UDP-IdleQuiesce",
+            server: "127.0.0.1:\(ports.udp_port)",
+            pskHex: pskHex,
+            transport: "udp",
+            portHop: "",
+            paths: 4,
+            obfsEnabled: true,
+            obfsPrefix: "quic",
+            fecEnabled: true,
+            fecGen: 16,
+            fecMin: 1,
+            fecMax: 4,
+            fecHARQ: true,
+            reorder: true,
+            keepalive: "15s"
+        )
+        try engine.start(config: cfg) { pkts in
+            let (hit1, hit2) = recLock.withLock { set -> (Bool, Bool) in
+                let prev = set.count
+                for p in pkts {
+                    if let seq = extractSeq(from: p) { set.insert(seq) }
+                }
+                return (prev < 20 && set.count >= 20, prev < 36 && set.count >= 36)
+            }
+            if hit1 { phase1Done.signal() }
+            if hit2 { phase2Done.signal() }
+        }
+        for i in UInt32(0)..<20 {
+            engine.pushPackets([makeFakeIPv4Packet(seq: i, payloadSize: 180)])
+        }
+        let ok1 = phase1Done.wait(timeout: .now() + 4.0) == .success
+
+        // Wait 7.0s so both Swift client (5.5s) and Go server (5.0s) settle into idle quiescence.
+        Thread.sleep(forTimeInterval: 7.0)
+        let snapBefore = engine.telemetrySnapshot()
+        let sentBefore = snapBefore.paths.reduce(UInt64(0)) { $0 + $1.sent }
+        let recvBefore = snapBefore.paths.reduce(UInt64(0)) { $0 + $1.received }
+
+        // Observe 8.0s of silence (effective keepalive = 20s on macOS -> expect 0..1 packet total!).
+        Thread.sleep(forTimeInterval: 8.0)
+        let snapAfter = engine.telemetrySnapshot()
+        let sentAfter = snapAfter.paths.reduce(UInt64(0)) { $0 + $1.sent }
+        let recvAfter = snapAfter.paths.reduce(UInt64(0)) { $0 + $1.received }
+        let deltaSent = sentAfter &- sentBefore
+        let deltaRecv = recvAfter &- recvBefore
+
+        // Wake up from 0 Hz idle gear immediately with 16 new packets.
+        let wakeT0 = ContinuousClock.now
+        for i in UInt32(20)..<36 {
+            engine.pushPackets([makeFakeIPv4Packet(seq: i, payloadSize: 180)])
+        }
+        let ok2 = phase2Done.wait(timeout: .now() + 3.0) == .success
+        let wakeMs = elapsedMs(since: wakeT0)
+
+        check(
+            ok1 && deltaSent <= 1 && deltaRecv <= 1 && ok2,
+            "Idle quiescence (8s window): tx=\(deltaSent) pkt, rx=\(deltaRecv) pkt (<=1 each!), instant wake 16/16 echoed in \(wakeMs)ms"
+        )
+    }
     #endif
 }
 

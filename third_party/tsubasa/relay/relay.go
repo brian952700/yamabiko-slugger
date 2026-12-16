@@ -132,6 +132,12 @@ const ackInterval = 20 * time.Millisecond
 const (
 	pathTick        = 10 * time.Millisecond
 	pathAckInterval = 250 * time.Millisecond
+
+	// serverQuietIdle is how long after the last application datagram the server
+	// stops emitting unsolicited periodic control packets (FECCFG and idle/dead
+	// PathProbes) so sleeping mobile clients can enter cellular RRC_IDLE.
+	// Client-initiated keepalives are still ACKed once and refresh session liveness.
+	serverQuietIdle = 5 * time.Second
 )
 
 // ackEvery is how often this end reports what it has received.
@@ -959,6 +965,7 @@ func (s *Server) accept(ctx context.Context, pkt []byte, addr *net.UDPAddr, only
 		s.cfg.logf("link: %v", err)
 		return
 	}
+	l.SetQuietIdle(serverQuietIdle)
 	if cfg.FEC.Enabled {
 		l.EnableFEC(cfg.FEC.maxGen(), cfg.FEC.minR())
 		if cfg.FEC.HARQ {
@@ -1090,6 +1097,9 @@ func (s *Server) fecLoops(ctx context.Context, ss *serverSession) {
 	// With HARQ on, the peer asks us for repairs only once our FECCFG says we answer:
 	// say so at the first flush rather than an adapt interval into the session.
 	announced := !s.cfg.FEC.HARQ
+	hasSentAdapt := false
+	lastSentR := -1
+	lastSentDataNS := int64(0)
 	defer flush.Stop()
 	defer adapt.Stop()
 	for {
@@ -1125,6 +1135,19 @@ func (s *Server) fecLoops(ctx context.Context, ss *serverSession) {
 			loss, symbols := ss.link.InboundLossSample()
 			k := s.cfg.FEC.generationFor(int(ss.link.PeerGenerationSize() + 0.5))
 			r := s.cfg.FEC.redundancyFor(loss, symbols, k, s.cfg.FEC.minR())
+			lastData := ss.link.LastDataTime()
+			now := time.Now()
+			idle := lastData.IsZero() || now.Sub(lastData) >= serverQuietIdle
+			var lastDataNS int64
+			if !lastData.IsZero() {
+				lastDataNS = lastData.UnixNano()
+			}
+			if hasSentAdapt && idle && r == lastSentR && lastDataNS == lastSentDataNS {
+				continue
+			}
+			hasSentAdapt = true
+			lastSentR = r
+			lastSentDataNS = lastDataNS
 			_, _ = s.writeTo(ss, ss.link.EncodeFecCfg(r, int(loss*1e6)), peer)
 			fecLog.report(s.cfg, ss.link, "server", loss, symbols, k, r)
 		}

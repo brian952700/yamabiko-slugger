@@ -16,7 +16,11 @@ final class SizeWindowCalibrator: @unchecked Sendable {
         var repeatCount: Int = 3
         var roundTimeout: TimeInterval = 0.60
         var initialDelay: TimeInterval = 2.0
-        var interval: TimeInterval = 300.0
+        #if os(iOS)
+        var interval: TimeInterval = 1800.0
+        #else
+        var interval: TimeInterval = 600.0
+        #endif
         var minWire: Int = 48
         var maxWire: Int = 1360
 
@@ -42,6 +46,7 @@ final class SizeWindowCalibrator: @unchecked Sendable {
 
     private struct State {
         var stopped: Bool = false
+        var paused: Bool = false
         var gen: UInt32 = 0
         var pending: [UInt32: [Int: Int]] = [:]
     }
@@ -49,6 +54,7 @@ final class SizeWindowCalibrator: @unchecked Sendable {
     private let settings: Settings
     private let sendReq: @Sendable (UInt32, [ProbeSpec]) -> Bool
     private let onResult: @Sendable (DropWindow, Int) -> Void
+    private let shouldRunPeriodic: @Sendable () -> Bool
     private let log: @Sendable (String) -> Void
     private let queue = DispatchQueue(label: "com.theslugger.yamabiko.calib", qos: .utility)
     private let lock = OSAllocatedUnfairLock(initialState: State())
@@ -59,12 +65,18 @@ final class SizeWindowCalibrator: @unchecked Sendable {
         settings: Settings,
         sendReq: @escaping @Sendable (UInt32, [ProbeSpec]) -> Bool,
         onResult: @escaping @Sendable (DropWindow, Int) -> Void,
+        shouldRunPeriodic: @escaping @Sendable () -> Bool = { true },
         log: @escaping @Sendable (String) -> Void
     ) {
         self.settings = settings
         self.sendReq = sendReq
         self.onResult = onResult
+        self.shouldRunPeriodic = shouldRunPeriodic
         self.log = log
+    }
+
+    func setPaused(_ paused: Bool) {
+        lock.withLock { $0.paused = paused }
     }
 
     func start() {
@@ -114,9 +126,17 @@ final class SizeWindowCalibrator: @unchecked Sendable {
     private func runLoop() {
         guard sleepOrStop(settings.initialDelay) else { return }
         var retry = Self.retryAfter
+        var completedInitial = false
         while !isStopped() {
             var wait = settings.interval
+            let isPaused = lock.withLock { $0.paused }
+            if isPaused || (completedInitial && !shouldRunPeriodic()) {
+                // Skip periodic calibration while sleeping or idle so cellular radios stay in RRC_IDLE.
+                guard sleepOrStop(wait) else { return }
+                continue
+            }
             if let win = calibrateOnce() {
+                completedInitial = true
                 retry = Self.retryAfter
                 onResult(win, settings.maxWire)
             } else {

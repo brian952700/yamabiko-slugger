@@ -219,6 +219,9 @@ final class UDPMultiPath: @unchecked Sendable {
         var slots: [UDPSocketSlot]
         var draining: [UDPSocketSlot] = []
         var closed: Bool = false
+        var idle: Bool = false
+        var sleeping: Bool = false
+        var lastHopAt: ContinuousClock.Instant = .now
         var hopTimer: DispatchSourceTimer?
         var nextHopPath: Int = 0
     }
@@ -442,18 +445,54 @@ final class UDPMultiPath: @unchecked Sendable {
 
     // MARK: - Zero-Drop Make-Before-Break Port Hopping
 
+    func setIdle(_ idle: Bool) {
+        let action: (cancel: DispatchSourceTimer?, needSchedule: Bool) = stateLock.withLock { st in
+            guard !st.closed, st.idle != idle else { return (nil, false) }
+            st.idle = idle
+            if st.idle || st.sleeping {
+                let t = st.hopTimer
+                st.hopTimer = nil
+                return (t, false)
+            }
+            return (nil, st.hopTimer == nil && hopRange != nil && hopIntervalSeconds > 0)
+        }
+        action.cancel?.cancel()
+        if action.needSchedule {
+            scheduleNextHop()
+        }
+    }
+
+    func setSleeping(_ sleeping: Bool) {
+        let action: (cancel: DispatchSourceTimer?, needSchedule: Bool) = stateLock.withLock { st in
+            guard !st.closed, st.sleeping != sleeping else { return (nil, false) }
+            st.sleeping = sleeping
+            if st.idle || st.sleeping {
+                let t = st.hopTimer
+                st.hopTimer = nil
+                return (t, false)
+            }
+            return (nil, st.hopTimer == nil && hopRange != nil && hopIntervalSeconds > 0)
+        }
+        action.cancel?.cancel()
+        if action.needSchedule {
+            scheduleNextHop()
+        }
+    }
+
     private func scheduleNextHop() {
         guard let range = hopRange else { return }
         let jitter = Double.random(in: 0.75...1.25)
-        let waitSec = max(5.0, hopIntervalSeconds * jitter)
+        let targetInterval = max(5.0, hopIntervalSeconds * jitter)
+        let elapsed = stateLock.withLock { durationSeconds(.now - $0.lastHopAt) }
+        let waitSec = max(5.0, targetInterval - min(elapsed, targetInterval - 5.0))
 
         let timer = DispatchSource.makeTimerSource(queue: ioQueue)
-        timer.schedule(deadline: .now() + waitSec)
+        timer.schedule(deadline: .now() + waitSec, leeway: .seconds(2))
         timer.setEventHandler { [weak self] in
             self?.performHop(range: range)
         }
         let installed = stateLock.withLock { st -> Bool in
-            guard !st.closed else { return false }
+            guard !st.closed && !st.idle && !st.sleeping else { return false }
             st.hopTimer?.cancel()
             st.hopTimer = timer
             return true
@@ -466,8 +505,8 @@ final class UDPMultiPath: @unchecked Sendable {
     }
 
     private func performHop(range: (lo: UInt16, hi: UInt16)) {
-        let isClosed = stateLock.withLock { $0.closed }
-        guard !isClosed else { return }
+        let shouldSkip = stateLock.withLock { $0.closed || $0.idle || $0.sleeping }
+        guard !shouldSkip else { return }
 
         let newPort = Self.randomPort(lo: range.lo, hi: range.hi)
         if let fd = try? UDPSocketSlot.dialRaw(to: baseAddr.withPort(newPort)) {
@@ -482,6 +521,7 @@ final class UDPMultiPath: @unchecked Sendable {
                 guard !st.closed, !st.slots.isEmpty else { return nil }
                 let idx = st.nextHopPath % st.slots.count
                 st.nextHopPath &+= 1
+                st.lastHopAt = .now
                 let old = st.slots[idx]
                 st.slots[idx] = newSlot
                 st.draining.append(old)

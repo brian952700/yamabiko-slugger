@@ -103,18 +103,21 @@ type pathSend struct {
 
 // pathSet is a link's choice among its paths.
 type pathSet struct {
-	mu       sync.Mutex
-	send     [crypto.MaxPaths]pathSend
-	active   atomic.Pointer[[]uint8] // never empty
-	turn     atomic.Uint32
-	multi    atomic.Bool // more than one path is open
-	heard    [crypto.MaxPaths]atomic.Bool
-	lastEval time.Time
-	lastData atomic.Int64 // unix nanoseconds of the last application datagram
+	mu         sync.Mutex
+	send       [crypto.MaxPaths]pathSend
+	active     atomic.Pointer[[]uint8] // never empty
+	turn       atomic.Uint32
+	multi      atomic.Bool // more than one path is open
+	heard      [crypto.MaxPaths]atomic.Bool
+	lastEval   time.Time
+	lastData   atomic.Int64 // unix nanoseconds of the last application datagram
+	createdAt  int64        // unix nanoseconds when pathSet was initialized
+	quietAfter atomic.Int64 // nanoseconds of data silence after which idle PathProbes stop (0 = off)
 }
 
 func (ps *pathSet) init() {
 	ps.send[0].open = true
+	ps.createdAt = time.Now().UnixNano()
 	first := []uint8{0}
 	ps.active.Store(&first)
 }
@@ -234,6 +237,27 @@ func (l *Link) OpenPaths(n int) {
 // Multipath reports whether the session has more than one path.
 func (l *Link) Multipath() bool { return l.ps.multi.Load() }
 
+// LastDataTime reports when an application datagram was last sent or received
+// on this link (zero time if none has crossed yet).
+func (l *Link) LastDataTime() time.Time {
+	ns := l.ps.lastData.Load()
+	if ns == 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, ns)
+}
+
+// SetQuietIdle suppresses unsolicited PathProbes once the link has carried no
+// application data for after (0 disables suppression). Used by servers so idle
+// mobile clients can drop to cellular RRC_IDLE instead of being woken every
+// 1-5 seconds by server-originated probes.
+func (l *Link) SetQuietIdle(after time.Duration) {
+	if after < 0 {
+		after = 0
+	}
+	l.ps.quietAfter.Store(int64(after))
+}
+
 // pathHeard notes a packet that arrived on a path: this end may now answer on
 // it.
 func (l *Link) pathHeard(path uint8) {
@@ -344,7 +368,19 @@ func (l *Link) PathProbes() [][]byte {
 	}
 	now := time.Now()
 	l.evaluatePaths(now)
-	busy := now.UnixNano()-ps.lastData.Load() < int64(busyFor)
+	lastData := ps.lastData.Load()
+	busy := lastData != 0 && now.UnixNano()-lastData < int64(busyFor)
+	if !busy {
+		if qa := ps.quietAfter.Load(); qa > 0 {
+			ref := lastData
+			if ref == 0 {
+				ref = ps.createdAt
+			}
+			if now.UnixNano()-ref >= qa {
+				return nil
+			}
+		}
+	}
 	active := *ps.active.Load()
 	var due []uint8
 	ps.mu.Lock()

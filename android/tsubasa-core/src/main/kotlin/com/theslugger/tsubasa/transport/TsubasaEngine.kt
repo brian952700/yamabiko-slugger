@@ -42,7 +42,8 @@ class TsubasaEngine(
     private val tcpProtector: ((Socket) -> Boolean)? = null
 ) {
     companion object {
-        const val ENGINE_VERSION = "2.0.0-kotlin"
+        const val ENGINE_VERSION = "2.1.0-kotlin"
+        private const val IDLE_QUIET_SECONDS = 5.5
     }
 
     private sealed class ActiveTransport(val wireName: String) {
@@ -93,8 +94,11 @@ class TsubasaEngine(
     private var bytesUp = 0L
     private var bytesDown = 0L
 
-    private val timers = ArrayList<ScheduledFuture<*>>()
-    private var ackTickCount = 0
+    private var fastFuture: ScheduledFuture<*>? = null
+    private var keepaliveFuture: ScheduledFuture<*>? = null
+    private var fastTickCount = 0
+    private var lastDataActivityNanos = 0L
+    private var lastFecAdaptDataNanos = -1L
     private var fecAdaptRounds = 0
     private var fecLastR = 0
     private var fecLogLinkID = -1L
@@ -116,7 +120,8 @@ class TsubasaEngine(
         }
         val hr = ConfigParsers.parsePortRange(cfg.portHop)
         val hi = ConfigParsers.parseDurationSeconds(cfg.portHopInterval, 120.0)
-        val ka = ConfigParsers.parseDurationSeconds(cfg.keepalive, 15.0)
+        val rawKa = ConfigParsers.parseDurationSeconds(cfg.keepalive, 15.0)
+        val ka = if (rawKa > 0.0) maxOf(25.0, rawKa) else 0.0
         val obf = if (cfg.obfsEnabled) Obfuscator(key, ObfsMode.fromWireName(cfg.obfsPrefix)) else null
 
         val sched = Executors.newScheduledThreadPool(2) { r ->
@@ -139,6 +144,8 @@ class TsubasaEngine(
             startedAtMs = System.currentTimeMillis()
             lastRXNanos = nowNanos
             lastProgressRXNanos = nowNanos
+            lastDataActivityNanos = nowNanos
+            lastFecAdaptDataNanos = -1L
             lastTXNanos = null
             lastHSNanos = nowNanos
             allDeadSinceNanos = null
@@ -148,7 +155,7 @@ class TsubasaEngine(
             calibMaxWire = cfg.maxWire
             reconnecting = false
             announcedHARQLinkID = -1L
-            ackTickCount = 0
+            fastTickCount = 0
             fecAdaptRounds = 0
             fecLastR = 0
             lastPathsDesc = ""
@@ -182,24 +189,28 @@ class TsubasaEngine(
         val oldTransport: ActiveTransport
         val oldCalib: SizeWindowCalibrator?
         val oldSched: ScheduledExecutorService?
-        val oldTimers: List<ScheduledFuture<*>>
+        val oldFast: ScheduledFuture<*>?
+        val oldKA: ScheduledFuture<*>?
         stateLock.withLock {
             running = false
             reconnecting = false
             oldTransport = transport
             oldCalib = calibrator
             oldSched = scheduler
-            oldTimers = ArrayList(timers)
+            oldFast = fastFuture
+            oldKA = keepaliveFuture
             transport = ActiveTransport.None
             link = null
             calibrator = null
             scheduler = null
-            timers.clear()
+            fastFuture = null
+            keepaliveFuture = null
         }
         oldCalib?.stop()
         reorderLock.withLock { reorder = null }
         deliverRef.set(null)
-        for (t in oldTimers) t.cancel(false)
+        oldFast?.cancel(false)
+        oldKA?.cancel(false)
         oldSched?.shutdownNow()
         when (oldTransport) {
             is ActiveTransport.Udp -> oldTransport.wire.close()
@@ -210,14 +221,19 @@ class TsubasaEngine(
 
     fun pushPacket(pkt: ByteArray) {
         if (pkt.isEmpty() || pkt.size > 4096 || ((pkt[0].toInt() ushr 4) and 0x0F) != 4) return
+        val now = System.nanoTime()
         val lk: TsubasaLink
         val tr: ActiveTransport
+        val wakeWire: UDPMultiPath?
         stateLock.withLock {
             if (!running) return
-            lastTXNanos = System.nanoTime()
+            lastTXNanos = now
+            lastDataActivityNanos = now
+            wakeWire = wakeFastTimerLocked(resumePortHop = true)
             lk = link ?: return
             tr = transport
         }
+        wakeWire?.setIdle(false)
         val wires = try {
             lk.encode(pkt)
         } catch (_: Exception) {
@@ -229,14 +245,19 @@ class TsubasaEngine(
 
     fun pushPackets(packets: List<ByteArray>) {
         if (packets.isEmpty()) return
+        val now = System.nanoTime()
         val lk: TsubasaLink
         val tr: ActiveTransport
+        val wakeWire: UDPMultiPath?
         stateLock.withLock {
             if (!running) return
-            lastTXNanos = System.nanoTime()
+            lastTXNanos = now
+            lastDataActivityNanos = now
+            wakeWire = wakeFastTimerLocked(resumePortHop = true)
             lk = link ?: return
             tr = transport
         }
+        wakeWire?.setIdle(false)
         var totalBytes = 0L
         for (pkt in packets) {
             if (pkt.isEmpty() || pkt.size > 4096 || ((pkt[0].toInt() ushr 4) and 0x0F) != 4) continue
@@ -366,6 +387,7 @@ class TsubasaEngine(
             maxWireInit = cfg.maxWire,
             sendReq = { g, specs -> sendCalibrationProbeReq(g, specs) },
             onResult = { w, mw -> applyCalibration(w, mw) },
+            shouldRunPeriodic = { isActiveForPeriodicWork() },
             log = { msg -> logger.log(msg) }
         )
 
@@ -379,8 +401,12 @@ class TsubasaEngine(
             lastHSNanos = now
             lastRXNanos = now
             lastProgressRXNanos = now
+            lastDataActivityNanos = now
+            lastFecAdaptDataNanos = -1L
             allDeadSinceNanos = null
             announcedHARQLinkID = -1L
+            fastTickCount = 0
+            wakeFastTimerLocked(resumePortHop = false)
             prev to prevC
         }
         oldCal?.stop()
@@ -546,14 +572,25 @@ class TsubasaEngine(
             }
         }
 
-        stateLock.withLock {
+        val needsFastAck = !isStream && lk.hasOwedAcks()
+        val wakeWire: UDPMultiPath? = stateLock.withLock {
             lastRXNanos = now
             if (sawProgress) {
                 lastProgressRXNanos = now
                 allDeadSinceNanos = null
             }
-            if (sawData) consecutiveDeadUDPs = 0
+            if (sawData) {
+                consecutiveDeadUDPs = 0
+                lastDataActivityNanos = now
+                wakeFastTimerLocked(resumePortHop = true)
+            } else if (needsFastAck) {
+                wakeFastTimerLocked(resumePortHop = false)
+                null
+            } else {
+                null
+            }
         }
+        wakeWire?.setIdle(false)
         if (isStream && tr is ActiveTransport.Stream) {
             tr.stream.noteAuthenticated(sawStreamKA)
         }
@@ -581,30 +618,53 @@ class TsubasaEngine(
         }
     }
 
+    private fun wakeFastTimerLocked(resumePortHop: Boolean): UDPMultiPath? {
+        if (!running) return null
+        val sched = scheduler ?: return null
+        if (fastFuture != null) return null
+        fastFuture = try {
+            sched.scheduleAtFixedRate({ safeRun { onConsolidatedFastTick() } }, 25, 25, TimeUnit.MILLISECONDS)
+        } catch (_: Exception) {
+            null
+        }
+        return if (resumePortHop && transport is ActiveTransport.Udp) {
+            (transport as ActiveTransport.Udp).wire
+        } else null
+    }
+
+    private fun isActiveForPeriodicWork(): Boolean {
+        val now = System.nanoTime()
+        return stateLock.withLock {
+            running && fastFuture != null && (now - lastDataActivityNanos) * 1e-9 < 30.0
+        }
+    }
+
     private fun installTimers(sched: ScheduledExecutorService) {
         val (cfg, kaSec) = stateLock.withLock { config to keepaliveSec }
         if (cfg == null) return
-        val created = ArrayList<ScheduledFuture<*>>()
 
-        if (cfg.fecEnabled || cfg.reorder || cfg.paths > 1) {
-            created.add(sched.scheduleAtFixedRate({ safeRun { onFastTick() } }, 25, 25, TimeUnit.MILLISECONDS))
-        }
-        if (cfg.fecEnabled) {
-            created.add(sched.scheduleAtFixedRate({ safeRun { onFECAdaptTick() } }, 2000, 2000, TimeUnit.MILLISECONDS))
-        }
-        created.add(sched.scheduleAtFixedRate({ safeRun { onAckAndProbeTick() } }, 25, 25, TimeUnit.MILLISECONDS))
-        if (kaSec > 0.0) {
+        val fast = sched.scheduleAtFixedRate({ safeRun { onConsolidatedFastTick() } }, 25, 25, TimeUnit.MILLISECONDS)
+        val ka = if (kaSec > 0.0) {
             val ms = maxOf(1000L, (kaSec * 1000.0).toLong())
-            created.add(sched.scheduleAtFixedRate({ safeRun { onKeepaliveTick() } }, ms, ms, TimeUnit.MILLISECONDS))
-        }
-        created.add(sched.scheduleAtFixedRate({ safeRun { onFailoverTick() } }, 1000, 1000, TimeUnit.MILLISECONDS))
+            sched.scheduleAtFixedRate({ safeRun { onKeepaliveTick() } }, ms, ms, TimeUnit.MILLISECONDS)
+        } else null
 
-        stateLock.withLock {
-            if (running) {
-                timers.addAll(created)
-            } else {
-                for (f in created) f.cancel(false)
-            }
+        var oldFast: ScheduledFuture<*>? = null
+        var oldKA: ScheduledFuture<*>? = null
+        val installed = stateLock.withLock {
+            if (!running) return@withLock false
+            oldFast = fastFuture
+            oldKA = keepaliveFuture
+            fastFuture = fast
+            keepaliveFuture = ka
+            fastTickCount = 0
+            true
+        }
+        oldFast?.cancel(false)
+        oldKA?.cancel(false)
+        if (!installed) {
+            fast.cancel(false)
+            ka?.cancel(false)
         }
     }
 
@@ -614,31 +674,106 @@ class TsubasaEngine(
         } catch (_: Exception) {}
     }
 
-    private fun onFastTick() {
-        val (lk, tr, cfg, annID) = stateLock.withLock {
+    private fun onConsolidatedFastTick() {
+        val now = System.nanoTime()
+        val snap = stateLock.withLock {
             if (!running) return
-            Quad(link, transport, config, announcedHARQLinkID)
+            fastTickCount += 1
+            FastTickSnap(link, transport, config, announcedHARQLinkID, fastTickCount, lastDataActivityNanos, lastHSNanos)
         }
-        if (lk == null || cfg == null || tr !is ActiveTransport.Udp) return
+        val lk = snap.link ?: return
+        val cfg = snap.cfg ?: return
+        val tr = snap.transport as? ActiveTransport.Udp ?: return
+        val tick = snap.tick
+
+        // 1. FEC flush + HARQ announce + HARQ NACK scan (25ms)
         if (cfg.fecEnabled) {
             for (w in lk.flush()) tr.wire.send(w)
-            if (cfg.fecHARQ && annID != lk.id) {
+            if (cfg.fecHARQ && snap.announcedID != lk.id) {
                 tr.wire.send(lk.encodeFecCfg(cfg.fecMin, 0))
                 stateLock.withLock { announcedHARQLinkID = lk.id }
             }
             for (w in lk.nackScan()) tr.wire.send(w)
         }
-        val flushed = reorderLock.withLock { reorder?.flush() ?: emptyList() }
+
+        // 2. Reorder buffer hold flush (25ms)
+        val (flushed, reorderPending) = reorderLock.withLock {
+            val rb = reorder ?: return@withLock emptyList<ByteArray>() to 0
+            val out = rb.flush(now)
+            out to rb.pendingCount
+        }
         if (flushed.isNotEmpty()) deliverDown(flushed)
+
+        // 3. Multi-path probes (active/initial only)
+        for (w in lk.pathProbes()) tr.wire.send(w)
+
+        // 4. ACKs every 10 ticks (~250ms), or immediately on idle ACK wake
+        val dataAge = (now - snap.lastDataNanos) * 1e-9
+        val hsAge = (now - snap.lastHSNanos) * 1e-9
+        val idleAckFlush = dataAge >= IDLE_QUIET_SECONDS && lk.hasOwedAcks()
+        if ((tick % 10 == 0 || idleAckFlush) && lk.hasReceived()) {
+            for (w in lk.encodeAcks()) tr.wire.send(w)
+        }
+
+        // 5. Failover watchdog every 40 ticks (~1.0s)
+        if (tick % 40 == 0) onFailoverTick()
+
+        // 6. Adaptive FEC feedback every 80 ticks (~2.0s)
+        if (cfg.fecEnabled && tick % 80 == 0) {
+            onFECAdaptTick(lk, tr.wire, cfg, dataAge, snap.lastDataNanos)
+        }
+
+        // 7. Path summary log every 400 ticks (~10s)
+        if (lk.isMultipath && tick % 400 == 0) {
+            val desc = lk.pathsSnapshot().joinToString(" | ") { p ->
+                val star = if (p.active) "*" else ""
+                when {
+                    p.dead -> "${p.id}$star dead"
+                    p.loss != null -> "%d%s %.1f%% %dms".format(p.id, star, p.loss * 100.0, p.rttMs)
+                    else -> "${p.id}$star measuring"
+                }
+            }
+            val changed = stateLock.withLock {
+                if (lastPathsDesc == desc) false
+                else {
+                    lastPathsDesc = desc
+                    true
+                }
+            }
+            if (changed) logger.log("paths: $desc")
+        }
+
+        // 8. Auto-shift to 0 Hz IDLE gear once quiet >= 5.5s & queues drained
+        if (dataAge >= IDLE_QUIET_SECONDS &&
+            hsAge >= IDLE_QUIET_SECONDS &&
+            reorderPending == 0 &&
+            !lk.hasPendingFastWork() &&
+            (!cfg.fecEnabled || !cfg.fecHARQ || snap.announcedID == lk.id)
+        ) {
+            var toCancel: ScheduledFuture<*>? = null
+            var idleWire: UDPMultiPath? = null
+            stateLock.withLock {
+                if (!running || fastFuture == null) return@withLock
+                val freshAge = (System.nanoTime() - lastDataActivityNanos) * 1e-9
+                if (freshAge < IDLE_QUIET_SECONDS) return@withLock
+                toCancel = fastFuture
+                fastFuture = null
+                if (transport is ActiveTransport.Udp) {
+                    idleWire = (transport as ActiveTransport.Udp).wire
+                }
+            }
+            toCancel?.cancel(false)
+            idleWire?.setIdle(true)
+        }
     }
 
-    private fun onFECAdaptTick() {
-        val (lk, tr, cfg) = stateLock.withLock {
-            if (!running) return
-            Triple(link, transport, config)
-        }
-        if (lk == null || cfg == null || tr !is ActiveTransport.Udp) return
-
+    private fun onFECAdaptTick(
+        lk: TsubasaLink,
+        wire: UDPMultiPath,
+        cfg: TunnelConfig,
+        dataAge: Double,
+        lastDataNanos: Long
+    ) {
         val (loss, symbols) = lk.inboundLossSample()
         val peerK = (lk.peerGenerationSize() + 0.5).toInt()
         val k = if (peerK >= 1) minOf(peerK, FECConstants.MAX_GEN_K) else cfg.fecGen
@@ -651,7 +786,17 @@ class TsubasaEngine(
                 FECMath.repairsFor(p, k, cfg.fecTarget, cfg.fecMin, cfg.fecMax)
             }
         }
-        tr.wire.send(lk.encodeFecCfg(r, (loss * 1_000_000.0).toInt()))
+        val shouldSend = stateLock.withLock {
+            if (dataAge >= 5.0 && fecLastR == r && lastFecAdaptDataNanos == lastDataNanos) {
+                false
+            } else {
+                lastFecAdaptDataNanos = lastDataNanos
+                true
+            }
+        }
+        if (!shouldSend) return
+
+        wire.send(lk.encodeFecCfg(r, (loss * 1_000_000.0).toInt()))
 
         val logLine = stateLock.withLock {
             fecAdaptRounds += 1
@@ -673,41 +818,18 @@ class TsubasaEngine(
         if (logLine != null) logger.log(logLine)
     }
 
-    private fun onAckAndProbeTick() {
-        val (lk, tr, tick) = stateLock.withLock {
-            if (!running) return
-            ackTickCount += 1
-            Triple(link, transport, ackTickCount)
-        }
-        if (lk == null || tr !is ActiveTransport.Udp) return
-
-        for (w in lk.pathProbes()) tr.wire.send(w)
-        if (tick % 10 == 0 && lk.hasReceived()) {
-            for (w in lk.encodeAcks()) tr.wire.send(w)
-        }
-        if (lk.isMultipath && tick % 400 == 0) {
-            val desc = lk.pathsSnapshot().joinToString(" | ") { p ->
-                val star = if (p.active) "*" else ""
-                when {
-                    p.dead -> "${p.id}$star dead"
-                    p.loss != null -> "%d%s %.1f%% %dms".format(p.id, star, p.loss * 100.0, p.rttMs)
-                    else -> "${p.id}$star measuring"
-                }
-            }
-            val changed = stateLock.withLock {
-                if (lastPathsDesc == desc) false
-                else {
-                    lastPathsDesc = desc
-                    true
-                }
-            }
-            if (changed) logger.log("paths: $desc")
-        }
-    }
-
     private fun onKeepaliveTick() {
-        val (lk, tr) = stateLock.withLock { link to transport }
-        if (lk != null && tr is ActiveTransport.Udp) tr.wire.send(lk.keepalive())
+        val now = System.nanoTime()
+        val pair = stateLock.withLock {
+            if (!running) return@withLock null
+            if (keepaliveSec > 0.0 && (now - lastDataActivityNanos) * 1e-9 < keepaliveSec * 0.6) {
+                return@withLock null
+            }
+            link to transport
+        } ?: return
+        val lk = pair.first ?: return
+        val tr = pair.second as? ActiveTransport.Udp ?: return
+        tr.wire.send(lk.keepalive())
     }
 
     private fun onFailoverTick() {
@@ -889,7 +1011,15 @@ class TsubasaEngine(
         )
     }
 
-    private data class Quad<A, B, C, D>(val a: A, val b: B, val c: C, val d: D)
+    private data class FastTickSnap(
+        val link: TsubasaLink?,
+        val transport: ActiveTransport,
+        val cfg: TunnelConfig?,
+        val announcedID: Long,
+        val tick: Int,
+        val lastDataNanos: Long,
+        val lastHSNanos: Long
+    )
     private data class ReconnectSnap(
         val cfg: TunnelConfig,
         val ep: ServerEndpoint,

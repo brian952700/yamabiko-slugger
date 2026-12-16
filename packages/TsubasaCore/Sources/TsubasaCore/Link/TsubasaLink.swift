@@ -258,6 +258,33 @@ public final class TsubasaLink: @unchecked Sendable {
         }
     }
 
+    /// Reports whether any path currently owes an ACK back to the peer.
+    public func hasOwedAcks() -> Bool {
+        guard counterLock.withLock({ $0.acksOn }) else { return false }
+        return recvLock.withLock { paths in
+            paths.contains { $0.owed }
+        }
+    }
+
+    /// Reports whether any short-timescale work (partial FEC generation, pending embedded
+    /// repairs, active HARQ shortfalls/NACKs, or owed ACKs) still needs the 25ms fast timer.
+    public func hasPendingFastWork() -> Bool {
+        let hasSendWork = sendLock.withLock { st -> Bool in
+            if let enc = st.enc, enc.pending > 0 { return true }
+            return !st.pendingRepairs.isEmpty
+        }
+        if hasSendWork { return true }
+
+        let hasDecodeWork = decodeLock.withLock { dst -> Bool in
+            if !dst.nacks.isEmpty { return true }
+            if let dec = dst.dec, !dec.shortfalls(max: 1).isEmpty { return true }
+            return false
+        }
+        if hasDecodeWork { return true }
+
+        return hasOwedAcks()
+    }
+
     public func minRTTSeconds() -> Double {
         let active = pathSet.activeIDs()
         var m = 0.0

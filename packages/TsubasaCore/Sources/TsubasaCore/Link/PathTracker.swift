@@ -34,7 +34,7 @@ final class PathSet: @unchecked Sendable {
     static let deadPackets: UInt64 = 12
     static let deadAfterSeconds = 4.0
     static let probeBusySeconds = 0.250
-    static let probeIdleSeconds = 5.0
+    static let probeIdleSeconds = 30.0
     static let probeDeadSeconds = 1.5
     static let probeNewSeconds = 0.200
     static let probeStaggerMs = 180
@@ -43,7 +43,7 @@ final class PathSet: @unchecked Sendable {
     static let deadPackets: UInt64 = 30
     static let deadAfterSeconds = 2.0
     static let probeBusySeconds = 0.100
-    static let probeIdleSeconds = 5.0
+    static let probeIdleSeconds = 30.0
     static let probeDeadSeconds = 1.0
     static let probeNewSeconds = 0.050
     static let probeStaggerMs = 50
@@ -130,9 +130,14 @@ final class PathSet: @unchecked Sendable {
 
     func noteDataActivity(now: ContinuousClock.Instant = .now) {
         lock.withLock { st in
-            if st.multi {
-                st.lastData = now
-            }
+            st.lastData = now
+        }
+    }
+
+    func isBusy(now: ContinuousClock.Instant = .now) -> Bool {
+        lock.withLock { st in
+            guard let ld = st.lastData else { return false }
+            return durationSeconds(now - ld) < Self.busyForSeconds
         }
     }
 
@@ -192,6 +197,13 @@ final class PathSet: @unchecked Sendable {
                 }
                 let id = UInt8(i)
                 let on = st.active.contains(id)
+                let isInitialProbe = st.send[i].lastProbe == nil
+                // Power-saving idle quiescence: once a standby path has sent its initial
+                // registration probe, stop emitting unsolicited idle or dead-path probes
+                // when there is no active application traffic so cellular radios drop to RRC_IDLE.
+                if !busy && !isInitialProbe {
+                    continue
+                }
                 let every: Double
                 if deadLocked(st.send[i], now: now) {
                     every = Self.probeDeadSeconds

@@ -517,9 +517,9 @@ func (l *Link) Encode(app []byte) ([][]byte, error) {
 	if l.PQPending() {
 		return nil, ErrNotReady // nothing of the application's goes out under the first keys
 	}
-	if l.ps.multi.Load() {
-		l.ps.lastData.Store(time.Now().UnixNano())
-	}
+	// Track application data activity on both single-path and multipath links so
+	// idle-quiesce timers know when the session is truly quiet.
+	l.ps.lastData.Store(time.Now().UnixNano())
 	l.pmu.RLock()
 	p := l.p
 	fecOn := l.fecOn
@@ -1086,7 +1086,7 @@ func (l *Link) decode(wire []byte) ([]Event, crypto.Packet, error) {
 		}
 		l.rmu.Unlock()
 		l.pathHeard(pk.Path)
-		if perr == nil && l.ps.multi.Load() {
+		if perr == nil {
 			switch f.Type {
 			case frame.TypeData, frame.TypeFrag, frame.TypeFecData, frame.TypeFecDataR, frame.TypeFecRepair:
 				// The peer's traffic makes this a link in use as much as this end's

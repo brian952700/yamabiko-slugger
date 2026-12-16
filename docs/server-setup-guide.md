@@ -1,12 +1,13 @@
 # Yamabiko / Tsubasa 自建节点部署指南
 
-> **适用对象**：通过 TestFlight 安装了 **Yamabiko iOS**（或 macOS 端）后，希望在自己的 Linux VPS 上搭建专属 Tsubasa 抗丢包加密节点的用户。
+> **适用对象**：安装了 **Yamabiko**（iOS / macOS / Android / Windows 全平台客户端）后，希望在自己的 Linux VPS 上搭建专属 Tsubasa 抗丢包、低功耗加密节点的用户。
 >
 > **协议特点**：
 > - **多路径并发 + FEC / HARQ 前向纠错**：在跨国高丢包、晚高峰拥塞或弱网蜂窝下，可将 10%+ 的公网丢包压到应用层接近 0%；
 > - **外层流混淆 + UDP 端口跳跃**：默认支持 `QUIC` / `DTLS` / `随机流` 外层混淆与后台多端口轮换，降低单端口 UDP 限速与特征识别风险；
+> - **移动端空闲静默省电（Idle Quiesce）**：无业务流量超过 5 秒后自动停止服务端主动探测与周期 `FECCFG` 推送，仅对客户端保活单次 ACK，让手机 5G/LTE 基带稳定进入 `RRC_IDLE` 深度休眠，有流量到来时 1-RTT 瞬间唤醒；
 > - **TCP/TLS 自动回落**：遇到彻底封锁 UDP 的网络（如部分公司/酒店 Wi-Fi）时，自动回落至真实 CA 证书保护的 TCP/TLS 隧道；
-> - **多设备免配置共存**：Yamabiko iOS 会自动为每台设备分配独立内网地址，iPhone、iPad、Mac 可同时连接同一台服务器而互不冲突。
+> - **多设备免配置共存**：Yamabiko 会自动为每台设备分配独立内网地址，iPhone、iPad、Mac、Android、Windows 可同时连接同一台服务器而互不冲突。
 
 ---
 
@@ -24,12 +25,12 @@
 
 ---
 
-## 二、安装 `tsubasa-tun` 服务端
+## 二、安装 `tsubasa-tun` 服务端（含移动端低功耗空闲静默补丁）
 
-登录 VPS（以 `root` 执行），安装基础工具与 Go（`1.24+`）并从开源仓库编译服务端：
+登录 VPS（以 `root` 执行），安装基础工具与 Go（`1.24+`）：
 
 ```bash
-apt-get update && apt-get install -y git curl nftables iproute2 ca-certificates
+apt-get update && apt-get install -y git curl nftables iproute2 ca-certificates python3
 ```
 
 若系统未安装较新版本 Go，快速安装官方 Go（自动识别 `amd64` / `arm64`）：
@@ -43,19 +44,84 @@ export PATH=/usr/local/go/bin:$PATH
 go version
 ```
 
-拉取源码并编译安装到 `/usr/local/bin/tsubasa-tun`：
+拉取源码、应用 **低功耗空闲静默补丁（Idle Quiesce）** 并编译安装到 `/usr/local/bin/tsubasa-tun`：
 
 ```bash
+rm -rf /tmp/tsubasa
 git clone --depth 1 https://github.com/AFK-in-RL/tsubasa.git /tmp/tsubasa
 cd /tmp/tsubasa
-CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o /usr/local/bin/tsubasa-tun ./cmd/tsubasa-tun
+
+# 应用移动端低功耗补丁：无业务流量超过 5s 后暂停服务端周期 FECCFG 与空闲/死路探测，
+# 避免每 1-2s 唤醒手机 5G 基带（100% 保持 Wire Protocol v1 互通，恢复流量 1-RTT 即刻唤醒）
+python3 - <<'PY'
+from pathlib import Path
+
+def patch(rel, replacements):
+    p = Path(rel)
+    s = p.read_text()
+    for old, new in replacements:
+        assert old in s, f"missing anchor in {rel}: {old[:60]!r}"
+        s = s.replace(old, new, 1)
+    p.write_text(s)
+
+# 1. link/link.go: 单路径与多路径均记录最近一次真实应用数据时间戳
+patch("link/link.go", [
+    ("\tif l.ps.multi.Load() {\n\t\tl.ps.lastData.Store(time.Now().UnixNano())\n\t}",
+     "\tl.ps.lastData.Store(time.Now().UnixNano())"),
+    ("\t\tif perr == nil && l.ps.multi.Load() {",
+     "\t\tif perr == nil {"),
+])
+
+# 2. link/paths.go: 新增 SetQuietIdle()，空闲超过阈值后停止服务端主动 PathProbes
+patch("link/paths.go", [
+    ("\tlastData atomic.Int64 // unix nanoseconds of the last application datagram\n}",
+     "\tlastData   atomic.Int64 // unix nanoseconds of the last application datagram\n\tcreatedAt  int64\n\tquietAfter atomic.Int64\n}"),
+    ("func (ps *pathSet) init() {\n\tps.send[0].open = true",
+     "func (ps *pathSet) init() {\n\tps.send[0].open = true\n\tps.createdAt = time.Now().UnixNano()"),
+    ("func (l *Link) Multipath() bool { return l.ps.multi.Load() }",
+     "func (l *Link) Multipath() bool { return l.ps.multi.Load() }\n\n"
+     "func (l *Link) LastDataTime() time.Time {\n\tif ns := l.ps.lastData.Load(); ns != 0 {\n\t\treturn time.Unix(0, ns)\n\t}\n\treturn time.Time{}\n}\n\n"
+     "func (l *Link) SetQuietIdle(after time.Duration) {\n\tif after < 0 { after = 0 }\n\tl.ps.quietAfter.Store(int64(after))\n}"),
+    ("\tbusy := now.UnixNano()-ps.lastData.Load() < int64(busyFor)",
+     "\tlastData := ps.lastData.Load()\n\tbusy := lastData != 0 && now.UnixNano()-lastData < int64(busyFor)\n"
+     "\tif !busy {\n\t\tif qa := ps.quietAfter.Load(); qa > 0 {\n\t\t\tref := lastData\n\t\t\tif ref == 0 { ref = ps.createdAt }\n\t\t\tif now.UnixNano()-ref >= qa { return nil }\n\t\t}\n\t}"),
+])
+
+# 3. relay/relay.go: 服务端会话开启 5s 空闲静默（停止空闲 PathProbes 与重复 FECCFG）
+patch("relay/relay.go", [
+    ("\tpathAckInterval = 250 * time.Millisecond\n)",
+     "\tpathAckInterval = 250 * time.Millisecond\n\tserverQuietIdle = 5 * time.Second\n)"),
+    ("\tl, err := link.New(sess, cfg.Win, cfg.MaxWire, cfg.Policy)\n\tif err != nil {\n\t\ts.cfg.logf(\"link: %v\", err)\n\t\treturn\n\t}",
+     "\tl, err := link.New(sess, cfg.Win, cfg.MaxWire, cfg.Policy)\n\tif err != nil {\n\t\ts.cfg.logf(\"link: %v\", err)\n\t\treturn\n\t}\n\tl.SetQuietIdle(serverQuietIdle)"),
+    ("\tannounced := !s.cfg.FEC.HARQ",
+     "\tannounced := !s.cfg.FEC.HARQ\n\thasSentAdapt := false\n\tlastSentR := -1\n\tlastSentDataNS := int64(0)"),
+    ("\t\t\t_, _ = s.writeTo(ss, ss.link.EncodeFecCfg(r, int(loss*1e6)), peer)",
+     "\t\t\tlastData := ss.link.LastDataTime()\n\t\t\tidle := lastData.IsZero() || time.Since(lastData) >= serverQuietIdle\n"
+     "\t\t\tvar lastDataNS int64\n\t\t\tif !lastData.IsZero() { lastDataNS = lastData.UnixNano() }\n"
+     "\t\t\tif hasSentAdapt && idle && r == lastSentR && lastDataNS == lastSentDataNS { continue }\n"
+     "\t\t\thasSentAdapt, lastSentR, lastSentDataNS = true, r, lastDataNS\n"
+     "\t\t\t_, _ = s.writeTo(ss, ss.link.EncodeFecCfg(r, int(loss*1e6)), peer)"),
+])
+print("Idle-quiesce patch applied cleanly.")
+PY
+
+CGO_ENABLED=0 go build -trimpath \
+  -ldflags "-s -w -X github.com/AFK-in-RL/tsubasa/version.Version=1.1.0-idle-quiesce" \
+  -o /usr/local/bin/tsubasa-tun ./cmd/tsubasa-tun
 chmod 755 /usr/local/bin/tsubasa-tun
 rm -rf /tmp/tsubasa
 
 /usr/local/bin/tsubasa-tun -version
 ```
 
-> **兼容性说明**：Yamabiko iOS 客户端的 `QUIC` / `DTLS` / `随机流` 外层混淆、1-RTT 握手与端口跳跃均**完全兼容**官方 `AFK-in-RL/tsubasa` 服务端，可直接互通。
+> **开发 / 本地交叉编译提示**：若你持有 Yamabiko 仓库源码，其内置的 `third_party/tsubasa` 已集成该低功耗空闲静默补丁（以及 `-tcp-masquerade` / `-obfs-prefix quic|dtls` 增强，版本号 `1.1.0-yamabiko`），也可在本地直接执行：
+> ```bash
+> cd third_party/tsubasa
+> GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o tsubasa-tun ./cmd/tsubasa-tun
+> ```
+> 再将产物上传至 VPS 的 `/usr/local/bin/tsubasa-tun` 即可。
+>
+> **兼容性说明**：低功耗空闲静默补丁严格保持 Wire Protocol v1，对未升级的旧版客户端同样可显著降低待机耗电；搭配新版 Yamabiko（v2.1+）的 0 Hz 空闲定时器可实现待机窗口 **0 控制包唤醒**。
 
 ---
 
@@ -212,11 +278,14 @@ systemctl enable --now tsubasa-porthop.service
 ## 七、服务端验收检查
 
 ```bash
-# 1. 查看服务运行状态与日志
+# 1. 确认已运行低功耗版本（应输出 1.1.0-idle-quiesce 或 1.1.0-yamabiko）
+/usr/local/bin/tsubasa-tun -version
+
+# 2. 查看服务运行状态与日志
 systemctl is-active tsubasa-tun tsubasa-porthop
 journalctl -u tsubasa-tun -n 20 --no-pager
 
-# 2. 确认虚拟网卡与 NAT/端口跳跃规则已生效
+# 3. 确认虚拟网卡与 NAT/端口跳跃规则已生效
 ip addr show dev tsub0
 nft list table ip tsubasa_gw
 nft list table ip tsubasa_hop
@@ -226,9 +295,9 @@ nft list table ip tsubasa_hop
 
 ---
 
-## 八、生成分享链接并导入 Yamabiko iOS
+## 八、生成分享链接并导入 Yamabiko 全平台客户端
 
-### 方式 1：一键生成 `tsubasa://` 链接导入（最简单）
+### 方式 1：一键生成 `tsubasa://` 链接导入（iOS / macOS / Android / Windows 通用）
 
 按以下格式拼出你的专属分享链接：
 
@@ -243,9 +312,9 @@ nft list table ip tsubasa_hop
 - **若未配置第六节的端口跳跃**，将 `hop=15000-15999` 改为 `hop=off` 即可。
 
 导入步骤：
-1. 打开 iPhone 上的 **Yamabiko** → 切换到底部 **「节点」**；
+1. 打开 **Yamabiko**（iOS / macOS / Android / Windows）→ 切换到 **「节点」**；
 2. 在 **「链接导入」** 框内粘贴上面的 `tsubasa://` 链接，点击 **「导入节点」**；
-3. 切回 **「运行」** 页，点击 **「连接」**，首次使用允许系统添加 VPN 配置即可。
+3. 切回 **「运行」** 页，点击 **「连接」**（移动端首次使用允许系统添加 VPN 配置即可）。
 
 ### 方式 2：手动填写
 
@@ -263,7 +332,16 @@ nft list table ip tsubasa_hop
    - 检查云厂商控制台「安全组 / 防火墙」是否已放行 **UDP `15000-15999`**（以及 **TCP `15300`**）；
    - 在 VPS 上执行 `journalctl -u tsubasa-tun -f` 观察是否收到握手包；如果完全无日志，说明端口被防火墙拦截或端口跳跃网卡 `<WAN_IF>` 填错；
    - 如果报认证失败，检查客户端与 `/etc/tsubasa/tun.env` 中的 `TSUBASA_PASSWORD` 是否完全一致。
-2. **证书自动续签后如何生效？**
+2. **老节点如何无损升级到低功耗空闲静默版？**
+   - 原配置 `/etc/tsubasa/tun.env`、证书与端口跳跃规则**完全无需改动**；
+   - 直接重新执行本文 **第二节** 编译新二进制覆盖 `/usr/local/bin/tsubasa-tun`（建议先 `cp -a /usr/local/bin/tsubasa-tun /usr/local/bin/tsubasa-tun.bak` 备份），然后执行：
+     ```bash
+     systemctl restart tsubasa-tun.service
+     /usr/local/bin/tsubasa-tun -version
+     systemctl is-active tsubasa-tun tsubasa-porthop
+     ```
+   - 重启后客户端会在 1–2 秒内自动无感重连。
+3. **证书自动续签后如何生效？**
    - Certbot 续签证书后，可添加续签钩子自动重启生效：
      ```bash
      mkdir -p /etc/letsencrypt/renewal-hooks/deploy
@@ -273,8 +351,8 @@ nft list table ip tsubasa_hop
      EOF
      chmod +x /etc/letsencrypt/renewal-hooks/deploy/reload-tsubasa.sh
      ```
-3. **多人共用一台 VPS 时如何隔离权限？**
+4. **多人共用一台 VPS 时如何隔离权限？**
    - 默认单密钥模式下，所有客户端共享同一 `TSUBASA_PASSWORD`，由客户端自动分配不同内网 IP；
    - 如需给不同朋友分配**独立密钥**并支持随时吊销单个用户，可使用 `-peers /etc/tsubasa/peers.toml`（为每个用户配置独立 `password` 与固定 `ips`，并在对方客户端的「高级网络选项 → 自定义内网地址」填入对应 IP 即可）。
-4. **如何确认自己用的是 UDP 还是回落到了 TCP/TLS？**
-   - 连接成功后在 Yamabiko 首页 **「传输模式」** 卡片查看：正常显示 **`UDP`**（速度最快、支持多路径与抗丢包），若所在网络封锁 UDP 会自动切换显示 **`TCP/TLS`** 保持不断网。
+5. **如何确认自己用的是 UDP 还是回落到了 TCP/TLS？**
+   - 连接成功后在 Yamabiko 首页 **「传输通道 / 传输模式」** 卡片查看：正常显示 **`UDP`**（速度最快、支持多路径与抗丢包），若所在网络封锁 UDP 会自动切换显示 **`TCP/TLS`** 保持不断网。

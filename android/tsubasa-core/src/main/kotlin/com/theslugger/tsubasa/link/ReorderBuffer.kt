@@ -20,6 +20,8 @@ class ReorderBuffer(
 
     private fun seqLess(a: Long, b: Long): Boolean = ((a - b).toInt()) < 0
 
+    val pendingCount: Int get() = buf.size
+
     fun acceptLate(windowMs: Long) {
         lateWindowNanos = maxOf(0L, windowMs) * 1_000_000L
         if (lateWindowNanos <= 0L) {
