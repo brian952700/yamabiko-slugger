@@ -151,6 +151,7 @@ struct SharedState {
     toast: Option<(String, Instant)>,
     psk_cache: HashMap<String, String>,
     child_daemon: Option<Child>,
+    poll_failures: u8,
 }
 
 pub struct Backend {
@@ -226,6 +227,7 @@ impl Backend {
             toast: None,
             psk_cache: HashMap::new(),
             child_daemon: None,
+            poll_failures: 0,
         }));
 
         let backend = Arc::new(Self {
@@ -725,21 +727,25 @@ impl Backend {
         match self
             .http
             .get(url)
-            .timeout(Duration::from_millis(800))
+            .timeout(Duration::from_millis(2000))
             .send()
             .await
         {
             Ok(resp) if resp.status().is_success() => {
                 if let Ok(dto) = resp.json::<DaemonStatusDTO>().await {
+                    self.state.lock().poll_failures = 0;
                     self.apply_status(dto);
                 }
             }
             _ => {
                 let mut st = self.state.lock();
-                st.daemon_online = false;
-                if st.is_connected {
-                    st.is_connected = false;
-                    let _ = win_platform::set_system_proxy(false, HTTP_PORT);
+                st.poll_failures = st.poll_failures.saturating_add(1);
+                if st.poll_failures >= 3 {
+                    st.daemon_online = false;
+                    if st.is_connected {
+                        st.is_connected = false;
+                        let _ = win_platform::set_system_proxy(false, HTTP_PORT);
+                    }
                 }
             }
         }

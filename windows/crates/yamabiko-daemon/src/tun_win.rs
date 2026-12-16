@@ -155,7 +155,8 @@ mod imp {
                                         _ => break,
                                     }
                                 }
-                                let forward = if let Some(ic) = dev_rd.dns_interceptor.lock().clone() {
+                                let ic = dev_rd.dns_interceptor.lock().clone();
+                                let forward = if let Some(ic) = ic {
                                     ic.intercept_outbound(batch)
                                 } else {
                                     batch
@@ -208,7 +209,8 @@ mod imp {
             if self.stopped.load(Ordering::Acquire) || packets.is_empty() {
                 return;
             }
-            let final_pkts = if let Some(ic) = self.dns_interceptor.lock().clone() {
+            let ic = self.dns_interceptor.lock().clone();
+            let final_pkts = if let Some(ic) = ic {
                 ic.intercept_inbound(packets)
             } else {
                 packets
@@ -240,7 +242,8 @@ mod imp {
             rt: &tokio::runtime::Handle,
         ) -> Result<(), String> {
             self.rule_mode.store(rule_mode, Ordering::Release);
-            if let Some(old) = self.dns_interceptor.lock().take() {
+            let old = self.dns_interceptor.lock().take();
+            if let Some(old) = old {
                 old.stop();
             }
             if rule_mode {
@@ -319,7 +322,8 @@ mod imp {
             if self.stopped.swap(true, Ordering::AcqRel) {
                 return;
             }
-            if let Some(ic) = self.dns_interceptor.lock().take() {
+            let ic = self.dns_interceptor.lock().take();
+            if let Some(ic) = ic {
                 ic.stop();
             }
             self.clear_routes();

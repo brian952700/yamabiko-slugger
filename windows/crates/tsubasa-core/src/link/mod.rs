@@ -1419,7 +1419,10 @@ impl TsubasaLink {
         if entries.is_empty() {
             return Vec::new();
         }
-        self.counters.lock().n_nacks = self.counters.lock().n_nacks.wrapping_add(entries.len() as u64);
+        {
+            let mut c = self.counters.lock();
+            c.n_nacks = c.n_nacks.wrapping_add(entries.len() as u64);
+        }
         let ps = *self.params.lock();
         let mut out = Vec::new();
         for chunk in entries.chunks(Self::NACK_PER_FRAME) {

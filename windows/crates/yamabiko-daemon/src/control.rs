@@ -11,7 +11,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
 use tsubasa_core::{ServerEndpoint, SplitRules, TelemetrySnapshot, TsubasaEngine, TunnelConfig};
 
-pub const DAEMON_VERSION: &str = "2.1.1-rust";
+pub const DAEMON_VERSION: &str = "2.2.0-rust";
 
 #[derive(Debug, Deserialize)]
 pub struct DaemonConnectRequest {

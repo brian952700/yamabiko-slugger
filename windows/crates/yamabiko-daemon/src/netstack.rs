@@ -190,14 +190,15 @@ impl UserspaceNetStack {
                             dst_port,
                             reply,
                         } => {
-                            if tcp_bridges.len() >= 512 {
+                            if tcp_bridges.len() >= 256 {
                                 let _ = reply.send(Err("并发连接数已达上限".into()));
                                 continue;
                             }
-                            let rx_buf = tcp::SocketBuffer::new(vec![0u8; 65536]);
-                            let tx_buf = tcp::SocketBuffer::new(vec![0u8; 65536]);
+                            let rx_buf = tcp::SocketBuffer::new(vec![0u8; 512 * 1024]);
+                            let tx_buf = tcp::SocketBuffer::new(vec![0u8; 256 * 1024]);
                             let mut sock = tcp::Socket::new(rx_buf, tx_buf);
                             sock.set_nagle_enabled(false);
+                            sock.set_ack_delay(Some(smoltcp::time::Duration::from_millis(5)));
                             sock.set_keep_alive(Some(smoltcp::time::Duration::from_secs(20)));
                             sock.set_timeout(Some(smoltcp::time::Duration::from_secs(45)));
                             sock.set_congestion_control(tcp::CongestionControl::Cubic);
@@ -208,8 +209,8 @@ impl UserspaceNetStack {
                                 continue;
                             }
                             let handle = sockets.add(sock);
-                            let (to_app_tx, to_app_rx) = mpsc::channel::<Vec<u8>>(64);
-                            let (from_app_tx, from_app_rx) = mpsc::channel::<Vec<u8>>(64);
+                            let (to_app_tx, to_app_rx) = mpsc::channel::<Vec<u8>>(128);
+                            let (from_app_tx, from_app_rx) = mpsc::channel::<Vec<u8>>(128);
                             let stream = TunnelTcpStream {
                                 rx: to_app_rx,
                                 tx: from_app_tx,
@@ -303,13 +304,13 @@ impl UserspaceNetStack {
                     }
 
                     // Drain app -> smoltcp writes
-                    if !br.app_write_closed && br.pending_write.len() < 65536 {
+                    if !br.app_write_closed && br.pending_write.len() < 256 * 1024 {
                         loop {
                             match br.from_app_rx.try_recv() {
                                 Ok(chunk) => {
                                     if !chunk.is_empty() {
                                         br.pending_write.extend(chunk);
-                                        if br.pending_write.len() >= 65536 {
+                                        if br.pending_write.len() >= 256 * 1024 {
                                             break;
                                         }
                                     }
@@ -322,12 +323,16 @@ impl UserspaceNetStack {
                             }
                         }
                     }
-                    if sock.can_send() && !br.pending_write.is_empty() {
+                    while sock.can_send() && !br.pending_write.is_empty() {
                         let (s1, _) = br.pending_write.as_slices();
-                        if !s1.is_empty() {
-                            if let Ok(n) = sock.send_slice(s1) {
+                        if s1.is_empty() {
+                            break;
+                        }
+                        match sock.send_slice(s1) {
+                            Ok(n) if n > 0 => {
                                 br.pending_write.drain(..n);
                             }
+                            _ => break,
                         }
                     }
                     if br.app_write_closed && br.pending_write.is_empty() && sock.may_send() {
@@ -474,14 +479,15 @@ impl UserspaceNetStack {
                 dst_port,
                 reply,
             } => {
-                if tcp_bridges.len() >= 512 {
+                if tcp_bridges.len() >= 256 {
                     let _ = reply.send(Err("并发连接数已达上限".into()));
                     return;
                 }
-                let rx_buf = tcp::SocketBuffer::new(vec![0u8; 65536]);
-                let tx_buf = tcp::SocketBuffer::new(vec![0u8; 65536]);
+                let rx_buf = tcp::SocketBuffer::new(vec![0u8; 512 * 1024]);
+                let tx_buf = tcp::SocketBuffer::new(vec![0u8; 256 * 1024]);
                 let mut sock = tcp::Socket::new(rx_buf, tx_buf);
                 sock.set_nagle_enabled(false);
+                sock.set_ack_delay(Some(smoltcp::time::Duration::from_millis(5)));
                 sock.set_keep_alive(Some(smoltcp::time::Duration::from_secs(20)));
                 sock.set_timeout(Some(smoltcp::time::Duration::from_secs(45)));
                 sock.set_congestion_control(tcp::CongestionControl::Cubic);
@@ -492,8 +498,8 @@ impl UserspaceNetStack {
                     return;
                 }
                 let handle = sockets.add(sock);
-                let (to_app_tx, to_app_rx) = mpsc::channel::<Vec<u8>>(64);
-                let (from_app_tx, from_app_rx) = mpsc::channel::<Vec<u8>>(64);
+                let (to_app_tx, to_app_rx) = mpsc::channel::<Vec<u8>>(128);
+                let (from_app_tx, from_app_rx) = mpsc::channel::<Vec<u8>>(128);
                 let stream = TunnelTcpStream {
                     rx: to_app_rx,
                     tx: from_app_tx,

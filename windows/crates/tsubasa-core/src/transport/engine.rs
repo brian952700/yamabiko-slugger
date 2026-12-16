@@ -125,7 +125,7 @@ pub struct TsubasaEngine {
 }
 
 impl TsubasaEngine {
-    pub const ENGINE_VERSION: &'static str = "2.1.1-rust";
+    pub const ENGINE_VERSION: &'static str = "2.2.0-rust";
 
     pub fn new(rt: tokio::runtime::Handle) -> Arc<Self> {
         Arc::new(Self {
