@@ -56,6 +56,7 @@ internal class PathSet {
     private val lock = ReentrantLock()
     private val send = Array(TsubasaCrypto.MAX_PATHS) { PathSend() }.apply { this[0].open = true }
     private var active = intArrayOf(0)
+    private var steady = 0
     private var turn = 0
     private var multi = false
     private val heard = BooleanArray(TsubasaCrypto.MAX_PATHS)
@@ -94,6 +95,12 @@ internal class PathSet {
             active[Math.floorMod(turn, active.size)]
         }
     }
+
+    /**
+     * Single lowest-loss / lowest-RTT active path dedicated to `StreamConn`,
+     * avoiding cross-path delay jitter that disrupts BBR & reordering detection.
+     */
+    fun pickSteady(): Int = lock.withLock { steady }
 
     fun activeIDs(): IntArray = lock.withLock { active.copyOf() }
 
@@ -234,6 +241,22 @@ internal class PathSet {
             )
         }
         active = choose(cands, active)
+        steadyLocked(cands)
+    }
+
+    private fun steadyLocked(cands: List<Candidate>) {
+        if (active.contains(steady)) return
+        var best = active[0]
+        var bestCand: Candidate? = null
+        for (c in cands) {
+            if (!active.contains(c.id) || !c.known) continue
+            val prev = bestCand
+            if (prev == null || c.loss < prev.loss || (c.loss == prev.loss && c.rtt < prev.rtt)) {
+                best = c.id
+                bestCand = c
+            }
+        }
+        steady = best
     }
 
     private fun choose(cands: List<Candidate>, current: IntArray): IntArray {

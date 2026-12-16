@@ -1,6 +1,10 @@
-use crate::crypto::PSK_SIZE;
+use crate::crypto::{CAP_STREAM, PSK_SIZE};
 use crate::link::{HARQConfig, LinkEvent, ReorderBuffer, SizeWindowCalibrator, TsubasaLink};
 use crate::obfs::{ObfsMode, Obfuscator, OVERHEAD as OBFS_OVERHEAD};
+use crate::routing::SplitRules;
+use crate::stream::{
+    LocalTCPBridge, StreamConfig, StreamConn, StreamError, StreamStats, TsubasaStream,
+};
 use crate::transport::tcp_tls::TCPTLSStream;
 use crate::transport::udp_multipath::UDPMultiPath;
 use crate::transport::{
@@ -9,7 +13,9 @@ use crate::transport::{
 };
 use crate::wire::{DropWindow, ProbeSpec, SizingParams, SizingPolicy};
 use parking_lot::Mutex;
-use std::sync::Arc;
+use rand::Rng;
+use std::net::Ipv4Addr;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 #[derive(Clone)]
@@ -42,6 +48,10 @@ struct CoreState {
     transport: ActiveTransport,
     link: Option<Arc<TsubasaLink>>,
     calibrator: Option<Arc<SizeWindowCalibrator>>,
+    stream_conn: Option<Arc<StreamConn>>,
+    stream_token: u32,
+    stream_server: String,
+    tcp_bridge: Option<Arc<LocalTCPBridge>>,
     have_calib: bool,
     calib_win: DropWindow,
     calib_max_wire: usize,
@@ -85,6 +95,10 @@ impl Default for CoreState {
             transport: ActiveTransport::None,
             link: None,
             calibrator: None,
+            stream_conn: None,
+            stream_token: 0,
+            stream_server: String::new(),
+            tcp_bridge: None,
             have_calib: false,
             calib_win: DropWindow::default(),
             calib_max_wire: 1360,
@@ -117,6 +131,7 @@ type DeliverFn = Arc<dyn Fn(Vec<Vec<u8>>) + Send + Sync>;
 
 /// Pure Rust `tsubasa-stealth` VPN Tunnel Engine (100% wire-compatible with Go/Swift/Kotlin).
 pub struct TsubasaEngine {
+    self_weak: Weak<Self>,
     rt: tokio::runtime::Handle,
     state: Mutex<CoreState>,
     reorder: Mutex<Option<ReorderBuffer>>,
@@ -128,7 +143,8 @@ impl TsubasaEngine {
     pub const ENGINE_VERSION: &'static str = "2.2.0-rust";
 
     pub fn new(rt: tokio::runtime::Handle) -> Arc<Self> {
-        Arc::new(Self {
+        Arc::new_cyclic(|weak| Self {
+            self_weak: weak.clone(),
             rt,
             state: Mutex::new(CoreState::default()),
             reorder: Mutex::new(None),
@@ -237,16 +253,26 @@ impl TsubasaEngine {
     }
 
     pub fn stop(&self) {
-        let (old_tr, old_cal, old_timer) = {
+        let (old_tr, old_cal, old_timer, old_sc, old_br) = {
             let mut st = self.state.lock();
             st.running = false;
             st.reconnecting = false;
             let tr = std::mem::replace(&mut st.transport, ActiveTransport::None);
             let cal = st.calibrator.take();
             let tm = st.timer_stop.take();
+            let sc = st.stream_conn.take();
+            let br = st.tcp_bridge.take();
+            st.stream_token = 0;
+            st.stream_server.clear();
             st.link = None;
-            (tr, cal, tm)
+            (tr, cal, tm, sc, br)
         };
+        if let Some(br) = old_br {
+            br.stop();
+        }
+        if let Some(sc) = old_sc {
+            sc.close();
+        }
         if let Some(cal) = old_cal {
             cal.stop();
         }
@@ -262,10 +288,153 @@ impl TsubasaEngine {
         }
     }
 
+    /// Reports whether the active UDP session negotiated `CAP_STREAM` (BBR + Tail-FEC reliable streams).
+    pub fn streams_available(&self) -> bool {
+        let st = self.state.lock();
+        st.running
+            && matches!(st.transport, ActiveTransport::Udp(_))
+            && st
+                .link
+                .as_ref()
+                .is_some_and(|l| l.has_capability(CAP_STREAM))
+    }
+
+    /// Opens a reliable BBR + Tail-FEC stream directly to `addr` (`"host:port"`).
+    /// Returns immediately (1-RTT: `OPEN` rides in the first data packet).
+    pub fn open_stream(&self, addr: &str) -> Result<TsubasaStream, StreamError> {
+        let Some(conn) = self.ensure_stream_conn() else {
+            return Err(StreamError::Unavailable);
+        };
+        conn.open(addr)
+    }
+
+    pub fn stream_stats(&self) -> Option<StreamStats> {
+        self.state.lock().stream_conn.as_ref().map(|sc| sc.stats())
+    }
+
+    fn ensure_stream_conn(&self) -> Option<Arc<StreamConn>> {
+        let (conn, old_to_close) = {
+            let mut st = self.state.lock();
+            if !st.running || !matches!(st.transport, ActiveTransport::Udp(_)) {
+                return None;
+            }
+            let link = Arc::clone(st.link.as_ref()?);
+            if !link.has_capability(CAP_STREAM) {
+                return None;
+            }
+            let server = st.config.as_ref()?.server.clone();
+            if let Some(ref cur) = st.stream_conn {
+                if !cur.is_closed() && st.stream_server == server {
+                    return Some(Arc::clone(cur));
+                }
+            }
+            let old = st.stream_conn.take();
+            let mut raw_token: u32 = rand::thread_rng().gen_range(1..=u32::MAX);
+            if raw_token == st.stream_token {
+                raw_token = raw_token.wrapping_add(1);
+                if raw_token == 0 {
+                    raw_token = 1;
+                }
+            }
+            let token = raw_token;
+            let init_rtt = link.min_rtt_s();
+            let init_mss = link.max_stream_payload();
+
+            let weak_send = self.self_weak.clone();
+            let weak_mp = self.self_weak.clone();
+            let logger_ref = Arc::clone(&self.logger);
+            let mut sc_cfg = StreamConfig::new(
+                Arc::new(move |pkt: &[u8]| {
+                    weak_send
+                        .upgrade()
+                        .is_some_and(|eng| eng.send_stream_packet(token, pkt))
+                }),
+                Arc::new(move || {
+                    weak_mp
+                        .upgrade()
+                        .map_or(0, |eng| eng.max_stream_packet())
+                }),
+            );
+            sc_cfg.initial_rtt_s = if init_rtt > 0.0 { init_rtt } else { 0.250 };
+            sc_cfg.initial_mss = if init_mss > 0 { init_mss } else { 1200 };
+            sc_cfg.tail_repair = true;
+            sc_cfg.idle_timeout_s = 110.0;
+            sc_cfg.keepalive_s = 20.0;
+            sc_cfg.log = Some(Arc::new(move |msg: String| logger_ref.log(msg)));
+
+            let sc = StreamConn::new(sc_cfg, &self.rt);
+            st.stream_conn = Some(Arc::clone(&sc));
+            st.stream_token = token;
+            st.stream_server = server;
+            (sc, old)
+        };
+        if let Some(old) = old_to_close {
+            old.close();
+        }
+        Some(conn)
+    }
+
+    fn max_stream_packet(&self) -> usize {
+        let st = self.state.lock();
+        if !st.running || !matches!(st.transport, ActiveTransport::Udp(_)) {
+            return 0;
+        }
+        st.link.as_ref().map_or(0, |l| l.max_stream_payload())
+    }
+
+    fn send_stream_packet(&self, token: u32, pkt: &[u8]) -> bool {
+        let now = Instant::now();
+        let (link, wire) = {
+            let mut st = self.state.lock();
+            if !st.running {
+                return false;
+            }
+            let ActiveTransport::Udp(ref w) = st.transport else {
+                return false;
+            };
+            let wire = Arc::clone(w);
+            let Some(ref l) = st.link else {
+                return false;
+            };
+            let link = Arc::clone(l);
+            st.last_tx = Some(now);
+            st.bytes_up = st.bytes_up.wrapping_add(pkt.len() as u64);
+            (link, wire)
+        };
+        let Ok(sealed) = link.encode_stream(token, pkt) else {
+            return false;
+        };
+        wire.send(&sealed)
+    }
+
     pub fn push_packets(&self, packets: &[Vec<u8>]) {
         if packets.is_empty() {
             return;
         }
+        let (bridge, streams_avail) = {
+            let st = self.state.lock();
+            if !st.running {
+                return;
+            }
+            let avail = matches!(st.transport, ActiveTransport::Udp(_))
+                && st
+                    .link
+                    .as_ref()
+                    .is_some_and(|l| l.has_capability(CAP_STREAM));
+            (st.tcp_bridge.clone(), avail)
+        };
+
+        let owned_forward: Vec<Vec<u8>>;
+        let forward: &[Vec<u8>] = if let Some(ref br) = bridge {
+            owned_forward = br.intercept_outbound(packets, streams_avail);
+            if owned_forward.is_empty() {
+                return;
+            }
+            &owned_forward
+        } else {
+            packets
+        };
+
         let (link, transport) = {
             let mut st = self.state.lock();
             if !st.running {
@@ -277,7 +446,7 @@ impl TsubasaEngine {
         let Some(link) = link else { return };
 
         let mut total_bytes = 0u64;
-        for pkt in packets {
+        for pkt in forward {
             if pkt.is_empty() || pkt.len() > 4096 || (pkt[0] >> 4) != 4 {
                 continue;
             }
@@ -320,21 +489,32 @@ impl TsubasaEngine {
 
     pub fn telemetry_snapshot(&self) -> TelemetrySnapshot {
         let (log_count, log_seq, log_cap) = self.logger.meta();
-        let (running, active, transport, uptime_s, link, bytes_up, bytes_down) = {
+        let (running, active, transport, uptime_s, link, bytes_up, bytes_down, s_stats) = {
             let st = self.state.lock();
             let up = if st.running {
                 st.started_at.elapsed().as_secs()
             } else {
                 0
             };
+            let tr_name = if matches!(st.transport, ActiveTransport::Udp(_))
+                && st
+                    .link
+                    .as_ref()
+                    .is_some_and(|l| l.has_capability(CAP_STREAM))
+            {
+                "udp+bbr".to_string()
+            } else {
+                st.transport.name().to_string()
+            };
             (
                 st.running,
                 st.config.as_ref().map(|c| c.name.clone()).unwrap_or_default(),
-                st.transport.name().to_string(),
+                tr_name,
                 up,
                 st.link.clone(),
                 st.bytes_up,
                 st.bytes_down,
+                st.stream_conn.as_ref().map(|sc| sc.stats()),
             )
         };
         let Some(link) = link.filter(|_| running) else {
@@ -355,6 +535,32 @@ impl TsubasaEngine {
 
         let (delivered, recovered) = link.delivery_stats();
         let (_, _, _, _, answered) = link.repair_stats();
+        let link_rtt_ms = link.last_rtt_s() * 1000.0;
+        let link_min_rtt_ms = link.min_rtt_s() * 1000.0;
+        let link_bw_mbps = link.btl_bw_bps() * 8.0 / 1_000_000.0;
+        let stream_bw_mbps = s_stats.map_or(0.0, |s| s.bandwidth_bps * 8.0 / 1_000_000.0);
+        let rtt_ms = if link_rtt_ms > 0.0 {
+            link_rtt_ms
+        } else {
+            s_stats.map_or(0.0, |s| s.srtt_ms)
+        };
+        let min_rtt_ms = if link_min_rtt_ms > 0.0 {
+            link_min_rtt_ms
+        } else {
+            s_stats.map_or(0.0, |s| s.min_rtt_ms)
+        };
+        let btlbw_mbps = link_bw_mbps.max(stream_bw_mbps);
+        let link_loss_pct = link.inbound_loss() * 100.0;
+        let stream_loss_pct = s_stats
+            .filter(|s| s.loss_rate >= 0.0)
+            .map_or(0.0, |s| s.loss_rate * 100.0);
+        let loss_pct = if link_loss_pct > 0.0 {
+            link_loss_pct
+        } else {
+            stream_loss_pct
+        };
+        let tail_rebuilt = s_stats.map_or(0, |s| s.tail_rebuilt);
+
         TelemetrySnapshot {
             running: true,
             active,
@@ -363,13 +569,13 @@ impl TsubasaEngine {
             version: Self::ENGINE_VERSION.to_string(),
             mem_headroom_mb: 0.0,
             stats: TunnelStatsSnapshot {
-                rtt_ms: link.last_rtt_s() * 1000.0,
-                min_rtt_ms: link.min_rtt_s() * 1000.0,
-                btlbw_mbps: link.btl_bw_bps() * 8.0 / 1_000_000.0,
-                loss_pct: link.inbound_loss() * 100.0,
+                rtt_ms,
+                min_rtt_ms,
+                btlbw_mbps,
+                loss_pct,
                 max_wire: link.current_params().max_wire,
                 delivered,
-                recovered,
+                recovered: recovered.wrapping_add(tail_rebuilt),
                 bytes_up,
                 bytes_down,
                 harq_nacks: link.nack_count(),
@@ -460,8 +666,20 @@ impl TsubasaEngine {
         };
 
         let calibrator = Arc::new(SizeWindowCalibrator::new(cfg.max_wire));
+        let has_streams = link.has_capability(CAP_STREAM);
+        let vdns_ip = if cfg.is_rule_mode() {
+            u32::from(SplitRules::virtual_dns_ip(&cfg.tun_addr))
+        } else {
+            0
+        };
+        let remote_dns_ip = cfg
+            .dns
+            .first()
+            .and_then(|s| s.parse::<Ipv4Addr>().ok())
+            .map(u32::from)
+            .unwrap_or(0x0101_0101);
 
-        let (old_tr, old_cal) = {
+        let (old_tr, old_cal, stream_to_ping, stream_to_close) = {
             let mut st = self.state.lock();
             let now = Instant::now();
             let old_t = std::mem::replace(&mut st.transport, ActiveTransport::Udp(Arc::clone(&wire)));
@@ -472,21 +690,60 @@ impl TsubasaEngine {
             st.last_progress_rx = now;
             st.all_dead_since = None;
             st.announced_harq_link_id = 0;
-            (old_t, prev_c)
+
+            if has_streams && st.tcp_bridge.is_none() {
+                let weak_open = self.self_weak.clone();
+                let weak_del = self.self_weak.clone();
+                st.tcp_bridge = Some(LocalTCPBridge::new(
+                    cfg.tun_mtu,
+                    vdns_ip,
+                    remote_dns_ip,
+                    Arc::new(move |addr: &str| {
+                        weak_open
+                            .upgrade()
+                            .ok_or(StreamError::Closed)?
+                            .open_stream(addr)
+                    }),
+                    Arc::new(move |pkts: Vec<Vec<u8>>| {
+                        if let Some(eng) = weak_del.upgrade() {
+                            eng.deliver_from_bridge(pkts);
+                        }
+                    }),
+                    None,
+                    &self.rt,
+                ));
+            }
+
+            let mut to_ping = None;
+            let mut to_close = None;
+            if let Some(ref cur) = st.stream_conn {
+                if has_streams && !cur.is_closed() && st.stream_server == cfg.server {
+                    to_ping = Some(Arc::clone(cur));
+                } else {
+                    to_close = st.stream_conn.take();
+                    st.stream_token = 0;
+                    st.stream_server.clear();
+                }
+            }
+            (old_t, prev_c, to_ping, to_close)
         };
         if let Some(c) = old_cal {
             c.stop();
+        }
+        if let Some(sc) = stream_to_close {
+            sc.close();
         }
         *self.reorder.lock() = rb;
         self.retire_old_transport(old_tr);
 
         self.logger.log(format!(
-            "UDP connected session={} rtt={}ms paths={} obfs={} maxWire={}",
+            "UDP connected session={} rtt={}ms paths={} obfs={} maxWire={} streams={}",
             link.id(),
             rtt_ms,
             wire.path_count(),
             cfg.obfs_prefix,
-            saved_max_wire
+            saved_max_wire,
+            if has_streams { "on" } else { "off" }
         ));
 
         // Push SHAPECFG immediately on RTT #1 to cap server egress MTU cleanly.
@@ -495,6 +752,11 @@ impl TsubasaEngine {
         if cfg.fec_enabled && cfg.fec_harq {
             wire.send(&link.encode_fec_cfg(cfg.fec_min, 0));
             self.state.lock().announced_harq_link_id = link.id();
+        }
+
+        // Rebind surviving StreamConn token to the new UDP session immediately!
+        if let Some(sc) = stream_to_ping {
+            sc.ping();
         }
 
         let me_req = Arc::clone(self);
@@ -573,19 +835,29 @@ impl TsubasaEngine {
             .map_err(|e| TsubasaEngineError::InvalidConfig(e.to_string()))?,
         );
 
-        let (old_tr, old_cal) = {
+        let (old_tr, old_cal, old_sc, old_br) = {
             let mut st = self.state.lock();
             let now = Instant::now();
             let old_t = std::mem::replace(&mut st.transport, ActiveTransport::Stream(Arc::clone(&stream)));
             let prev_c = st.calibrator.take();
+            let prev_sc = st.stream_conn.take();
+            let prev_br = st.tcp_bridge.take();
+            st.stream_token = 0;
+            st.stream_server.clear();
             st.link = Some(Arc::clone(&link));
             st.last_hs = now;
             st.last_rx = now;
             st.last_progress_rx = now;
             st.all_dead_since = None;
             st.consecutive_dead_udps = 0;
-            (old_t, prev_c)
+            (old_t, prev_c, prev_sc, prev_br)
         };
+        if let Some(br) = old_br {
+            br.stop();
+        }
+        if let Some(sc) = old_sc {
+            sc.close();
+        }
         if let Some(c) = old_cal {
             c.stop();
         }
@@ -625,13 +897,15 @@ impl TsubasaEngine {
     }
 
     fn handle_inbound_batch(&self, batch: Vec<Vec<u8>>, is_stream: bool) {
-        let (link, transport, running, calibrator) = {
+        let (link, transport, running, calibrator, active_stream_conn, active_stream_token) = {
             let st = self.state.lock();
             (
                 st.link.clone(),
                 st.transport.clone(),
                 st.running,
                 st.calibrator.clone(),
+                st.stream_conn.clone(),
+                st.stream_token,
             )
         };
         if !running || batch.is_empty() {
@@ -644,6 +918,8 @@ impl TsubasaEngine {
         let mut saw_progress = false;
         let mut saw_data = false;
         let mut saw_stream_ka = false;
+        let mut stream_bytes_down = 0u64;
+        let mut stream_packets = Vec::new();
         let mut to_deliver = Vec::with_capacity(batch.len());
         let mut ordered = Vec::new();
 
@@ -665,6 +941,14 @@ impl TsubasaEngine {
                             ordered.push((seq, payload));
                         } else {
                             to_deliver.push(payload);
+                        }
+                    }
+                    LinkEvent::Stream { token, data } => {
+                        saw_progress = true;
+                        saw_data = true;
+                        if active_stream_conn.is_some() && token == active_stream_token {
+                            stream_bytes_down = stream_bytes_down.wrapping_add(data.len() as u64);
+                            stream_packets.push(data);
                         }
                     }
                     LinkEvent::FecCfg {
@@ -718,12 +1002,20 @@ impl TsubasaEngine {
         {
             let mut st = self.state.lock();
             st.last_rx = now;
+            if stream_bytes_down > 0 {
+                st.bytes_down = st.bytes_down.wrapping_add(stream_bytes_down);
+            }
             if saw_progress {
                 st.last_progress_rx = now;
                 st.all_dead_since = None;
             }
             if saw_data {
                 st.consecutive_dead_udps = 0;
+            }
+        }
+        if !stream_packets.is_empty() {
+            if let Some(ref sc) = active_stream_conn {
+                sc.receive_batch(stream_packets);
             }
         }
         if is_stream {
@@ -769,6 +1061,18 @@ impl TsubasaEngine {
         let cb = self.deliver.lock().clone();
         if let Some(cb) = cb {
             cb(valid);
+        }
+    }
+
+    /// Delivers synthetic TCP segments from `LocalTCPBridge` to TUN without double-counting `bytes_down`
+    /// (stream payload bytes are already tallied on inbound `LinkEvent::Stream` frames).
+    fn deliver_from_bridge(&self, packets: Vec<Vec<u8>>) {
+        if packets.is_empty() {
+            return;
+        }
+        let cb = self.deliver.lock().clone();
+        if let Some(cb) = cb {
+            cb(packets);
         }
     }
 

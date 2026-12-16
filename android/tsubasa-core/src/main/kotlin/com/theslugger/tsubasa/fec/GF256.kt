@@ -109,4 +109,32 @@ internal object GF256 {
         }
         return out
     }
+
+    /**
+     * Deterministically derives `n` non-zero GF(256) coefficients via SplitMix64,
+     * eliminating xorshift's GF(2) linear dependence limit, matching Go's `genCoeffsMixed`.
+     */
+    fun genCoeffsMixed(seed: Long, n: Int): ByteArray {
+        var x: ULong = (seed.toULong() and 0xFFFF_FFFFuL) * 0x9e3779b97f4a7c15uL
+        val out = ByteArray(n)
+        var i = 0
+        while (i < n) {
+            x += 0x9e3779b97f4a7c15uL
+            var z = x
+            z = (z xor (z shr 30)) * 0xbf58476d1ce4e5b9uL
+            z = (z xor (z shr 27)) * 0x94d049bb133111ebuL
+            z = z xor (z shr 31)
+            var j = 0
+            while (j < 8 && i + j < n) {
+                val c = ((z shr (8 * j)) and 0xFFuL).toInt()
+                out[i + j] = (if (c == 0) 1 else c).toByte()
+                j += 1
+            }
+            i += 8
+        }
+        return out
+    }
+
+    fun coeffsFor(seed: Long, n: Int, mixed: Boolean): ByteArray =
+        if (mixed) genCoeffsMixed(seed, n) else genCoeffs(seed, n)
 }

@@ -407,6 +407,7 @@ struct PathSend {
 struct PathSetState {
     send: Vec<PathSend>,
     active: Vec<u8>,
+    steady: u8,
     turn: u32,
     multi: bool,
     heard: [bool; MAX_PATHS],
@@ -442,6 +443,7 @@ impl PathSet {
             state: Mutex::new(PathSetState {
                 send,
                 active: vec![0],
+                steady: 0,
                 turn: 0,
                 multi: false,
                 heard: [false; MAX_PATHS],
@@ -491,15 +493,19 @@ impl PathSet {
         st.active[(st.turn as usize) % st.active.len()]
     }
 
+    /// Single lowest-loss / lowest-RTT active path dedicated to `StreamConn`,
+    /// avoiding cross-path delay jitter that disrupts BBR & reordering detection.
+    fn pick_steady(&self) -> u8 {
+        self.state.lock().steady
+    }
+
     fn active_ids(&self) -> Vec<u8> {
         self.state.lock().active.clone()
     }
 
     fn note_data_activity(&self, now: Instant) {
         let mut st = self.state.lock();
-        if st.multi {
-            st.last_data = Some(now);
-        }
+        st.last_data = Some(now);
     }
 
     fn note_send(&self, path: u8, now: Instant) {
@@ -634,23 +640,6 @@ impl PathSet {
         }
         st.last_eval = Some(now);
 
-        struct Cand {
-            id: u8,
-            loss: f64,
-            n: f64,
-            known: bool,
-            rtt: f64,
-            dead: bool,
-        }
-        impl Cand {
-            fn at_best(&self) -> f64 {
-                if self.n <= 0.0 {
-                    return self.loss;
-                }
-                self.loss - PathSet::JOIN_DOUBT * (self.loss * (1.0 - self.loss) / self.n).sqrt()
-            }
-        }
-
         let mut cands = Vec::new();
         for (i, s) in st.send.iter().enumerate() {
             if !s.open {
@@ -680,6 +669,7 @@ impl PathSet {
             } else if let Some(first) = cands.iter().find(|c| !c.dead) {
                 st.active = vec![first.id];
             }
+            Self::steady_locked(st, &cands);
             return;
         }
         measured.sort_by(|a, b| {
@@ -705,6 +695,47 @@ impl PathSet {
         }
         out.sort();
         st.active = out;
+        Self::steady_locked(st, &cands);
+    }
+
+    fn steady_locked(st: &mut PathSetState, cands: &[Cand]) {
+        if st.active.contains(&st.steady) {
+            return;
+        }
+        let mut best = st.active[0];
+        let mut best_cand: Option<&Cand> = None;
+        for c in cands {
+            if !st.active.contains(&c.id) || !c.known {
+                continue;
+            }
+            let is_better = match best_cand {
+                None => true,
+                Some(bc) => c.loss < bc.loss || (c.loss == bc.loss && c.rtt < bc.rtt),
+            };
+            if is_better {
+                best = c.id;
+                best_cand = Some(c);
+            }
+        }
+        st.steady = best;
+    }
+}
+
+struct Cand {
+    id: u8,
+    loss: f64,
+    n: f64,
+    known: bool,
+    rtt: f64,
+    dead: bool,
+}
+
+impl Cand {
+    fn at_best(&self) -> f64 {
+        if self.n <= 0.0 {
+            return self.loss;
+        }
+        self.loss - PathSet::JOIN_DOUBT * (self.loss * (1.0 - self.loss) / self.n).sqrt()
     }
 }
 
@@ -716,6 +747,10 @@ pub enum LinkEvent {
         payload: Vec<u8>,
         seq: u32,
         ordered: bool,
+    },
+    Stream {
+        token: u32,
+        data: Vec<u8>,
     },
     ProbeReq {
         gen: u32,
@@ -923,6 +958,41 @@ impl TsubasaLink {
 
     pub fn is_multipath(&self) -> bool {
         self.path_set.is_multipath()
+    }
+
+    pub fn has_capability(&self, cap: u64) -> bool {
+        self.session.has_capability(cap)
+    }
+
+    fn stream_params(&self) -> SizingParams {
+        let ps = *self.params.lock();
+        let mut p = ps.params;
+        p.max_wire = ps.base_max_wire;
+        p.overhead = CRYPTO_OVERHEAD + ps.obfs_overhead;
+        p.data_hdr = FrameCodec::STREAM_HDR;
+        p
+    }
+
+    pub fn max_stream_payload(&self) -> usize {
+        let p = self.stream_params();
+        let mut top = p.max_wire;
+        if p.win.is_active() && p.win.hi >= top {
+            top = p.win.lo.saturating_sub(1);
+        }
+        top.saturating_sub(p.overhead + FrameCodec::STREAM_HDR)
+    }
+
+    /// Seals a stream-layer packet onto the steady single path, bypassing FEC/reordering
+    /// while respecting the calibrated forbidden drop-window.
+    pub fn encode_stream(&self, token: u32, pkt: &[u8]) -> Result<Vec<u8>, FrameError> {
+        let p = self.stream_params();
+        let chunks = p.plan(pkt.len()).map_err(|_| FrameError::OutOfBounds)?;
+        if chunks.len() != 1 || chunks[0].is_frag {
+            return Err(FrameError::OutOfBounds);
+        }
+        let plain = FrameCodec::build_stream(token, pkt, chunks[0].pad_to)?;
+        self.path_set.note_data_activity(Instant::now());
+        Ok(self.seal_on(self.path_set.pick_steady(), &plain))
     }
 
     pub fn all_paths_dead(&self) -> bool {
@@ -1465,7 +1535,8 @@ impl TsubasaLink {
                     | FrameType::Frag
                     | FrameType::FecData
                     | FrameType::FecDataR
-                    | FrameType::FecRepair => self.path_set.note_data_activity(now),
+                    | FrameType::FecRepair
+                    | FrameType::Stream => self.path_set.note_data_activity(now),
                     _ => {}
                 }
             }
@@ -1563,6 +1634,7 @@ impl TsubasaLink {
                     k: f.fec_k,
                     e: f.fec_e,
                     seed: f.fec_seed,
+                    mixed: false,
                 };
                 let syms = dst.dec.as_mut().unwrap().add_repair(meta, &f.data);
                 let mut out = Vec::new();
@@ -1599,6 +1671,7 @@ impl TsubasaLink {
                     k: f.fec_k,
                     e: f.fec_e,
                     seed: f.fec_seed,
+                    mixed: false,
                 };
                 let s2 = dst.dec.as_mut().unwrap().add_repair(meta, &f.repair);
                 for r in s2 {
@@ -1608,6 +1681,10 @@ impl TsubasaLink {
                 }
                 out
             }
+            FrameType::Stream => vec![LinkEvent::Stream {
+                token: f.token,
+                data: f.data,
+            }],
             FrameType::Status | FrameType::Kem => Vec::new(),
         }
     }

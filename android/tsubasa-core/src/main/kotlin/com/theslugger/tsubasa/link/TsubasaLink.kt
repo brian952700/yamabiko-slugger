@@ -22,6 +22,7 @@ import kotlin.concurrent.withLock
 
 sealed class LinkEvent {
     class Data(val payload: ByteArray, val seq: Long, val ordered: Boolean) : LinkEvent()
+    class Stream(val token: Long, val data: ByteArray) : LinkEvent()
     class ProbeReq(val gen: Long, val specs: List<ProbeSpec>) : LinkEvent()
     class Probe(val gen: Long, val size: Int) : LinkEvent()
     class ShapeCfg(val win: DropWindow, val maxWire: Int) : LinkEvent()
@@ -158,6 +159,40 @@ class TsubasaLink(
 
     val id: Long get() = session.id
     val isMultipath: Boolean get() = pathSet.isMultipath
+
+    fun hasCapability(cap: Long): Boolean = session.hasCapability(cap)
+
+    private fun streamParams(): SizingParams = paramsLock.withLock {
+        params.copy(
+            maxWire = baseMaxWire,
+            overhead = TsubasaCrypto.OVERHEAD + obfsOverhead,
+            dataHdr = FrameCodec.STREAM_HDR
+        )
+    }
+
+    fun maxStreamPayload(): Int {
+        val p = streamParams()
+        var top = p.maxWire
+        if (p.win.isActive && p.win.hi >= top) {
+            top = p.win.lo - 1
+        }
+        return maxOf(0, top - p.overhead - FrameCodec.STREAM_HDR)
+    }
+
+    /**
+     * Seals a stream-layer packet onto the steady single path, bypassing FEC/reordering
+     * while respecting the calibrated forbidden drop-window.
+     */
+    fun encodeStream(token: Long, packet: ByteArray): ByteArray {
+        val p = streamParams()
+        val chunks = p.plan(packet.size)
+        if (chunks.size != 1 || chunks[0].isFrag) {
+            throw FrameException("frame: out of bounds")
+        }
+        val plain = FrameCodec.buildStream(token, packet, chunks[0].padTo)
+        pathSet.noteDataActivity()
+        return sealOn(pathSet.pickSteady(), plain)
+    }
 
     fun allPathsDead(): Boolean = pathSet.allPathsDead()
 
@@ -575,7 +610,7 @@ class TsubasaLink(
             if (pathSet.pathHeard(opened.header.path)) enableAcks()
             if (parsed != null) {
                 when (parsed.type) {
-                    FrameType.DATA, FrameType.FRAG, FrameType.FEC_DATA, FrameType.FEC_DATA_R, FrameType.FEC_REPAIR ->
+                    FrameType.DATA, FrameType.FRAG, FrameType.FEC_DATA, FrameType.FEC_DATA_R, FrameType.FEC_REPAIR, FrameType.STREAM ->
                         pathSet.noteDataActivity(now)
                     else -> {}
                 }
@@ -667,6 +702,7 @@ class TsubasaLink(
             out
         }
         FrameType.STATUS, FrameType.KEM -> emptyList()
+        FrameType.STREAM -> listOf(LinkEvent.Stream(f.token, f.data))
     }
 
     private fun routeData(f: ParsedFrame): List<LinkEvent> = when (f.type) {

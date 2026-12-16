@@ -34,6 +34,8 @@ object TsubasaCrypto {
     const val MIN_PROTOCOL_VERSION: Byte = 1
 
     const val CAP_PQ: Long = 1L shl 0
+    const val CAP_STREAM: Long = 1L shl 1
+    const val CAP_DATAGRAM: Long = 1L shl 2
 
     internal const val PUB_SIZE = 32
     internal const val NONCE_SIZE = 12
@@ -258,6 +260,8 @@ class TsubasaSession internal constructor(
         sendKey = if (isInitiator) kC2S else kS2C
         recvKey = if (isInitiator) kS2C else kC2S
     }
+
+    fun hasCapability(cap: Long): Boolean = (caps and cap) == cap
 
     fun seal(path: Int = 0, plaintext: ByteArray): ByteArray {
         require(path in 0 until TsubasaCrypto.MAX_PATHS) { "crypto: path out of range" }

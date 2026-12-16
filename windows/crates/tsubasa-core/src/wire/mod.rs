@@ -18,6 +18,7 @@ pub enum FrameType {
     FecDataR = 0x0C,
     Nack = 0x0D,
     Kem = 0x0E,
+    Stream = 0x0F,
 }
 
 impl FrameType {
@@ -37,6 +38,7 @@ impl FrameType {
             0x0C => Some(Self::FecDataR),
             0x0D => Some(Self::Nack),
             0x0E => Some(Self::Kem),
+            0x0F => Some(Self::Stream),
             _ => None,
         }
     }
@@ -113,6 +115,9 @@ pub struct ParsedFrame {
     pub min_rtt_ms: u16,
     pub loss_q16: u16,
     pub btl_bw_kbps: u32,
+
+    // STREAM
+    pub token: u32,
 }
 
 impl ParsedFrame {
@@ -146,6 +151,7 @@ impl ParsedFrame {
             min_rtt_ms: 0,
             loss_q16: 0,
             btl_bw_kbps: 0,
+            token: 0,
         }
     }
 }
@@ -169,6 +175,7 @@ impl FrameCodec {
     pub const NACK_HDR: usize = 2;
     pub const NACK_ENTRY_LEN: usize = 7;
     pub const KEM_HDR: usize = 9;
+    pub const STREAM_HDR: usize = 7;
 
     pub const FEC_CFG_HARQ: u8 = 1 << 0;
 
@@ -342,6 +349,19 @@ impl FrameCodec {
             out[o + 4..o + 6].copy_from_slice(&e.have.to_be_bytes());
             out[o + 6] = e.try_num;
         }
+        Ok(out)
+    }
+
+    pub fn build_stream(token: u32, data: &[u8], pad_to: usize) -> Result<Vec<u8>, FrameError> {
+        if data.len() > 0xFFFF {
+            return Err(FrameError::OutOfBounds);
+        }
+        let need = Self::STREAM_HDR + data.len();
+        let mut out = vec![0u8; need.max(pad_to)];
+        out[0] = FrameType::Stream as u8;
+        out[1..3].copy_from_slice(&(data.len() as u16).to_be_bytes());
+        out[3..7].copy_from_slice(&token.to_be_bytes());
+        out[Self::STREAM_HDR..need].copy_from_slice(data);
         Ok(out)
     }
 
@@ -546,6 +566,19 @@ impl FrameCodec {
                     return Err(FrameError::OutOfBounds);
                 }
                 Ok(ParsedFrame::new(FrameType::Kem))
+            }
+            FrameType::Stream => {
+                if plain.len() < Self::STREAM_HDR {
+                    return Err(FrameError::Truncated);
+                }
+                let n = read_be16(plain, 1) as usize;
+                if Self::STREAM_HDR + n > plain.len() {
+                    return Err(FrameError::OutOfBounds);
+                }
+                let mut f = ParsedFrame::new(FrameType::Stream);
+                f.token = read_be32(plain, 3);
+                f.data = plain[Self::STREAM_HDR..Self::STREAM_HDR + n].to_vec();
+                Ok(f)
             }
         }
     }

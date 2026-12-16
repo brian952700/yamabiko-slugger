@@ -330,7 +330,7 @@ internal class UDPMultiPath private constructor(
 
             while (System.nanoTime() < deadlineNanos) {
                 if (isCancelled()) throw TsubasaEngineException("连接已取消")
-                val initiator = TsubasaInitiator(psk, caps = 0L)
+                val initiator = TsubasaInitiator(psk, caps = TsubasaCrypto.CAP_STREAM)
                 val hello = initiator.makeHello()
                 val wireHello = obfuscator?.wrap(hello) ?: hello
                 try {

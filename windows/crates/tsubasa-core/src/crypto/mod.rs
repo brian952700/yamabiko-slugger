@@ -19,6 +19,8 @@ pub const MAX_PATHS: usize = 16;
 pub const PROTOCOL_VERSION: u8 = 1;
 pub const MIN_PROTOCOL_VERSION: u8 = 1;
 pub const CAP_PQ: u64 = 1 << 0;
+pub const CAP_STREAM: u64 = 1 << 1;
+pub const CAP_DATAGRAM: u64 = 1 << 2;
 
 const PUB_SIZE: usize = 32;
 const NONCE_SIZE: usize = 12;
@@ -307,6 +309,11 @@ impl TsubasaSession {
                 windows: std::array::from_fn(|_| None),
             }),
         }
+    }
+
+    #[inline]
+    pub fn has_capability(&self, cap: u64) -> bool {
+        (self.caps & cap) == cap
     }
 
     pub fn seal(&self, path: u8, plaintext: &[u8]) -> Vec<u8> {

@@ -18,7 +18,8 @@ data class RepairMeta(
     val gen: Long,  // UInt32
     val k: Int,     // UInt16
     val e: Int,     // UInt16
-    val seed: Long  // UInt32
+    val seed: Long, // UInt32
+    val mixed: Boolean = false
 )
 
 data class RecoveredSymbol(
@@ -117,6 +118,7 @@ class FECEncoder {
 
     private var gen: Long = 0L
     private var cur = ArrayList<ByteArray>()
+    var mixed: Boolean = false
     private var keepGens = 0
     private var keepBytes = 0
     private var keepAgeNanos = 0L
@@ -239,8 +241,17 @@ class FECEncoder {
     }
 
     companion object {
-        fun repairSeed(gen: Long, r: Int): Long =
-            ((gen * 2654435761L) + (r.toLong() * 40503L) + 1L) and 0xFFFF_FFFFL
+        /**
+         * SplitMix64 finalizer (matching Go `internal/fec/fec.go` & Swift `FECEncoder.repairSeed`):
+         * eliminates GF(2) arithmetic-progression linear dependence between consecutive repair seeds.
+         */
+        fun repairSeed(gen: Long, r: Int): Long {
+            var z: ULong = ((gen.toULong() and 0xFFFF_FFFFuL) shl 32) or (r.toUInt().toULong() and 0xFFFF_FFFFuL)
+            z = (z xor (z shr 33)) * 0xff51afd7ed558ccduL
+            z = (z xor (z shr 33)) * 0xc4ceb9fe1a85ec53uL
+            z = z xor (z shr 33)
+            return (z and 0xFFFF_FFFFuL).toLong()
+        }
     }
 
     private fun encodeRepair(
@@ -253,7 +264,7 @@ class FECEncoder {
         val k = src.size
         val seed = repairSeed(g, r)
         val c = ByteArray(e)
-        val coeffs = GF256.genCoeffs(seed, k)
+        val coeffs = GF256.coeffsFor(seed, k, mixed)
         for (i in 0 until k) {
             val s = src[i]
             val sLen = s.size
@@ -265,7 +276,7 @@ class FECEncoder {
             }
             GF256.addMul(c, tmp, coeffs[i].toInt() and 0xFF)
         }
-        return RepairMeta(g, k, e, seed) to c
+        return RepairMeta(g, k, e, seed, mixed) to c
     }
 }
 
@@ -273,7 +284,7 @@ class FECDecoder(
     maxGensInit: Int = 64,
     maxBytesInit: Int = 6 * 1024 * 1024
 ) {
-    private class RepairRow(val seed: Long, val coded: ByteArray)
+    private class RepairRow(val seed: Long, val mixed: Boolean, val coded: ByteArray)
 
     private class GenState(nowNanos: Long) {
         var k = 0
@@ -478,7 +489,7 @@ class FECDecoder(
             }
         }
         val stored = coded.copyOf()
-        gs.repairs.add(RepairRow(m.seed, stored))
+        gs.repairs.add(RepairRow(m.seed, m.mixed, stored))
         gs.bytesHeld += stored.size
         heldBytes += stored.size
         gs.lastNanos = now
@@ -614,7 +625,7 @@ class FECDecoder(
             rowIdx += 1
         }
         for (rp in gs.repairs) {
-            val coeffs = GF256.genCoeffs(rp.seed, k)
+            val coeffs = GF256.coeffsFor(rp.seed, k, rp.mixed)
             System.arraycopy(coeffs, 0, a, rowIdx * k, k)
             System.arraycopy(rp.coded, 0, b, rowIdx * e, minOf(rp.coded.size, e))
             rowIdx += 1

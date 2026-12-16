@@ -99,12 +99,45 @@ pub fn gf_gen_coeffs(seed: u32, n: usize) -> Vec<u8> {
     out
 }
 
+/// Deterministically derives `n` non-zero GF(256) coefficients via SplitMix64,
+/// matching Go `internal/fec/gf.go` `genCoeffsMixed(seed, n)` bit-for-bit.
+pub fn gf_gen_coeffs_mixed(seed: u32, n: usize) -> Vec<u8> {
+    let mut x: u64 = (seed as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let mut out = vec![0u8; n];
+    let mut i = 0usize;
+    while i < n {
+        x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = x;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        let mut j = 0usize;
+        while j < 8 && i + j < n {
+            let c = ((z >> (8 * j)) & 0xFF) as u8;
+            out[i + j] = if c == 0 { 1 } else { c };
+            j += 1;
+        }
+        i += 8;
+    }
+    out
+}
+
+#[inline]
+pub fn gf_coeffs_for(seed: u32, n: usize, mixed: bool) -> Vec<u8> {
+    if mixed {
+        gf_gen_coeffs_mixed(seed, n)
+    } else {
+        gf_gen_coeffs(seed, n)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RepairMeta {
     pub gen: u32,
     pub k: u16,
     pub e: u16,
     pub seed: u32,
+    pub mixed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -215,6 +248,7 @@ struct SealedGen {
 pub struct FECEncoder {
     gen: u32,
     cur: Vec<Vec<u8>>,
+    pub mixed: bool,
     keep_gens: usize,
     keep_bytes: usize,
     keep_age: Duration,
@@ -233,6 +267,7 @@ impl FECEncoder {
         Self {
             gen: 0,
             cur: Vec::new(),
+            mixed: false,
             keep_gens: 0,
             keep_bytes: 0,
             keep_age: Duration::ZERO,
@@ -288,7 +323,7 @@ impl FECEncoder {
         if n_repairs > 0 {
             let mut tmp = vec![0u8; e];
             for r in 0..n_repairs {
-                let (m, c) = Self::encode_repair(self.gen, r, &self.cur, e, &mut tmp);
+                let (m, c) = Self::encode_repair(self.gen, r, &self.cur, e, self.mixed, &mut tmp);
                 metas.push(m);
                 coded.push(c);
             }
@@ -324,6 +359,7 @@ impl FECEncoder {
         let Some(idx) = self.kept_index(gen) else {
             return (Vec::new(), Vec::new());
         };
+        let mixed = self.mixed;
         let sg = &mut self.kept[idx];
         let room = (sg.src.len() + 8).saturating_sub(sg.next_r);
         let n = count.min(room);
@@ -334,7 +370,7 @@ impl FECEncoder {
         let mut coded = Vec::with_capacity(n);
         let mut tmp = vec![0u8; sg.e];
         for _ in 0..n {
-            let (m, c) = Self::encode_repair(sg.gen, sg.next_r, &sg.src, sg.e, &mut tmp);
+            let (m, c) = Self::encode_repair(sg.gen, sg.next_r, &sg.src, sg.e, mixed, &mut tmp);
             sg.next_r += 1;
             metas.push(m);
             coded.push(c);
@@ -371,10 +407,14 @@ impl FECEncoder {
     }
 
     #[inline]
-    fn repair_seed(gen: u32, r: usize) -> u32 {
-        gen.wrapping_mul(2_654_435_761)
-            .wrapping_add((r as u32).wrapping_mul(40_503))
-            .wrapping_add(1)
+    pub fn repair_seed(gen: u32, r: usize) -> u32 {
+        // SplitMix64 finalizer (matching Go `internal/fec/fec.go` v1.0.0-rc.2.1):
+        // eliminates GF(2) arithmetic-progression linear dependence between consecutive repair seeds.
+        let mut z = ((gen as u64) << 32) | ((r as u32) as u64);
+        z = (z ^ (z >> 33)).wrapping_mul(0xff51_afd7_ed55_8ccd);
+        z = (z ^ (z >> 33)).wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+        z ^= z >> 33;
+        z as u32
     }
 
     fn encode_repair(
@@ -382,12 +422,13 @@ impl FECEncoder {
         r: usize,
         src: &[Vec<u8>],
         e: usize,
+        mixed: bool,
         tmp: &mut [u8],
     ) -> (RepairMeta, Vec<u8>) {
         let k = src.len();
         let seed = Self::repair_seed(gen, r);
         let mut c = vec![0u8; e];
-        let coeffs = gf_gen_coeffs(seed, k);
+        let coeffs = gf_coeffs_for(seed, k, mixed);
         for (i, s) in src.iter().enumerate() {
             let slen = s.len();
             tmp[0] = (slen >> 8) as u8;
@@ -404,6 +445,7 @@ impl FECEncoder {
                 k: k as u16,
                 e: e as u16,
                 seed,
+                mixed,
             },
             c,
         )
@@ -414,6 +456,7 @@ impl FECEncoder {
 
 struct RepairRow {
     seed: u32,
+    mixed: bool,
     coded: Vec<u8>,
 }
 
@@ -754,6 +797,7 @@ impl FECDecoder {
             let slen = stored.len();
             gs.repairs.push(RepairRow {
                 seed: m.seed,
+                mixed: m.mixed,
                 coded: stored,
             });
             gs.bytes_held += slen;
@@ -933,7 +977,7 @@ impl FECDecoder {
                 row_idx += 1;
             }
             for rp in &gs.repairs {
-                let coeffs = gf_gen_coeffs(rp.seed, k);
+                let coeffs = gf_coeffs_for(rp.seed, k, rp.mixed);
                 a[row_idx * k..row_idx * k + k].copy_from_slice(&coeffs);
                 let copy_n = rp.coded.len().min(e);
                 b[row_idx * e..row_idx * e + copy_n].copy_from_slice(&rp.coded[..copy_n]);

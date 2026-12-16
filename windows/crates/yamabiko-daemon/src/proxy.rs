@@ -1,14 +1,14 @@
 use crate::netstack::UserspaceNetStack;
 use parking_lot::Mutex;
 use std::collections::HashMap;
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::Notify;
-use tsubasa_core::{PacketDNSInterceptor, SplitRules};
+use tsubasa_core::{PacketDNSInterceptor, SplitRules, TsubasaEngine, TsubasaStream};
 
 #[derive(Clone)]
 struct DnsCacheEntry {
@@ -17,16 +17,35 @@ struct DnsCacheEntry {
     expires_at: Instant,
 }
 
+#[derive(Clone)]
+struct DirectDecisionEntry {
+    /// `Some(ip)` means connect directly to `ip`; `None` means open remote `TsubasaStream` directly.
+    ip: Option<Ipv4Addr>,
+    expires_at: Instant,
+}
+
+enum OutboundTarget {
+    DirectV4(Ipv4Addr),
+    DirectV6(Ipv6Addr),
+    Stream(TsubasaStream),
+    TunnelV4(Ipv4Addr),
+}
+
 struct ProxyState {
     rule_mode: bool,
     remote_dns: Vec<Ipv4Addr>,
     netstack: Option<Arc<UserspaceNetStack>>,
+    engine: Option<Arc<TsubasaEngine>>,
     cache: HashMap<String, DnsCacheEntry>,
+    direct_cache: HashMap<String, DirectDecisionEntry>,
     stop_notify: Option<Arc<Notify>>,
 }
 
 /// Pure Rust mixed SOCKS5 + HTTP/HTTPS CONNECT proxy with Rule Mode Smart-DNS.
-/// Direct traffic bypasses straight to OS TCP; remote traffic flows over `UserspaceNetStack` -> `TsubasaEngine`.
+/// - Direct traffic bypasses straight to OS TCP.
+/// - Remote traffic opens native 1-RTT BBR + Tail-FEC `TsubasaStream` directly when
+///   `engine.streams_available()` is true (bypassing `smoltcp` and double-TCP completely!).
+/// - Gracefully falls back to `UserspaceNetStack` (`smoltcp`) when `!engine.streams_available()`.
 pub struct LocalProxyServer {
     state: Arc<Mutex<ProxyState>>,
     running: Arc<AtomicBool>,
@@ -39,7 +58,9 @@ impl LocalProxyServer {
                 rule_mode: true,
                 remote_dns: vec![Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(8, 8, 8, 8)],
                 netstack: None,
+                engine: None,
                 cache: HashMap::new(),
+                direct_cache: HashMap::new(),
                 stop_notify: None,
             })),
             running: Arc::new(AtomicBool::new(false)),
@@ -50,6 +71,7 @@ impl LocalProxyServer {
         self: &Arc<Self>,
         ports: &[u16],
         netstack: Arc<UserspaceNetStack>,
+        engine: Arc<TsubasaEngine>,
         dns_servers: &[String],
         rule_mode: bool,
         rt: &tokio::runtime::Handle,
@@ -85,7 +107,9 @@ impl LocalProxyServer {
                 parsed_dns
             };
             st.netstack = Some(netstack);
+            st.engine = Some(engine);
             st.cache.clear();
+            st.direct_cache.clear();
             st.stop_notify = Some(Arc::clone(&stop_sig));
         }
         self.running.store(true, Ordering::Release);
@@ -122,7 +146,9 @@ impl LocalProxyServer {
         let sig = {
             let mut st = self.state.lock();
             st.netstack = None;
+            st.engine = None;
             st.cache.clear();
+            st.direct_cache.clear();
             st.stop_notify.take()
         };
         if let Some(s) = sig {
@@ -134,6 +160,7 @@ impl LocalProxyServer {
         let mut st = self.state.lock();
         st.rule_mode = enabled;
         st.cache.clear();
+        st.direct_cache.clear();
     }
 
     async fn handle_client(self: &Arc<Self>, mut client: TcpStream) {
@@ -166,7 +193,9 @@ impl LocalProxyServer {
             return;
         }
         if hdr[0] != 0x05 || hdr[1] != 0x01 {
-            let _ = client.write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
+            let _ = client
+                .write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                .await;
             return;
         }
         let host = match hdr[3] {
@@ -196,10 +225,14 @@ impl LocalProxyServer {
                 if client.read_exact(&mut ip6).await.is_err() {
                     return;
                 }
-                let _ = client.write_all(&[0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
+                Ipv6Addr::from(ip6).to_string()
+            }
+            _ => {
+                let _ = client
+                    .write_all(&[0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                    .await;
                 return;
             }
-            _ => return,
         };
         let mut port_b = [0u8; 2];
         if client.read_exact(&mut port_b).await.is_err() {
@@ -207,41 +240,97 @@ impl LocalProxyServer {
         }
         let port = u16::from_be_bytes(port_b);
 
-        let Ok((target_ip, direct)) = self.resolve_target(&host).await else {
-            let _ = client.write_all(&[0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
+        let Ok(outbound) = self.resolve_outbound(&host, port).await else {
+            let code = if hdr[3] == 0x04 { 0x08 } else { 0x04 };
+            let _ = client
+                .write_all(&[0x05, code, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                .await;
             return;
         };
 
-        if direct {
-            let Ok(upstream) = tokio::time::timeout(
-                Duration::from_secs(10),
-                TcpStream::connect(SocketAddrV4::new(target_ip, port)),
-            )
-            .await
-            .ok()
-            .and_then(|r| r.ok())
-            .ok_or(()) else {
-                let _ = client.write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
-                return;
-            };
-            let _ = upstream.set_nodelay(true);
-            if client.write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await.is_err() {
-                return;
+        let stop = self.state.lock().stop_notify.clone();
+        match outbound {
+            OutboundTarget::DirectV4(target_ip) => {
+                let Ok(upstream) = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    TcpStream::connect(SocketAddrV4::new(target_ip, port)),
+                )
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .ok_or(()) else {
+                    let _ = client
+                        .write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                        .await;
+                    return;
+                };
+                let _ = upstream.set_nodelay(true);
+                if client
+                    .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                relay_direct(client, upstream).await;
             }
-            relay_direct(client, upstream).await;
-        } else {
-            let Some(ns) = self.state.lock().netstack.clone() else {
-                let _ = client.write_all(&[0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
-                return;
-            };
-            let Ok(tun_stream) = ns.connect_tcp(target_ip, port).await else {
-                let _ = client.write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
-                return;
-            };
-            if client.write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await.is_err() {
-                return;
+            OutboundTarget::DirectV6(target_ip6) => {
+                let Ok(upstream) = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    TcpStream::connect(SocketAddrV6::new(target_ip6, port, 0, 0)),
+                )
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .ok_or(()) else {
+                    let _ = client
+                        .write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                        .await;
+                    return;
+                };
+                let _ = upstream.set_nodelay(true);
+                if client
+                    .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                relay_direct(client, upstream).await;
             }
-            relay_tunnel(client, tun_stream, None).await;
+            OutboundTarget::Stream(stream) => {
+                if client
+                    .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                    .await
+                    .is_err()
+                {
+                    stream.close();
+                    return;
+                }
+                relay_stream(client, stream, None, stop).await;
+            }
+            OutboundTarget::TunnelV4(target_ip) => {
+                let Some(ns) = self.state.lock().netstack.clone() else {
+                    let _ = client
+                        .write_all(&[0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                        .await;
+                    return;
+                };
+                let Ok(tun_stream) = ns.connect_tcp(target_ip, port).await else {
+                    let _ = client
+                        .write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                        .await;
+                    return;
+                };
+                if client
+                    .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                relay_tunnel(client, tun_stream, None).await;
+            }
         }
     }
 
@@ -266,16 +355,19 @@ impl LocalProxyServer {
         let mut lines = header_str.split("\r\n");
         let Some(req_line) = lines.next() else { return };
         let mut parts = req_line.split_whitespace();
-        let (Some(method), Some(target), Some(version)) = (parts.next(), parts.next(), parts.next()) else {
+        let (Some(method), Some(target), Some(version)) = (parts.next(), parts.next(), parts.next())
+        else {
             return;
         };
+
+        let stop = self.state.lock().stop_notify.clone();
 
         if method.eq_ignore_ascii_case("CONNECT") {
             let Some((host, port)) = parse_host_port(target, 443) else {
                 let _ = client.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
                 return;
             };
-            let Ok((target_ip, direct)) = self.resolve_target(&host).await else {
+            let Ok(outbound) = self.resolve_outbound(&host, port).await else {
                 let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
                 return;
             };
@@ -284,49 +376,90 @@ impl LocalProxyServer {
             } else {
                 None
             };
-            if direct {
-                let Ok(mut upstream) = tokio::time::timeout(
-                    Duration::from_secs(10),
-                    TcpStream::connect(SocketAddrV4::new(target_ip, port)),
-                )
-                .await
-                .ok()
-                .and_then(|r| r.ok())
-                .ok_or(()) else {
-                    let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
-                    return;
-                };
-                let _ = upstream.set_nodelay(true);
-                if client
-                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            match outbound {
+                OutboundTarget::DirectV4(target_ip) => {
+                    let Ok(mut upstream) = tokio::time::timeout(
+                        Duration::from_secs(10),
+                        TcpStream::connect(SocketAddrV4::new(target_ip, port)),
+                    )
                     .await
-                    .is_err()
-                {
-                    return;
-                }
-                if let Some(extra) = leftover {
-                    if upstream.write_all(&extra).await.is_err() {
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .ok_or(()) else {
+                        let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
+                        return;
+                    };
+                    let _ = upstream.set_nodelay(true);
+                    if client
+                        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                        .await
+                        .is_err()
+                    {
                         return;
                     }
+                    if let Some(extra) = leftover {
+                        if upstream.write_all(&extra).await.is_err() {
+                            return;
+                        }
+                    }
+                    relay_direct(client, upstream).await;
                 }
-                relay_direct(client, upstream).await;
-            } else {
-                let Some(ns) = self.state.lock().netstack.clone() else {
-                    let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
-                    return;
-                };
-                let Ok(tun_stream) = ns.connect_tcp(target_ip, port).await else {
-                    let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
-                    return;
-                };
-                if client
-                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                OutboundTarget::DirectV6(target_ip6) => {
+                    let Ok(mut upstream) = tokio::time::timeout(
+                        Duration::from_secs(10),
+                        TcpStream::connect(SocketAddrV6::new(target_ip6, port, 0, 0)),
+                    )
                     .await
-                    .is_err()
-                {
-                    return;
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .ok_or(()) else {
+                        let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
+                        return;
+                    };
+                    let _ = upstream.set_nodelay(true);
+                    if client
+                        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    if let Some(extra) = leftover {
+                        if upstream.write_all(&extra).await.is_err() {
+                            return;
+                        }
+                    }
+                    relay_direct(client, upstream).await;
                 }
-                relay_tunnel(client, tun_stream, leftover).await;
+                OutboundTarget::Stream(stream) => {
+                    if client
+                        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                        .await
+                        .is_err()
+                    {
+                        stream.close();
+                        return;
+                    }
+                    relay_stream(client, stream, leftover, stop).await;
+                }
+                OutboundTarget::TunnelV4(target_ip) => {
+                    let Some(ns) = self.state.lock().netstack.clone() else {
+                        let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
+                        return;
+                    };
+                    let Ok(tun_stream) = ns.connect_tcp(target_ip, port).await else {
+                        let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
+                        return;
+                    };
+                    if client
+                        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    relay_tunnel(client, tun_stream, leftover).await;
+                }
             }
         } else {
             // Plain HTTP proxy request: extract host & rewrite absolute-URI to origin-form.
@@ -358,7 +491,7 @@ impl LocalProxyServer {
                 (h, p, target.to_string())
             };
 
-            let Ok((target_ip, direct)) = self.resolve_target(&host).await else {
+            let Ok(outbound) = self.resolve_outbound(&host, port).await else {
                 let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
                 return;
             };
@@ -382,35 +515,178 @@ impl LocalProxyServer {
                 initial.extend_from_slice(&req[header_end..]);
             }
 
-            if direct {
-                let Ok(mut upstream) = tokio::time::timeout(
-                    Duration::from_secs(10),
-                    TcpStream::connect(SocketAddrV4::new(target_ip, port)),
-                )
-                .await
-                .ok()
-                .and_then(|r| r.ok())
-                .ok_or(()) else {
-                    let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
-                    return;
-                };
-                let _ = upstream.set_nodelay(true);
-                if upstream.write_all(&initial).await.is_err() {
-                    return;
+            match outbound {
+                OutboundTarget::DirectV4(target_ip) => {
+                    let Ok(mut upstream) = tokio::time::timeout(
+                        Duration::from_secs(10),
+                        TcpStream::connect(SocketAddrV4::new(target_ip, port)),
+                    )
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .ok_or(()) else {
+                        let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
+                        return;
+                    };
+                    let _ = upstream.set_nodelay(true);
+                    if upstream.write_all(&initial).await.is_err() {
+                        return;
+                    }
+                    relay_direct(client, upstream).await;
                 }
-                relay_direct(client, upstream).await;
-            } else {
-                let Some(ns) = self.state.lock().netstack.clone() else {
-                    let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
-                    return;
-                };
-                let Ok(tun_stream) = ns.connect_tcp(target_ip, port).await else {
-                    let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
-                    return;
-                };
-                relay_tunnel(client, tun_stream, Some(initial)).await;
+                OutboundTarget::DirectV6(target_ip6) => {
+                    let Ok(mut upstream) = tokio::time::timeout(
+                        Duration::from_secs(10),
+                        TcpStream::connect(SocketAddrV6::new(target_ip6, port, 0, 0)),
+                    )
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .ok_or(()) else {
+                        let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
+                        return;
+                    };
+                    let _ = upstream.set_nodelay(true);
+                    if upstream.write_all(&initial).await.is_err() {
+                        return;
+                    }
+                    relay_direct(client, upstream).await;
+                }
+                OutboundTarget::Stream(stream) => {
+                    relay_stream(client, stream, Some(initial), stop).await;
+                }
+                OutboundTarget::TunnelV4(target_ip) => {
+                    let Some(ns) = self.state.lock().netstack.clone() else {
+                        let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
+                        return;
+                    };
+                    let Ok(tun_stream) = ns.connect_tcp(target_ip, port).await else {
+                        let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
+                        return;
+                    };
+                    relay_tunnel(client, tun_stream, Some(initial)).await;
+                }
             }
         }
+    }
+
+    async fn resolve_outbound(
+        &self,
+        raw_host: &str,
+        port: u16,
+    ) -> Result<OutboundTarget, String> {
+        let host = raw_host.trim().trim_matches(|c| c == '[' || c == ']');
+        if host.is_empty() {
+            return Err("empty host".into());
+        }
+        let engine = self.state.lock().engine.clone();
+        let use_streams = engine.as_ref().is_some_and(|e| e.streams_available());
+
+        // IPv6 literal?
+        if let Ok(ip6) = host.parse::<Ipv6Addr>() {
+            if is_local_or_private_ipv6(ip6) {
+                return Ok(OutboundTarget::DirectV6(ip6));
+            }
+            if use_streams {
+                let eng = engine.unwrap();
+                let s = eng
+                    .open_stream(&format!("[{ip6}]:{port}"))
+                    .map_err(|e| e.to_string())?;
+                return Ok(OutboundTarget::Stream(s));
+            }
+            return Err("IPv6 target unsupported without CAP_STREAM".into());
+        }
+
+        if use_streams {
+            if let Some(direct_ip) = self.try_resolve_direct_for_stream(host).await {
+                return Ok(OutboundTarget::DirectV4(direct_ip));
+            }
+            let eng = engine.unwrap();
+            let s = eng
+                .open_stream(&format!("{host}:{port}"))
+                .map_err(|e| e.to_string())?;
+            return Ok(OutboundTarget::Stream(s));
+        }
+
+        let (ip, direct) = self.resolve_target(host).await?;
+        if direct {
+            Ok(OutboundTarget::DirectV4(ip))
+        } else {
+            Ok(OutboundTarget::TunnelV4(ip))
+        }
+    }
+
+    /// Fast Rule/Global routing decision when `TsubasaStream` (server-side DNS) is active.
+    /// Returns `Some(direct_ip)` if the host should connect directly on Windows; returns `None`
+    /// if the proxy should open a `TsubasaStream` directly to `host:port` (1-RTT remote DNS!).
+    async fn try_resolve_direct_for_stream(&self, raw_host: &str) -> Option<Ipv4Addr> {
+        let host = raw_host.trim().trim_matches(|c| c == '[' || c == ']');
+        if host.is_empty() {
+            return None;
+        }
+        let rule_mode = self.state.lock().rule_mode;
+
+        // 1. Literal IPv4
+        if let Ok(ip) = host.parse::<Ipv4Addr>() {
+            let u = u32::from(ip);
+            let is_direct = SplitRules::is_local_or_private_ipv4(u)
+                || (rule_mode && SplitRules::shared().is_direct_public_ipv4(u));
+            return if is_direct { Some(ip) } else { None };
+        }
+
+        // 2. Localhost / LAN hostnames
+        let lower = host.to_ascii_lowercase();
+        if lower == "localhost" || lower.ends_with(".localhost") {
+            return Some(Ipv4Addr::LOCALHOST);
+        }
+        if lower.ends_with(".local") || lower.ends_with(".lan") || !lower.contains('.') {
+            return resolve_system_ipv4(&lower).await;
+        }
+
+        // 3. Global Mode: send domain straight to server in 1-RTT OPEN without any local DNS query!
+        if !rule_mode {
+            return None;
+        }
+
+        // 4. Direct-decision cache
+        {
+            let mut st = self.state.lock();
+            if let Some(entry) = st.direct_cache.get(&lower) {
+                if Instant::now() < entry.expires_at {
+                    return entry.ip;
+                }
+                st.direct_cache.remove(&lower);
+            }
+        }
+
+        // 5. Known direct domain -> domestic DNS (or local OS fallback)
+        let query = build_dns_a_query(&lower);
+        if SplitRules::shared().is_direct_domain(&lower) {
+            if let Some(resp) = query_domestic_dns(&query, Duration::from_millis(800)).await {
+                if let Some(ip) = extract_first_a(&resp) {
+                    self.put_direct_cache(lower, Some(ip));
+                    return Some(ip);
+                }
+            }
+            if let Some(sys_ip) = resolve_system_ipv4(&lower).await {
+                self.put_direct_cache(lower, Some(sys_ip));
+                return Some(sys_ip);
+            }
+            return None;
+        }
+
+        // 6. Unknown domain in Rule Mode: fast domestic Smart-DNS probe (~15ms, 300ms timeout).
+        // ONLY direct if domestic returns clean public CN IPv4s; otherwise open remote stream immediately!
+        if let Some(resp) = query_domestic_primary(&query, Duration::from_millis(300)).await {
+            if PacketDNSInterceptor::is_clean_direct_a_response(&resp) {
+                if let Some(ip) = extract_first_a(&resp) {
+                    self.put_direct_cache(lower, Some(ip));
+                    return Some(ip);
+                }
+            }
+        }
+        self.put_direct_cache(lower, None);
+        None
     }
 
     async fn resolve_target(&self, raw_host: &str) -> Result<(Ipv4Addr, bool), String> {
@@ -452,7 +728,7 @@ impl LocalProxyServer {
         // 4. Rule Mode fast-path direct domain -> domestic DNS
         let query = build_dns_a_query(&lower);
         if rule_mode && SplitRules::shared().is_direct_domain(&lower) {
-            if let Some(resp) = query_domestic_dns(&query).await {
+            if let Some(resp) = query_domestic_dns(&query, Duration::from_millis(700)).await {
                 if let Some(ip) = extract_first_a(&resp) {
                     self.put_cache(lower, ip, true);
                     return Ok((ip, true));
@@ -465,7 +741,7 @@ impl LocalProxyServer {
             let ns_clone = netstack.clone();
             let q_dom = query.clone();
             let q_rem = query.clone();
-            let dom_fut = query_domestic_dns(&q_dom);
+            let dom_fut = query_domestic_dns(&q_dom, Duration::from_millis(700));
             let rem_fut = async move {
                 let ns = ns_clone?;
                 for srv in remote_dns {
@@ -533,10 +809,115 @@ impl LocalProxyServer {
             },
         );
     }
+
+    fn put_direct_cache(&self, host: String, ip: Option<Ipv4Addr>) {
+        let mut st = self.state.lock();
+        if st.direct_cache.len() >= 1024 {
+            let now = Instant::now();
+            st.direct_cache.retain(|_, v| v.expires_at > now);
+            if st.direct_cache.len() >= 1024 {
+                st.direct_cache.clear();
+            }
+        }
+        st.direct_cache.insert(
+            host,
+            DirectDecisionEntry {
+                ip,
+                expires_at: Instant::now() + Duration::from_secs(120),
+            },
+        );
+    }
 }
 
 async fn relay_direct(mut a: TcpStream, mut b: TcpStream) {
     let _ = tokio::io::copy_bidirectional(&mut a, &mut b).await;
+}
+
+/// High-speed async bidirectional splice between a local TCP client and a native
+/// BBR + Tail-FEC `TsubasaStream`, bypassing `smoltcp` and double-TCP completely.
+async fn relay_stream(
+    client: TcpStream,
+    stream: TsubasaStream,
+    initial: Option<Vec<u8>>,
+    stop: Option<Arc<Notify>>,
+) {
+    let (mut c_rd, mut c_wr) = client.into_split();
+    if let Some(init) = initial {
+        if stream.write(&init).await.is_err() {
+            stream.close();
+            return;
+        }
+    }
+
+    let s_up = stream.clone();
+    let s_dn = stream.clone();
+    let stop_up = stop.clone();
+    let stop_dn = stop;
+
+    let up = async move {
+        let mut buf = vec![0u8; 65536];
+        loop {
+            let read_res = match &stop_up {
+                Some(sig) => tokio::select! {
+                    r = c_rd.read(&mut buf) => r,
+                    _ = sig.notified() => {
+                        s_up.close();
+                        return;
+                    }
+                },
+                None => c_rd.read(&mut buf).await,
+            };
+            match read_res {
+                Ok(0) => {
+                    s_up.close_write();
+                    return;
+                }
+                Ok(n) => {
+                    if s_up.write(&buf[..n]).await.is_err() {
+                        return;
+                    }
+                }
+                Err(_) => {
+                    s_up.reset(4);
+                    return;
+                }
+            }
+        }
+    };
+
+    let down = async move {
+        loop {
+            let read_res = match &stop_dn {
+                Some(sig) => tokio::select! {
+                    r = s_dn.read(65536, None) => r,
+                    _ = sig.notified() => {
+                        s_dn.close();
+                        break;
+                    }
+                },
+                None => s_dn.read(65536, None).await,
+            };
+            match read_res {
+                Ok(chunk) if chunk.is_empty() => {
+                    let _ = c_wr.shutdown().await;
+                    break;
+                }
+                Ok(chunk) => {
+                    if c_wr.write_all(&chunk).await.is_err() {
+                        s_dn.reset(4);
+                        break;
+                    }
+                }
+                Err(_) => {
+                    let _ = c_wr.shutdown().await;
+                    break;
+                }
+            }
+        }
+    };
+
+    tokio::join!(up, down);
+    stream.close();
 }
 
 async fn relay_tunnel(
@@ -588,12 +969,54 @@ fn parse_host_port(s: &str, default_port: u16) -> Option<(String, u16)> {
     if t.is_empty() {
         return None;
     }
+    if let Some(rest) = t.strip_prefix('[') {
+        if let Some((h, after)) = rest.split_once(']') {
+            if let Some(p_str) = after.strip_prefix(':') {
+                if let Ok(port) = p_str.parse::<u16>() {
+                    return Some((h.to_string(), port));
+                }
+            }
+            return Some((h.to_string(), default_port));
+        }
+    }
     if let Some((h, p)) = t.rsplit_once(':') {
         if let Ok(port) = p.parse::<u16>() {
             return Some((h.to_string(), port));
         }
     }
     Some((t.to_string(), default_port))
+}
+
+fn is_local_or_private_ipv6(ip: Ipv6Addr) -> bool {
+    let seg = ip.octets();
+    if ip.is_loopback() || ip.is_unspecified() {
+        return true;
+    }
+    // fe80::/10 link-local
+    if seg[0] == 0xFE && (seg[1] & 0xC0) == 0x80 {
+        return true;
+    }
+    // fc00::/7 unique local (ULA)
+    if (seg[0] & 0xFE) == 0xFC {
+        return true;
+    }
+    false
+}
+
+async fn resolve_system_ipv4(host: &str) -> Option<Ipv4Addr> {
+    let addrs = tokio::time::timeout(
+        Duration::from_millis(500),
+        tokio::net::lookup_host((host, 0)),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    for sa in addrs {
+        if let std::net::SocketAddr::V4(v4) = sa {
+            return Some(*v4.ip());
+        }
+    }
+    None
 }
 
 fn build_dns_a_query(host: &str) -> Vec<u8> {
@@ -614,19 +1037,45 @@ fn build_dns_a_query(host: &str) -> Vec<u8> {
     pkt
 }
 
-async fn query_domestic_dns(query: &[u8]) -> Option<Vec<u8>> {
+async fn query_domestic_primary(query: &[u8], timeout: Duration) -> Option<Vec<u8>> {
+    let first = SplitRules::DOMESTIC_DNS_SERVERS.first()?;
+    let ip = first.parse::<Ipv4Addr>().ok()?;
+    let sock = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))
+        .await
+        .ok()?;
+    if sock
+        .send_to(query, SocketAddrV4::new(ip, 53))
+        .await
+        .is_err()
+    {
+        return None;
+    }
+    let mut buf = [0u8; 2048];
+    if let Ok(Ok((n, _))) = tokio::time::timeout(timeout, sock.recv_from(&mut buf)).await {
+        if n >= 12 && buf[0] == query[0] && buf[1] == query[1] {
+            return Some(buf[..n].to_vec());
+        }
+    }
+    None
+}
+
+async fn query_domestic_dns(query: &[u8], timeout: Duration) -> Option<Vec<u8>> {
     let sock = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))
         .await
         .ok()?;
     let mut buf = [0u8; 2048];
     for &srv in SplitRules::DOMESTIC_DNS_SERVERS {
-        let Ok(ip) = srv.parse::<Ipv4Addr>() else { continue };
-        if sock.send_to(query, SocketAddrV4::new(ip, 53)).await.is_err() {
+        let Ok(ip) = srv.parse::<Ipv4Addr>() else {
+            continue;
+        };
+        if sock
+            .send_to(query, SocketAddrV4::new(ip, 53))
+            .await
+            .is_err()
+        {
             continue;
         }
-        if let Ok(Ok((n, _))) =
-            tokio::time::timeout(Duration::from_millis(700), sock.recv_from(&mut buf)).await
-        {
+        if let Ok(Ok((n, _))) = tokio::time::timeout(timeout, sock.recv_from(&mut buf)).await {
             if n >= 12 && buf[0] == query[0] && buf[1] == query[1] {
                 return Some(buf[..n].to_vec());
             }
@@ -680,7 +1129,11 @@ fn skip_name(dns: &[u8], mut off: usize) -> Option<usize> {
             return Some(off + 1);
         }
         if (b & 0xC0) == 0xC0 {
-            return if off + 2 <= dns.len() { Some(off + 2) } else { None };
+            return if off + 2 <= dns.len() {
+                Some(off + 2)
+            } else {
+                None
+            };
         }
         off += 1 + b as usize;
         hops += 1;

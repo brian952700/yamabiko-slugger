@@ -14,7 +14,8 @@ enum class FrameType(val code: Byte) {
     STATUS(0x0B),
     FEC_DATA_R(0x0C),
     NACK(0x0D),
-    KEM(0x0E);
+    KEM(0x0E),
+    STREAM(0x0F);
 
     companion object {
         private val byCode = entries.associateBy { it.code }
@@ -63,6 +64,8 @@ class ParsedFrame(val type: FrameType) {
     var nacks: List<NackEntry> = emptyList()
 
     var ack: AckPayload? = null
+
+    var token: Long = 0L // UInt32
 }
 
 object FrameCodec {
@@ -82,6 +85,7 @@ object FrameCodec {
     const val NACK_HDR = 2
     const val NACK_ENTRY_LEN = 7
     const val KEM_HDR = 9
+    const val STREAM_HDR = 7
 
     const val FEC_CFG_HARQ = 1 shl 0
 
@@ -249,6 +253,17 @@ object FrameCodec {
         return out
     }
 
+    fun buildStream(token: Long, data: ByteArray, padTo: Int = 0): ByteArray {
+        if (data.size > 0xFFFF) throw FrameException("frame: out of bounds")
+        val need = STREAM_HDR + data.size
+        val out = ByteArray(maxOf(padTo, need))
+        out[0] = FrameType.STREAM.code
+        putBE16(out, 1, data.size)
+        putBE32(out, 3, token)
+        if (data.isNotEmpty()) System.arraycopy(data, 0, out, STREAM_HDR, data.size)
+        return out
+    }
+
     fun parse(plain: ByteArray): ParsedFrame {
         val count = plain.size
         if (count < 1) throw FrameException("frame: truncated")
@@ -393,6 +408,15 @@ object FrameCodec {
                 val n = plain[8].toInt() and 0xFF
                 if (KEM_HDR + n > count) throw FrameException("frame: out of bounds")
                 ParsedFrame(FrameType.KEM)
+            }
+            FrameType.STREAM -> {
+                if (count < STREAM_HDR) throw FrameException("frame: truncated")
+                val n = readBE16(plain, 1)
+                if (STREAM_HDR + n > count) throw FrameException("frame: out of bounds")
+                ParsedFrame(FrameType.STREAM).apply {
+                    token = readBE32(plain, 3)
+                    data = plain.copyOfRange(STREAM_HDR, STREAM_HDR + n)
+                }
             }
         }
     }

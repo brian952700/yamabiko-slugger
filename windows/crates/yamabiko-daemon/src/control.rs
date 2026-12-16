@@ -191,6 +191,7 @@ impl DaemonController {
                 .start(
                     &[socks_port, http_port],
                     Arc::clone(&netstack),
+                    Arc::clone(&self.engine),
                     &req.tunnel.dns,
                     rule_mode,
                     &self.rt,
