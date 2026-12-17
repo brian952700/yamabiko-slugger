@@ -17,6 +17,26 @@ pub const USER_DAEMON_PORT: u16 = 19302;
 pub const SOCKS_PORT: u16 = 1080;
 pub const HTTP_PORT: u16 = 1081;
 
+const FALLBACK_USER_DAEMON_PORTS: &[u16] = &[29302, 39302, 49302, 19402, 29402, 39402];
+const FALLBACK_PROXY_PORTS: &[u16] = &[17890, 27890, 37890, 47890, 18080, 28080, 38080, 48080];
+
+fn pick_available_local_port(preferred: u16, fallbacks: &[u16]) -> Option<u16> {
+    for &p in std::iter::once(&preferred).chain(fallbacks.iter()) {
+        if p == 0 {
+            continue;
+        }
+        if let Ok(l) = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, p)) {
+            if let Ok(addr) = l.local_addr() {
+                return Some(addr.port());
+            }
+        }
+    }
+    std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .ok()
+        .and_then(|l| l.local_addr().ok())
+        .map(|a| a.port())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum WinRoutingMode {
@@ -67,6 +87,13 @@ struct CachedRulePack {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+struct DaemonHealthDTO {
+    ok: bool,
+    #[serde(default)]
+    version: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 struct DaemonStatusDTO {
     #[allow(dead_code)]
     ok: bool,
@@ -76,6 +103,11 @@ struct DaemonStatusDTO {
     routing_policy: Option<String>,
     #[serde(rename = "tunName")]
     tun_name: Option<String>,
+    #[serde(rename = "socksPort", default)]
+    #[allow(dead_code)]
+    socks_port: u16,
+    #[serde(rename = "httpPort", default)]
+    http_port: u16,
     #[serde(rename = "isService")]
     is_service: Option<bool>,
     #[allow(dead_code)]
@@ -523,7 +555,7 @@ impl Backend {
                 http.post(format!("http://127.0.0.1:{port}/disconnect")).send(),
             )
             .await;
-            if port == USER_DAEMON_PORT {
+            if port != SERVICE_PORT {
                 let _ = tokio::time::timeout(
                     Duration::from_secs(1),
                     http.post(format!("http://127.0.0.1:{port}/shutdown")).send(),
@@ -538,12 +570,21 @@ impl Backend {
     }
 
     async fn ping_port(&self, port: u16) -> bool {
-        self.http
+        let Ok(resp) = self
+            .http
             .get(format!("http://127.0.0.1:{port}/health"))
             .timeout(Duration::from_millis(600))
             .send()
             .await
-            .is_ok_and(|r| r.status().is_success())
+        else {
+            return false;
+        };
+        if !resp.status().is_success() {
+            return false;
+        }
+        resp.json::<DaemonHealthDTO>()
+            .await
+            .is_ok_and(|h| h.ok && !h.version.is_empty())
     }
 
     async fn ensure_daemon_for_mode(&self, mode: WinRoutingMode) -> Result<u16, String> {
@@ -566,23 +607,62 @@ impl Backend {
             return Err("TUN 系统服务启动超时，请确认已允许管理员授权".into());
         }
 
-        // Proxy mode: zero-UAC user-mode daemon on port 19302!
-        if self.ping_port(USER_DAEMON_PORT).await {
+        // Proxy mode: zero-UAC user-mode daemon (prefers 19302, falls back if excluded/occupied).
+        let cur_port = self.state.lock().active_daemon_port;
+        if cur_port != SERVICE_PORT && self.ping_port(cur_port).await {
+            return Ok(cur_port);
+        }
+        if cur_port != USER_DAEMON_PORT && self.ping_port(USER_DAEMON_PORT).await {
             return Ok(USER_DAEMON_PORT);
         }
-        let child = win_platform::spawn_user_daemon(USER_DAEMON_PORT)?;
-        self.state.lock().child_daemon = Some(child);
+
+        let spawn_port = pick_available_local_port(USER_DAEMON_PORT, FALLBACK_USER_DAEMON_PORTS)
+            .ok_or_else(|| "无法分配本地控制端口，请检查系统端口保留策略".to_string())?;
+        let mut child = win_platform::spawn_user_daemon(spawn_port)?;
         for _ in 0..20 {
             tokio::time::sleep(Duration::from_millis(200)).await;
-            if self.ping_port(USER_DAEMON_PORT).await {
-                return Ok(USER_DAEMON_PORT);
+            if self.ping_port(spawn_port).await {
+                let prev_child = self.state.lock().child_daemon.replace(child);
+                if let Some(mut old) = prev_child {
+                    let _ = old.kill();
+                    let _ = old.wait();
+                }
+                return Ok(spawn_port);
+            }
+            if let Ok(Some(status)) = child.try_wait() {
+                return Err(format!("本地代理引擎启动后异常退出（{status}）"));
             }
         }
+        let _ = child.kill();
+        let _ = child.wait();
         Err("本地代理引擎启动超时".into())
     }
 
+    async fn send_connect_request(
+        &self,
+        url: &str,
+        req_body: &DaemonConnectDTO,
+    ) -> Result<DaemonStatusDTO, String> {
+        match self.http.post(url).json(req_body).send().await {
+            Ok(resp) if resp.status().is_success() => resp
+                .json::<DaemonStatusDTO>()
+                .await
+                .map_err(|e| format!("解析代理引擎状态失败：{e}")),
+            Ok(resp) => {
+                let err_msg = resp
+                    .json::<DaemonErrDTO>()
+                    .await
+                    .ok()
+                    .and_then(|d| d.error)
+                    .unwrap_or_else(|| "连接失败".into());
+                Err(err_msg)
+            }
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
     async fn connect_async(&self, override_node: Option<NodeConfig>) {
-        let (node, mode, policy, device_tun_addr) = {
+        let (node, mode, policy, device_tun_addr, prev_port, was_connected) = {
             let mut st = self.state.lock();
             if st.is_busy {
                 return;
@@ -597,6 +677,8 @@ impl Backend {
                 st.prefs.routing_mode,
                 st.config.routing_policy,
                 st.config.device_tun_addr.clone(),
+                st.active_daemon_port,
+                st.is_connected,
             )
         };
 
@@ -609,7 +691,6 @@ impl Backend {
         let _busy = BusyReset(&self.state);
 
         // Disconnect previous daemon cleanly if switching between user-mode and service ports.
-        let prev_port = self.state.lock().active_daemon_port;
         let target_port = match self.ensure_daemon_for_mode(mode).await {
             Ok(p) => p,
             Err(e) => {
@@ -617,10 +698,11 @@ impl Backend {
                 return;
             }
         };
-        if prev_port != target_port {
+        if was_connected && prev_port != target_port {
             let _ = self
                 .http
                 .post(format!("http://127.0.0.1:{prev_port}/disconnect"))
+                .timeout(Duration::from_secs(2))
                 .send()
                 .await;
         }
@@ -643,7 +725,7 @@ impl Backend {
         };
 
         let tunnel_cfg = node.to_tunnel_config(psk_hex, &device_tun_addr, policy);
-        let req_body = DaemonConnectDTO {
+        let mut req_body = DaemonConnectDTO {
             tunnel: tunnel_cfg,
             mode: mode.as_str().to_string(),
             socks_port: SOCKS_PORT,
@@ -651,33 +733,46 @@ impl Backend {
         };
 
         let url = format!("http://127.0.0.1:{target_port}/connect");
-        match self.http.post(url).json(&req_body).send().await {
-            Ok(resp) if resp.status().is_success() => {
-                if let Ok(dto) = resp.json::<DaemonStatusDTO>().await {
-                    self.reset_metrics();
-                    self.apply_status(dto);
-                }
+        let mut connect_res = self.send_connect_request(&url, &req_body).await;
+
+        // Defensive fallback for an older already-installed YamabikoService whose proxy
+        // listener does not auto-fallback when 1080/1081 is blocked by Windows (os error 10013/10048).
+        let needs_port_retry = mode == WinRoutingMode::Proxy
+            && matches!(&connect_res, Err(e) if e.contains("监听失败"));
+        if needs_port_retry {
+            if let Some(fallback_port) = pick_available_local_port(
+                FALLBACK_PROXY_PORTS[0],
+                &FALLBACK_PROXY_PORTS[1..],
+            ) {
+                req_body.socks_port = fallback_port;
+                req_body.http_port = fallback_port;
+                connect_res = self.send_connect_request(&url, &req_body).await;
+            }
+        }
+
+        match connect_res {
+            Ok(dto) => {
+                let bound_http_port = if dto.http_port > 0 {
+                    dto.http_port
+                } else {
+                    req_body.http_port
+                };
+                self.reset_metrics();
+                self.apply_status(dto);
                 if mode == WinRoutingMode::Proxy {
-                    if let Err(e) = win_platform::set_system_proxy(true, HTTP_PORT) {
+                    if let Err(e) = win_platform::set_system_proxy(true, bound_http_port) {
                         self.show_toast(format!("已连接，但系统代理设置失败：{e}"));
                         return;
                     }
                 } else {
-                    let _ = win_platform::set_system_proxy(false, HTTP_PORT);
+                    let _ = win_platform::set_system_proxy(false, bound_http_port);
                 }
                 self.show_toast(format!("已连接到「{}」", node.name));
             }
-            Ok(resp) => {
-                let err_msg = resp
-                    .json::<DaemonErrDTO>()
-                    .await
-                    .ok()
-                    .and_then(|d| d.error)
-                    .unwrap_or_else(|| "连接失败".into());
+            Err(err_msg) => {
+                win_platform::recover_system_proxy_if_dirty();
+                self.state.lock().is_connected = false;
                 self.show_toast(format!("连接失败：{err_msg}"));
-            }
-            Err(e) => {
-                self.show_toast(format!("连接失败：{e}"));
             }
         }
     }
@@ -764,67 +859,74 @@ impl Backend {
     }
 
     fn apply_status(&self, dto: DaemonStatusDTO) {
-        let mut st = self.state.lock();
-        st.daemon_online = true;
-        if let Some(svc) = dto.is_service {
-            if svc {
-                st.service_installed = true;
-            }
-        }
-        st.is_connected = dto.running;
-        st.tun_name = dto.tun_name.unwrap_or_default();
-        if let Some(ref pol) = dto.routing_policy {
-            if dto.running {
-                st.config.routing_policy = if pol == "global" {
-                    RoutingPolicy::Global
-                } else {
-                    RoutingPolicy::Rule
-                };
-            }
-        }
-        if dto.running {
-            st.prefs.routing_mode = if dto.mode == "tun" {
-                WinRoutingMode::Tun
-            } else {
-                WinRoutingMode::Proxy
-            };
-        }
-
-        let now = Instant::now();
-        let down = dto.telemetry.stats.bytes_down;
-        let up = dto.telemetry.stats.bytes_up;
-        if dto.running {
-            if let Some(prev_at) = st.last_sample_at {
-                let dt = now.saturating_duration_since(prev_at).as_secs_f64();
-                if dt >= 0.2 {
-                    let dd = down.saturating_sub(st.last_bytes_down) as f64;
-                    let du = up.saturating_sub(st.last_bytes_up) as f64;
-                    let down_mbps = (dd * 8.0) / (dt * 1_000_000.0);
-                    let up_mbps = (du * 8.0) / (dt * 1_000_000.0);
-                    st.down_mbps = down_mbps;
-                    st.up_mbps = up_mbps;
-                    st.throughput_history.push_back(ThroughputSample {
-                        down_mbps,
-                        up_mbps,
-                    });
-                    while st.throughput_history.len() > 60 {
-                        st.throughput_history.pop_front();
-                    }
+        let should_clear_sysproxy = {
+            let mut st = self.state.lock();
+            let was_connected = st.is_connected;
+            st.daemon_online = true;
+            if let Some(svc) = dto.is_service {
+                if svc {
+                    st.service_installed = true;
                 }
             }
-            st.last_bytes_down = down;
-            st.last_bytes_up = up;
-            st.last_sample_at = Some(now);
-            st.scorecard = st.evaluator.push(&dto.telemetry);
-        } else {
-            st.down_mbps = 0.0;
-            st.up_mbps = 0.0;
-            st.last_sample_at = None;
-            st.scorecard = Scorecard::default();
-            st.evaluator.reset();
+            st.is_connected = dto.running;
+            st.tun_name = dto.tun_name.unwrap_or_default();
+            if let Some(ref pol) = dto.routing_policy {
+                if dto.running {
+                    st.config.routing_policy = if pol == "global" {
+                        RoutingPolicy::Global
+                    } else {
+                        RoutingPolicy::Rule
+                    };
+                }
+            }
+            if dto.running {
+                st.prefs.routing_mode = if dto.mode == "tun" {
+                    WinRoutingMode::Tun
+                } else {
+                    WinRoutingMode::Proxy
+                };
+            }
+
+            let now = Instant::now();
+            let down = dto.telemetry.stats.bytes_down;
+            let up = dto.telemetry.stats.bytes_up;
+            if dto.running {
+                if let Some(prev_at) = st.last_sample_at {
+                    let dt = now.saturating_duration_since(prev_at).as_secs_f64();
+                    if dt >= 0.2 {
+                        let dd = down.saturating_sub(st.last_bytes_down) as f64;
+                        let du = up.saturating_sub(st.last_bytes_up) as f64;
+                        let down_mbps = (dd * 8.0) / (dt * 1_000_000.0);
+                        let up_mbps = (du * 8.0) / (dt * 1_000_000.0);
+                        st.down_mbps = down_mbps;
+                        st.up_mbps = up_mbps;
+                        st.throughput_history.push_back(ThroughputSample {
+                            down_mbps,
+                            up_mbps,
+                        });
+                        while st.throughput_history.len() > 60 {
+                            st.throughput_history.pop_front();
+                        }
+                    }
+                }
+                st.last_bytes_down = down;
+                st.last_bytes_up = up;
+                st.last_sample_at = Some(now);
+                st.scorecard = st.evaluator.push(&dto.telemetry);
+            } else {
+                st.down_mbps = 0.0;
+                st.up_mbps = 0.0;
+                st.last_sample_at = None;
+                st.scorecard = Scorecard::default();
+                st.evaluator.reset();
+            }
+            st.log_cap = dto.telemetry.log_cap.max(120);
+            st.telemetry = dto.telemetry;
+            was_connected && !dto.running && !st.is_busy
+        };
+        if should_clear_sysproxy {
+            win_platform::recover_system_proxy_if_dirty();
         }
-        st.log_cap = dto.telemetry.log_cap.max(120);
-        st.telemetry = dto.telemetry;
     }
 
     async fn refresh_logs_async(&self) {

@@ -8,7 +8,21 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::Notify;
+use tokio::task::JoinHandle;
 use tsubasa_core::{PacketDNSInterceptor, SplitRules, TsubasaEngine, TsubasaStream};
+
+/// Well-spaced high ports across distinct bands so Windows Hyper-V / WSL2 / WinNAT
+/// 100-port TCP exclusion ranges (which commonly block 1080/1081 with WSAEACCES 10013)
+/// cannot block all candidates; OS-assigned port 0 is used as final fallback.
+const FALLBACK_PROXY_PORTS: &[u16] = &[
+    17890, 27890, 37890, 47890, 18080, 28080, 38080, 48080, 19880, 29880, 39880,
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BoundProxyPorts {
+    pub socks_port: u16,
+    pub http_port: u16,
+}
 
 #[derive(Clone)]
 struct DnsCacheEntry {
@@ -39,6 +53,8 @@ struct ProxyState {
     cache: HashMap<String, DnsCacheEntry>,
     direct_cache: HashMap<String, DirectDecisionEntry>,
     stop_notify: Option<Arc<Notify>>,
+    stop_flag: Option<Arc<AtomicBool>>,
+    accept_tasks: Vec<JoinHandle<()>>,
 }
 
 /// Pure Rust mixed SOCKS5 + HTTP/HTTPS CONNECT proxy with Rule Mode Smart-DNS.
@@ -62,6 +78,8 @@ impl LocalProxyServer {
                 cache: HashMap::new(),
                 direct_cache: HashMap::new(),
                 stop_notify: None,
+                stop_flag: None,
+                accept_tasks: Vec::new(),
             })),
             running: Arc::new(AtomicBool::new(false)),
         })
@@ -69,28 +87,31 @@ impl LocalProxyServer {
 
     pub async fn start(
         self: &Arc<Self>,
-        ports: &[u16],
+        socks_port: u16,
+        http_port: u16,
         netstack: Arc<UserspaceNetStack>,
         engine: Arc<TsubasaEngine>,
         dns_servers: &[String],
         rule_mode: bool,
         rt: &tokio::runtime::Handle,
-    ) -> Result<(), String> {
-        self.stop();
+    ) -> Result<BoundProxyPorts, String> {
+        self.stop().await;
 
-        let mut unique_ports: Vec<u16> = ports.iter().copied().filter(|&p| p > 0).collect();
-        unique_ports.sort_unstable();
-        unique_ports.dedup();
-        if unique_ports.is_empty() {
-            unique_ports = vec![1080, 1081];
+        let (listeners, bound, fallback_note) = bind_proxy_listeners(socks_port, http_port).await?;
+
+        if let Some(note) = fallback_note {
+            engine.log(note);
         }
-
-        let mut listeners = Vec::with_capacity(unique_ports.len());
-        for p in unique_ports {
-            let l = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, p))
-                .await
-                .map_err(|e| format!("代理端口 127.0.0.1:{p} 监听失败: {e}"))?;
-            listeners.push(l);
+        if bound.socks_port == bound.http_port {
+            engine.log(format!(
+                "local mixed proxy listening on 127.0.0.1:{}",
+                bound.http_port
+            ));
+        } else {
+            engine.log(format!(
+                "local proxy listening on 127.0.0.1:{} (SOCKS5/HTTP) & 127.0.0.1:{} (HTTP/SOCKS5)",
+                bound.socks_port, bound.http_port
+            ));
         }
 
         let parsed_dns: Vec<Ipv4Addr> = dns_servers
@@ -98,6 +119,7 @@ impl LocalProxyServer {
             .filter_map(|s| s.parse::<Ipv4Addr>().ok())
             .collect();
         let stop_sig = Arc::new(Notify::new());
+        let stop_flag = Arc::new(AtomicBool::new(false));
         {
             let mut st = self.state.lock();
             st.rule_mode = rule_mode;
@@ -111,19 +133,25 @@ impl LocalProxyServer {
             st.cache.clear();
             st.direct_cache.clear();
             st.stop_notify = Some(Arc::clone(&stop_sig));
+            st.stop_flag = Some(Arc::clone(&stop_flag));
         }
         self.running.store(true, Ordering::Release);
 
+        let mut tasks = Vec::with_capacity(listeners.len());
         for listener in listeners {
             let me = Arc::clone(self);
             let stop = Arc::clone(&stop_sig);
+            let flag = Arc::clone(&stop_flag);
             let rt_h = rt.clone();
-            rt.spawn(async move {
-                loop {
+            tasks.push(rt.spawn(async move {
+                while !flag.load(Ordering::Acquire) {
                     tokio::select! {
                         res = listener.accept() => {
                             match res {
                                 Ok((sock, _)) => {
+                                    if flag.load(Ordering::Acquire) {
+                                        break;
+                                    }
                                     let _ = sock.set_nodelay(true);
                                     let me_c = Arc::clone(&me);
                                     rt_h.spawn(async move {
@@ -136,23 +164,35 @@ impl LocalProxyServer {
                         _ = stop.notified() => break,
                     }
                 }
-            });
+            }));
         }
-        Ok(())
+        self.state.lock().accept_tasks = tasks;
+        Ok(bound)
     }
 
-    pub fn stop(&self) {
+    pub async fn stop(&self) {
         self.running.store(false, Ordering::Release);
-        let sig = {
+        let (sig, flag, tasks) = {
             let mut st = self.state.lock();
             st.netstack = None;
             st.engine = None;
             st.cache.clear();
             st.direct_cache.clear();
-            st.stop_notify.take()
+            (
+                st.stop_notify.take(),
+                st.stop_flag.take(),
+                std::mem::take(&mut st.accept_tasks),
+            )
         };
+        if let Some(f) = flag {
+            f.store(true, Ordering::Release);
+        }
         if let Some(s) = sig {
             s.notify_waiters();
+        }
+        for task in tasks {
+            task.abort();
+            let _ = task.await;
         }
     }
 
@@ -826,6 +866,126 @@ impl LocalProxyServer {
                 expires_at: Instant::now() + Duration::from_secs(120),
             },
         );
+    }
+}
+
+async fn bind_fallback_mixed_listener(
+    skip_ports: &[u16],
+) -> Result<(TcpListener, u16), std::io::Error> {
+    for &p in FALLBACK_PROXY_PORTS {
+        if skip_ports.contains(&p) {
+            continue;
+        }
+        if let Ok(listener) = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, p)).await {
+            let actual = listener.local_addr().map(|a| a.port()).unwrap_or(p);
+            return Ok((listener, actual));
+        }
+    }
+    let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).await?;
+    let actual = listener.local_addr()?.port();
+    Ok((listener, actual))
+}
+
+async fn bind_proxy_listeners(
+    preferred_socks: u16,
+    preferred_http: u16,
+) -> Result<(Vec<TcpListener>, BoundProxyPorts, Option<String>), String> {
+    let req_socks = if preferred_socks > 0 { preferred_socks } else { 1080 };
+    let req_http = if preferred_http > 0 { preferred_http } else { 1081 };
+
+    if req_socks == req_http {
+        match TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, req_socks)).await {
+            Ok(l) => {
+                return Ok((
+                    vec![l],
+                    BoundProxyPorts {
+                        socks_port: req_socks,
+                        http_port: req_socks,
+                    },
+                    None,
+                ));
+            }
+            Err(first_err) => {
+                let (l, bound) = bind_fallback_mixed_listener(&[req_socks])
+                    .await
+                    .map_err(|e| {
+                        format!(
+                            "代理端口 127.0.0.1:{req_socks} 监听失败 ({first_err})，且自动分配备用端口失败: {e}"
+                        )
+                    })?;
+                let note = format!(
+                    "preferred proxy port 127.0.0.1:{req_socks} unavailable ({first_err}); switched to mixed proxy 127.0.0.1:{bound}"
+                );
+                return Ok((
+                    vec![l],
+                    BoundProxyPorts {
+                        socks_port: bound,
+                        http_port: bound,
+                    },
+                    Some(note),
+                ));
+            }
+        }
+    }
+
+    let socks_res = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, req_socks)).await;
+    let http_res = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, req_http)).await;
+
+    match (socks_res, http_res) {
+        (Ok(l_socks), Ok(l_http)) => Ok((
+            vec![l_socks, l_http],
+            BoundProxyPorts {
+                socks_port: req_socks,
+                http_port: req_http,
+            },
+            None,
+        )),
+        (Err(socks_err), Ok(l_http)) => {
+            let note = format!(
+                "proxy port 127.0.0.1:{req_socks} unavailable ({socks_err}); sharing mixed proxy on 127.0.0.1:{req_http}"
+            );
+            Ok((
+                vec![l_http],
+                BoundProxyPorts {
+                    socks_port: req_http,
+                    http_port: req_http,
+                },
+                Some(note),
+            ))
+        }
+        (Ok(l_socks), Err(http_err)) => {
+            let note = format!(
+                "proxy port 127.0.0.1:{req_http} unavailable ({http_err}); sharing mixed proxy on 127.0.0.1:{req_socks}"
+            );
+            Ok((
+                vec![l_socks],
+                BoundProxyPorts {
+                    socks_port: req_socks,
+                    http_port: req_socks,
+                },
+                Some(note),
+            ))
+        }
+        (Err(socks_err), Err(http_err)) => {
+            let (l, bound) = bind_fallback_mixed_listener(&[req_socks, req_http])
+                .await
+                .map_err(|e| {
+                    format!(
+                        "代理端口 127.0.0.1:{req_socks}/{req_http} 监听失败 ({socks_err}; {http_err})，且自动分配备用端口失败: {e}"
+                    )
+                })?;
+            let note = format!(
+                "preferred proxy ports 127.0.0.1:{req_socks}/{req_http} unavailable ({socks_err}); switched to mixed proxy 127.0.0.1:{bound}"
+            );
+            Ok((
+                vec![l],
+                BoundProxyPorts {
+                    socks_port: bound,
+                    http_port: bound,
+                },
+                Some(note),
+            ))
+        }
     }
 }
 

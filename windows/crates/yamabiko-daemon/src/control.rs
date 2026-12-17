@@ -115,7 +115,7 @@ impl DaemonController {
 
     pub async fn connect(&self, req: DaemonConnectRequest) -> Result<(), String> {
         let _guard = self.op_lock.lock().await;
-        self.disconnect_locked();
+        self.disconnect_locked().await;
 
         let ep = ServerEndpoint::parse(&req.tunnel.server)
             .ok_or_else(|| "服务器地址格式无效".to_string())?;
@@ -186,10 +186,11 @@ impl DaemonController {
                 return Err(e.to_string());
             }
 
-            if let Err(e) = self
+            let bound = match self
                 .proxy
                 .start(
-                    &[socks_port, http_port],
+                    socks_port,
+                    http_port,
                     Arc::clone(&netstack),
                     Arc::clone(&self.engine),
                     &req.tunnel.dns,
@@ -198,17 +199,20 @@ impl DaemonController {
                 )
                 .await
             {
-                self.engine.stop();
-                netstack.stop();
-                return Err(e);
-            }
+                Ok(b) => b,
+                Err(e) => {
+                    self.engine.stop();
+                    netstack.stop();
+                    return Err(e);
+                }
+            };
 
             let mut st = self.state.lock();
             st.running = true;
             st.mode = "proxy".into();
             st.routing_policy = if rule_mode { "rule".into() } else { "global".into() };
-            st.socks_port = socks_port;
-            st.http_port = http_port;
+            st.socks_port = bound.socks_port;
+            st.http_port = bound.http_port;
             st.active_tunnel = Some(req.tunnel);
             st.netstack = Some(netstack);
             st.tun_dev = None;
@@ -218,11 +222,11 @@ impl DaemonController {
 
     pub async fn disconnect(&self) {
         let _guard = self.op_lock.lock().await;
-        self.disconnect_locked();
+        self.disconnect_locked().await;
     }
 
-    fn disconnect_locked(&self) {
-        self.proxy.stop();
+    async fn disconnect_locked(&self) {
+        self.proxy.stop().await;
         self.engine.stop();
         let (old_ns, old_tun) = {
             let mut st = self.state.lock();
