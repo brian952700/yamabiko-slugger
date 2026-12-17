@@ -14,7 +14,7 @@ final class SizeWindowCalibrator: @unchecked Sendable {
     struct Settings: Sendable {
         var sizes: [Int]
         var repeatCount: Int = 3
-        var roundTimeout: TimeInterval = 0.60
+        var roundTimeout: TimeInterval = 1.20
         var initialDelay: TimeInterval = 2.0
         #if os(iOS)
         var interval: TimeInterval = 1800.0

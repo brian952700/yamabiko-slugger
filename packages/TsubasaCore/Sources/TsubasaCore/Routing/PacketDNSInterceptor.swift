@@ -148,8 +148,11 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
             return
         }
 
-        // Fast synthetic empty NOERROR for AAAA (IPv4-only tunnel avoids IPv6 timeout/leak).
-        if question.qtype == 28 {
+        // Fast synthetic empty NOERROR for AAAA (28), SVCB (64), and HTTPS (65):
+        // - Prevents iOS/macOS Safari & URLSession from following `ipv6hint` records onto blackholed
+        //   dual-stack campus/CERNET IPv6 networks (`2001:da8:...`) outside our IPv4 tunnel;
+        // - Prevents `alpn=h3` from pushing web traffic onto HTTP/3 UDP/FEC instead of our faster BBR Streams.
+        if question.qtype == 28 || question.qtype == 64 || question.qtype == 65 {
             if let emptyResp = Self.buildEmptyNoErrorResponse(for: dns) {
                 let ipPkt = Self.buildIPv4UDP(
                     srcIP: virtualDNSIP, srcPort: 53,

@@ -177,11 +177,21 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
 
             autoreleasepool {
                 var ipv4: [Data] = []
+                var ipv6Rejects: [Data] = []
                 ipv4.reserveCapacity(packets.count)
                 for i in 0..<packets.count {
-                    if protocols[i].int32Value == AF_INET {
+                    let proto = protocols[i].int32Value
+                    if proto == AF_INET {
                         ipv4.append(packets[i])
+                    } else if proto == AF_INET6 {
+                        if let icmp6 = Self.buildICMPv6Unreachable(for: packets[i]) {
+                            ipv6Rejects.append(icmp6)
+                        }
                     }
+                }
+                if !ipv6Rejects.isEmpty {
+                    let protos = Array(repeating: NSNumber(value: AF_INET6), count: ipv6Rejects.count)
+                    self.packetFlow.writePackets(ipv6Rejects, withProtocols: protos)
                 }
                 if !ipv4.isEmpty {
                     let interceptor = self.dnsInterceptorLock.withLock { $0 }
@@ -277,13 +287,23 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         ]
 
         // Keep loopback, LAN, link-local, and VPS endpoint outside the tunnel to prevent routing loops.
-        var excluded: [NEIPv4Route] = [
-            NEIPv4Route(destinationAddress: "127.0.0.0", subnetMask: "255.0.0.0"),
-            NEIPv4Route(destinationAddress: "10.0.0.0", subnetMask: "255.0.0.0"),
-            NEIPv4Route(destinationAddress: "169.254.0.0", subnetMask: "255.255.0.0"),
-            NEIPv4Route(destinationAddress: "172.16.0.0", subnetMask: "255.240.0.0"),
-            NEIPv4Route(destinationAddress: "192.168.0.0", subnetMask: "255.255.0.0"),
+        // Subtract `tunNet/prefixLen` (e.g. 10.9.0.0/24) cleanly out of any containing private block
+        // (e.g. 10.0.0.0/8) so iOS `NEIPv4Settings` NEVER has overlapping included & excluded routes
+        // on `10.x.x.x` campus/enterprise Wi-Fi networks (which could hijack virtual DNS `10.9.0.254`).
+        let tunNetU32 = ipv4HostOrder(tunNet) ?? 0x0A09_0000
+        let privateLANs: [(UInt32, Int)] = [
+            (0x7F00_0000, 8),  // 127.0.0.0/8
+            (0x0A00_0000, 8),  // 10.0.0.0/8
+            (0xA9FE_0000, 16), // 169.254.0.0/16
+            (0xAC10_0000, 12), // 172.16.0.0/12
+            (0xC0A8_0000, 16), // 192.168.0.0/16
         ]
+        var excluded: [NEIPv4Route] = []
+        for (lanNet, lanPrefix) in privateLANs {
+            for (subNet, subPrefix) in subtractCIDR(baseNet: lanNet, basePrefix: lanPrefix, excludeNet: tunNetU32, excludePrefix: prefixLen) {
+                excluded.append(NEIPv4Route(destinationAddress: ipv4String(subNet), subnetMask: prefixToSubnetMask(subPrefix)))
+            }
+        }
         if isIPv4Literal(serverHost) {
             excluded.append(NEIPv4Route(destinationAddress: serverHost, subnetMask: "255.255.255.255"))
         }
@@ -298,6 +318,18 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
         ipv4.excludedRoutes = excluded
         settings.ipv4Settings = ipv4
+
+        // Claim IPv6 default route into utun and answer with instant ICMPv6 Unreachable (<1 ms)
+        // so dual-stack Wi-Fi networks with blackholed/filtered IPv6 (e.g. CERNET `2001:da8::`)
+        // never leak or stall Happy Eyeballs — matching Shadowrocket/Surge IPv4-tunnel behavior.
+        let ipv6 = NEIPv6Settings(addresses: ["fd00:10:9::2"], networkPrefixLengths: [64])
+        ipv6.includedRoutes = [NEIPv6Route.default()]
+        ipv6.excludedRoutes = [
+            NEIPv6Route(destinationAddress: "::1", networkPrefixLength: 128),
+            NEIPv6Route(destinationAddress: "fe80::", networkPrefixLength: 10),
+            NEIPv6Route(destinationAddress: "fc00::", networkPrefixLength: 7),
+        ]
+        settings.ipv6Settings = ipv6
 
         let activeDNS = config.isRuleMode
             ? [SplitRules.virtualDNSIP(for: config.tunAddr)]
@@ -328,6 +360,102 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
     private func isIPv4Literal(_ s: String) -> Bool {
         var addr = in_addr()
         return s.withCString { inet_pton(AF_INET, $0, &addr) == 1 }
+    }
+
+    private func ipv4HostOrder(_ s: String) -> UInt32? {
+        var addr = in_addr()
+        guard s.withCString({ inet_pton(AF_INET, $0, &addr) == 1 }) else { return nil }
+        return UInt32(bigEndian: addr.s_addr)
+    }
+
+    private func ipv4String(_ v: UInt32) -> String {
+        "\((v >> 24) & 0xFF).\((v >> 16) & 0xFF).\((v >> 8) & 0xFF).\(v & 0xFF)"
+    }
+
+    private func subtractCIDR(
+        baseNet: UInt32,
+        basePrefix: Int,
+        excludeNet: UInt32,
+        excludePrefix: Int
+    ) -> [(net: UInt32, prefix: Int)] {
+        let baseMask: UInt32 = basePrefix == 0 ? 0 : (~UInt32(0) << UInt32(32 - basePrefix))
+        let normBase = baseNet & baseMask
+        guard excludePrefix > basePrefix, excludePrefix <= 32,
+              (excludeNet & baseMask) == normBase else {
+            return [(normBase, basePrefix)]
+        }
+        var out: [(UInt32, Int)] = []
+        var cur = normBase
+        for p in basePrefix..<excludePrefix {
+            let bit: UInt32 = 1 << UInt32(31 - p)
+            let exclBit = excludeNet & bit
+            let sibling = cur | (exclBit == 0 ? bit : 0)
+            out.append((sibling, p + 1))
+            cur |= exclBit
+        }
+        return out
+    }
+
+    /// Synthesizes an RFC 4443 ICMPv6 Destination Unreachable (Type 1, Code 0: No Route)
+    /// so iOS Happy Eyeballs falls back from IPv6 to IPv4 in <1 ms instead of timing out.
+    private static func buildICMPv6Unreachable(for pkt: Data) -> Data? {
+        guard pkt.count >= 40 else { return nil }
+        let b = [UInt8](pkt)
+        guard (b[0] >> 4) == 6 else { return nil }
+        // Never send ICMPv6 errors in reply to ICMPv6 (58) or multicast (ff00::/8).
+        if b[6] == 58 || b[24] == 0xFF { return nil }
+
+        let invokeLen = min(b.count, 1232)
+        let icmpLen = 8 + invokeLen
+        var out = [UInt8](repeating: 0, count: 40 + icmpLen)
+
+        // IPv6 header (40 bytes): source = virtual tunnel router fd00:10:9::1, dst = original sender
+        let routerSrc: [UInt8] = [0xFD, 0x00, 0x00, 0x10, 0x00, 0x09, 0, 0, 0, 0, 0, 0, 0, 0, 0x00, 0x01]
+        out[0] = 0x60
+        out[4] = UInt8((icmpLen >> 8) & 0xFF)
+        out[5] = UInt8(icmpLen & 0xFF)
+        out[6] = 58 // IPPROTO_ICMPV6
+        out[7] = 64 // Hop Limit
+        for i in 0..<16 {
+            out[8 + i] = routerSrc[i]
+            out[24 + i] = b[8 + i]  // dst = orig src
+        }
+
+        // ICMPv6 Destination Unreachable (Type=1, Code=0, Unused=0)
+        out[40] = 1
+        out[41] = 0
+        for i in 0..<invokeLen {
+            out[48 + i] = b[i]
+        }
+
+        // RFC 8200 pseudo-header + ICMPv6 one's-complement checksum
+        var sum: UInt32 = 0
+        // src + dst (out[8..<40])
+        var idx = 8
+        while idx < 40 {
+            sum &+= (UInt32(out[idx]) << 8) | UInt32(out[idx + 1])
+            idx += 2
+        }
+        // upper-layer packet length (32-bit BE) + next header (58)
+        sum &+= UInt32((icmpLen >> 16) & 0xFFFF)
+        sum &+= UInt32(icmpLen & 0xFFFF)
+        sum &+= 58
+        // ICMPv6 body (out[40..])
+        idx = 40
+        while idx + 1 < out.count {
+            sum &+= (UInt32(out[idx]) << 8) | UInt32(out[idx + 1])
+            idx += 2
+        }
+        if idx < out.count {
+            sum &+= UInt32(out[idx]) << 8
+        }
+        while (sum >> 16) != 0 {
+            sum = (sum & 0xFFFF) + (sum >> 16)
+        }
+        let csum = ~UInt16(sum & 0xFFFF)
+        out[42] = UInt8((csum >> 8) & 0xFF)
+        out[43] = UInt8(csum & 0xFF)
+        return Data(out)
     }
 
     private func makeError(code: Int, message: String) -> NSError {
