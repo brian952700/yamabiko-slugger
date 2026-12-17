@@ -14,9 +14,14 @@ on:
       - "packages/**"
       - ".github/workflows/build-macos.yml"
 
+concurrency:
+  group: build-macos-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-macos:
-    runs-on: macos-latest
+    runs-on: ${{ vars.MACOS_RUNNER || 'yamabiko-macos-arm64' }}
+    timeout-minutes: 45
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -25,6 +30,7 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version-file: third_party/tsubasa/go.mod
+          cache: ${{ runner.environment != 'self-hosted' }}
 
       - name: Verify Swift & macOS SDK
         run: |
@@ -55,6 +61,7 @@ jobs:
           if [ "$BUILD_NUM" -lt 10 ] 2>/dev/null; then
             BUILD_NUM=10
           fi
+          rm -rf macos/dist
           chmod +x macos/build.sh
           YAMABIKO_BUILD="$BUILD_NUM" ./macos/build.sh
 

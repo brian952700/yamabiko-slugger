@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   meta:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LINUX_RUNNER || 'yamabiko-macos-arm64' }}
     outputs:
       tag: ${{ steps.resolve.outputs.tag }}
       version: ${{ steps.resolve.outputs.version }}
@@ -39,7 +39,8 @@ jobs:
 
   build-macos:
     needs: meta
-    runs-on: macos-latest
+    runs-on: ${{ vars.MACOS_RUNNER || 'yamabiko-macos-arm64' }}
+    timeout-minutes: 45
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -50,6 +51,7 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version-file: third_party/tsubasa/go.mod
+          cache: ${{ runner.environment != 'self-hosted' }}
 
       - name: Run TsubasaCore Swift tests & Swift <-> Go interop suite
         run: |
@@ -70,6 +72,7 @@ jobs:
           YAMABIKO_BUILD: ${{ needs.meta.outputs.build_num }}
         run: |
           set -euo pipefail
+          rm -rf macos/dist
           chmod +x macos/build.sh
           ./macos/build.sh
           ls -lh macos/dist/
@@ -84,7 +87,7 @@ jobs:
 
   build-android:
     needs: meta
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -143,7 +146,10 @@ jobs:
 
   build-windows:
     needs: meta
-    runs-on: windows-latest
+    runs-on: ${{ vars.WINDOWS_RUNNER || 'yamabiko-windows-x64' }}
+    timeout-minutes: 45
+    env:
+      CARGO_TARGET_DIR: ${{ runner.environment == 'self-hosted' && format('{0}\yamabiko-cargo-target', runner.tool_cache) || '' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -154,6 +160,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Cache Cargo dependencies
+        if: runner.environment != 'self-hosted'
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: windows
@@ -162,6 +169,7 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version-file: third_party/tsubasa/go.mod
+          cache: ${{ runner.environment != 'self-hosted' }}
 
       - name: Run TsubasaCore Rust tests & live Go interop suite
         working-directory: windows
@@ -180,18 +188,29 @@ jobs:
           cargo build --release --workspace
           Pop-Location
 
-          $zipPath = "$env:RUNNER_TEMP\wintun-0.14.1.zip"
-          Invoke-WebRequest -Uri "https://www.wintun.net/builds/wintun-0.14.1.zip" -OutFile $zipPath
-          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()
-          if ($hash -ne "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51") {
-            throw "WinTun SHA256 mismatch: $hash"
+          $expectedHash = "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51"
+          $cacheDir = Join-Path $env:RUNNER_TOOL_CACHE "yamabiko-wintun"
+          New-Item -ItemType Directory -Force -Path $cacheDir | Out-Null
+          $zipPath = Join-Path $cacheDir "wintun-0.14.1.zip"
+          if (-not (Test-Path $zipPath) -or ((Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower() -ne $expectedHash)) {
+            $tmpZip = Join-Path $env:RUNNER_TEMP "wintun-0.14.1.zip"
+            Invoke-WebRequest -Uri "https://www.wintun.net/builds/wintun-0.14.1.zip" -OutFile $tmpZip
+            $hash = (Get-FileHash -Path $tmpZip -Algorithm SHA256).Hash.ToLower()
+            if ($hash -ne $expectedHash) {
+              throw "WinTun SHA256 mismatch: $hash"
+            }
+            Move-Item -Force -Path $tmpZip -Destination $zipPath
           }
-          Expand-Archive -Path $zipPath -DestinationPath "$env:RUNNER_TEMP\wintun" -Force
+          $wintunDir = Join-Path $env:RUNNER_TEMP "wintun"
+          if (Test-Path $wintunDir) { Remove-Item -Recurse -Force $wintunDir }
+          Expand-Archive -Path $zipPath -DestinationPath $wintunDir -Force
 
+          if (Test-Path "windows\dist") { Remove-Item -Recurse -Force "windows\dist" }
           New-Item -ItemType Directory -Force -Path "windows\dist\portable" | Out-Null
-          Copy-Item "windows\target\release\Yamabiko.exe" "windows\dist\portable\"
-          Copy-Item "windows\target\release\yamabiko-daemon.exe" "windows\dist\portable\"
-          Copy-Item "$env:RUNNER_TEMP\wintun\wintun\bin\amd64\wintun.dll" "windows\dist\portable\"
+          $targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { "windows\target" }
+          Copy-Item "$targetDir\release\Yamabiko.exe" "windows\dist\portable\"
+          Copy-Item "$targetDir\release\yamabiko-daemon.exe" "windows\dist\portable\"
+          Copy-Item "$wintunDir\wintun\bin\amd64\wintun.dll" "windows\dist\portable\"
 
           Compress-Archive -Path "windows\dist\portable\*" -DestinationPath "windows\dist\Yamabiko-Windows-$($env:TAG)-x64-Portable.zip" -Force
 
@@ -213,7 +232,7 @@ jobs:
 
   publish-release:
     needs: [meta, build-macos, build-android, build-windows]
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LINUX_RUNNER || 'yamabiko-macos-arm64' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -232,7 +251,11 @@ jobs:
           set -euo pipefail
           cp ../scripts/install-node.sh yamabiko-node-install.sh
           chmod +x yamabiko-node-install.sh
-          sha256sum Yamabiko-* yamabiko-node-install.sh > SHA256SUMS.txt
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum Yamabiko-* yamabiko-node-install.sh > SHA256SUMS.txt
+          else
+            shasum -a 256 Yamabiko-* yamabiko-node-install.sh > SHA256SUMS.txt
+          fi
           cat SHA256SUMS.txt
 
       - name: Publish GitHub Release

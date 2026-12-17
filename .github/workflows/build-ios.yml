@@ -33,9 +33,14 @@ on:
       - "packages/**"
       - ".github/workflows/build-ios.yml"
 
+concurrency:
+  group: build-ios-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-ios:
-    runs-on: macos-latest
+    runs-on: ${{ vars.MACOS_RUNNER || 'yamabiko-macos-arm64' }}
+    timeout-minutes: 45
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -44,6 +49,7 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version-file: third_party/tsubasa/go.mod
+          cache: ${{ runner.environment != 'self-hosted' }}
 
       - name: Verify Xcode & iOS SDK
         run: |
@@ -215,6 +221,7 @@ jobs:
           ARCHIVE_PATH="$RUNNER_TEMP/Yamabiko.xcarchive"
           EXPORT_DIR="$RUNNER_TEMP/export"
           OUT_DIR="dist/ios-arm64"
+          rm -rf "$ARCHIVE_PATH" "$EXPORT_DIR" "$OUT_DIR"
           mkdir -p "$OUT_DIR"
 
           if [ "$SIGNED" = "true" ]; then
@@ -356,3 +363,12 @@ jobs:
               --apiKey "$ASC_KEY_ID" \
               --apiIssuer "$ASC_ISSUER_ID"
           fi
+
+      - name: Clean up temporary signing keychain and credentials
+        if: always() && steps.cfg.outputs.signed == 'true'
+        run: |
+          KEYCHAIN="$RUNNER_TEMP/ios-signing.keychain-db"
+          if [ -f "$KEYCHAIN" ]; then
+            security delete-keychain "$KEYCHAIN" || true
+          fi
+          rm -f "$RUNNER_TEMP/cert.p12" "$RUNNER_TEMP/app.mobileprovision" "$RUNNER_TEMP/ext.mobileprovision"
