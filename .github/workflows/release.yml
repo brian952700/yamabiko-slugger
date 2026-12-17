@@ -148,8 +148,6 @@ jobs:
     needs: meta
     runs-on: ${{ vars.WINDOWS_RUNNER || 'yamabiko-windows-x64' }}
     timeout-minutes: 45
-    env:
-      CARGO_TARGET_DIR: ${{ runner.environment == 'self-hosted' && format('{0}\yamabiko-cargo-target', runner.tool_cache) || '' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -174,6 +172,8 @@ jobs:
       - name: Run TsubasaCore Rust tests & live Go interop suite
         working-directory: windows
         shell: pwsh
+        env:
+          CARGO_TARGET_DIR: ${{ runner.environment == 'self-hosted' && format('{0}\yamabiko-cargo-target', runner.tool_cache) || '' }}
         run: |
           cargo test --release -p tsubasa-core
 
@@ -182,6 +182,7 @@ jobs:
         env:
           TAG: ${{ needs.meta.outputs.tag }}
           YAMABIKO_VERSION: ${{ needs.meta.outputs.version }}
+          CARGO_TARGET_DIR: ${{ runner.environment == 'self-hosted' && format('{0}\yamabiko-cargo-target', runner.tool_cache) || '' }}
         run: |
           $ErrorActionPreference = "Stop"
           Push-Location windows

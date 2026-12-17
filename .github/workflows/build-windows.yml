@@ -16,8 +16,6 @@ jobs:
   build-windows:
     runs-on: ${{ vars.WINDOWS_RUNNER || 'yamabiko-windows-x64' }}
     timeout-minutes: 45
-    env:
-      CARGO_TARGET_DIR: ${{ runner.environment == 'self-hosted' && format('{0}\yamabiko-cargo-target', runner.tool_cache) || '' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -40,12 +38,16 @@ jobs:
       - name: Run Pure Rust TsubasaCore unit & live Go interop tests
         working-directory: windows
         shell: pwsh
+        env:
+          CARGO_TARGET_DIR: ${{ runner.environment == 'self-hosted' && format('{0}\yamabiko-cargo-target', runner.tool_cache) || '' }}
         run: |
           cargo test --release -p tsubasa-core -- --nocapture
 
       - name: Build Yamabiko.exe and yamabiko-daemon.exe (x86_64 MSVC)
         working-directory: windows
         shell: pwsh
+        env:
+          CARGO_TARGET_DIR: ${{ runner.environment == 'self-hosted' && format('{0}\yamabiko-cargo-target', runner.tool_cache) || '' }}
         run: |
           $ErrorActionPreference = "Stop"
           cargo build --release --workspace
@@ -54,6 +56,8 @@ jobs:
 
       - name: Download official WHQL-signed WinTun driver (0.14.1 amd64)
         shell: pwsh
+        env:
+          CARGO_TARGET_DIR: ${{ runner.environment == 'self-hosted' && format('{0}\yamabiko-cargo-target', runner.tool_cache) || '' }}
         run: |
           $ErrorActionPreference = "Stop"
           $expectedHash = "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51"
