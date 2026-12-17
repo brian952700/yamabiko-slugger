@@ -102,6 +102,11 @@ jobs:
         with:
           gradle-home-cache-cleanup: true
 
+      - name: Set up Go (for live Kotlin <-> Go Streams interop test)
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: third_party/tsubasa/go.mod
+
       - name: Run TsubasaCore Kotlin unit tests
         working-directory: android
         run: |
@@ -225,7 +230,9 @@ jobs:
         working-directory: release-assets
         run: |
           set -euo pipefail
-          sha256sum Yamabiko-* > SHA256SUMS.txt
+          cp ../scripts/install-node.sh yamabiko-node-install.sh
+          chmod +x yamabiko-node-install.sh
+          sha256sum Yamabiko-* yamabiko-node-install.sh > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Publish GitHub Release

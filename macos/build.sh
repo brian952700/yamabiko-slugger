@@ -10,7 +10,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OUT_DIR="$SCRIPT_DIR/dist"
 APP_BUNDLE="$OUT_DIR/Yamabiko.app"
 VERSION="${YAMABIKO_VERSION:-2.2.0}"
-BUILD_NUM="${YAMABIKO_BUILD:-14}"
+BUILD_NUM="${YAMABIKO_BUILD:-22}"
 BUNDLE_ID="${MAC_BUNDLE_ID:-com.theslugger.yamabiko.mac}"
 INSTALL_APP=false
 

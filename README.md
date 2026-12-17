@@ -1,26 +1,32 @@
-# Yamabiko (`v2.0.0` Native Monorepo)
+# Yamabiko (`v2.2.0` Pure Native Monorepo)
 
-Native **iOS (17+)**, **macOS (14+)**, and **Android (8.0+ / API 26–35)** clients for the `tsubasa-stealth` wire protocol — **100% Pure Swift (Apple) + 100% Pure Kotlin (Android)**, zero Go runtime, zero WebView, zero hardcoded nodes.
+Native **iOS (17+)**, **macOS (14+)**, **Windows (10/11/Server x64)**, and **Android (8.0+ / API 26–35)** clients for the `tsubasa-stealth` wire protocol (`v1.0.0-rc.2.1` Streams BBR + Tail-FEC + 0 Hz idle quiescence) — **100% Pure Swift (Apple) + 100% Pure Rust & GPUI (Windows) + 100% Pure Kotlin (Android)**, zero Go runtime, zero Electron / WebView, zero hardcoded nodes.
 
 ## Monorepo Layout
 
 ```text
 yamabiko/
 ├── packages/
-│   ├── TsubasaCore/        # Shared 100% Pure Swift tsubasa-stealth wire engine (iOS + macOS)
+│   ├── TsubasaCore/        # Shared 100% Pure Swift tsubasa-stealth wire & Streams engine (iOS + macOS)
 │   └── YamabikoShared/     # Shared NodeConfig, lossless tsubasa:// URI codec, Shinkansen themes, Scorecard
 ├── ios/                    # Pure SwiftUI iOS App + Pure Swift NEPacketTunnelProvider (~1.1 MB IPA)
-├── macos/                  # Pure SwiftUI macOS App + MenuBarExtra + Pure Swift YamabikoDaemon (utun + Proxy/Global TUN)
+├── macos/                  # Pure SwiftUI macOS App + MenuBarExtra + Pure Swift YamabikoDaemon (utun + Proxy/TUN)
+├── windows/                # Pure Rust + GPUI Desktop App + YamabikoDaemon (Proxy + WinTun TUN + Service)
 ├── android/
-│   ├── tsubasa-core/       # 100% Pure Kotlin/JVM tsubasa-stealth wire engine (1:1 parity with Swift TsubasaCore)
-│   └── app/                # Jetpack Compose Material 3 Android App + VpnService + Quick Settings Tile + Root helper
+│   ├── tsubasa-core/       # 100% Pure Kotlin/JVM tsubasa-stealth wire & Streams engine
+│   └── app/                # Jetpack Compose Material 3 Android App + VpnService + Quick Settings Tile
+├── scripts/
+│   ├── install-node.sh     # One-click Linux VPS deployment script (v1.2.0-idle-quiesce + Streams + port-hop)
+│   └── update-rules.py     # Weekly China IPv4/domain split-routing ruleset generator
 ├── docs/
 │   └── server-setup-guide.md   # Self-hosted VPS tsubasa-stealth server deployment guide
-├── third_party/tsubasa/    # Reference Go server used solely by CI TsubasaVerify Swift <-> Go interop tests
+├── third_party/tsubasa/    # Reference Go server (v1.2.0-yamabiko) for VPS deployment & CI interop tests
 └── .github/workflows/
     ├── build-ios.yml       # Path-filtered iOS CI (Ad Hoc + App Store / TestFlight)
     ├── build-macos.yml     # Path-filtered macOS CI (Yamabiko.app + YamabikoDaemon)
-    └── build-android.yml   # Path-filtered Android CI (TsubasaCore Kotlin tests + Release APK)
+    ├── build-windows.yml   # Path-filtered Windows x64 MSVC CI (Setup.exe + Portable.zip)
+    ├── build-android.yml   # Path-filtered Android CI (TsubasaCore Kotlin tests + Release APK)
+    └── release.yml         # Multi-platform GitHub Release workflow
 ```
 
 ## Core Architecture

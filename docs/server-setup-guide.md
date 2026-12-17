@@ -12,6 +12,26 @@
 
 ---
 
+## 零、一键脚本快速部署（推荐）
+
+如果你想跳过手动步骤，直接把本仓库的 [scripts/install-node.sh](../scripts/install-node.sh)（或 Release 附件中的 `yamabiko-node-install.sh`）上传到任意 Debian / Ubuntu / Rocky / Alma / CentOS VPS，以 `root` 执行一条命令即可完成编译、0 Hz 省电补丁、内核调优、端口跳跃与导入链接生成：
+
+```bash
+# 纯 UDP + QUIC 混淆 + 15000-15999 端口跳跃（零交互一键完成）
+bash yamabiko-node-install.sh
+
+# 可选：自定义节点名 / 开启 TCP+TLS 自动回落 / 常用维护
+bash yamabiko-node-install.sh --name 香港节点
+bash yamabiko-node-install.sh --domain vpn.example.com --name 香港节点
+bash yamabiko-node-install.sh --status      # 查状态与跳跃计数
+bash yamabiko-node-install.sh --upgrade     # 无损升级二进制（保留密钥与配置）
+bash yamabiko-node-install.sh --show-link   # 重新打印 tsubasa:// 分享链接
+```
+
+如需手动逐步部署或定制细节，可继续参考下方章节。
+
+---
+
 ## 一、准备工作
 
 1. **一台 Linux VPS**
