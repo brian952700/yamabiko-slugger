@@ -150,7 +150,12 @@ jobs:
           echo "$IOS_CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
           security import "$RUNNER_TEMP/cert.p12" -P "$IOS_CERT_PASSWORD" -A -f pkcs12 -k "$KEYCHAIN"
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KC_PASS" "$KEYCHAIN"
-          security list-keychain -d user -s "$KEYCHAIN" login.keychain-db
+          if [ -f "$HOME/Library/Keychains/login.keychain-db" ]; then
+            security list-keychain -d user -s "$KEYCHAIN" login.keychain-db
+          else
+            security list-keychain -d user -s "$KEYCHAIN"
+          fi
+          security default-keychain -d user -s "$KEYCHAIN"
 
           SIGN_ID="$(security find-identity -v -p codesigning "$KEYCHAIN" | awk -F'"' '/Apple Distribution|iPhone Distribution|Apple Development/{print $2; exit}')"
           if [ -z "$SIGN_ID" ]; then
