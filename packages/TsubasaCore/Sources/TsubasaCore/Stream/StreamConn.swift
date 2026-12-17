@@ -178,28 +178,35 @@ public final class TsubasaStream: @unchecked Sendable {
         guard !data.isEmpty else { return }
         var offset = 0
         let total = data.count
-        cond.lock()
-        defer { cond.unlock() }
         while offset < total {
+            var targetConn: StreamConn?
+            cond.lock()
             while streamErr == nil && !writeClosed && sendQ.count >= sendBufferLimit {
                 cond.wait()
             }
             if let err = streamErr {
+                cond.unlock()
                 throw err
             }
             if writeClosed {
+                cond.unlock()
                 throw StreamError.closed
             }
             let room = max(0, sendBufferLimit - sendQ.count)
             let take = min(room, total - offset)
-            guard take > 0 else { continue }
-            let start = data.startIndex.advanced(by: offset)
-            sendQ.push(Data(data[start..<start.advanced(by: take)]))
-            offset += take
-            guard let c = conn else {
-                throw StreamError.closed
+            if take > 0 {
+                let start = data.startIndex.advanced(by: offset)
+                sendQ.push(Data(data[start..<start.advanced(by: take)]))
+                offset += take
+                targetConn = conn
             }
-            c.signal()
+            cond.unlock()
+            if take > 0 {
+                guard let c = targetConn else {
+                    throw StreamError.closed
+                }
+                c.signal()
+            }
         }
     }
 
@@ -207,29 +214,36 @@ public final class TsubasaStream: @unchecked Sendable {
     /// When `timeoutSeconds` is provided, throws `StreamError.timeout` if no data arrives in time.
     public func read(maxBytes: Int = 65536, timeoutSeconds: Double? = nil) throws -> Data {
         let deadline: Date? = timeoutSeconds.map { Date().addingTimeInterval($0) }
+        var needSignal = false
+        var outData = Data()
+        var targetConn: StreamConn?
         cond.lock()
-        defer { cond.unlock() }
         while true {
             if readQ.count > 0 {
-                let out = readQ.read(maxBytes: maxBytes)
-                consumed &+= UInt64(out.count)
+                outData = readQ.read(maxBytes: maxBytes)
+                consumed &+= UInt64(outData.count)
                 if recvMax &- consumed < refillWindow / 2 {
-                    conn?.signal()
+                    needSignal = true
+                    targetConn = conn
                 }
-                return out
+                break
             }
             if finRecv && recvNext >= recvFinOff {
-                return Data()
+                outData = Data()
+                break
             }
             if let err = streamErr {
+                cond.unlock()
                 throw err
             }
             if readClosed {
+                cond.unlock()
                 throw StreamError.closed
             }
             if let deadline {
                 if !cond.wait(until: deadline) {
                     if readQ.count == 0 && !(finRecv && recvNext >= recvFinOff) && streamErr == nil && !readClosed {
+                        cond.unlock()
                         throw StreamError.timeout
                     }
                 }
@@ -237,6 +251,11 @@ public final class TsubasaStream: @unchecked Sendable {
                 cond.wait()
             }
         }
+        cond.unlock()
+        if needSignal {
+            targetConn?.signal()
+        }
+        return outData
     }
 
     // MARK: - Non-Blocking API (for Event-Driven LocalTCPBridge)
@@ -1692,22 +1711,26 @@ public final class StreamConn: @unchecked Sendable {
     }
 
     private func reap() {
-        let reapedConsumed: UInt64 = sharedLock.withLock { st in
-            var delta: UInt64 = 0
-            var toRemove: [UInt64] = []
-            for (id, s) in st.streams {
-                let (done, c) = s.withLock { (s.finishedLocked(), s.consumedTotalLocked()) }
-                if done {
-                    delta &+= c
-                    toRemove.append(id)
+        let snapshot = allStreamsSnapshot()
+        guard !snapshot.isEmpty else { return }
+        var delta: UInt64 = 0
+        var toRemove: [UInt64] = []
+        for s in snapshot {
+            let (done, c) = s.withLock { (s.finishedLocked(), s.consumedTotalLocked()) }
+            if done {
+                delta &+= c
+                toRemove.append(s.id)
+            }
+        }
+        if !toRemove.isEmpty {
+            let ids = toRemove
+            sharedLock.withLock { st in
+                for id in ids {
+                    st.streams.removeValue(forKey: id)
                 }
             }
-            for id in toRemove {
-                st.streams.removeValue(forKey: id)
-            }
-            return delta
+            connConsumedBase &+= delta
         }
-        connConsumedBase &+= reapedConsumed
     }
 
     private func publish() {

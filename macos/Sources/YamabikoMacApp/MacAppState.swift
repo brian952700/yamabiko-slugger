@@ -412,6 +412,7 @@ final class MacAppState {
         chmod 644 '\(Self.daemonPlistPath)' && \
         chown root:wheel '\(Self.daemonPlistPath)' && \
         (launchctl bootout system/\(Self.daemonLabel) 2>/dev/null || true) && \
+        (pkill -9 -f '/Library/PrivilegedHelperTools/com.yamabiko.daemon' 2>/dev/null || true) && \
         launchctl bootstrap system '\(Self.daemonPlistPath)'
         """
         let appleScript = "do shell script \"\(shellCmd.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\""))\" with administrator privileges with prompt \"Yamabiko 需要安装本地网络服务以支持代理与全局 TUN 模式\""
@@ -826,8 +827,10 @@ final class MacAppState {
     // MARK: - HTTP Helpers
 
     private func pingDaemon() async -> Bool {
-        let url = Self.daemonControlURL.appendingPathComponent("healthz")
-        guard let (_, resp) = try? await session.data(from: url),
+        let url = Self.daemonControlURL.appendingPathComponent("status")
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 2.0
+        guard let (_, resp) = try? await session.data(for: req),
               let http = resp as? HTTPURLResponse else { return false }
         return http.statusCode == 200
     }

@@ -263,57 +263,77 @@ public final class TsubasaEngine: @unchecked Sendable {
     }
 
     public func streamStats() -> StreamStats? {
-        stateLock.withLock { $0.streamConn?.stats }
+        let sc = stateLock.withLock { $0.streamConn }
+        return sc?.stats
     }
 
     private func ensureStreamConn() -> StreamConn? {
-        let result: (conn: StreamConn?, oldToClose: StreamConn?) = stateLock.withLock { st in
+        // Fast path: check existing StreamConn without nesting StreamConn.sharedLock inside stateLock.
+        let fast = stateLock.withLock { st -> (running: Bool, link: TsubasaLink?, server: String?, cur: StreamConn?) in
             guard st.running, case .udp = st.transport, let link = st.link,
                   link.hasCapability(TsubasaCrypto.capStream),
                   let server = st.config?.server else {
-                return (nil, nil)
+                return (false, nil, nil, nil)
             }
-            if let cur = st.streamConn, !cur.isClosed, st.streamServer == server {
-                return (cur, nil)
+            return (true, link, server, st.streamServer == server ? st.streamConn : nil)
+        }
+        guard fast.running, let link = fast.link, let server = fast.server else { return nil }
+        if let cur = fast.cur, !cur.isClosed {
+            return cur
+        }
+
+        // Compute link sizing parameters outside stateLock to avoid nested lock acquisition.
+        let initRTT = link.minRTTSeconds()
+        let initMSS = link.maxStreamPayload()
+        var rawToken = UInt32.random(in: 1...UInt32.max)
+        let prevToken = stateLock.withLock { $0.streamToken }
+        if rawToken == prevToken {
+            rawToken = rawToken &+ 1
+            if rawToken == 0 { rawToken = 1 }
+        }
+        let token = rawToken
+        let candidate = StreamConn(config: StreamConfig(
+            send: { [weak self] pkt in
+                self?.sendStreamPacket(token: token, pkt: pkt) ?? false
+            },
+            maxPacket: { [weak self] in
+                self?.maxStreamPacket() ?? 0
+            },
+            initialRTTSeconds: initRTT > 0 ? initRTT : 0.250,
+            initialMSS: initMSS > 0 ? initMSS : 1200,
+            tailRepair: true,
+            idleTimeoutSeconds: 110.0,
+            log: { [weak self] msg in
+                self?.logger.log(msg)
+            }
+        ))
+
+        let result: (conn: StreamConn?, toClose: StreamConn?) = stateLock.withLock { st in
+            guard st.running, case .udp = st.transport, let curLink = st.link,
+                  curLink.hasCapability(TsubasaCrypto.capStream),
+                  st.config?.server == server else {
+                return (nil, candidate)
+            }
+            // If another thread installed a different StreamConn while we constructed `candidate`, keep it.
+            if let existing = st.streamConn, existing !== fast.cur, st.streamServer == server {
+                return (existing, candidate)
             }
             let old = st.streamConn
-            var rawToken = UInt32.random(in: 1...UInt32.max)
-            if rawToken == st.streamToken {
-                rawToken = rawToken &+ 1
-                if rawToken == 0 { rawToken = 1 }
-            }
-            let token = rawToken
-            let initRTT = link.minRTTSeconds()
-            let initMSS = link.maxStreamPayload()
-            let sc = StreamConn(config: StreamConfig(
-                send: { [weak self] pkt in
-                    self?.sendStreamPacket(token: token, pkt: pkt) ?? false
-                },
-                maxPacket: { [weak self] in
-                    self?.maxStreamPacket() ?? 0
-                },
-                initialRTTSeconds: initRTT > 0 ? initRTT : 0.250,
-                initialMSS: initMSS > 0 ? initMSS : 1200,
-                tailRepair: true,
-                idleTimeoutSeconds: 110.0,
-                log: { [weak self] msg in
-                    self?.logger.log(msg)
-                }
-            ))
-            st.streamConn = sc
+            st.streamConn = candidate
             st.streamToken = token
             st.streamServer = server
-            return (sc, old)
+            return (candidate, old)
         }
-        result.oldToClose?.close()
+        result.toClose?.close()
         return result.conn
     }
 
     private func maxStreamPacket() -> Int {
-        stateLock.withLock { st in
-            guard st.running, case .udp = st.transport, let link = st.link else { return 0 }
-            return link.maxStreamPayload()
+        let link = stateLock.withLock { st -> TsubasaLink? in
+            guard st.running, case .udp = st.transport else { return nil }
+            return st.link
         }
+        return link?.maxStreamPayload() ?? 0
     }
 
     private func sendStreamPacket(token: UInt32, pkt: Data) -> Bool {
@@ -456,7 +476,7 @@ public final class TsubasaEngine: @unchecked Sendable {
         let logMeta = logger.meta()
         let headroom = currentProcessMemoryHeadroomMB()
 
-        let snap = stateLock.withLock { st -> (Bool, String, String, Int, TsubasaLink?, UInt64, UInt64, StreamStats?) in
+        let snap = stateLock.withLock { st -> (Bool, String, String, Int, TsubasaLink?, UInt64, UInt64, StreamConn?) in
             let up = st.running ? max(0, Int(Date().timeIntervalSince(st.startedAt))) : 0
             let trName: String
             if case .udp = st.transport, let l = st.link, l.hasCapability(TsubasaCrypto.capStream) {
@@ -464,7 +484,7 @@ public final class TsubasaEngine: @unchecked Sendable {
             } else {
                 trName = st.transport.name
             }
-            return (st.running, st.config?.name ?? "", trName, up, st.link, st.bytesUp, st.bytesDown, st.streamConn?.stats)
+            return (st.running, st.config?.name ?? "", trName, up, st.link, st.bytesUp, st.bytesDown, st.streamConn)
         }
         guard snap.0, let link = snap.4 else {
             return TelemetrySnapshot(
@@ -484,7 +504,7 @@ public final class TsubasaEngine: @unchecked Sendable {
 
         let (del, rec) = link.deliveryStats()
         let rep = link.repairStats()
-        let sStats = snap.7
+        let sStats = snap.7?.stats
         let linkRttMs = link.lastRTTSeconds() * 1000.0
         let linkMinRttMs = link.minRTTSeconds() * 1000.0
         let linkBwMbps = link.btlBwBytesPerSec() * 8.0 / 1_000_000.0
@@ -637,7 +657,7 @@ public final class TsubasaEngine: @unchecked Sendable {
             var toPing: StreamConn?
             var toClose: StreamConn?
             if let cur = st.streamConn {
-                if hasStreams && !cur.isClosed && st.streamServer == cfg.server {
+                if hasStreams && st.streamServer == cfg.server {
                     toPing = cur
                 } else {
                     toClose = cur

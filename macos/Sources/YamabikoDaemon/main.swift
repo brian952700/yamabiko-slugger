@@ -36,6 +36,10 @@ for sig in [SIGINT, SIGTERM] {
     signal(sig, SIG_IGN)
     let src = DispatchSource.makeSignalSource(signal: sig, queue: sigQueue)
     src.setEventHandler {
+        // Hard watchdog so SIGTERM during macOS shutdown/upgrade can never cause a shutdown stall.
+        DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + 3.0) {
+            _exit(0)
+        }
         controller.disconnect()
         server.stop()
         exit(0)
