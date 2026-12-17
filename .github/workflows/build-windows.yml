@@ -89,11 +89,9 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           Compress-Archive -Path "windows\dist\portable\*" -DestinationPath "windows\dist\Yamabiko-Windows-x64-Portable.zip" -Force
-          $iscc = Get-Command iscc -ErrorAction SilentlyContinue
-          if (-not $iscc) {
-            $iscc = Get-Item "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" -ErrorAction Stop
-          }
-          & $iscc.Source /DMyAppVersion=2.2.0 /DOutputName=Yamabiko-Windows-x64-Setup "windows\installer\yamabiko.iss"
+          $isccCmd = Get-Command iscc -ErrorAction SilentlyContinue
+          $isccPath = if ($isccCmd) { $isccCmd.Source } else { (Get-Item "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" -ErrorAction Stop).FullName }
+          & $isccPath /DMyAppVersion=2.2.0 /DOutputName=Yamabiko-Windows-x64-Setup "windows\installer\yamabiko.iss"
           Get-ChildItem "windows\dist\Yamabiko-Windows-*" | Format-Table Name, Length
 
       - name: Upload Windows x64 artifacts
