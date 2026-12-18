@@ -23,6 +23,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -107,11 +108,19 @@ func (s *Server) newServerStreams(ctx context.Context, k streamKey, ss *serverSe
 		if st.batch != nil {
 			sendBatch = func(pkts [][]byte) error { return s.sendStreamBatch(st, token, pkts) }
 		}
+		// Bound per-stream send buffer on low-memory hosts (detected via GOMEMLIMIT)
+		// so 16-32 concurrent speedtest streams never OOM a 512 MiB VPS, while high-RAM
+		// servers still get 4 MiB/stream (>=160 Mbps single-stream at 200ms RTT).
+		sendBuf := 4 << 20
+		if lim := debug.SetMemoryLimit(-1); lim > 0 && lim <= 256<<20 {
+			sendBuf = 1 << 20
+		}
 		st.conn = rstream.New(rstream.Config{
 			Client:      false,
 			Send:        func(p []byte) error { return s.sendStream(st, token, p) },
 			SendBatch:   sendBatch,
 			MaxPacket:   func() int { return st.cur.Load().link.MaxStreamPayload() },
+			SendBuffer:  sendBuf,
 			InitialRTT:  ss.link.MinRTT(),
 			IdleTimeout: streamIdle,
 			TailRepair:  !s.cfg.NoTailRepair,

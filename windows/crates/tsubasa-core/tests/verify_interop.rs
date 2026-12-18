@@ -1017,8 +1017,8 @@ async fn stream_wire_bbr_and_tail_fec_unit_tests() {
         );
     }
     assert!(bbr.filled);
-    bbr.fate_of(0, 54_000, false);
-    bbr.fate_of(0, 12_000, true);
+    bbr.fate_of(0, 164_000, false);
+    bbr.fate_of(0, 36_000, true);
     assert!(bbr.loss_factor() > 1.15);
 
     // 6. Tail-FEC receiver reconstruction via StreamConn (gen_coeffs_mixed 2-half decode + fRebuilt)

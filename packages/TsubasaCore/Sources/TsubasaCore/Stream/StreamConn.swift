@@ -69,9 +69,12 @@ public struct StreamConfig: Sendable {
         self.send = send
         self.maxPacket = maxPacket
         #if os(iOS)
-        self.streamWindow = 2 << 20
-        self.connWindow = 8 << 20
-        self.sendBuffer = 1 << 20
+        // Flow-control credit ceilings (NOT pre-allocated RAM): 6 MiB/stream (3 MiB refill
+        // headroom -> >160 Mbps single-stream even at 150ms RTT) and 16 MiB/conn, while
+        // `keepSegmentLocked` separately caps out-of-order RAM at 3 MiB/stream for Jetsam safety.
+        self.streamWindow = 6 << 20
+        self.connWindow = 16 << 20
+        self.sendBuffer = 2 << 20
         self.keepaliveSeconds = keepaliveSeconds ?? 25.0
         #else
         self.streamWindow = 8 << 20
@@ -303,9 +306,12 @@ public final class TsubasaStream: @unchecked Sendable {
         cond.lock()
         let result: NonBlockingReadResult
         if readQ.count > 0 {
+            let prev = consumed
             let out = readQ.read(maxBytes: maxBytes)
             consumed &+= UInt64(out.count)
-            if recvMax &- consumed < refillWindow / 2 {
+            // Signal connection when stream window reaches refill point OR every 256 KiB consumed
+            // so aggregate multi-stream `connRecvMax` refills never stall waiting on another packet.
+            if recvMax &- consumed < refillWindow / 2 || (prev >> 18) != (consumed >> 18) {
                 needSignal = true
             }
             result = .data(out)
@@ -494,8 +500,13 @@ public final class TsubasaStream: @unchecked Sendable {
     }
 
     private func keepSegmentLocked(off: UInt64, data: Data) {
-        // Bound out-of-order segments to stream receive window + margin
-        if segBytes + data.count > Int(StreamConfig.protocolInitialStreamWindow) {
+        // Bound out-of-order segments to keep iOS NEPacketTunnelProvider strictly within 50 MiB Jetsam.
+        #if os(iOS)
+        let oooCap = 3 << 20
+        #else
+        let oooCap = Int(StreamConfig.protocolInitialStreamWindow)
+        #endif
+        if segBytes + data.count > oooCap {
             return
         }
         let seg = OutOfOrderSegment(off: off, data: data)
@@ -870,8 +881,14 @@ public final class StreamConn: @unchecked Sendable {
             pingDue = true
         }
         let now: ContinuousClock.Instant = .now
+        var notifyByStream: [UInt64: @Sendable () -> Void] = [:]
         for pkt in inbound {
-            onPacket(pkt, now: now)
+            onPacket(pkt, now: now, notifyByStream: &notifyByStream)
+        }
+        // Fire each touched stream's observer ONCE per inbound batch (not 64× per batch),
+        // slashing iOS LocalTCPBridge dispatch & NEPacketTunnelFlow.writePackets XPC overhead.
+        for cb in notifyByStream.values {
+            cb()
         }
         let turnNow: ContinuousClock.Instant = .now
         onTimers(now: turnNow)
@@ -884,7 +901,7 @@ public final class StreamConn: @unchecked Sendable {
 
     // MARK: - Inbound Packet Handling
 
-    private func onPacket(_ packet: Data, now: ContinuousClock.Instant) {
+    private func onPacket(_ packet: Data, now: ContinuousClock.Instant, notifyByStream: inout [UInt64: @Sendable () -> Void]) {
         guard let (rxPN, frames) = StreamWireCodec.parsePacket(packet) else { return }
         lastRecv = now
         let dup = recvd.contains(rxPN)
@@ -926,17 +943,16 @@ public final class StreamConn: @unchecked Sendable {
         }
         if dup { return }
 
-        var notifyList: [@Sendable () -> Void] = []
         for f in frames {
             switch f.type {
             case .ack:
-                onAck(f, now: now, notifyList: &notifyList)
+                onAck(f, now: now, notifyByStream: &notifyByStream)
 
             case .repair:
                 if elicitedNoAck > 0 {
                     ackNow = true
                 }
-                tailOnRepair(f, now: now)
+                tailOnRepair(f, now: now, notifyByStream: &notifyByStream)
 
             case .rebuilt:
                 onRebuilt(first: f.off, bitmap: f.max)
@@ -956,7 +972,7 @@ public final class StreamConn: @unchecked Sendable {
                         resetStream(s, code: code)
                     }
                     if let notify {
-                        notifyList.append(notify)
+                        notifyByStream[f.id] = notify
                     }
                 }
 
@@ -987,10 +1003,7 @@ public final class StreamConn: @unchecked Sendable {
         }
 
         if !tailSets.isEmpty {
-            tailOnData(pn: rxPN, now: now)
-        }
-        for cb in notifyList {
-            cb()
+            tailOnData(pn: rxPN, now: now, notifyByStream: &notifyByStream)
         }
     }
 
@@ -1004,7 +1017,7 @@ public final class StreamConn: @unchecked Sendable {
 
     // MARK: - ACK, RTT & RFC 9002 Loss Detection
 
-    private func onAck(_ f: StreamWireFrame, now: ContinuousClock.Instant, notifyList: inout [@Sendable () -> Void]) {
+    private func onAck(_ f: StreamWireFrame, now: ContinuousClock.Instant, notifyByStream: inout [UInt64: @Sendable () -> Void]) {
         guard !f.ranges.isEmpty else { return }
         let largest = f.ranges[0].hi
         let lowest = f.ranges[f.ranges.count - 1].lo
@@ -1036,7 +1049,7 @@ public final class StreamConn: @unchecked Sendable {
             if newestAcked == nil || p.pn > newestAcked!.pn {
                 newestAcked = p
             }
-            onFramesAcked(p, notifyList: &notifyList)
+            onFramesAcked(p, notifyByStream: &notifyByStream)
         }
         guard ackedAny else { return }
 
@@ -1095,7 +1108,7 @@ public final class StreamConn: @unchecked Sendable {
         srtt = (7.0 * srtt + adj) / 8.0
     }
 
-    private func onFramesAcked(_ p: SentPacket, notifyList: inout [@Sendable () -> Void]) {
+    private func onFramesAcked(_ p: SentPacket, notifyByStream: inout [UInt64: @Sendable () -> Void]) {
         for f in p.frames {
             switch f.type {
             case .stream:
@@ -1108,7 +1121,7 @@ public final class StreamConn: @unchecked Sendable {
                         }
                         return s.releaseAckedLocked()
                     }
-                    if let obs { notifyList.append(obs) }
+                    if let obs { notifyByStream[f.id] = obs }
                 }
             case .open:
                 if let s = stream(for: f.id) {
@@ -1925,7 +1938,7 @@ public final class StreamConn: @unchecked Sendable {
         tailSentAt = now
     }
 
-    private func tailOnRepair(_ f: StreamWireFrame, now: ContinuousClock.Instant) {
+    private func tailOnRepair(_ f: StreamWireFrame, now: ContinuousClock.Instant, notifyByStream: inout [UInt64: @Sendable () -> Void]) {
         let k = f.max.nonzeroBitCount
         guard k > 0, k <= Self.tailMax, !f.data.isEmpty, (f.max & 1) != 0 else { return }
         var set = tailSets.first { $0.first == f.off && $0.bitmap == f.max }
@@ -1939,19 +1952,19 @@ public final class StreamConn: @unchecked Sendable {
         }
         guard let activeSet = set, f.data.count == activeSet.e, activeSet.repairs.count < 2 * k else { return }
         activeSet.repairs.append(TailRepair(seed: f.seed, coded: f.data))
-        tailDecode(activeSet, now: now)
+        tailDecode(activeSet, now: now, notifyByStream: &notifyByStream)
     }
 
-    private func tailOnData(pn: UInt64, now: ContinuousClock.Instant) {
+    private func tailOnData(pn: UInt64, now: ContinuousClock.Instant, notifyByStream: inout [UInt64: @Sendable () -> Void]) {
         let snapshot = tailSets
         for s in snapshot {
             if !s.repairs.isEmpty && pn >= s.first && pn < s.first &+ Self.tailSpan && (s.bitmap & (1 << (pn &- s.first))) != 0 {
-                tailDecode(s, now: now)
+                tailDecode(s, now: now, notifyByStream: &notifyByStream)
             }
         }
     }
 
-    private func tailDecode(_ set: TailSet, now: ContinuousClock.Instant) {
+    private func tailDecode(_ set: TailSet, now: ContinuousClock.Instant, notifyByStream: inout [UInt64: @Sendable () -> Void]) {
         let pns = set.covered()
         var missing = 0
         for num in pns {
@@ -2006,7 +2019,7 @@ public final class StreamConn: @unchecked Sendable {
             var full = Data(capacity: h0.count + h1.count)
             full.append(h0)
             full.append(h1)
-            onPacket(full, now: now)
+            onPacket(full, now: now, notifyByStream: &notifyByStream)
         }
     }
 

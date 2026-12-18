@@ -358,3 +358,42 @@ func TestProbeRTTEndsForASenderWithData(t *testing.T) {
 		t.Fatalf("600 ms with the window of ProbeRTT full: mode %v, want probe-bw", b.mode)
 	}
 }
+
+// In ProbeBW, when a 1.25x probe uncovers >=15% more bandwidth with no queue
+// and no congestion, BBR continues probing upward (1.25x -> 1.5x) rather than
+// dropping straight to Drain + 6 Cruise RTTs; once growth plateaus it drains.
+func TestProbeBWFastRampContinuesWhenBandwidthGrows(t *testing.T) {
+	b := probing(6e6)
+	b.minRTT = 60 * time.Millisecond
+	now := time.Unix(2000, 0)
+	b.cycleIdx = 0
+	b.pacingGain = 1.25
+	b.probeStartBw = 6e6
+	b.probeStreak = 0
+	b.cycleAt = now
+
+	// Round 1: bw grows +25% (6 -> 7.5 MB/s) with flat RTT -> continues probing at 1.25x.
+	now = now.Add(65 * time.Millisecond)
+	b.bw.update(1, 7.5e6)
+	b.roundMinRTT = 62 * time.Millisecond
+	b.advanceCycle(now, b.bdpGain(1.25))
+	if b.pacingGain != 1.25 || b.probeStreak != 1 {
+		t.Fatalf("after +25%% probe growth: gain=%.2f streak=%d, want 1.25 / 1", b.pacingGain, b.probeStreak)
+	}
+
+	// Round 2: bw grows +25% again (7.5 -> 9.5 MB/s) -> escalates to 1.5x.
+	now = now.Add(65 * time.Millisecond)
+	b.bw.update(2, 9.5e6)
+	b.advanceCycle(now, b.bdpGain(1.25))
+	if b.pacingGain != 1.5 || b.probeStreak != 2 {
+		t.Fatalf("after 2nd +25%% probe growth: gain=%.2f streak=%d, want 1.50 / 2", b.pacingGain, b.probeStreak)
+	}
+
+	// Round 3: bw plateaus (9.5 -> 9.8 MB/s, <15%) -> exits to Drain (0.75x).
+	now = now.Add(65 * time.Millisecond)
+	b.bw.update(3, 9.8e6)
+	b.advanceCycle(now, b.bdpGain(1.5))
+	if b.pacingGain != 0.75 || b.probeStreak != 0 {
+		t.Fatalf("after plateau: gain=%.2f streak=%d, want 0.75 / 0", b.pacingGain, b.probeStreak)
+	}
+}

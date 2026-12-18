@@ -92,6 +92,8 @@ pub struct StreamBBR {
     path_sampled: bool,
     cycle_idx: usize,
     cycle_at: Instant,
+    probe_start_bw: f64,
+    probe_streak: usize,
     probe_rtt_until: Option<Instant>,
     probe_rtt_from: u64,
 
@@ -117,7 +119,7 @@ impl StreamBBR {
     pub const PHASE_UNCOUNTED: u8 = 3;
 
     const HIGH_GAIN: f64 = 2.885;
-    const MAX_RANDOM_LOSS: f64 = 0.30;
+    const MAX_RANDOM_LOSS: f64 = 0.40;
     const LOSS_ROUND_PACKETS: usize = 32;
     const LOSS_ROUNDS_OVER: usize = 2;
     const ALIKE_SHARE: f64 = 0.6;
@@ -150,6 +152,8 @@ impl StreamBBR {
             path_sampled: false,
             cycle_idx: 2,
             cycle_at: now,
+            probe_start_bw: 0.0,
+            probe_streak: 0,
             probe_rtt_until: None,
             probe_rtt_from: 0,
             round_min_rtt: 0.0,
@@ -335,7 +339,7 @@ impl StreamBBR {
     }
 
     fn fold_fate(&mut self) {
-        let min_bytes = 65536.0;
+        let min_bytes = (self.bdp(1.0) / 2).clamp(65536, 512 * 1024) as f64;
         let d = self.fate[0];
         if d.delivered + d.lost >= min_bytes {
             let ld = d.lost / (d.delivered + d.lost);
@@ -409,18 +413,44 @@ impl StreamBBR {
     fn enter_probe_bw(&mut self, now: Instant) {
         self.mode = BbrMode::ProbeBw;
         self.cwnd_gain = 2.0;
-        self.cycle_idx = rand::thread_rng().gen_range(2..Self::PROBE_BW_GAINS.len());
+        self.cycle_idx = rand::thread_rng().gen_range(5..Self::PROBE_BW_GAINS.len());
         self.pacing_gain = Self::PROBE_BW_GAINS[self.cycle_idx];
+        self.probe_start_bw = 0.0;
+        self.probe_streak = 0;
         self.cycle_at = now;
     }
 
     fn advance_cycle(&mut self, now: Instant, inflight: usize) {
         let elapsed = now.saturating_duration_since(self.cycle_at).as_secs_f64() > self.min_rtt;
-        if self.pacing_gain == 1.25 {
-            if !elapsed || inflight < self.bdp(1.25) {
+        if self.pacing_gain > 1.0 {
+            if !elapsed || inflight < self.bdp(self.pacing_gain) {
                 return;
             }
-        } else if self.pacing_gain == 0.75 {
+            let queue_ok = self.min_rtt <= 0.0
+                || self.round_min_rtt <= 0.0
+                || self.round_min_rtt <= self.min_rtt * Self::STARTUP_QUEUE_RTT + 0.002;
+            if !self.congested
+                && queue_ok
+                && self.probe_start_bw > 0.0
+                && self.bw.max_value >= self.probe_start_bw * 1.15
+                && self.probe_streak < 6
+            {
+                self.probe_streak += 1;
+                self.probe_start_bw = self.bw.max_value;
+                if self.probe_streak >= 2 {
+                    self.pacing_gain = 1.5;
+                    self.cwnd_gain = 2.5;
+                } else {
+                    self.pacing_gain = 1.25;
+                    self.cwnd_gain = 2.25;
+                }
+                self.cycle_at = now;
+                return;
+            }
+            self.probe_streak = 0;
+            self.probe_start_bw = 0.0;
+            self.cwnd_gain = 2.0;
+        } else if self.pacing_gain < 1.0 {
             if !elapsed && inflight > self.bdp(1.0) {
                 return;
             }
@@ -429,6 +459,11 @@ impl StreamBBR {
         }
         self.cycle_idx = (self.cycle_idx + 1) % Self::PROBE_BW_GAINS.len();
         self.pacing_gain = Self::PROBE_BW_GAINS[self.cycle_idx];
+        self.cwnd_gain = 2.0;
+        if self.cycle_idx == 0 {
+            self.probe_start_bw = self.bw.max_value;
+            self.probe_streak = 0;
+        }
         self.cycle_at = now;
     }
 

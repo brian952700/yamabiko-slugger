@@ -23,12 +23,12 @@ public final class LocalTCPBridge: @unchecked Sendable {
     private static let ourWScale: UInt8 = 7 // 128x scale -> up to ~8 MiB window in 16-bit field
     #if os(iOS)
     private static let maxConnections = 512
-    private static let localRecvWindow = 256 * 1024
-    private static let maxLocalInFlight = 256 * 1024
-    #else
-    private static let maxConnections = 1024
     private static let localRecvWindow = 512 * 1024
     private static let maxLocalInFlight = 512 * 1024
+    #else
+    private static let maxConnections = 1024
+    private static let localRecvWindow = 1024 * 1024
+    private static let maxLocalInFlight = 1024 * 1024
     #endif
     private static let maxOutOfOrderSegs = 32
     private static let retxIntervalSec: Double = 0.080
@@ -83,10 +83,23 @@ public final class LocalTCPBridge: @unchecked Sendable {
         var sndNxt: UInt32
         var sndWnd: UInt32
         var txQueue: [TxSegment] = []
+        var txHead: Int = 0
         var txBytes: Int = 0
         var dupAckCount: Int = 0
         var lastFastRetxAt: ContinuousClock.Instant?
         var finQueuedToOS: Bool = false
+
+        var hasTxPending: Bool { txHead < txQueue.count }
+
+        func compactTxIfNeeded() {
+            if txHead >= txQueue.count {
+                txQueue.removeAll(keepingCapacity: true)
+                txHead = 0
+            } else if txHead >= 64 && txHead * 2 >= txQueue.count {
+                txQueue.removeFirst(txHead)
+                txHead = 0
+            }
+        }
 
         // OS -> Local (receiving upstream bytes from local OS TCP stack into TsubasaStream)
         var rcvNxt: UInt32
@@ -129,10 +142,23 @@ public final class LocalTCPBridge: @unchecked Sendable {
     private let deliverToTUN: @Sendable ([Data]) -> Void
     private let onByteCount: (@Sendable (UInt64, UInt64) -> Void)?
 
+    private enum TimerMode {
+        case off
+        case fast
+        case idle
+    }
+
+    private struct PendingStreamEvents {
+        var keys: Set<FlowKey> = []
+        var scheduled: Bool = false
+    }
+
     private let bridgeQueue = DispatchQueue(label: "com.yamabiko.tcpbridge", qos: .userInitiated)
     private let activeKeysLock = OSAllocatedUnfairLock(initialState: Set<FlowKey>())
+    private let pendingEventsLock = OSAllocatedUnfairLock(initialState: PendingStreamEvents())
     private var conns: [FlowKey: TCPConn] = [:]
     private var timer: DispatchSourceTimer?
+    private var timerMode: TimerMode = .off
     private var stopped: Bool = false
     private var ipIDCounter: UInt16 = UInt16.random(in: 1...UInt16.max)
 
@@ -163,10 +189,15 @@ public final class LocalTCPBridge: @unchecked Sendable {
 
     public func stop() {
         activeKeysLock.withLock { $0.removeAll() }
+        pendingEventsLock.withLock {
+            $0.keys.removeAll()
+            $0.scheduled = false
+        }
         bridgeQueue.sync {
             stopped = true
             timer?.cancel()
             timer = nil
+            timerMode = .off
             for (_, c) in conns {
                 c.stream.setEventObserver(nil)
                 c.stream.close()
@@ -253,7 +284,8 @@ public final class LocalTCPBridge: @unchecked Sendable {
         if let existing = conns[key] {
             if existing.state == .synReceived && existing.rcvNxt == seg.seq &+ 1 {
                 // Duplicate SYN: resend SYN-ACK
-                if let synAck = existing.txQueue.first {
+                if existing.hasTxPending {
+                    let synAck = existing.txQueue[existing.txHead]
                     out.append(buildSegment(conn: existing, seq: synAck.seq, flags: synAck.flags, options: synAck.options, payload: Data()))
                 }
                 return
@@ -307,10 +339,52 @@ public final class LocalTCPBridge: @unchecked Sendable {
         out.append(buildSegment(conn: conn, seq: tx.seq, flags: tx.flags, options: tx.options, payload: Data()))
 
         stream.setEventObserver { [weak self] in
-            self?.bridgeQueue.async {
-                self?.onStreamEvent(key: key)
+            self?.enqueueStreamEvent(key: key)
+        }
+    }
+
+    /// Coalesces rapid stream notifications (across one or many active flows) into a single
+    /// `bridgeQueue.async` turn and a single batched `deliverToTUN` XPC/utun write.
+    private func enqueueStreamEvent(key: FlowKey) {
+        let shouldDispatch = pendingEventsLock.withLock { st -> Bool in
+            st.keys.insert(key)
+            if st.scheduled { return false }
+            st.scheduled = true
+            return true
+        }
+        if shouldDispatch {
+            bridgeQueue.async { [weak self] in
+                self?.drainStreamEvents()
             }
         }
+    }
+
+    private func drainStreamEvents() {
+        let keys: [FlowKey] = pendingEventsLock.withLock { st in
+            let list = Array(st.keys)
+            st.keys.removeAll(keepingCapacity: true)
+            st.scheduled = false
+            return list
+        }
+        guard !stopped, !keys.isEmpty else { return }
+        var out: [Data] = []
+        out.reserveCapacity(64)
+        for key in keys {
+            guard let conn = conns[key] else { continue }
+            // 1. Flush any backpressured upstream bytes into TsubasaStream
+            let prevWnd = conn.lastAdvertisedWnd
+            flushPendingToStream(conn: conn)
+            let curWnd = advertisedRecvWindow(conn)
+            if prevWnd < ourMSS && curWnd >= Self.localRecvWindow / 2 {
+                out.append(buildSegment(conn: conn, seq: conn.sndNxt, flags: Self.flagACK, options: [], payload: Data()))
+            }
+            // 2. Pump new downstream bytes / EOF / reset from TsubasaStream -> local OS
+            _ = pumpStreamToOS(conn: conn, out: &out)
+        }
+        if !out.isEmpty {
+            deliverToTUN(out)
+        }
+        rescheduleTimer()
     }
 
     private func handleSegment(conn: TCPConn, seg: ParsedTCP, out: inout [Data]) {
@@ -330,30 +404,32 @@ public final class LocalTCPBridge: @unchecked Sendable {
             if Self.seqGT(seg.ack, conn.sndUna) && Self.seqLE(seg.ack, conn.sndNxt) {
                 conn.sndUna = seg.ack
                 conn.dupAckCount = 0
-                while let first = conn.txQueue.first {
+                while conn.hasTxPending {
+                    let first = conn.txQueue[conn.txHead]
                     let end = first.seq &+ first.seqLen
                     if Self.seqLE(end, conn.sndUna) {
                         conn.txBytes -= first.payload.count
-                        conn.txQueue.removeFirst()
+                        conn.txHead += 1
                     } else {
                         break
                     }
                 }
+                conn.compactTxIfNeeded()
                 if conn.state == .synReceived && Self.seqGE(conn.sndUna, conn.sndNxt) {
                     conn.state = .established
-                } else if conn.state == .finWait1 && conn.finQueuedToOS && conn.txQueue.isEmpty {
+                } else if conn.state == .finWait1 && conn.finQueuedToOS && !conn.hasTxPending {
                     conn.state = .timeWait
                     conn.closedAt = .now
                     return
-                } else if conn.state == .closing && conn.txQueue.isEmpty {
+                } else if conn.state == .closing && !conn.hasTxPending {
                     conn.state = .timeWait
                     conn.closedAt = .now
                     return
-                } else if conn.state == .lastAck && conn.txQueue.isEmpty {
+                } else if conn.state == .lastAck && !conn.hasTxPending {
                     tearDown(conn: conn, resetStream: false)
                     return
                 }
-            } else if seg.ack == conn.sndUna && seg.payload.isEmpty && !conn.txQueue.isEmpty {
+            } else if seg.ack == conn.sndUna && seg.payload.isEmpty && conn.hasTxPending {
                 // RFC 5681 3-DupACK fast retransmit: recover local iOS utun drops in <2ms
                 // instead of stalling for the RTO timer.
                 conn.dupAckCount += 1
@@ -363,9 +439,9 @@ public final class LocalTCPBridge: @unchecked Sendable {
                     if canRetx {
                         conn.dupAckCount = 0
                         conn.lastFastRetxAt = now
-                        var first = conn.txQueue[0]
+                        var first = conn.txQueue[conn.txHead]
                         first.sentAt = now
-                        conn.txQueue[0] = first
+                        conn.txQueue[conn.txHead] = first
                         out.append(buildSegment(conn: conn, seq: first.seq, flags: first.flags, options: first.options, payload: first.payload))
                     }
                 }
@@ -412,28 +488,6 @@ public final class LocalTCPBridge: @unchecked Sendable {
         if needAck && !sentDown {
             out.append(buildSegment(conn: conn, seq: conn.sndNxt, flags: Self.flagACK, options: [], payload: Data()))
         }
-    }
-
-    private func onStreamEvent(key: FlowKey) {
-        guard !stopped, let conn = conns[key] else { return }
-        var out: [Data] = []
-
-        // 1. Flush any backpressured upstream bytes into TsubasaStream
-        let prevWnd = conn.lastAdvertisedWnd
-        flushPendingToStream(conn: conn)
-        let curWnd = advertisedRecvWindow(conn)
-        // Send window update ACK if local receive window reopened significantly
-        if prevWnd < ourMSS && curWnd >= Self.localRecvWindow / 2 {
-            out.append(buildSegment(conn: conn, seq: conn.sndNxt, flags: Self.flagACK, options: [], payload: Data()))
-        }
-
-        // 2. Pump new downstream bytes / EOF / reset from TsubasaStream -> local OS
-        _ = pumpStreamToOS(conn: conn, out: &out)
-
-        if !out.isEmpty {
-            deliverToTUN(out)
-        }
-        rescheduleTimer()
     }
 
     private func acceptUpstreamBytes(conn: TCPConn, data: Data) {
@@ -521,7 +575,7 @@ public final class LocalTCPBridge: @unchecked Sendable {
         guard conn.state == .established || conn.state == .closeWait else { return false }
         var emittedAny = false
         var segsThisTurn = 0
-        let maxSegsPerTurn = 64
+        let maxSegsPerTurn = 128
 
         while segsThisTurn < maxSegsPerTurn {
             let maxWin = min(Int(conn.sndWnd), Self.maxLocalInFlight)
@@ -579,10 +633,7 @@ public final class LocalTCPBridge: @unchecked Sendable {
         if segsThisTurn == maxSegsPerTurn && conn.stream.bufferedReadBytes > 0 {
             let maxWin = min(Int(conn.sndWnd), Self.maxLocalInFlight)
             if maxWin - conn.txBytes > 0 {
-                let flowKey = conn.key
-                bridgeQueue.async { [weak self] in
-                    self?.onStreamEvent(key: flowKey)
-                }
+                enqueueStreamEvent(key: conn.key)
             }
         }
         return emittedAny
@@ -618,8 +669,8 @@ public final class LocalTCPBridge: @unchecked Sendable {
                 toDrop.append(conn)
                 continue
             }
-            if !conn.txQueue.isEmpty {
-                var first = conn.txQueue[0]
+            if conn.hasTxPending {
+                var first = conn.txQueue[conn.txHead]
                 if durationSeconds(now - first.sentAt) >= Self.retxIntervalSec {
                     if first.retries >= Self.maxRetxAttempts {
                         toDrop.append(conn)
@@ -627,7 +678,7 @@ public final class LocalTCPBridge: @unchecked Sendable {
                     }
                     first.retries += 1
                     first.sentAt = now
-                    conn.txQueue[0] = first
+                    conn.txQueue[conn.txHead] = first
                     out.append(buildSegment(conn: conn, seq: first.seq, flags: first.flags, options: first.options, payload: first.payload))
                 }
             }
@@ -644,23 +695,30 @@ public final class LocalTCPBridge: @unchecked Sendable {
 
     private func rescheduleTimer() {
         guard !stopped, let timer else { return }
+        let targetMode: TimerMode
         if conns.isEmpty {
-            timer.schedule(deadline: .distantFuture)
-            return
-        }
-        var needFast = false
-        for (_, c) in conns {
-            if !c.txQueue.isEmpty || c.state == .timeWait || c.state == .synReceived {
-                needFast = true
-                break
-            }
-        }
-        if needFast {
-            timer.schedule(deadline: .now() + .milliseconds(80), leeway: .milliseconds(10))
+            targetMode = .off
         } else {
+            var needFast = false
+            for (_, c) in conns {
+                if c.hasTxPending || c.state == .timeWait || c.state == .synReceived {
+                    needFast = true
+                    break
+                }
+            }
+            targetMode = needFast ? .fast : .idle
+        }
+        guard targetMode != timerMode else { return }
+        timerMode = targetMode
+        switch targetMode {
+        case .off:
+            timer.schedule(deadline: .distantFuture)
+        case .fast:
+            timer.schedule(deadline: .now() + .milliseconds(80), repeating: .milliseconds(80), leeway: .milliseconds(10))
+        case .idle:
             // All open connections are quietly established with 0 unacked local segments:
             // coarse 30s sweep preserves mobile battery.
-            timer.schedule(deadline: .now() + .seconds(30), leeway: .seconds(2))
+            timer.schedule(deadline: .now() + .seconds(30), repeating: .seconds(30), leeway: .seconds(2))
         }
     }
 

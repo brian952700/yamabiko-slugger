@@ -43,12 +43,12 @@ data class StreamStats(
 class StreamConfig(
     val send: (ByteArray) -> Boolean,
     val maxPacket: () -> Int,
-    /** Mobile refill window (2 MiB); protocol assumes initial 8 MiB until MAX_DATA refills. */
-    val streamWindow: Long = 2L shl 20,
-    /** Mobile connection refill window (8 MiB); protocol assumes initial 32 MiB. */
-    val connWindow: Long = 8L shl 20,
-    /** Mobile per-stream send buffer cap (1 MiB). */
-    val sendBuffer: Int = 1 shl 20,
+    /** Mobile refill window (6 MiB -> 3 MiB refill headroom); protocol assumes initial 8 MiB. */
+    val streamWindow: Long = 6L shl 20,
+    /** Mobile connection refill window (16 MiB); protocol assumes initial 32 MiB. */
+    val connWindow: Long = 16L shl 20,
+    /** Mobile per-stream send buffer cap (2 MiB). */
+    val sendBuffer: Int = 2 shl 20,
     val maxAckDelaySeconds: Double = 0.005,
     initialRTTSeconds: Double = 0.250,
     initialMSS: Int = 1200,

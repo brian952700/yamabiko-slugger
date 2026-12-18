@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Yamabiko / Tsubasa 自建节点一键部署脚本 (v1.2.6-yamabiko / Streams BBR + 双栈 TLS)
+# Yamabiko / Tsubasa 自建节点一键部署脚本 (v1.2.7-yamabiko / Streams BBR + 双栈 TLS)
 #
 # 功能特性:
 #   - 基于上游 AFK-in-RL/tsubasa (v1.0.0-rc.2.5) 自动应用 0 Hz 移动端空闲静默、TCP/TLS 伪装与批写加速、BBR 5G 抖动防护及小样本 FEC 保护补丁
@@ -30,7 +30,7 @@ set -euo pipefail
 # ---------- 默认参数 ----------
 TSUBASA_REPO="https://github.com/AFK-in-RL/tsubasa.git"
 TSUBASA_REF="v1.0.0-rc.2.5"
-BUILD_VERSION="1.2.6-yamabiko"
+BUILD_VERSION="1.2.7-yamabiko"
 FALLBACK_GO_VER="go1.27.5"
 
 BIN_PATH="/usr/local/bin/tsubasa-tun"
@@ -433,12 +433,31 @@ patch("relay/relay.go", [
      "\t\t\t_, _ = s.writeTo(ss, ss.link.EncodeFecCfg(r, int(loss*1e6)), peer)"),
 ])
 
-# 3b. internal/stream/bbr.go: 防止 5G 空闲抖动 (appLimited / 极小轮次) 过早退出 Startup 锁死低速
+# 3b. internal/stream/bbr.go:
+#     - 防止 5G 空闲抖动 (appLimited / 极小轮次) 过早退出 Startup 锁死低速
+#     - BDP 比例 foldFate 窗口 + maxRandomLoss=0.40 消除突发丢包下的误判 overdriven 死螺旋
+#     - BBRv3 风格 PROBE_UP 连续爬坡（实测吞吐增长 >=15% 且无排队/拥塞时持续探测，秒级拉满带宽）
 patch("internal/stream/bbr.go", [
+    ("\tcycleIdx      int\n\tcycleAt       time.Time\n\tprobeRTTUntil time.Time",
+     "\tcycleIdx      int\n\tcycleAt       time.Time\n\tprobeStartBw  float64\n\tprobeStreak   int\n\tprobeRTTUntil time.Time"),
+    ("\tmaxRandomLoss = 0.30  // the most random loss the rate makes up for",
+     "\tmaxRandomLoss = 0.40  // the most random loss the rate makes up for (1.67x max; still 1.0x when congested)"),
     ("\t\tb.checkFullPipe(rs)\n\t\tb.checkStartupQueue()\n\t\tb.roundMinRTT = 0",
      "\t\tb.checkFullPipe(rs)\n\t\tb.checkStartupQueue(rs, b.roundFate.delivered)\n\t\tb.roundMinRTT = 0"),
     ("func (b *bbr) checkStartupQueue() {\n\tif b.mode != bbrStartup || b.filled || b.hold || b.minRTT == 0 || b.roundMinRTT == 0 {\n\t\treturn\n\t}",
      "func (b *bbr) checkStartupQueue(rs rateSample, roundDelivered float64) {\n\tif b.mode != bbrStartup || b.filled || b.hold || b.minRTT == 0 || b.roundMinRTT == 0 {\n\t\treturn\n\t}\n\tif rs.appLimited || roundDelivered < float64(minCwndPackets*b.mss) {\n\t\tb.inflatedRound = 0\n\t\tb.pacingGain = bbrHighGain\n\t\treturn\n\t}"),
+    ("func (b *bbr) foldFate() {\n\tconst minBytes = 64 << 10",
+     "func (b *bbr) foldFate() {\n\tminBytes := float64(min(max(64<<10, b.bdp()/2), 512<<10))"),
+    ("func (b *bbr) enterProbeBW(now time.Time) {\n\tb.mode, b.cwndGain = bbrProbeBW, 2\n\tb.cycleIdx = 2 + b.rng.Intn(6) // start anywhere but the probe and the drain after it\n\tb.pacingGain = probeBWGains[b.cycleIdx]\n\tb.cycleAt = now\n}\n\nfunc (b *bbr) advanceCycle(now time.Time, inflight int) {\n\telapsed := now.Sub(b.cycleAt) > b.minRTT\n\tswitch b.pacingGain {\n\tcase 1.25:\n\t\tif !elapsed || inflight < b.bdpGain(1.25) {\n\t\t\treturn\n\t\t}\n\tcase 0.75:\n\t\tif !elapsed && inflight > b.bdp() {\n\t\t\treturn\n\t\t}\n\tdefault:\n\t\tif !elapsed {\n\t\t\treturn\n\t\t}\n\t}\n\tb.cycleIdx = (b.cycleIdx + 1) % len(probeBWGains)\n\tb.pacingGain = probeBWGains[b.cycleIdx]\n\tb.cycleAt = now\n}",
+     "func (b *bbr) enterProbeBW(now time.Time) {\n\tb.mode, b.cwndGain = bbrProbeBW, 2\n\tb.cycleIdx = 5 + b.rng.Intn(3)\n\tb.pacingGain = probeBWGains[b.cycleIdx]\n\tb.probeStartBw = 0\n\tb.probeStreak = 0\n\tb.cycleAt = now\n}\n\nfunc (b *bbr) advanceCycle(now time.Time, inflight int) {\n\telapsed := now.Sub(b.cycleAt) > b.minRTT\n\tswitch {\n\tcase b.pacingGain > 1:\n\t\tif !elapsed || inflight < b.bdpGain(b.pacingGain) {\n\t\t\treturn\n\t\t}\n\t\tqueueOK := b.minRTT == 0 || b.roundMinRTT == 0 || b.roundMinRTT <= time.Duration(float64(b.minRTT)*startupQueueRTT)+2*time.Millisecond\n\t\tif !b.congested && queueOK && b.probeStartBw > 0 && b.bw.get() >= b.probeStartBw*1.15 && b.probeStreak < 6 {\n\t\t\tb.probeStreak++\n\t\t\tb.probeStartBw = b.bw.get()\n\t\t\tif b.probeStreak >= 2 {\n\t\t\t\tb.pacingGain = 1.5\n\t\t\t\tb.cwndGain = 2.5\n\t\t\t} else {\n\t\t\t\tb.pacingGain = 1.25\n\t\t\t\tb.cwndGain = 2.25\n\t\t\t}\n\t\t\tb.cycleAt = now\n\t\t\treturn\n\t\t}\n\t\tb.probeStreak = 0\n\t\tb.probeStartBw = 0\n\t\tb.cwndGain = 2\n\tcase b.pacingGain < 1:\n\t\tif !elapsed && inflight > b.bdp() {\n\t\t\treturn\n\t\t}\n\tdefault:\n\t\tif !elapsed {\n\t\t\treturn\n\t\t}\n\t}\n\tb.cycleIdx = (b.cycleIdx + 1) % len(probeBWGains)\n\tb.pacingGain = probeBWGains[b.cycleIdx]\n\tb.cwndGain = 2\n\tif b.cycleIdx == 0 {\n\t\tb.probeStartBw = b.bw.get()\n\t\tb.probeStreak = 0\n\t}\n\tb.cycleAt = now\n}"),
+])
+
+# 3c. relay/streams.go: 按 GOMEMLIMIT 自适应单流 SendBuffer（<=256MiB VPS 限 1MiB 防并发测速 OOM，高内存服 4MiB）
+patch("relay/streams.go", [
+    ("\t\"os\"\n\t\"strings\"",
+     "\t\"os\"\n\t\"runtime/debug\"\n\t\"strings\""),
+    ("\t\tst.conn = rstream.New(rstream.Config{\n\t\t\tClient:      false,\n\t\t\tSend:        func(p []byte) error { return s.sendStream(st, token, p) },\n\t\t\tSendBatch:   sendBatch,\n\t\t\tMaxPacket:   func() int { return st.cur.Load().link.MaxStreamPayload() },",
+     "\t\tsendBuf := 4 << 20\n\t\tif lim := debug.SetMemoryLimit(-1); lim > 0 && lim <= 256<<20 {\n\t\t\tsendBuf = 1 << 20\n\t\t}\n\t\tst.conn = rstream.New(rstream.Config{\n\t\t\tClient:      false,\n\t\t\tSend:        func(p []byte) error { return s.sendStream(st, token, p) },\n\t\t\tSendBatch:   sendBatch,\n\t\t\tMaxPacket:   func() int { return st.cur.Load().link.MaxStreamPayload() },\n\t\t\tSendBuffer:  sendBuf,"),
 ])
 
 # 4. relay/masquerade.go + relay/stream.go + streamconn/streamconn.go + cmd/tsubasa-tun/main.go:

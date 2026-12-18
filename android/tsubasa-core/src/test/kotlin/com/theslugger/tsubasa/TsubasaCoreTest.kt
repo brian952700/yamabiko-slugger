@@ -450,8 +450,8 @@ class TsubasaCoreTest {
                 bbr.mode == com.theslugger.tsubasa.stream.StreamBBR.Mode.PROBE_BW
         )
         // Random loss during phase 0 (appLimited / drain / gain<1) -> compensates by 1/(1-p)
-        // Interleave packet-sized samples so foldFate() sees true 10% random loss across the 64 KiB window.
-        for (i in 0 until 70) {
+        // Interleave packet-sized samples across the BDP-scaled fold window (~100 KiB at 10 MB/s * 20ms).
+        for (i in 0 until 120) {
             bbr.fateOf(0, 1000, lost = (i % 10 == 0))
         }
         assertTrue(bbr.lossFactor() > 1.09 && bbr.lossFactor() < 1.13, "Expected ~1.111 loss factor, got ${bbr.lossFactor()}")

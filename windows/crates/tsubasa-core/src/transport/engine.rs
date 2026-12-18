@@ -140,7 +140,7 @@ pub struct TsubasaEngine {
 }
 
 impl TsubasaEngine {
-    pub const ENGINE_VERSION: &'static str = "2.2.6-rust";
+    pub const ENGINE_VERSION: &'static str = "2.2.7-rust";
 
     pub fn new(rt: tokio::runtime::Handle) -> Arc<Self> {
         Arc::new_cyclic(|weak| Self {

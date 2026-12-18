@@ -78,13 +78,13 @@ final class UDPSocketSlot: @unchecked Sendable {
         var nosigpipe: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &nosigpipe, socklen_t(MemoryLayout<Int32>.size))
 
-        // Platform-tuned UDP socket buffer sizing:
-        // On iOS NEPacketTunnelProvider (50 MiB Jetsam ceiling), keep per-path socket buffers lean
-        // (512 KiB × 4 paths = 2 MiB total); on macOS use up to 2 MiB per path.
+        // Platform-tuned UDP socket buffer sizing (kernel mbuf budget, NOT userspace Jetsam RSS):
+        // Single steady StreamConn path carries 100% of TCP speedtest traffic, so give iOS up to
+        // 2 MiB to absorb 120-200 Mbps BBR Startup/ProbeBW bursts without kernel socket drops.
         #if os(iOS)
-        let bufLadder = [512 << 10, 256 << 10]
-        #else
         let bufLadder = [2 << 20, 1 << 20, 512 << 10]
+        #else
+        let bufLadder = [4 << 20, 2 << 20, 1 << 20, 512 << 10]
         #endif
         for sz in bufLadder {
             var val = Int32(sz)
@@ -140,11 +140,11 @@ final class UDPSocketSlot: @unchecked Sendable {
             guard let self else { return }
             autoreleasepool {
                 var batch: [Data] = []
-                batch.reserveCapacity(32)
-                // Drain immediately-queued datagrams in one wakeup (up to 64 per batch)
-                // and forward them as a single batch so downstream NEPacketTunnelFlow writes
-                // execute 1 batched call instead of 64 individual ObjC/XPC transitions.
-                for _ in 0..<64 {
+                batch.reserveCapacity(64)
+                // Drain immediately-queued datagrams in one wakeup (up to 128 per batch)
+                // and forward them as a single batch so downstream StreamConn + LocalTCPBridge
+                // + NEPacketTunnelFlow writes execute 1 batched transition instead of 128.
+                for _ in 0..<128 {
                     let n = recvBox.bytes.withUnsafeMutableBytes { raw in
                         Darwin.recv(self.fd, raw.baseAddress, raw.count, 0)
                     }

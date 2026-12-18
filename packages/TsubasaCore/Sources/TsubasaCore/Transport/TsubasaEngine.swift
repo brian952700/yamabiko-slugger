@@ -12,7 +12,7 @@ import os
 /// - Apple NE lifecycle hooks: `handleNetworkPathChange()`, `handleSleep()`, `handleWake()`
 /// - Fixed-cap 120-line circular ring logger + `os.Logger`, split telemetry vs logs IPC
 public final class TsubasaEngine: @unchecked Sendable {
-    public static let engineVersion = "2.2.6-swift"
+    public static let engineVersion = "2.2.7-swift"
 
     /// Seconds of data silence before shifting the 25ms fast timer to 0 Hz (`.distantFuture`)
     /// and pausing background port-hopping so iOS/macOS CPUs and 5G radios can deep-sleep.

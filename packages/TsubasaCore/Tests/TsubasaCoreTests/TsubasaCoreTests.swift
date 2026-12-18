@@ -275,7 +275,7 @@ final class TsubasaCoreTests: XCTestCase {
     }
 
     func testSinglePathCanaryProbeReqAndVersion() throws {
-        XCTAssertEqual(TsubasaEngine.engineVersion, "2.2.6-swift")
+        XCTAssertEqual(TsubasaEngine.engineVersion, "2.2.7-swift")
 
         let req = try FrameCodec.buildProbeReq(gen: 0, specs: [ProbeSpec(size: 64, count: 2)])
         let parsedReq = try FrameCodec.parse(req)

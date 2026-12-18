@@ -9,7 +9,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OUT_DIR="$SCRIPT_DIR/dist"
 APP_BUNDLE="$OUT_DIR/Yamabiko.app"
-VERSION="${YAMABIKO_VERSION:-2.2.6}"
+VERSION="${YAMABIKO_VERSION:-2.2.7}"
 BUILD_NUM="${YAMABIKO_BUILD:-25}"
 BUNDLE_ID="${MAC_BUNDLE_ID:-com.theslugger.yamabiko.mac}"
 INSTALL_APP=false

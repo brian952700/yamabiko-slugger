@@ -71,7 +71,7 @@ internal class StreamBBR(mssRaw: Int, nowNanos: Long = System.nanoTime()) {
         const val PHASE_UNCOUNTED = 3
 
         private const val HIGH_GAIN = 2.885
-        private const val MAX_RANDOM_LOSS = 0.30
+        private const val MAX_RANDOM_LOSS = 0.40
         private const val LOSS_ROUND_PACKETS = 32
         private const val LOSS_ROUNDS_OVER = 2
         private const val ALIKE_SHARE = 0.6
@@ -108,6 +108,8 @@ internal class StreamBBR(mssRaw: Int, nowNanos: Long = System.nanoTime()) {
     private var pathSampled: Boolean = false
     private var cycleIdx: Int = 2
     private var cycleAtNanos = nowNanos
+    private var probeStartBw: Double = 0.0
+    private var probeStreak: Int = 0
     private var probeRTTUntilNanos: Long? = null
     private var probeRTTFrom: Long = 0L
 
@@ -269,7 +271,7 @@ internal class StreamBBR(mssRaw: Int, nowNanos: Long = System.nanoTime()) {
     }
 
     private fun foldFate() {
-        val minBytes = 65536.0
+        val minBytes = minOf(maxOf(65536, bdp() / 2), 512 * 1024).toDouble()
         val d = fate[0]
         if (d.delivered + d.lost >= minBytes) {
             val ld = d.lost / (d.delivered + d.lost)
@@ -325,20 +327,47 @@ internal class StreamBBR(mssRaw: Int, nowNanos: Long = System.nanoTime()) {
     private fun enterProbeBW(nowNanos: Long) {
         mode = Mode.PROBE_BW
         cwndGain = 2.0
-        cycleIdx = Random.nextInt(2, PROBE_BW_GAINS.size)
+        cycleIdx = Random.nextInt(5, PROBE_BW_GAINS.size)
         pacingGain = PROBE_BW_GAINS[cycleIdx]
+        probeStartBw = 0.0
+        probeStreak = 0
         cycleAtNanos = nowNanos
     }
 
     private fun advanceCycle(nowNanos: Long, inflight: Int) {
         val elapsed = (nowNanos - cycleAtNanos) * 1e-9 > minRTT
-        when (pacingGain) {
-            1.25 -> if (!elapsed || inflight < bdp(1.25)) return
-            0.75 -> if (!elapsed && inflight > bdp()) return
+        when {
+            pacingGain > 1.0 -> {
+                if (!elapsed || inflight < bdp(pacingGain)) return
+                val queueOK = minRTT <= 0.0 || roundMinRTT <= 0.0 ||
+                    roundMinRTT <= minRTT * STARTUP_QUEUE_RTT + 0.002
+                if (!congested && queueOK && probeStartBw > 0.0 && bw.maxValue >= probeStartBw * 1.15 && probeStreak < 6) {
+                    probeStreak += 1
+                    probeStartBw = bw.maxValue
+                    if (probeStreak >= 2) {
+                        pacingGain = 1.5
+                        cwndGain = 2.5
+                    } else {
+                        pacingGain = 1.25
+                        cwndGain = 2.25
+                    }
+                    cycleAtNanos = nowNanos
+                    return
+                }
+                probeStreak = 0
+                probeStartBw = 0.0
+                cwndGain = 2.0
+            }
+            pacingGain < 1.0 -> if (!elapsed && inflight > bdp()) return
             else -> if (!elapsed) return
         }
         cycleIdx = (cycleIdx + 1) % PROBE_BW_GAINS.size
         pacingGain = PROBE_BW_GAINS[cycleIdx]
+        cwndGain = 2.0
+        if (cycleIdx == 0) {
+            probeStartBw = bw.maxValue
+            probeStreak = 0
+        }
         cycleAtNanos = nowNanos
     }
 

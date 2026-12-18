@@ -32,6 +32,8 @@ type bbr struct {
 	pathSampled   bool // the estimate holds a sample that was not application-limited
 	cycleIdx      int
 	cycleAt       time.Time
+	probeStartBw  float64 // bw when the current ProbeBW probe-up phase began
+	probeStreak   int     // consecutive successful probe-up rounds (BBRv3-style fast ramp)
 	probeRTTUntil time.Time
 	probeRTTFrom  uint64 // the round its time began in
 	rng           *rand.Rand
@@ -77,7 +79,7 @@ const (
 
 const (
 	bbrHighGain   = 2.885 // 2/ln 2: the gain that doubles the rate each round
-	maxRandomLoss = 0.30  // the most random loss the rate makes up for
+	maxRandomLoss = 0.40  // the most random loss the rate makes up for (1.67x max; still 1.0x when congested)
 	// A round that loses more than it delivers, of this many packets at
 	// least, is beyond any loss the rate makes up for; startup is over its
 	// path when lossRoundsOver such rounds running delivered alike.
@@ -287,7 +289,10 @@ func (b *bbr) fateOf(phase uint8, bytes int, lost bool) {
 // stops. (The probe above the rate is left out: there, a queue overflowing is
 // how the ceiling is found.)
 func (b *bbr) foldFate() {
-	const minBytes = 64 << 10
+	// Scale the folding bucket with BDP (64 KiB floor, 512 KiB cap) so high-rate
+	// paths (~50-200 Mbit/s) average across ~0.5 RTT instead of 5 ms micro-bursts
+	// that falsely trip `congested` on bursty WAN/cellular random loss.
+	minBytes := float64(min(max(64<<10, b.bdp()/2), 512<<10))
 	if d := b.fate[0]; d.delivered+d.lost >= minBytes {
 		ld := d.lost / (d.delivered + d.lost)
 		if b.fateRuns == 0 {
@@ -374,19 +379,44 @@ func (b *bbr) checkFullPipe(rs rateSample) {
 
 func (b *bbr) enterProbeBW(now time.Time) {
 	b.mode, b.cwndGain = bbrProbeBW, 2
-	b.cycleIdx = 2 + b.rng.Intn(6) // start anywhere but the probe and the drain after it
+	// Cruise 1-3 RTTs (indices 5..7) to fold initial fate samples before the first
+	// upward probe, rather than waiting up to 6 RTTs after an early startup exit.
+	b.cycleIdx = 5 + b.rng.Intn(3)
 	b.pacingGain = probeBWGains[b.cycleIdx]
+	b.probeStartBw = 0
+	b.probeStreak = 0
 	b.cycleAt = now
 }
 
 func (b *bbr) advanceCycle(now time.Time, inflight int) {
 	elapsed := now.Sub(b.cycleAt) > b.minRTT
-	switch b.pacingGain {
-	case 1.25:
-		if !elapsed || inflight < b.bdpGain(1.25) {
+	switch {
+	case b.pacingGain > 1:
+		if !elapsed || inflight < b.bdpGain(b.pacingGain) {
 			return
 		}
-	case 0.75:
+		// BBRv3-style PROBE_UP continuation: if probing above the estimate actually
+		// delivered >=15% more bandwidth with no congestion and no growing queue,
+		// keep probing upward instead of sleeping for 6 idle Cruise RTTs.
+		queueOK := b.minRTT == 0 || b.roundMinRTT == 0 ||
+			b.roundMinRTT <= time.Duration(float64(b.minRTT)*startupQueueRTT)+2*time.Millisecond
+		if !b.congested && queueOK && b.probeStartBw > 0 && b.bw.get() >= b.probeStartBw*1.15 && b.probeStreak < 6 {
+			b.probeStreak++
+			b.probeStartBw = b.bw.get()
+			if b.probeStreak >= 2 {
+				b.pacingGain = 1.5
+				b.cwndGain = 2.5
+			} else {
+				b.pacingGain = 1.25
+				b.cwndGain = 2.25
+			}
+			b.cycleAt = now
+			return
+		}
+		b.probeStreak = 0
+		b.probeStartBw = 0
+		b.cwndGain = 2
+	case b.pacingGain < 1:
 		if !elapsed && inflight > b.bdp() {
 			return
 		}
@@ -397,6 +427,11 @@ func (b *bbr) advanceCycle(now time.Time, inflight int) {
 	}
 	b.cycleIdx = (b.cycleIdx + 1) % len(probeBWGains)
 	b.pacingGain = probeBWGains[b.cycleIdx]
+	b.cwndGain = 2
+	if b.cycleIdx == 0 {
+		b.probeStartBw = b.bw.get()
+		b.probeStreak = 0
+	}
 	b.cycleAt = now
 }
 

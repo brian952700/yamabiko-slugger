@@ -55,7 +55,7 @@ final class StreamBBR {
     static let phaseUncounted: UInt8 = 3
 
     private static let highGain: Double = 2.885
-    private static let maxRandomLoss: Double = 0.30
+    private static let maxRandomLoss: Double = 0.40
     private static let lossRoundPackets = 32
     private static let lossRoundsOver = 2
     private static let alikeShare: Double = 0.6
@@ -87,6 +87,8 @@ final class StreamBBR {
     private var pathSampled: Bool = false
     private var cycleIdx: Int = 2
     private var cycleAt: ContinuousClock.Instant = .now
+    private var probeStartBw: Double = 0
+    private var probeStreak: Int = 0
     private var probeRTTUntil: ContinuousClock.Instant?
     private var probeRTTFrom: UInt64 = 0
 
@@ -258,7 +260,7 @@ final class StreamBBR {
     }
 
     private func foldFate() {
-        let minBytes = 65536.0
+        let minBytes = Double(min(max(65536, bdp() / 2), 512 * 1024))
         let d = fate[0]
         if d.delivered + d.lost >= minBytes {
             let ld = d.lost / (d.delivered + d.lost)
@@ -308,22 +310,47 @@ final class StreamBBR {
     private func enterProbeBW(now: ContinuousClock.Instant) {
         mode = .probeBW
         cwndGain = 2.0
-        cycleIdx = Int.random(in: 2..<Self.probeBWGains.count)
+        cycleIdx = Int.random(in: 5..<Self.probeBWGains.count)
         pacingGain = Self.probeBWGains[cycleIdx]
+        probeStartBw = 0
+        probeStreak = 0
         cycleAt = now
     }
 
     private func advanceCycle(now: ContinuousClock.Instant, inflight: Int) {
         let elapsed = durationSeconds(now - cycleAt) > minRTT
-        if pacingGain == 1.25 {
-            if !elapsed || inflight < bdp(gain: 1.25) { return }
-        } else if pacingGain == 0.75 {
+        if pacingGain > 1.0 {
+            if !elapsed || inflight < bdp(gain: pacingGain) { return }
+            let queueOK = minRTT <= 0 || roundMinRTT <= 0
+                || roundMinRTT <= minRTT * Self.startupQueueRTT + 0.002
+            if !congested && queueOK && probeStartBw > 0 && bw.maxValue >= probeStartBw * 1.15 && probeStreak < 6 {
+                probeStreak += 1
+                probeStartBw = bw.maxValue
+                if probeStreak >= 2 {
+                    pacingGain = 1.5
+                    cwndGain = 2.5
+                } else {
+                    pacingGain = 1.25
+                    cwndGain = 2.25
+                }
+                cycleAt = now
+                return
+            }
+            probeStreak = 0
+            probeStartBw = 0
+            cwndGain = 2.0
+        } else if pacingGain < 1.0 {
             if !elapsed && inflight > bdp() { return }
         } else {
             if !elapsed { return }
         }
         cycleIdx = (cycleIdx + 1) % Self.probeBWGains.count
         pacingGain = Self.probeBWGains[cycleIdx]
+        cwndGain = 2.0
+        if cycleIdx == 0 {
+            probeStartBw = bw.maxValue
+            probeStreak = 0
+        }
         cycleAt = now
     }
 
