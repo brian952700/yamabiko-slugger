@@ -527,11 +527,12 @@ final class TsubasaCoreTests: XCTestCase {
             XCTAssertTrue(dupRes.accepted, "Duplicate OOO segment must be deduplicated cleanly")
         }
 
-        // Fill OOO buffer right up to oooCapBytes, then confirm overflow returns accepted=false
-        // without advancing recvHigh so StreamConn never ACKs unstored bytes.
+        // Allow recvMax beyond oooCapBytes (mirrors iOS initial 8 MiB handshake window vs 4 MiB oooCap)
+        // so overflow hits oooCapBytes rather than flow-control reset, and confirm accepted=false.
+        let cap = s.oooCapBytes
+        s.withLock { s.recvMax = UInt64(cap) + 1_000_000 }
         let bigChunk = Data(repeating: 0xCD, count: 65536)
         var off: UInt64 = 100_000 + 65536 // leave a gap at recvNext = 4096, after the 64 KiB deduped segment
-        let cap = s.oooCapBytes
         var stored = dupChunk.count
         while stored + bigChunk.count <= cap {
             let res = s.ingestData(off: off, data: bigChunk, fin: false)
@@ -598,7 +599,7 @@ final class TsubasaCoreTests: XCTestCase {
             return Data(b)
         }
 
-        struct CapturedPkt {
+        struct CapturedPkt: Sendable {
             let seq: UInt32
             let ack: UInt32
             let flags: UInt8
@@ -609,7 +610,7 @@ final class TsubasaCoreTests: XCTestCase {
             let tsEcr: UInt32?
         }
 
-        func inspect(_ pkt: Data) -> CapturedPkt {
+        let inspect: @Sendable (Data) -> CapturedPkt = { pkt in
             let ihl = Int(pkt[0] & 0x0F) * 4
             let total = Int((UInt16(pkt[2]) << 8) | UInt16(pkt[3]))
             let tcpHdr = Int((pkt[ihl + 12] >> 4) & 0x0F) * 4

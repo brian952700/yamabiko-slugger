@@ -264,8 +264,10 @@ final class StreamBBR {
             fate[idx].lost -= b
             fate[idx].delivered += b
         } else if idx == 1 && cruiseRuns > 0 {
-            // Spurious losses already folded into `lossUp`: gently relax the EWMA back toward `lossDown`.
-            lossUp = max(lossDown, lossUp * 0.75)
+            // Spurious losses already folded into `lossUp`: subtract the rolled-back share
+            // relative to the folding bucket size so jitter bursts clear false `congested`.
+            let minBytes = Double(min(max(65536, bdp() / 2), 512 * 1024))
+            lossUp = max(lossDown, lossUp - b / minBytes)
         }
         foldFate()
     }
