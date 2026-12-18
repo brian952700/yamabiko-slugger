@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Yamabiko / Tsubasa 自建节点一键部署脚本 (v1.2.5-yamabiko / Streams BBR + 双栈 TLS)
+# Yamabiko / Tsubasa 自建节点一键部署脚本 (v1.2.6-yamabiko / Streams BBR + 双栈 TLS)
 #
 # 功能特性:
-#   - 基于上游 AFK-in-RL/tsubasa (v1.0.0-rc.2.5) 自动应用 0 Hz 移动端空闲静默省电补丁与 TCP/TLS 伪装补丁
+#   - 基于上游 AFK-in-RL/tsubasa (v1.0.0-rc.2.5) 自动应用 0 Hz 移动端空闲静默、TCP/TLS 伪装与批写加速、BBR 5G 抖动防护及小样本 FEC 保护补丁
 #   - 开启 -streams (端到端 BBR + Tail-FEC)、-multi (多设备)、-fec (HARQ)、-obfs (QUIC 混淆)
 #   - 自动配置持久化 nftables UDP 端口跳跃 (默认 15000-15999 -> :15300)
 #   - 默认自动生成自签 ECDSA P-256 证书 (/etc/tsubasa/tls/server.{crt,key})，开箱即用 UDP + TCP/TLS 双栈回落 + HTTP 伪装
@@ -30,7 +30,7 @@ set -euo pipefail
 # ---------- 默认参数 ----------
 TSUBASA_REPO="https://github.com/AFK-in-RL/tsubasa.git"
 TSUBASA_REF="v1.0.0-rc.2.5"
-BUILD_VERSION="1.2.5-yamabiko"
+BUILD_VERSION="1.2.6-yamabiko"
 FALLBACK_GO_VER="go1.27.5"
 
 BIN_PATH="/usr/local/bin/tsubasa-tun"
@@ -416,12 +416,29 @@ patch("relay/relay.go", [
      "\t\t\tif announceLeft > 0 && !ss.link.PQPending() && ss.link.Received() {\n\t\t\t\tannounceLeft--\n\t\t\t\t_, _ = s.writeTo(ss, ss.link.EncodeFecCfg(s.cfg.FEC.minR(), 0), peer)\n\t\t\t}"),
     ("\t\tcase <-adapt.C:\n\t\t\tpeer, _ := ss.snapshot()\n\t\t\tif peer == nil {\n\t\t\t\tcontinue\n\t\t\t}",
      "\t\tcase <-adapt.C:\n\t\t\tpeer, _ := ss.snapshot()\n\t\t\tif peer == nil || ss.link.PQPending() || !ss.link.Received() {\n\t\t\t\tcontinue\n\t\t\t}"),
+    ("\t\t\tr := s.cfg.FEC.redundancyFor(loss, symbols, k, s.cfg.FEC.minR())",
+     "\t\t\tvar r int\n"
+     "\t\t\tif symbols < 8 {\n"
+     "\t\t\t\tr = s.cfg.FEC.minR()\n"
+     "\t\t\t} else if symbols < 32 {\n"
+     "\t\t\t\tr = min(s.cfg.FEC.redundancyFor(loss, 0, k, s.cfg.FEC.minR()), min(2, s.cfg.FEC.maxR()))\n"
+     "\t\t\t} else {\n"
+     "\t\t\t\tr = s.cfg.FEC.redundancyFor(loss, symbols, k, s.cfg.FEC.minR())\n"
+     "\t\t\t}"),
     ("\t\t\t_, _ = s.writeTo(ss, ss.link.EncodeFecCfg(r, int(loss*1e6)), peer)",
      "\t\t\tlastData := ss.link.LastDataTime()\n\t\t\tidle := lastData.IsZero() || time.Since(lastData) >= serverQuietIdle\n"
      "\t\t\tvar lastDataNS int64\n\t\t\tif !lastData.IsZero() { lastDataNS = lastData.UnixNano() }\n"
      "\t\t\tif hasSentAdapt && idle && r == lastSentR && lastDataNS == lastSentDataNS { continue }\n"
      "\t\t\thasSentAdapt, lastSentR, lastSentDataNS = true, r, lastDataNS\n"
      "\t\t\t_, _ = s.writeTo(ss, ss.link.EncodeFecCfg(r, int(loss*1e6)), peer)"),
+])
+
+# 3b. internal/stream/bbr.go: 防止 5G 空闲抖动 (appLimited / 极小轮次) 过早退出 Startup 锁死低速
+patch("internal/stream/bbr.go", [
+    ("\t\tb.checkFullPipe(rs)\n\t\tb.checkStartupQueue()\n\t\tb.roundMinRTT = 0",
+     "\t\tb.checkFullPipe(rs)\n\t\tb.checkStartupQueue(rs, b.roundFate.delivered)\n\t\tb.roundMinRTT = 0"),
+    ("func (b *bbr) checkStartupQueue() {\n\tif b.mode != bbrStartup || b.filled || b.hold || b.minRTT == 0 || b.roundMinRTT == 0 {\n\t\treturn\n\t}",
+     "func (b *bbr) checkStartupQueue(rs rateSample, roundDelivered float64) {\n\tif b.mode != bbrStartup || b.filled || b.hold || b.minRTT == 0 || b.roundMinRTT == 0 {\n\t\treturn\n\t}\n\tif rs.appLimited || roundDelivered < float64(minCwndPackets*b.mss) {\n\t\tb.inflatedRound = 0\n\t\tb.pacingGain = bbrHighGain\n\t\treturn\n\t}"),
 ])
 
 # 4. relay/masquerade.go + relay/stream.go + streamconn/streamconn.go + cmd/tsubasa-tun/main.go:
@@ -545,6 +562,30 @@ func (s *StreamServer) serveMasquerade(ctx context.Context, conn net.Conn, pre [
 patch("relay/stream.go", [
     ('\t"crypto/tls"\n\t"errors"\n\t"fmt"',
      '\t"crypto/tls"\n\t"encoding/binary"\n\t"errors"\n\t"fmt"\n\t"io"'),
+    ('func (s *StreamServer) serve(ctx context.Context, conn net.Conn) {\n\tdefer conn.Close()',
+     'func tuneStreamConn(conn net.Conn) {\n'
+     '\traw := conn\n'
+     '\tif tc, ok := conn.(*tls.Conn); ok { raw = tc.NetConn() }\n'
+     '\ttc, ok := raw.(*net.TCPConn)\n'
+     '\tif !ok { return }\n'
+     '\t_ = tc.SetNoDelay(true)\n'
+     '\t_ = tc.SetKeepAliveConfig(net.KeepAliveConfig{Enable: true, Idle: 15 * time.Second, Interval: 5 * time.Second, Count: 3})\n'
+     '}\n\n'
+     'func markIPv4ECN(pkt []byte) bool {\n'
+     '\tif len(pkt) < 20 || (pkt[0]>>4) != 4 { return false }\n'
+     '\tecn := pkt[1] & 0x03\n'
+     '\tif ecn == 0 { return false }\n'
+     '\tif ecn == 3 { return true }\n'
+     '\toldWord := uint16(pkt[0])<<8 | uint16(pkt[1])\n'
+     '\tpkt[1] |= 0x03\n'
+     '\tnewWord := uint16(pkt[0])<<8 | uint16(pkt[1])\n'
+     '\toldSum := binary.BigEndian.Uint16(pkt[10:12])\n'
+     '\tsum := uint32(^oldSum) + uint32(^oldWord) + uint32(newWord)\n'
+     '\tfor (sum >> 16) != 0 { sum = (sum & 0xFFFF) + (sum >> 16) }\n'
+     '\tbinary.BigEndian.PutUint16(pkt[10:12], ^uint16(sum))\n'
+     '\treturn true\n'
+     '}\n\n'
+     'func (s *StreamServer) serve(ctx context.Context, conn net.Conn) {\n\tdefer conn.Close()\n\ttuneStreamConn(conn)'),
     ('\t// Handshake. On any failure we just close — a prober gets nothing back,\n'
      '\t// exactly like the UDP path.\n'
      '\tif err := conn.SetDeadline(time.Now().Add(streamHandshakeTimeout)); err != nil {\n'
@@ -601,11 +642,200 @@ patch("relay/stream.go", [
      '\t\t}\n'
      '\t\treturn\n'
      '\t}'),
+    ('\treplies := make(chan []byte, 256)\n'
+     '\tdone, writerDone := make(chan struct{}), make(chan struct{})\n'
+     '\tpulse := startStreamPulse(s.beat, done, l, sc, func(time.Duration) { _ = sc.Close() })\n'
+     '\tdefer func() {\n'
+     '\t\tclose(done)\n'
+     '\t\t_ = sc.Close()\n'
+     '\t\t<-writerDone\n'
+     '\t\tpulse.wait()\n'
+     '\t}()\n'
+     '\tgo func() {\n'
+     '\t\tdefer close(writerDone)\n'
+     '\t\tfor {\n'
+     '\t\t\tselect {\n'
+     '\t\t\tcase <-done:\n'
+     '\t\t\t\treturn\n'
+     '\t\t\tcase reply := <-replies:\n'
+     '\t\t\t\twires, err := l.Encode(reply)\n'
+     '\t\t\t\tif err != nil {\n'
+     '\t\t\t\t\tcontinue\n'
+     '\t\t\t\t}\n'
+     '\t\t\t\tif err := sc.SetWriteDeadline(time.Now().Add(s.cfg.idle())); err != nil {\n'
+     '\t\t\t\t\t_ = sc.Close()\n'
+     '\t\t\t\t\treturn\n'
+     '\t\t\t\t}\n'
+     '\t\t\t\tfor _, w := range wires {\n'
+     '\t\t\t\t\tif err := sc.WriteMsg(w); err != nil {\n'
+     '\t\t\t\t\t\t_ = sc.Close()\n'
+     '\t\t\t\t\t\treturn\n'
+     '\t\t\t\t\t}\n'
+     '\t\t\t\t}\n'
+     '\t\t\t}\n'
+     '\t\t}\n'
+     '\t}()',
+     '\tconst (\n'
+     '\t\thubReplyQueueCap  = 1024\n'
+     '\t\thubWriteBatchMax  = 48\n'
+     '\t\thubWriteBatchByte = 60 * 1024\n'
+     '\t\thubECNMarkStart   = 128\n'
+     '\t\thubEarlyDropStart = 256\n'
+     '\t)\n'
+     '\treplies := make(chan []byte, hubReplyQueueCap)\n'
+     '\tdone, writerDone := make(chan struct{}), make(chan struct{})\n'
+     '\ts.cfg.logf("stream session %d up from %v", l.ID(), sc.RemoteAddr())\n'
+     '\tpulse := startStreamPulse(s.beat, done, l, sc, func(silent time.Duration) {\n'
+     '\t\ts.cfg.logf("stream session %d silent for %v, closing", l.ID(), silent.Round(time.Millisecond))\n'
+     '\t\t_ = sc.Close()\n'
+     '\t})\n'
+     '\tdefer func() {\n'
+     '\t\tclose(done)\n'
+     '\t\t_ = sc.Close()\n'
+     '\t\t<-writerDone\n'
+     '\t\tpulse.wait()\n'
+     '\t\ts.cfg.logf("stream session %d closed (%v)", l.ID(), sc.RemoteAddr())\n'
+     '\t}()\n'
+     '\tgo func() {\n'
+     '\t\tdefer close(writerDone)\n'
+     '\t\tbatch := make([][]byte, 0, hubWriteBatchMax)\n'
+     '\t\tvar lastDeadline time.Time\n'
+     '\t\tfor {\n'
+     '\t\t\tselect {\n'
+     '\t\t\tcase <-done:\n'
+     '\t\t\t\treturn\n'
+     '\t\t\tcase reply := <-replies:\n'
+     '\t\t\t\tbatch = batch[:0]\n'
+     '\t\t\t\tbatchBytes := 0\n'
+     '\t\t\t\tif wires, err := l.Encode(reply); err == nil {\n'
+     '\t\t\t\t\tfor _, w := range wires {\n'
+     '\t\t\t\t\t\tbatch = append(batch, w)\n'
+     '\t\t\t\t\t\tbatchBytes += 2 + len(w)\n'
+     '\t\t\t\t\t}\n'
+     '\t\t\t\t}\n'
+     '\t\t\tdrain:\n'
+     '\t\t\t\tfor len(batch) < hubWriteBatchMax && batchBytes < hubWriteBatchByte {\n'
+     '\t\t\t\t\tselect {\n'
+     '\t\t\t\t\tcase <-done:\n'
+     '\t\t\t\t\t\treturn\n'
+     '\t\t\t\t\tcase more := <-replies:\n'
+     '\t\t\t\t\t\tif wires, err := l.Encode(more); err == nil {\n'
+     '\t\t\t\t\t\t\tfor _, w := range wires {\n'
+     '\t\t\t\t\t\t\t\tbatch = append(batch, w)\n'
+     '\t\t\t\t\t\t\t\tbatchBytes += 2 + len(w)\n'
+     '\t\t\t\t\t\t\t}\n'
+     '\t\t\t\t\t\t}\n'
+     '\t\t\t\t\tdefault:\n'
+     '\t\t\t\t\t\tbreak drain\n'
+     '\t\t\t\t\t}\n'
+     '\t\t\t\t}\n'
+     '\t\t\t\tif len(batch) == 0 {\n'
+     '\t\t\t\t\tcontinue\n'
+     '\t\t\t\t}\n'
+     '\t\t\t\tnow := time.Now()\n'
+     '\t\t\t\tif now.Sub(lastDeadline) >= time.Second {\n'
+     '\t\t\t\t\tif err := sc.SetWriteDeadline(now.Add(s.cfg.idle())); err != nil {\n'
+     '\t\t\t\t\t\t_ = sc.Close()\n'
+     '\t\t\t\t\t\treturn\n'
+     '\t\t\t\t\t}\n'
+     '\t\t\t\t\tlastDeadline = now\n'
+     '\t\t\t\t}\n'
+     '\t\t\t\tif err := sc.WriteMsgs(batch); err != nil {\n'
+     '\t\t\t\t\ts.cfg.logf("stream session %d write error: %v", l.ID(), err)\n'
+     '\t\t\t\t\t_ = sc.Close()\n'
+     '\t\t\t\t\treturn\n'
+     '\t\t\t\t}\n'
+     '\t\t\t\tclear(batch)\n'
+     '\t\t\t}\n'
+     '\t\t}\n'
+     '\t}()'),
+    ('\tdeliver := func(reply []byte) {\n'
+     '\t\tselect {\n'
+     '\t\tcase <-done:\n'
+     '\t\tcase replies <- reply:\n'
+     '\t\tdefault: // shed excess inner datagrams, as on the UDP/middle path\n'
+     '\t\t}\n'
+     '\t}',
+     '\tvar aqmSeq uint32\n'
+     '\tdeliver := func(reply []byte) {\n'
+     '\t\tif len(reply) > 100 {\n'
+     '\t\t\tqlen := len(replies)\n'
+     '\t\t\tif qlen >= hubECNMarkStart {\n'
+     '\t\t\t\taqmSeq++\n'
+     '\t\t\t\tif !markIPv4ECN(reply) && qlen >= hubEarlyDropStart {\n'
+     '\t\t\t\t\tvar stride uint32 = 32\n'
+     '\t\t\t\t\tif qlen >= 768 { stride = 4 } else if qlen >= 512 { stride = 8 } else if qlen >= 384 { stride = 16 }\n'
+     '\t\t\t\t\tif aqmSeq%stride == 0 { return }\n'
+     '\t\t\t\t}\n'
+     '\t\t\t}\n'
+     '\t\t}\n'
+     '\t\tselect {\n'
+     '\t\tcase <-done:\n'
+     '\t\tcase replies <- reply:\n'
+     '\t\tdefault:\n'
+     '\t\t}\n'
+     '\t}'),
 ])
 
 patch("streamconn/streamconn.go", [
     ('return &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}, nil',
      'return &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12, NextProtos: []string{"http/1.1"}}, nil'),
+    ('\tfor len(b) > 0 {\n'
+     '\t\tn, err := s.c.Write(b)\n'
+     '\t\tif n > 0 {\n'
+     '\t\t\tb = b[n:]\n'
+     '\t\t}\n'
+     '\t\tif err != nil {\n'
+     '\t\t\treturn err\n'
+     '\t\t}\n'
+     '\t\tif n == 0 {\n'
+     '\t\t\treturn io.ErrShortWrite\n'
+     '\t\t}\n'
+     '\t}\n'
+     '\treturn nil\n'
+     '}',
+     '\treturn s.writeAllLocked(b)\n'
+     '}\n\n'
+     'func (s *Conn) WriteMsgs(msgs [][]byte) error {\n'
+     '\tif len(msgs) == 0 { return nil }\n'
+     '\tif len(msgs) == 1 { return s.WriteMsg(msgs[0]) }\n'
+     '\tfor _, p := range msgs {\n'
+     '\t\tif len(p) > s.max { return fmt.Errorf("streamconn: message %d exceeds max %d", len(p), s.max) }\n'
+     '\t}\n'
+     '\ts.wmu.Lock()\n'
+     '\tdefer s.wmu.Unlock()\n'
+     '\tconst maxChunk = 64 * 1024\n'
+     '\tbuf := s.wbuf[:0]\n'
+     '\tfor _, p := range msgs {\n'
+     '\t\tneed := 2 + len(p)\n'
+     '\t\tif len(buf) > 0 && len(buf)+need > maxChunk {\n'
+     '\t\t\tif err := s.writeAllLocked(buf); err != nil { s.wbuf = buf[:0]; return err }\n'
+     '\t\t\tbuf = buf[:0]\n'
+     '\t\t}\n'
+     '\t\toff := len(buf)\n'
+     '\t\tif cap(buf) < off+need {\n'
+     '\t\t\tgrown := make([]byte, off+need, max(off+need, maxChunk))\n'
+     '\t\t\tcopy(grown, buf)\n'
+     '\t\t\tbuf = grown\n'
+     '\t\t} else {\n'
+     '\t\t\tbuf = buf[:off+need]\n'
+     '\t\t}\n'
+     '\t\tbinary.BigEndian.PutUint16(buf[off:], uint16(len(p)))\n'
+     '\t\tcopy(buf[off+2:], p)\n'
+     '\t}\n'
+     '\ts.wbuf = buf[:0]\n'
+     '\tif len(buf) > 0 { return s.writeAllLocked(buf) }\n'
+     '\treturn nil\n'
+     '}\n\n'
+     'func (s *Conn) writeAllLocked(b []byte) error {\n'
+     '\tfor len(b) > 0 {\n'
+     '\t\tn, err := s.c.Write(b)\n'
+     '\t\tif n > 0 { b = b[n:] }\n'
+     '\t\tif err != nil { return err }\n'
+     '\t\tif n == 0 { return io.ErrShortWrite }\n'
+     '\t}\n'
+     '\treturn nil\n'
+     '}'),
 ])
 
 patch("cmd/tsubasa-tun/main.go", [
@@ -806,13 +1036,13 @@ configure_services() {
         fi
     fi
 
-    # 低内存 VPS 自动配置 GOMEMLIMIT
-    local ram_mb gomem=""
+    # 按主机内存自动配置 GOMEMLIMIT + GOGC，防止 512 MiB 等小内存 VPS 在多流测速时 OOM
+    local ram_mb gomem="768MiB" gogc="50"
     ram_mb="$(get_ram_mb)"
-    if (( ram_mb <= 768 )); then
-        gomem="200MiB"
-    elif (( ram_mb <= 1536 )); then
-        gomem="512MiB"
+    if (( ram_mb <= 600 )); then
+        gomem="180MiB"
+    elif (( ram_mb <= 1200 )); then
+        gomem="400MiB"
     fi
 
     local hop_meta="off"
@@ -822,9 +1052,8 @@ configure_services() {
 
     {
         echo "TSUBASA_PASSWORD=${psk}"
-        if [[ -n "${gomem}" ]]; then
-            echo "GOMEMLIMIT=${gomem}"
-        fi
+        echo "GOMEMLIMIT=${gomem}"
+        echo "GOGC=${gogc}"
         echo "TSUBASA_FLAGS=${flags}"
         echo "YAMABIKO_PORT=${PORT}"
         echo "YAMABIKO_TCP_PORT=${TCP_PORT}"

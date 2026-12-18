@@ -142,7 +142,7 @@ func (b *bbr) onAck(now time.Time, delivered uint64, rs rateSample, inflight int
 		b.round++
 		b.nextRoundAt = delivered
 		b.checkFullPipe(rs)
-		b.checkStartupQueue()
+		b.checkStartupQueue(rs, b.roundFate.delivered)
 		b.roundMinRTT = 0
 		f := b.roundFate
 		b.prevRound, b.lastRound = b.lastRound, 0
@@ -203,12 +203,20 @@ func (b *bbr) onAck(now time.Time, delivered uint64, rs rateSample, inflight int
 	}
 }
 
-// checkStartupQueue ends startup after two rounds in a row whose every round
-// trip shows a queue: the pipe is full, whatever the rate samples still say.
-// Random loss leaves round trips alone, so unlike a loss-based exit this does
-// not end startup early on a path that merely drops packets.
-func (b *bbr) checkStartupQueue() {
+// checkStartupQueue ends startup after startupQueueRounds rounds in a row
+// whose every round trip shows a queue: the pipe is full, whatever the rate
+// samples still say. Random loss leaves round trips alone, so unlike a
+// loss-based exit this does not end startup early on a path that merely drops
+// packets. Application-limited / tiny idle rounds (e.g. mobile 5G baseband
+// jitter on keepalives before a transfer starts) never end startup, because
+// the sender is not filling a queue of its own.
+func (b *bbr) checkStartupQueue(rs rateSample, roundDelivered float64) {
 	if b.mode != bbrStartup || b.filled || b.hold || b.minRTT == 0 || b.roundMinRTT == 0 {
+		return
+	}
+	if rs.appLimited || roundDelivered < float64(minCwndPackets*b.mss) {
+		b.inflatedRound = 0
+		b.pacingGain = bbrHighGain
 		return
 	}
 	limit := time.Duration(float64(b.minRTT)*startupQueueRTT) + 2*time.Millisecond

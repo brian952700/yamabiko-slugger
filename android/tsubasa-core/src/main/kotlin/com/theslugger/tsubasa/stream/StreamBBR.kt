@@ -151,7 +151,7 @@ internal class StreamBBR(mssRaw: Int, nowNanos: Long = System.nanoTime()) {
             round += 1L
             nextRoundAt = delivered
             checkFullPipe(rs)
-            checkStartupQueue()
+            checkStartupQueue(rs, roundFate.delivered)
             roundMinRTT = 0.0
             val fDelivered = roundFate.delivered
             val fLost = roundFate.lost
@@ -222,8 +222,13 @@ internal class StreamBBR(mssRaw: Int, nowNanos: Long = System.nanoTime()) {
         }
     }
 
-    private fun checkStartupQueue() {
+    private fun checkStartupQueue(rs: RateSample, roundDelivered: Double) {
         if (mode != Mode.STARTUP || filled || hold || minRTT <= 0.0 || roundMinRTT <= 0.0) return
+        if (rs.appLimited || roundDelivered < (MIN_CWND_PACKETS * mss).toDouble()) {
+            inflatedRound = 0
+            pacingGain = HIGH_GAIN
+            return
+        }
         val limit = minRTT * STARTUP_QUEUE_RTT + 0.002
         if (roundMinRTT > limit) {
             inflatedRound += 1

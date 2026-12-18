@@ -1168,7 +1168,16 @@ func (s *Server) fecLoops(ctx context.Context, ss *serverSession) {
 			}
 			loss, symbols := ss.link.InboundLossSample()
 			k := s.cfg.FEC.generationFor(int(ss.link.PeerGenerationSize() + 0.5))
-			r := s.cfg.FEC.redundancyFor(loss, symbols, k, s.cfg.FEC.minR())
+			// Guard against Wilson-upper 12-16x repair explosion on tiny background
+			// samples (e.g. 0% loss over 1-3 packets -> asking client for 16 repairs/gen).
+			var r int
+			if symbols < 8 {
+				r = s.cfg.FEC.minR()
+			} else if symbols < 32 {
+				r = min(s.cfg.FEC.redundancyFor(loss, 0, k, s.cfg.FEC.minR()), min(2, s.cfg.FEC.maxR()))
+			} else {
+				r = s.cfg.FEC.redundancyFor(loss, symbols, k, s.cfg.FEC.minR())
+			}
 			lastData := ss.link.LastDataTime()
 			now := time.Now()
 			idle := lastData.IsZero() || now.Sub(lastData) >= serverQuietIdle

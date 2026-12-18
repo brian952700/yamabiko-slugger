@@ -31,7 +31,8 @@ public final class LocalTCPBridge: @unchecked Sendable {
     private static let maxLocalInFlight = 512 * 1024
     #endif
     private static let maxOutOfOrderSegs = 32
-    private static let retxIntervalSec: Double = 0.200
+    private static let retxIntervalSec: Double = 0.080
+    private static let fastRetxCooldownSec: Double = 0.040
     private static let maxRetxAttempts = 12
     private static let timeWaitSec: Double = 2.0
     private static let idleConnSec: Double = 300.0
@@ -83,6 +84,8 @@ public final class LocalTCPBridge: @unchecked Sendable {
         var sndWnd: UInt32
         var txQueue: [TxSegment] = []
         var txBytes: Int = 0
+        var dupAckCount: Int = 0
+        var lastFastRetxAt: ContinuousClock.Instant?
         var finQueuedToOS: Bool = false
 
         // OS -> Local (receiving upstream bytes from local OS TCP stack into TsubasaStream)
@@ -326,6 +329,7 @@ public final class LocalTCPBridge: @unchecked Sendable {
 
             if Self.seqGT(seg.ack, conn.sndUna) && Self.seqLE(seg.ack, conn.sndNxt) {
                 conn.sndUna = seg.ack
+                conn.dupAckCount = 0
                 while let first = conn.txQueue.first {
                     let end = first.seq &+ first.seqLen
                     if Self.seqLE(end, conn.sndUna) {
@@ -348,6 +352,22 @@ public final class LocalTCPBridge: @unchecked Sendable {
                 } else if conn.state == .lastAck && conn.txQueue.isEmpty {
                     tearDown(conn: conn, resetStream: false)
                     return
+                }
+            } else if seg.ack == conn.sndUna && seg.payload.isEmpty && !conn.txQueue.isEmpty {
+                // RFC 5681 3-DupACK fast retransmit: recover local iOS utun drops in <2ms
+                // instead of stalling for the RTO timer.
+                conn.dupAckCount += 1
+                if conn.dupAckCount >= 3 {
+                    let now: ContinuousClock.Instant = .now
+                    let canRetx = conn.lastFastRetxAt.map { durationSeconds(now - $0) >= Self.fastRetxCooldownSec } ?? true
+                    if canRetx {
+                        conn.dupAckCount = 0
+                        conn.lastFastRetxAt = now
+                        var first = conn.txQueue[0]
+                        first.sentAt = now
+                        conn.txQueue[0] = first
+                        out.append(buildSegment(conn: conn, seq: first.seq, flags: first.flags, options: first.options, payload: first.payload))
+                    }
                 }
             }
         }
@@ -501,7 +521,7 @@ public final class LocalTCPBridge: @unchecked Sendable {
         guard conn.state == .established || conn.state == .closeWait else { return false }
         var emittedAny = false
         var segsThisTurn = 0
-        let maxSegsPerTurn = 32
+        let maxSegsPerTurn = 64
 
         while segsThisTurn < maxSegsPerTurn {
             let maxWin = min(Int(conn.sndWnd), Self.maxLocalInFlight)
@@ -552,6 +572,17 @@ public final class LocalTCPBridge: @unchecked Sendable {
 
             case .wouldBlock:
                 return emittedAny
+            }
+        }
+        // If the turn hit `maxSegsPerTurn` while stream data and window room remain,
+        // schedule a continuation immediately so high-throughput bursts don't wait for delayed ACKs.
+        if segsThisTurn == maxSegsPerTurn && conn.stream.bufferedReadBytes > 0 {
+            let maxWin = min(Int(conn.sndWnd), Self.maxLocalInFlight)
+            if maxWin - conn.txBytes > 0 {
+                let flowKey = conn.key
+                bridgeQueue.async { [weak self] in
+                    self?.onStreamEvent(key: flowKey)
+                }
             }
         }
         return emittedAny
@@ -625,7 +656,7 @@ public final class LocalTCPBridge: @unchecked Sendable {
             }
         }
         if needFast {
-            timer.schedule(deadline: .now() + .milliseconds(200), leeway: .milliseconds(20))
+            timer.schedule(deadline: .now() + .milliseconds(80), leeway: .milliseconds(10))
         } else {
             // All open connections are quietly established with 0 unacked local segments:
             // coarse 30s sweep preserves mobile battery.

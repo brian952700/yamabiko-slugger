@@ -129,7 +129,7 @@ final class StreamBBR {
             round &+= 1
             nextRoundAt = delivered
             checkFullPipe(rs)
-            checkStartupQueue()
+            checkStartupQueue(rs, roundDelivered: roundFate.delivered)
             roundMinRTT = 0
 
             let f = roundFate
@@ -197,8 +197,13 @@ final class StreamBBR {
         }
     }
 
-    private func checkStartupQueue() {
+    private func checkStartupQueue(_ rs: RateSample, roundDelivered: Double) {
         guard mode == .startup, !filled, minRTT > 0, roundMinRTT > 0 else { return }
+        if rs.appLimited || roundDelivered < Double(Self.minCwndPackets * mss) {
+            inflatedRound = 0
+            pacingGain = Self.highGain
+            return
+        }
         let limit = minRTT * Self.startupQueueRTT + 0.002
         if roundMinRTT > limit {
             inflatedRound += 1

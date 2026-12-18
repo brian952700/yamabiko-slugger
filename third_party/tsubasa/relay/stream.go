@@ -207,8 +207,56 @@ func (s *StreamServer) Run(ctx context.Context) error {
 	}
 }
 
+func tuneStreamConn(conn net.Conn) {
+	raw := conn
+	if tc, ok := conn.(*tls.Conn); ok {
+		raw = tc.NetConn()
+	}
+	tc, ok := raw.(*net.TCPConn)
+	if !ok {
+		return
+	}
+	// Only set TCP_NODELAY and keepalive; leave SO_SNDBUF/SO_RCVBUF unset so
+	// Linux kernel TCP BBR auto-tuning scales buffers dynamically to the path BDP.
+	_ = tc.SetNoDelay(true)
+	_ = tc.SetKeepAliveConfig(net.KeepAliveConfig{
+		Enable:   true,
+		Idle:     15 * time.Second,
+		Interval: 5 * time.Second,
+		Count:    3,
+	})
+}
+
+// markIPv4ECN marks Congestion Experienced (CE = 0b11) on an ECN-capable IPv4
+// packet (ECT(0)=1 or ECT(1)=2) and incrementally updates its header checksum
+// per RFC 1624. Returns true if the packet was ECN-capable (already CE or marked).
+func markIPv4ECN(pkt []byte) bool {
+	if len(pkt) < 20 || (pkt[0]>>4) != 4 {
+		return false
+	}
+	ecn := pkt[1] & 0x03
+	if ecn == 0 {
+		return false
+	}
+	if ecn == 3 {
+		return true
+	}
+	oldWord := uint16(pkt[0])<<8 | uint16(pkt[1])
+	pkt[1] |= 0x03
+	newWord := uint16(pkt[0])<<8 | uint16(pkt[1])
+	oldSum := binary.BigEndian.Uint16(pkt[10:12])
+	// RFC 1624: HC' = ~(~HC + ~m + m')
+	sum := uint32(^oldSum) + uint32(^oldWord) + uint32(newWord)
+	for (sum >> 16) != 0 {
+		sum = (sum & 0xFFFF) + (sum >> 16)
+	}
+	binary.BigEndian.PutUint16(pkt[10:12], ^uint16(sum))
+	return true
+}
+
 func (s *StreamServer) serve(ctx context.Context, conn net.Conn) {
 	defer conn.Close()
+	tuneStreamConn(conn)
 	if s.single != nil {
 		select {
 		case s.single <- struct{}{}:
@@ -350,46 +398,118 @@ func (s *StreamServer) serve(ctx context.Context, conn net.Conn) {
 // are written to the shared TUN, and the session registers its inner IP so the
 // hub's single device reader can route replies back over this stream.
 func (s *StreamServer) serveHub(sc *streamconn.Conn, l *link.Link, key *serverKey) {
-	// Match the middle relay's bounded datagram queue: a slow stream must not
-	// block the single TUN reader shared by every UDP and stream client.
-	replies := make(chan []byte, 256)
+	// Size the per-stream reply queue for high-BDP multi-stream downloads
+	// (2048 packets ~= 2.5 MiB worst-case) so transient TCP/TLS stalls do not
+	// drop hundreds of inner TCP segments and trigger TCP-over-TCP timeouts,
+	// while still staying bounded so one slow client never blocks the shared TUN reader.
+	const (
+		hubReplyQueueCap  = 1024
+		hubWriteBatchMax  = 48
+		hubWriteBatchByte = 60 * 1024
+		hubECNMarkStart   = 128
+		hubEarlyDropStart = 256
+	)
+	replies := make(chan []byte, hubReplyQueueCap)
 	done, writerDone := make(chan struct{}), make(chan struct{})
-	pulse := startStreamPulse(s.beat, done, l, sc, func(time.Duration) { _ = sc.Close() })
+	s.cfg.logf("stream session %d up from %v", l.ID(), sc.RemoteAddr())
+	pulse := startStreamPulse(s.beat, done, l, sc, func(silent time.Duration) {
+		s.cfg.logf("stream session %d silent for %v, closing", l.ID(), silent.Round(time.Millisecond))
+		_ = sc.Close()
+	})
 	defer func() {
 		close(done)
 		_ = sc.Close()
 		<-writerDone
 		pulse.wait()
+		s.cfg.logf("stream session %d closed (%v)", l.ID(), sc.RemoteAddr())
 	}()
 	go func() {
 		defer close(writerDone)
+		batch := make([][]byte, 0, hubWriteBatchMax)
+		var lastDeadline time.Time
 		for {
 			select {
 			case <-done:
 				return
 			case reply := <-replies:
-				wires, err := l.Encode(reply)
-				if err != nil {
+				batch = batch[:0]
+				batchBytes := 0
+				if wires, err := l.Encode(reply); err == nil {
+					for _, w := range wires {
+						batch = append(batch, w)
+						batchBytes += 2 + len(w)
+					}
+				}
+				// Greedily coalesce immediately-queued replies into one contiguous
+				// TLS/TCP write to slash syscalls and prevent channel overflow.
+			drain:
+				for len(batch) < hubWriteBatchMax && batchBytes < hubWriteBatchByte {
+					select {
+					case <-done:
+						return
+					case more := <-replies:
+						if wires, err := l.Encode(more); err == nil {
+							for _, w := range wires {
+								batch = append(batch, w)
+								batchBytes += 2 + len(w)
+							}
+						}
+					default:
+						break drain
+					}
+				}
+				if len(batch) == 0 {
 					continue
 				}
-				if err := sc.SetWriteDeadline(time.Now().Add(s.cfg.idle())); err != nil {
+				now := time.Now()
+				if now.Sub(lastDeadline) >= time.Second {
+					if err := sc.SetWriteDeadline(now.Add(s.cfg.idle())); err != nil {
+						_ = sc.Close()
+						return
+					}
+					lastDeadline = now
+				}
+				if err := sc.WriteMsgs(batch); err != nil {
+					s.cfg.logf("stream session %d write error: %v", l.ID(), err)
 					_ = sc.Close()
 					return
 				}
-				for _, w := range wires {
-					if err := sc.WriteMsg(w); err != nil {
-						_ = sc.Close()
+				clear(batch)
+			}
+		}
+	}()
+	var aqmSeq uint32
+	deliver := func(reply []byte) {
+		// Active Queue Management (ECN CE + gentle RED) for TCP-over-TCP streams:
+		// signal congestion early on isolated large data packets instead of letting
+		// the queue hit 100% and tail-dropping hundreds of consecutive segments
+		// (which destroys inner TCP fast recovery and causes RTO timeouts).
+		// Small control packets (<=100B: SYN/ACK/FIN/RST/DNS) are never early-dropped.
+		if len(reply) > 100 {
+			qlen := len(replies)
+			if qlen >= hubECNMarkStart {
+				aqmSeq++
+				if markIPv4ECN(reply) {
+					// ECN-capable flow: already marked CE above when queue >= 128 (zero loss!).
+				} else if qlen >= hubEarlyDropStart {
+					var stride uint32 = 32
+					if qlen >= 768 {
+						stride = 4
+					} else if qlen >= 512 {
+						stride = 8
+					} else if qlen >= 384 {
+						stride = 16
+					}
+					if aqmSeq%stride == 0 {
 						return
 					}
 				}
 			}
 		}
-	}()
-	deliver := func(reply []byte) {
 		select {
 		case <-done:
 		case replies <- reply:
-		default: // shed excess inner datagrams, as on the UDP/middle path
+		default: // hard cap shed if outer stream is stalled
 		}
 	}
 	// Every inner source address this client sends from gets its own hub route

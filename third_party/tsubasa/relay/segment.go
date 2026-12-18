@@ -466,7 +466,14 @@ func (cs *clientSegment) fecLoops() {
 			}
 			loss, symbols := l.InboundLossSample()
 			k := cs.cfg.FEC.generationFor(int(l.PeerGenerationSize() + 0.5))
-			r := cs.cfg.FEC.redundancyFor(loss, symbols, k, cs.cfg.FEC.minR())
+			var r int
+			if symbols < 8 {
+				r = cs.cfg.FEC.minR()
+			} else if symbols < 32 {
+				r = min(cs.cfg.FEC.redundancyFor(loss, 0, k, cs.cfg.FEC.minR()), min(2, cs.cfg.FEC.maxR()))
+			} else {
+				r = cs.cfg.FEC.redundancyFor(loss, symbols, k, cs.cfg.FEC.minR())
+			}
 			_, _ = tun.Write(l.EncodeFecCfg(r, int(loss*1e6)))
 			fecLog.report(cs.cfg, l, "segment", loss, symbols, k, r)
 		}

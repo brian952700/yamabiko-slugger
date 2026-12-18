@@ -275,7 +275,7 @@ final class TsubasaCoreTests: XCTestCase {
     }
 
     func testSinglePathCanaryProbeReqAndVersion() throws {
-        XCTAssertEqual(TsubasaEngine.engineVersion, "2.2.5-swift")
+        XCTAssertEqual(TsubasaEngine.engineVersion, "2.2.6-swift")
 
         let req = try FrameCodec.buildProbeReq(gen: 0, specs: [ProbeSpec(size: 64, count: 2)])
         let parsedReq = try FrameCodec.parse(req)
@@ -290,5 +290,105 @@ final class TsubasaCoreTests: XCTestCase {
         XCTAssertEqual(parsedProbe.type, .probe)
         XCTAssertEqual(parsedProbe.gen, 0)
         XCTAssertEqual(parsedProbe.probeSize, 64)
+    }
+
+    func testTCPTLSStreamExtractFramesCompactsWithoutMemoryGrowth() {
+        // Simulate 40 MB of continuous mid-frame streaming where recvBuf NEVER hits empty:
+        // old Data.removeFirst() leaked 40+ MB and triggered iOS 50 MiB Jetsam kills.
+        let payloadLen = 1317
+        var framed = Data(capacity: 2 + payloadLen)
+        framed.append(UInt8((payloadLen >> 8) & 0xFF))
+        framed.append(UInt8(payloadLen & 0xFF))
+        framed.append(Data(repeating: 0x5A, count: payloadLen))
+
+        var streamChunk = Data()
+        for _ in 0..<50 { streamChunk.append(framed) } // 65,950 bytes (not a multiple of 65,536!)
+        let chunkBytes = [UInt8](streamChunk)
+
+        var recvBuf: [UInt8] = []
+        var offset = 0
+        var extracted = 0
+        var pos = 0
+        let totalTarget = 32 * 1024 * 1024 // 32 MiB
+        var fed = 0
+        while fed < totalTarget {
+            let take = 16384 // typical TLS record size — always splits mid-frame!
+            var slice = Data(capacity: take)
+            var rem = take
+            while rem > 0 {
+                let avail = chunkBytes.count - pos
+                let n = min(rem, avail)
+                slice.append(contentsOf: chunkBytes[pos..<(pos + n)])
+                pos = (pos + n) % chunkBytes.count
+                rem -= n
+            }
+            let msgs = TCPTLSStream.extractFrames(from: &recvBuf, offset: &offset, appending: slice)
+            for m in msgs {
+                XCTAssertEqual(m.count, payloadLen)
+            }
+            extracted += msgs.count
+            fed += take
+            XCTAssertLessThan(recvBuf.count, 131_072, "recvBuf must compact and never grow unbounded")
+        }
+        XCTAssertGreaterThan(extracted, 24_000)
+
+        // Zero-length frame header must be skipped cleanly without spinning
+        var zBuf: [UInt8] = []
+        var zOff = 0
+        let zData = Data([0x00, 0x00, 0x00, 0x03, 0x61, 0x62, 0x63])
+        let zMsgs = TCPTLSStream.extractFrames(from: &zBuf, offset: &zOff, appending: zData)
+        XCTAssertEqual(zMsgs.count, 1)
+        XCTAssertEqual(zMsgs[0], Data([0x61, 0x62, 0x63]))
+        XCTAssertEqual(zBuf.count, 0)
+        XCTAssertEqual(zOff, 0)
+    }
+
+    func testStreamBBRStartupIgnoresAppLimitedCellularJitter() {
+        let bbr = StreamBBR(mss: 1200)
+        var now: ContinuousClock.Instant = .now
+        var delivered: UInt64 = 0
+
+        // First app-limited packet sets baseline 100ms minRTT
+        bbr.fateOf(phase: StreamBBR.phaseUncounted, bytes: 1200, lost: false)
+        delivered += 1200
+        now = now + .milliseconds(100)
+        bbr.onAck(
+            now: now,
+            delivered: delivered,
+            rs: StreamBBR.RateSample(rate: 12_000, priorDelivered: 0, appLimited: true, rtt: 0.100),
+            inflight: 0
+        )
+        XCTAssertFalse(bbr.filled)
+
+        // 5 consecutive app-limited 5G jitter rounds (250ms > 1.25 * 100ms) must NOT exit Startup
+        for _ in 0..<5 {
+            let prior = delivered
+            bbr.fateOf(phase: StreamBBR.phaseUncounted, bytes: 35, lost: false)
+            delivered += 35
+            now = now + .milliseconds(250)
+            bbr.onAck(
+                now: now,
+                delivered: delivered,
+                rs: StreamBBR.RateSample(rate: 140, priorDelivered: prior, appLimited: true, rtt: 0.250),
+                inflight: 35
+            )
+        }
+        XCTAssertFalse(bbr.filled, "App-limited 5G RTT jitter must never prematurely exit Startup")
+        XCTAssertEqual(bbr.mode, .startup)
+
+        // 3 consecutive full non-app-limited queue-building rounds DO exit Startup
+        for _ in 0..<3 {
+            let prior = delivered
+            bbr.fateOf(phase: StreamBBR.phaseUncounted, bytes: 8 * 1200, lost: false)
+            delivered += UInt64(8 * 1200)
+            now = now + .milliseconds(160)
+            bbr.onAck(
+                now: now,
+                delivered: delivered,
+                rs: StreamBBR.RateSample(rate: 1_000_000, priorDelivered: prior, appLimited: false, rtt: 0.160),
+                inflight: 16 * 1200
+            )
+        }
+        XCTAssertTrue(bbr.filled, "Real non-app-limited queue inflation over 3 rounds must still exit Startup")
     }
 }

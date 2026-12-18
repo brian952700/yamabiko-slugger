@@ -82,16 +82,32 @@ func TestRandomLossIsMadeUpForAndCongestionIsNot(t *testing.T) {
 
 // Startup slows to a quarter of its growth on a round that shows a queue,
 // resumes full growth if the queue subsides, ends after three such rounds in
-// a row, and never on loss alone.
+// a row, and never on loss alone or on application-limited/idle jitter.
 func TestStartupEndsOnAQueueNotOnLoss(t *testing.T) {
 	b := newBBR(1200)
 	b.minRTT = 100 * time.Millisecond
-	round := func(rtt time.Duration) { b.roundMinRTT = rtt; b.checkStartupQueue() }
+	fullBytes := float64(minCwndPackets * b.mss)
+	round := func(rtt time.Duration) { b.roundMinRTT = rtt; b.checkStartupQueue(rateSample{}, fullBytes) }
 	for i := 0; i < 6; i++ {
 		round(101 * time.Millisecond) // no queue, whatever is lost
 	}
 	if b.filled || b.pacingGain != bbrHighGain {
 		t.Fatalf("startup changed with no queue in sight (gain %.2f)", b.pacingGain)
+	}
+	// App-limited or tiny-round 5G RTT jitter must NOT exit startup.
+	for i := 0; i < 5; i++ {
+		b.roundMinRTT = 250 * time.Millisecond
+		b.checkStartupQueue(rateSample{appLimited: true}, fullBytes)
+	}
+	if b.filled || b.pacingGain != bbrHighGain {
+		t.Fatalf("app-limited RTT jitter exited startup or reduced gain (filled=%v gain=%.2f)", b.filled, b.pacingGain)
+	}
+	for i := 0; i < 5; i++ {
+		b.roundMinRTT = 250 * time.Millisecond
+		b.checkStartupQueue(rateSample{}, 35) // 35-byte idle packet round
+	}
+	if b.filled || b.pacingGain != bbrHighGain {
+		t.Fatalf("tiny idle round RTT jitter exited startup (filled=%v gain=%.2f)", b.filled, b.pacingGain)
 	}
 	round(140 * time.Millisecond)
 	if b.filled || b.pacingGain != cssGain {

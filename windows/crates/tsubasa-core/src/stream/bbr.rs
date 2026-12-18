@@ -188,7 +188,7 @@ impl StreamBBR {
             self.round = self.round.wrapping_add(1);
             self.next_round_at = delivered;
             self.check_full_pipe(rs);
-            self.check_startup_queue();
+            self.check_startup_queue(rs, self.round_fate.delivered);
             self.round_min_rtt = 0.0;
             let f = self.round_fate;
             self.prev_round = self.last_round;
@@ -268,13 +268,18 @@ impl StreamBBR {
         }
     }
 
-    fn check_startup_queue(&mut self) {
+    fn check_startup_queue(&mut self, rs: RateSample, round_delivered: f64) {
         if self.mode != BbrMode::Startup
             || self.filled
             || self.hold
             || self.min_rtt <= 0.0
             || self.round_min_rtt <= 0.0
         {
+            return;
+        }
+        if rs.app_limited || round_delivered < (Self::MIN_CWND_PACKETS * self.mss) as f64 {
+            self.inflated_round = 0;
+            self.pacing_gain = Self::HIGH_GAIN;
             return;
         }
         let limit = self.min_rtt * Self::STARTUP_QUEUE_RTT + 0.002;
@@ -727,5 +732,46 @@ mod tests {
         let mut dl = 0u64;
         feed_rounds(&mut p, &mut tm, &mut dl, 6, 9e6, 60);
         assert!(near(p.bandwidth(), 40e6));
+    }
+
+    #[test]
+    fn startup_ignores_app_limited_and_tiny_round_jitter() {
+        let t0 = Instant::now();
+        let mut b = StreamBBR::new(1200, t0);
+        let mut now = t0;
+        let mut delivered = 0u64;
+        b.fate_of(StreamBBR::PHASE_UNCOUNTED, 1200, false);
+        delivered += 1200;
+        now += Duration::from_millis(100);
+        b.on_ack(
+            now,
+            delivered,
+            RateSample {
+                rate: 12_000.0,
+                prior_delivered: 0,
+                app_limited: true,
+                rtt: 0.100,
+            },
+            0,
+        );
+        for _ in 0..5 {
+            let prior = delivered;
+            b.fate_of(StreamBBR::PHASE_UNCOUNTED, 35, false);
+            delivered += 35;
+            now += Duration::from_millis(250);
+            b.on_ack(
+                now,
+                delivered,
+                RateSample {
+                    rate: 140.0,
+                    prior_delivered: prior,
+                    app_limited: true,
+                    rtt: 0.250,
+                },
+                35,
+            );
+        }
+        assert!(!b.filled, "app-limited jitter must not end startup");
+        assert_eq!(b.mode, BbrMode::Startup);
     }
 }

@@ -12,7 +12,7 @@ import os
 /// - Apple NE lifecycle hooks: `handleNetworkPathChange()`, `handleSleep()`, `handleWake()`
 /// - Fixed-cap 120-line circular ring logger + `os.Logger`, split telemetry vs logs IPC
 public final class TsubasaEngine: @unchecked Sendable {
-    public static let engineVersion = "2.2.5-swift"
+    public static let engineVersion = "2.2.6-swift"
 
     /// Seconds of data silence before shifting the 25ms fast timer to 0 Hz (`.distantFuture`)
     /// and pausing background port-hopping so iOS/macOS CPUs and 5G radios can deep-sleep.
@@ -398,12 +398,26 @@ public final class TsubasaEngine: @unchecked Sendable {
         guard isRunning, let link else { return }
 
         var totalBytes: UInt64 = 0
-        for pkt in forward {
-            guard !pkt.isEmpty, pkt.count <= 4096, (pkt[pkt.startIndex] >> 4) == 4 else { continue }
-            totalBytes &+= UInt64(pkt.count)
-            guard let wires = try? link.encode(pkt) else { continue }
-            for w in wires {
-                sendWire(w, over: transport)
+        if case .stream(let s) = transport {
+            var batch: [Data] = []
+            batch.reserveCapacity(forward.count)
+            for pkt in forward {
+                guard !pkt.isEmpty, pkt.count <= 4096, (pkt[pkt.startIndex] >> 4) == 4 else { continue }
+                totalBytes &+= UInt64(pkt.count)
+                guard let wires = try? link.encode(pkt) else { continue }
+                batch.append(contentsOf: wires)
+            }
+            if !batch.isEmpty {
+                s.sendBatch(batch)
+            }
+        } else {
+            for pkt in forward {
+                guard !pkt.isEmpty, pkt.count <= 4096, (pkt[pkt.startIndex] >> 4) == 4 else { continue }
+                totalBytes &+= UInt64(pkt.count)
+                guard let wires = try? link.encode(pkt) else { continue }
+                for w in wires {
+                    sendWire(w, over: transport)
+                }
             }
         }
         if totalBytes > 0 {
@@ -821,8 +835,8 @@ public final class TsubasaEngine: @unchecked Sendable {
             sni: cfg.tcpSNI,
             insecure: cfg.tcpInsecure,
             queue: ioQueue,
-            onMessage: { [weak self] msg in
-                self?.handleInboundDatagramBatch([msg], isStream: true)
+            onMessages: { [weak self] msgs in
+                self?.handleInboundDatagramBatch(msgs, isStream: true)
             },
             onDisconnect: { [weak self] reason in
                 self?.logger.log("TCP/TLS disconnected (\(reason))")
@@ -862,8 +876,15 @@ public final class TsubasaEngine: @unchecked Sendable {
         reorderLock.withLock { $0 = nil }
         retireOldTransport(oldTransport)
 
-        stream.startPulse { [weak link] in
+        stream.startPulse(queue: controlQueue) { [weak link] in
             link?.keepalive() ?? Data()
+        }
+        // Stream mode runs its own 5s pulse timer; disarm the 25ms UDP fastTimer so it stays at 0 Hz.
+        stateLock.withLock { st in
+            if case .stream = st.transport, !st.fastTimerSuspended {
+                st.fastTimerSuspended = true
+                st.fastTimer?.schedule(deadline: .distantFuture)
+            }
         }
         logger.log("TCP/TLS connected session=\(link.id) rtt=\(rttMs)ms sni=\(cfg.tcpSNI.isEmpty ? "auto" : cfg.tcpSNI)")
     }
@@ -1081,7 +1102,7 @@ public final class TsubasaEngine: @unchecked Sendable {
         case .udp(let w):
             w.send(wire)
         case .stream(let s):
-            s.send(wire)
+            s.send(wire, priority: false)
         case .none:
             break
         }
@@ -1093,13 +1114,11 @@ public final class TsubasaEngine: @unchecked Sendable {
     /// Returns the `UDPMultiPath` transport if port-hopping should also be resumed outside the lock.
     private static func wakeFastTimerLocked(_ st: inout CoreState, resumePortHop: Bool) -> UDPMultiPath? {
         guard st.running && !st.sleeping else { return nil }
+        guard case .udp(let wire) = st.transport else { return nil }
         guard st.fastTimerSuspended else { return nil }
         st.fastTimerSuspended = false
         st.fastTimer?.schedule(deadline: .now() + .milliseconds(25), repeating: .milliseconds(25), leeway: .milliseconds(5))
-        if resumePortHop, case .udp(let wire) = st.transport {
-            return wire
-        }
-        return nil
+        return resumePortHop ? wire : nil
     }
 
     private func isActiveForPeriodicWork() -> Bool {
@@ -1161,7 +1180,15 @@ public final class TsubasaEngine: @unchecked Sendable {
             return (st.link, st.transport, st.config, st.announcedHARQLinkID, st.fastTickCount, st.lastDataActivity, st.lastHS)
         }
         let (link, transport, cfg, announcedID, tick, lastData, lastHS) = snap
-        guard let link, let cfg, case .udp(let wire) = transport else { return }
+        guard let link, let cfg, case .udp(let wire) = transport else {
+            stateLock.withLock { st in
+                if !st.fastTimerSuspended {
+                    st.fastTimerSuspended = true
+                    st.fastTimer?.schedule(deadline: .distantFuture)
+                }
+            }
+            return
+        }
 
         // 1. FEC flush + initial HARQ announce + HARQ NACK scan (25ms)
         if cfg.fecEnabled {

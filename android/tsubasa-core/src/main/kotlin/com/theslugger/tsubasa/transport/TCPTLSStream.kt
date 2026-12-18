@@ -3,6 +3,7 @@ package com.theslugger.tsubasa.transport
 import com.theslugger.tsubasa.crypto.TsubasaInitiator
 import com.theslugger.tsubasa.crypto.TsubasaSession
 import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
 import java.io.DataInputStream
 import java.io.OutputStream
 import java.net.Inet4Address
@@ -61,27 +62,53 @@ internal class TCPTLSStream private constructor(
             }
             val addr = all.firstOrNull { it is Inet4Address } ?: all.first()
 
+            val trimmedSNI = sni.trim()
+            if (trimmedSNI.isNotEmpty()) {
+                return dialOnce(addr, endpoint.port, psk, useTLS = true, sni = trimmedSNI, insecure = insecure, protector = protector, scheduler = scheduler, onMessage = onMessage, onDisconnect = onDisconnect)
+            }
+            return try {
+                dialOnce(addr, endpoint.port, psk, useTLS = true, sni = "", insecure = true, protector = protector, scheduler = scheduler, onMessage = onMessage, onDisconnect = onDisconnect)
+            } catch (e: Exception) {
+                dialOnce(addr, endpoint.port, psk, useTLS = false, sni = "", insecure = false, protector = protector, scheduler = scheduler, onMessage = onMessage, onDisconnect = onDisconnect)
+            }
+        }
+
+        private fun dialOnce(
+            addr: InetAddress,
+            port: Int,
+            psk: ByteArray,
+            useTLS: Boolean,
+            sni: String,
+            insecure: Boolean,
+            protector: ((Socket) -> Boolean)?,
+            scheduler: ScheduledExecutorService,
+            onMessage: (ByteArray) -> Unit,
+            onDisconnect: (String) -> Unit
+        ): DialResult {
             val raw = Socket()
             try {
                 protector?.invoke(raw)
                 raw.tcpNoDelay = true
                 raw.keepAlive = true
-                raw.connect(InetSocketAddress(addr, endpoint.port), HANDSHAKE_TIMEOUT_MS)
+                try { raw.receiveBufferSize = 1 shl 20 } catch (_: Throwable) {}
+                try { raw.sendBufferSize = 1 shl 20 } catch (_: Throwable) {}
+                raw.connect(InetSocketAddress(addr, port), HANDSHAKE_TIMEOUT_MS)
                 raw.soTimeout = HANDSHAKE_TIMEOUT_MS
 
-                val trimmedSNI = sni.trim()
-                val activeSock: Socket = if (trimmedSNI.isNotEmpty()) {
-                    val factory: SSLSocketFactory = if (insecure) {
+                val activeSock: Socket = if (useTLS) {
+                    val factory: SSLSocketFactory = if (insecure || sni.isEmpty()) {
                         val ctx = SSLContext.getInstance("TLS")
                         ctx.init(null, arrayOf<TrustManager>(TrustAllManager), SecureRandom())
                         ctx.socketFactory
                     } else {
                         SSLSocketFactory.getDefault() as SSLSocketFactory
                     }
-                    val ssl = factory.createSocket(raw, trimmedSNI, endpoint.port, true) as SSLSocket
+                    val ssl = factory.createSocket(raw, sni.ifEmpty { addr.hostAddress ?: "" }, port, true) as SSLSocket
                     val sslParams = SSLParameters().apply {
-                        serverNames = listOf(SNIHostName(trimmedSNI))
-                        if (!insecure) endpointIdentificationAlgorithm = "HTTPS"
+                        if (sni.isNotEmpty()) {
+                            serverNames = listOf(SNIHostName(sni))
+                            if (!insecure) endpointIdentificationAlgorithm = "HTTPS"
+                        }
                         try {
                             applicationProtocols = arrayOf("http/1.1")
                         } catch (_: Throwable) {}
@@ -93,8 +120,8 @@ internal class TCPTLSStream private constructor(
                     raw
                 }
 
-                val out = activeSock.getOutputStream()
-                val inp = DataInputStream(BufferedInputStream(activeSock.getInputStream(), 65536))
+                val out = BufferedOutputStream(activeSock.getOutputStream(), 65536)
+                val inp = DataInputStream(BufferedInputStream(activeSock.getInputStream(), 131072))
 
                 val initiator = TsubasaInitiator(psk, caps = 0L)
                 val hello = initiator.makeHello()
@@ -192,7 +219,7 @@ internal class TCPTLSStream private constructor(
     }
 
     fun send(msg: ByteArray) {
-        if (closed.get() || msg.size > 0xFFFF) return
+        if (closed.get() || msg.isEmpty() || msg.size > 0xFFFF) return
         try {
             writeLock.withLock {
                 if (closed.get()) return

@@ -67,7 +67,8 @@ struct PulseState {
 
 /// Length-delimited TCP / TLS stream transport matching `tsubasa/streamconn` (`[u16_be len][msg]`).
 pub struct TCPTLSStream {
-    tx: mpsc::UnboundedSender<Vec<u8>>,
+    tx: mpsc::Sender<Vec<u8>>,
+    ka_tx: mpsc::UnboundedSender<Vec<u8>>,
     closed: Arc<AtomicBool>,
     pulse: Arc<Mutex<PulseState>>,
     stop_notify: Arc<tokio::sync::Notify>,
@@ -77,11 +78,62 @@ impl TCPTLSStream {
     const STREAM_BEAT: Duration = Duration::from_secs(5);
     const STREAM_DEAD: Duration = Duration::from_secs(20);
     const HS_TIMEOUT: Duration = Duration::from_secs(10);
+    const DATA_QUEUE_CAP: usize = 2048;
+    const WRITE_BATCH_MAX: usize = 48;
+    const WRITE_BATCH_BYTES: usize = 60 * 1024;
 
     #[allow(clippy::too_many_arguments)]
     pub async fn dial_and_handshake(
         endpoint: &ServerEndpoint,
         psk: &[u8],
+        sni: &str,
+        insecure: bool,
+        rt: &tokio::runtime::Handle,
+        on_message: Arc<dyn Fn(Vec<u8>) + Send + Sync>,
+        on_disconnect: Arc<dyn Fn(String) + Send + Sync>,
+    ) -> Result<(TsubasaSession, Arc<Self>), TsubasaEngineError> {
+        let trimmed_sni = sni.trim();
+        if !trimmed_sni.is_empty() {
+            return Self::dial_once(
+                endpoint,
+                psk,
+                true,
+                trimmed_sni,
+                insecure,
+                rt,
+                on_message,
+                on_disconnect,
+            )
+            .await;
+        }
+        // Empty SNI: try certificate-agnostic TLS first (matches dual-stack tsubasa-tun),
+        // falling back to plaintext TCP only if the server does not speak TLS.
+        match Self::dial_once(
+            endpoint,
+            psk,
+            true,
+            endpoint.host.as_str(),
+            true,
+            rt,
+            Arc::clone(&on_message),
+            Arc::clone(&on_disconnect),
+        )
+        .await
+        {
+            Ok(res) => Ok(res),
+            Err(TsubasaEngineError::HandshakeTimeout) => Err(TsubasaEngineError::HandshakeTimeout),
+            Err(_) => {
+                Self::dial_once(endpoint, psk, false, "", false, rt, on_message, on_disconnect)
+                    .await
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn dial_once(
+        endpoint: &ServerEndpoint,
+        psk: &[u8],
+        use_tls: bool,
         sni: &str,
         insecure: bool,
         rt: &tokio::runtime::Handle,
@@ -97,8 +149,7 @@ impl TCPTLSStream {
         .map_err(|e| TsubasaEngineError::HandshakeFailed(format!("TCP connect: {e}")))?;
         let _ = tcp.set_nodelay(true);
 
-        let trimmed_sni = sni.trim();
-        if !trimmed_sni.is_empty() {
+        if use_tls {
             let mut roots = RootCertStore::empty();
             roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
             #[allow(deprecated)]
@@ -118,7 +169,7 @@ impl TCPTLSStream {
                     .with_no_client_auth()
             };
             cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-            let server_name = ServerName::try_from(trimmed_sni.to_string())
+            let server_name = ServerName::try_from(sni.to_string())
                 .map_err(|e| TsubasaEngineError::HandshakeFailed(format!("invalid SNI: {e}")))?;
             let connector = TlsConnector::from(Arc::new(cfg));
             let tls_stream = tokio::time::timeout(Self::HS_TIMEOUT, connector.connect(server_name, tcp))
@@ -162,7 +213,8 @@ impl TCPTLSStream {
             .map_err(|e| TsubasaEngineError::HandshakeFailed(e.to_string()))?;
 
         let (mut rd, mut wr) = tokio::io::split(io);
-        let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(Self::DATA_QUEUE_CAP);
+        let (ka_tx, mut ka_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let closed = Arc::new(AtomicBool::new(false));
         let pulse = Arc::new(Mutex::new(PulseState {
             last_rx: Instant::now(),
@@ -174,20 +226,42 @@ impl TCPTLSStream {
         let stop_w = Arc::clone(&stop_notify);
         let on_disc_w = Arc::clone(&on_disconnect);
         rt.spawn(async move {
+            let mut batch_buf = Vec::with_capacity(Self::WRITE_BATCH_BYTES);
             loop {
-                tokio::select! {
-                    msg = rx.recv() => {
-                        let Some(m) = msg else { break; };
-                        if closed_w.load(Ordering::Acquire) { break; }
-                        if let Err(e) = Self::write_framed(&mut wr, &m).await {
-                            if !closed_w.swap(true, Ordering::AcqRel) {
-                                stop_w.notify_waiters();
-                                on_disc_w(format!("stream write: {e}"));
-                            }
-                            break;
-                        }
-                    }
+                let first = tokio::select! {
+                    biased;
                     _ = stop_w.notified() => break,
+                    ka = ka_rx.recv() => match ka {
+                        Some(m) => m,
+                        None => break,
+                    },
+                    msg = rx.recv() => match msg {
+                        Some(m) => m,
+                        None => break,
+                    },
+                };
+                if closed_w.load(Ordering::Acquire) {
+                    break;
+                }
+                batch_buf.clear();
+                let mut count = 1usize;
+                let len = first.len() as u16;
+                batch_buf.extend_from_slice(&len.to_be_bytes());
+                batch_buf.extend_from_slice(&first);
+                while count < Self::WRITE_BATCH_MAX && batch_buf.len() < Self::WRITE_BATCH_BYTES {
+                    let next = ka_rx.try_recv().ok().or_else(|| rx.try_recv().ok());
+                    let Some(m) = next else { break; };
+                    let n = m.len() as u16;
+                    batch_buf.extend_from_slice(&n.to_be_bytes());
+                    batch_buf.extend_from_slice(&m);
+                    count += 1;
+                }
+                if let Err(e) = wr.write_all(&batch_buf).await.and(wr.flush().await) {
+                    if !closed_w.swap(true, Ordering::AcqRel) {
+                        stop_w.notify_waiters();
+                        on_disc_w(format!("stream write: {e}"));
+                    }
+                    break;
                 }
             }
             let _ = wr.shutdown().await;
@@ -223,6 +297,7 @@ impl TCPTLSStream {
             session,
             Arc::new(Self {
                 tx,
+                ka_tx,
                 closed,
                 pulse,
                 stop_notify,
@@ -282,8 +357,8 @@ impl TCPTLSStream {
                     return;
                 }
                 let ka = make_ka();
-                if !ka.is_empty() {
-                    me.send(ka);
+                if !ka.is_empty() && ka.len() <= 0xFFFF {
+                    let _ = me.ka_tx.send(ka);
                 }
             }
         });
@@ -298,10 +373,12 @@ impl TCPTLSStream {
     }
 
     pub fn send(&self, msg: Vec<u8>) {
-        if self.closed.load(Ordering::Acquire) || msg.len() > 0xFFFF {
+        if self.closed.load(Ordering::Acquire) || msg.is_empty() || msg.len() > 0xFFFF {
             return;
         }
-        let _ = self.tx.send(msg);
+        // Drop-tail when outbound channel is full so slow links shed inner packets
+        // instead of building unbounded memory or starving priority keepalives.
+        let _ = self.tx.try_send(msg);
     }
 
     pub fn close(&self) {

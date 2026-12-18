@@ -11,15 +11,28 @@ final class TCPTLSStream: @unchecked Sendable {
     private static let streamBeatSeconds: Double = 5.0
     private static let streamDeadSeconds: Double = 20.0
     private static let handshakeTimeoutSeconds: Double = 10.0
+    private static let recvMaxChunkBytes = 131_072
+    private static let recvCompactThreshold = 65_536
+    private static let recvMaxRetainedCapacity = 262_144
+    private static let sendBatchChunkLimit = 65_536
+    #if os(iOS)
+    /// Bound queued outbound bytes under iOS's 50 MiB NEPacketTunnelProvider Jetsam limit
+    /// and prevent 20s+ bufferbloat from starving `streamPulse` keepalives on 5G uploads.
+    private static let maxInFlightBytes = 1 * 1024 * 1024
+    #else
+    private static let maxInFlightBytes = 4 * 1024 * 1024
+    #endif
 
     private let conn: NWConnection
     private let queue: DispatchQueue
-    private let onMessage: @Sendable (Data) -> Void
+    private let onMessages: @Sendable ([Data]) -> Void
     private let onDisconnect: @Sendable (String) -> Void
 
     private struct State {
         var closed: Bool = false
-        var recvBuf: Data = Data()
+        var recvBuf: [UInt8] = []
+        var recvOffset: Int = 0
+        var inFlightBytes: Int = 0
         var lastRX: ContinuousClock.Instant = .now
         var peerArmed: Bool = false
         var pulseTimer: DispatchSourceTimer?
@@ -36,7 +49,7 @@ final class TCPTLSStream: @unchecked Sendable {
         sni: String,
         insecure: Bool,
         queue: DispatchQueue,
-        onMessage: @escaping @Sendable (Data) -> Void,
+        onMessages: @escaping @Sendable ([Data]) -> Void,
         onDisconnect: @escaping @Sendable (String) -> Void
     ) throws -> (session: TsubasaSession, stream: TCPTLSStream, rttMs: Int) {
         let trimmedSNI = sni.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -48,7 +61,7 @@ final class TCPTLSStream: @unchecked Sendable {
                 sni: trimmedSNI,
                 insecure: insecure,
                 queue: queue,
-                onMessage: onMessage,
+                onMessages: onMessages,
                 onDisconnect: onDisconnect
             )
         }
@@ -64,7 +77,7 @@ final class TCPTLSStream: @unchecked Sendable {
                 sni: "",
                 insecure: true,
                 queue: queue,
-                onMessage: onMessage,
+                onMessages: onMessages,
                 onDisconnect: onDisconnect
             )
         } catch TsubasaEngineError.cancelled {
@@ -79,7 +92,7 @@ final class TCPTLSStream: @unchecked Sendable {
                 sni: "",
                 insecure: false,
                 queue: queue,
-                onMessage: onMessage,
+                onMessages: onMessages,
                 onDisconnect: onDisconnect
             )
         }
@@ -92,7 +105,7 @@ final class TCPTLSStream: @unchecked Sendable {
         sni: String,
         insecure: Bool,
         queue: DispatchQueue,
-        onMessage: @escaping @Sendable (Data) -> Void,
+        onMessages: @escaping @Sendable ([Data]) -> Void,
         onDisconnect: @escaping @Sendable (String) -> Void
     ) throws -> (session: TsubasaSession, stream: TCPTLSStream, rttMs: Int) {
         let tcpOpts = NWProtocolTCP.Options()
@@ -145,6 +158,19 @@ final class TCPTLSStream: @unchecked Sendable {
                     return true
                 }
                 if first { readySem.signal() }
+            case .waiting(let err):
+                // TLS protocol/trust errors will not recover by waiting; fail fast instead of stalling 10s.
+                if case .tls = err {
+                    let first = signaled.withLock { s -> Bool in
+                        if s { return false }
+                        s = true
+                        return true
+                    }
+                    if first {
+                        readyResult.withLock { $0 = err }
+                        readySem.signal()
+                    }
+                }
             case .failed(let err):
                 let first = signaled.withLock { s -> Bool in
                     if s { return false }
@@ -210,7 +236,7 @@ final class TCPTLSStream: @unchecked Sendable {
         let stream = TCPTLSStream(
             conn: conn,
             queue: queue,
-            onMessage: onMessage,
+            onMessages: onMessages,
             onDisconnect: onDisconnect
         )
         return (session, stream, rttMs)
@@ -292,12 +318,12 @@ final class TCPTLSStream: @unchecked Sendable {
     private init(
         conn: NWConnection,
         queue: DispatchQueue,
-        onMessage: @escaping @Sendable (Data) -> Void,
+        onMessages: @escaping @Sendable ([Data]) -> Void,
         onDisconnect: @escaping @Sendable (String) -> Void
     ) {
         self.conn = conn
         self.queue = queue
-        self.onMessage = onMessage
+        self.onMessages = onMessages
         self.onDisconnect = onDisconnect
 
         conn.stateUpdateHandler = { [weak self] state in
@@ -314,8 +340,10 @@ final class TCPTLSStream: @unchecked Sendable {
         scheduleReceive()
     }
 
-    func startPulse(sendKeepalive: @escaping @Sendable () -> Data) {
-        let timer = DispatchSource.makeTimerSource(queue: queue)
+    /// Runs the 5s keepalive / 20s silence watchdog on `pulseQueue` (separate from `ioQueue`
+    /// so heavy receive bursts cannot starve heartbeat scheduling).
+    func startPulse(queue pulseQueue: DispatchQueue, sendKeepalive: @escaping @Sendable () -> Data) {
+        let timer = DispatchSource.makeTimerSource(queue: pulseQueue)
         timer.schedule(deadline: .now() + Self.streamBeatSeconds, repeating: Self.streamBeatSeconds)
         timer.setEventHandler { [weak self] in
             guard let self else { return }
@@ -327,7 +355,10 @@ final class TCPTLSStream: @unchecked Sendable {
                 self.triggerDisconnect("stream silent > \(Int(Self.streamDeadSeconds))s")
                 return
             }
-            self.send(sendKeepalive())
+            let ka = sendKeepalive()
+            if !ka.isEmpty {
+                self.send(ka, priority: true)
+            }
         }
         let ok = stateLock.withLock { st -> Bool in
             guard !st.closed else { return false }
@@ -350,21 +381,87 @@ final class TCPTLSStream: @unchecked Sendable {
         }
     }
 
-    func send(_ msg: Data) {
-        let closed = stateLock.withLock { $0.closed }
-        guard !closed, msg.count <= 0xFFFF else { return }
+    func send(_ msg: Data, priority: Bool = false) {
+        guard !msg.isEmpty, msg.count <= 0xFFFF else { return }
+        let frameLen = 2 + msg.count
+        let allowed = stateLock.withLock { st -> Bool in
+            guard !st.closed else { return false }
+            if !priority && st.inFlightBytes >= Self.maxInFlightBytes {
+                return false
+            }
+            st.inFlightBytes += frameLen
+            return true
+        }
+        guard allowed else { return }
         let framed = Self.frameMessage(msg)
         conn.send(content: framed, completion: .contentProcessed { [weak self] err in
+            guard let self else { return }
+            self.stateLock.withLock { st in
+                st.inFlightBytes = max(0, st.inFlightBytes - frameLen)
+            }
             if let err {
-                self?.triggerDisconnect("stream write: \(err.localizedDescription)")
+                self.triggerDisconnect("stream write: \(err.localizedDescription)")
             }
         })
+    }
+
+    /// Coalesces a burst of outbound wire messages into contiguous framed sends (<= 64 KiB each),
+    /// respecting the bounded `maxInFlightBytes` cap so fast TUN bursts shed cleanly instead of
+    /// overflowing iOS's 50 MiB Jetsam ceiling or starving keepalives.
+    func sendBatch(_ msgs: [Data]) {
+        guard !msgs.isEmpty else { return }
+        if msgs.count == 1 {
+            send(msgs[0], priority: false)
+            return
+        }
+        var chunks: [Data] = []
+        var cur = Data()
+        cur.reserveCapacity(min(Self.sendBatchChunkLimit, msgs.count * 1400))
+        for m in msgs {
+            guard !m.isEmpty, m.count <= 0xFFFF else { continue }
+            let need = 2 + m.count
+            if !cur.isEmpty && cur.count + need > Self.sendBatchChunkLimit {
+                chunks.append(cur)
+                cur = Data()
+                cur.reserveCapacity(Self.sendBatchChunkLimit)
+            }
+            let n = UInt16(m.count)
+            cur.append(UInt8(truncatingIfNeeded: n >> 8))
+            cur.append(UInt8(truncatingIfNeeded: n))
+            cur.append(m)
+        }
+        if !cur.isEmpty {
+            chunks.append(cur)
+        }
+        for chunk in chunks {
+            let chunkLen = chunk.count
+            let allowed = stateLock.withLock { st -> Bool in
+                guard !st.closed else { return false }
+                if st.inFlightBytes >= Self.maxInFlightBytes {
+                    return false
+                }
+                st.inFlightBytes += chunkLen
+                return true
+            }
+            guard allowed else { break }
+            conn.send(content: chunk, completion: .contentProcessed { [weak self] err in
+                guard let self else { return }
+                self.stateLock.withLock { st in
+                    st.inFlightBytes = max(0, st.inFlightBytes - chunkLen)
+                }
+                if let err {
+                    self.triggerDisconnect("stream write: \(err.localizedDescription)")
+                }
+            })
+        }
     }
 
     func close() {
         let timer = stateLock.withLock { st -> DispatchSourceTimer? in
             if st.closed { return nil }
             st.closed = true
+            st.recvBuf = []
+            st.recvOffset = 0
             let t = st.pulseTimer
             st.pulseTimer = nil
             return t
@@ -375,15 +472,15 @@ final class TCPTLSStream: @unchecked Sendable {
     }
 
     private func scheduleReceive() {
-        conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, err in
+        conn.receive(minimumIncompleteLength: 1, maximumLength: Self.recvMaxChunkBytes) { [weak self] data, _, isComplete, err in
             guard let self else { return }
             let closed = self.stateLock.withLock { $0.closed }
             if closed { return }
 
             if let data, !data.isEmpty {
                 let messages = self.extractFrames(appending: data)
-                for m in messages {
-                    self.onMessage(m)
+                if !messages.isEmpty {
+                    self.onMessages(messages)
                 }
             }
             if let err {
@@ -400,30 +497,56 @@ final class TCPTLSStream: @unchecked Sendable {
 
     private func extractFrames(appending chunk: Data) -> [Data] {
         stateLock.withLock { st in
-            st.recvBuf.append(chunk)
-            var out: [Data] = []
-            while st.recvBuf.count >= 2 {
-                let b = st.recvBuf.startIndex
-                let msgLen = (Int(st.recvBuf[b]) << 8) | Int(st.recvBuf[b + 1])
-                if st.recvBuf.count < 2 + msgLen {
-                    break
-                }
-                let start = b + 2
-                let end = start + msgLen
-                out.append(Data(st.recvBuf[start..<end]))
-                st.recvBuf.removeFirst(2 + msgLen)
-            }
-            if st.recvBuf.isEmpty {
-                st.recvBuf = Data()
-            }
-            return out
+            Self.extractFrames(from: &st.recvBuf, offset: &st.recvOffset, appending: chunk)
         }
+    }
+
+    /// Compacting `[uint16_be len][msg]` frame extractor backed by `[UInt8] + offset`.
+    /// Unlike `Foundation.Data.removeFirst(_:)` (whose `startIndex` advances monotonically
+    /// without freeing backing memory when the buffer stays non-empty mid-stream), this
+    /// compacts at 64 KiB intervals so steady-state memory stays <= 256 KiB even after 100 GB.
+    static func extractFrames(from buf: inout [UInt8], offset: inout Int, appending chunk: Data) -> [Data] {
+        chunk.withUnsafeBytes { raw in
+            if let ptr = raw.bindMemory(to: UInt8.self).baseAddress, raw.count > 0 {
+                buf.append(contentsOf: UnsafeBufferPointer(start: ptr, count: raw.count))
+            }
+        }
+        var out: [Data] = []
+        let total = buf.count
+        while total - offset >= 2 {
+            let msgLen = (Int(buf[offset]) << 8) | Int(buf[offset + 1])
+            if msgLen == 0 {
+                offset += 2
+                continue
+            }
+            if total - offset < 2 + msgLen {
+                break
+            }
+            let start = offset + 2
+            let end = start + msgLen
+            out.append(Data(buf[start..<end]))
+            offset = end
+        }
+        if offset == buf.count {
+            offset = 0
+            if buf.capacity > recvMaxRetainedCapacity {
+                buf = []
+            } else {
+                buf.removeAll(keepingCapacity: true)
+            }
+        } else if offset >= recvCompactThreshold {
+            buf = Array(buf[offset...])
+            offset = 0
+        }
+        return out
     }
 
     private func triggerDisconnect(_ reason: String) {
         let shouldFire = stateLock.withLock { st -> Bool in
             if st.closed { return false }
             st.closed = true
+            st.recvBuf = []
+            st.recvOffset = 0
             st.pulseTimer?.cancel()
             st.pulseTimer = nil
             return true
