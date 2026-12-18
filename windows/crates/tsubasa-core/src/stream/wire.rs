@@ -767,6 +767,15 @@ impl StreamReorderTracker {
         self.next_idx = (self.next_idx + 1) % self.recent.len();
     }
 
+    pub fn covered(&mut self, pn: u64) {
+        let target = pn.wrapping_add(1);
+        for slot in self.recent.iter_mut() {
+            if *slot == target {
+                *slot = 0;
+            }
+        }
+    }
+
     pub fn acked(&mut self, ranges: &[StreamAckRange], now: Instant) -> usize {
         let mut n = 0usize;
         for slot in self.recent.iter_mut() {

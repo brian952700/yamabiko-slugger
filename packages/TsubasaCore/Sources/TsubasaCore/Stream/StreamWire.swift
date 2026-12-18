@@ -615,6 +615,15 @@ struct StreamReorderTracker {
         nextIdx = (nextIdx + 1) % recent.count
     }
 
+    /// Clears a previously lost packet once a round of tail repairs covers it so its
+    /// rebuilt ACK is not misread as path reordering.
+    mutating func covered(pn: UInt64) {
+        let needle = pn + 1
+        for i in 0..<recent.count where recent[i] == needle {
+            recent[i] = 0
+        }
+    }
+
     mutating func acked(ranges: [StreamAckRange], now: ContinuousClock.Instant) -> Int {
         var n = 0
         for i in 0..<recent.count {

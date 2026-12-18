@@ -1125,8 +1125,12 @@ func (s *Server) fecLoops(ctx context.Context, ss *serverSession) {
 	adapt := time.NewTicker(s.cfg.FEC.adaptInterval())
 	var fecLog fecAdaptLog
 	// With HARQ on, the peer asks us for repairs only once our FECCFG says we answer:
-	// say so at the first flush rather than an adapt interval into the session.
-	announced := !s.cfg.FEC.HARQ
+	// wait until the post-quantum exchange is confirmed (peer has sent a post-PQ frame)
+	// and announce across 3 flush ticks so a startup burst drop cannot silence HARQ.
+	announceLeft := 0
+	if s.cfg.FEC.HARQ {
+		announceLeft = 3
+	}
 	hasSentAdapt := false
 	lastSentR := -1
 	lastSentDataNS := int64(0)
@@ -1148,8 +1152,8 @@ func (s *Server) fecLoops(ctx context.Context, ss *serverSession) {
 					break
 				}
 			}
-			if !announced {
-				announced = true
+			if announceLeft > 0 && !ss.link.PQPending() && ss.link.Received() {
+				announceLeft--
 				_, _ = s.writeTo(ss, ss.link.EncodeFecCfg(s.cfg.FEC.minR(), 0), peer)
 			}
 			for _, w := range ss.link.NackScan() {
@@ -1159,7 +1163,7 @@ func (s *Server) fecLoops(ctx context.Context, ss *serverSession) {
 			}
 		case <-adapt.C:
 			peer, _ := ss.snapshot()
-			if peer == nil {
+			if peer == nil || ss.link.PQPending() || !ss.link.Received() {
 				continue
 			}
 			loss, symbols := ss.link.InboundLossSample()
@@ -2506,7 +2510,8 @@ func (c *Client) failoverLoop(ctx context.Context) {
 				if rotate {
 					action = "failing over"
 				}
-				c.cfg.logf("path %v silent %v while active, %s", c.servers[idx], fo.Round(time.Millisecond), action)
+				c.cfg.logf("path %v silent %v while active (last sent %v ago), %s", c.servers[idx],
+					time.Since(rx).Round(time.Millisecond), time.Since(tx).Round(time.Millisecond), action)
 				c.reconnect(rotate)
 			}
 		}

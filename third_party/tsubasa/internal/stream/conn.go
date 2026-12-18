@@ -120,6 +120,8 @@ const (
 	// one batch, rather than one wakeup each (at 40 Mbit/s, about four).
 	pacingQuantum  = time.Millisecond
 	minPacketBytes = 256
+	// noPacketPoll: how often the loop looks again while no packet can go.
+	noPacketPoll = 20 * time.Millisecond
 )
 
 // Conn is one end of a connection.
@@ -184,6 +186,9 @@ type Conn struct {
 	pingDue      bool
 	pingReq      chan struct{}
 	dumpReq      chan chan string
+	sentBytes    uint64 // handed to Send, every kind of packet
+	sentPackets  uint64
+	lostBytes    uint64     // of packets found lost
 	trace        [24]string // the latest notable events, for Dump
 	traceN       int
 	outq         [][]byte  // packets built and waiting for SendBatch
@@ -201,6 +206,7 @@ type Conn struct {
 	dgRecv         uint64
 	dgOverrun      uint64        // received, and dropped unread: the stream held maxDatagramsIn
 	laterCopies    []laterCopy   // copies still to send, by when
+	copyCredit     int           // bytes of copies that may yet be sent (copiesFor)
 	lossPermille   atomic.Uint32 // tail.lossEWMA as last published, for PacketLoss
 	newData        bool          // the packet being built carries data never sent before
 	backlog        uint64        // bytes the streams hold unsent, as of the turn's start
@@ -241,6 +247,7 @@ type sentPacket struct {
 	rebuilt     bool  // the peer rebuilt it from repairs
 	copied      bool  // sent in more than one copy (packetCopies)
 	lastCopyAt  time.Time
+	repairedAt  time.Time // when a round of tail repairs covering it went out
 }
 
 type sentFrame struct {
@@ -436,6 +443,22 @@ type Stats struct {
 	// or -1 when none was.
 	Filled bool
 	Loss   float64
+	// SentBytes and SentPackets count what was handed to Send, every kind of
+	// packet; LostBytes, the bytes of packets found lost; DeliveredBytes, of
+	// packets acknowledged.
+	SentBytes, SentPackets, LostBytes, DeliveredBytes uint64
+	// Mode is the rate control's state ("startup", "drain", "probe-bw",
+	// "probe-rtt"); PacingRate what it sends at now, bytes per second, the
+	// loss it makes up for included; LossFactor that share; LossBelow and
+	// LossAt the loss of packets sent below the estimated rate and at it;
+	// Overdriven that the second is markedly the higher.
+	Mode              string
+	PacingRate        float64
+	LossFactor        float64
+	LossBelow, LossAt float64
+	Overdriven        bool
+	// PacketLoss is the share of packets lost lately, whatever lost them.
+	PacketLoss float64
 	// Resume says what became of Config.Resume: "" (there was none),
 	// "waiting" (for a round trip and more to send than the initial window),
 	// "jumped", "validated", "retreated" or "not used: ...".
@@ -455,7 +478,11 @@ func (c *Conn) publish() {
 		TailRepairs: c.tail.repairs, TailRebuilt: c.tailRebuilt, TailRounds: c.tail.rounds, TailEarly: c.tail.early,
 		Lost: c.lostCount, PTOs: c.ptoTotal,
 		Filled: c.cc.filled, Loss: -1, Resume: c.cr.outcome, Spurious: c.spurious, Copies: c.copiesSent,
-		DatagramsRecv: c.dgRecv, DatagramsOverrun: c.dgOverrun}
+		DatagramsRecv: c.dgRecv, DatagramsOverrun: c.dgOverrun,
+		SentBytes: c.sentBytes, SentPackets: c.sentPackets, LostBytes: c.lostBytes, DeliveredBytes: c.delivered,
+		Mode: c.cc.mode.String(), PacingRate: c.cc.pacingRate(c.srtt), LossFactor: c.cc.lossFactor(),
+		LossBelow: c.cc.lossDown, LossAt: c.cc.lossUp, Overdriven: c.cc.congested,
+		PacketLoss: c.tail.lossEWMA}
 	if c.cc.fateRuns > 0 {
 		st.Loss = c.cc.lossDown
 	}
@@ -907,7 +934,7 @@ func (c *Conn) detectLost(now time.Time) {
 		// response's first round needs -- on a path losing a fifth of its
 		// packets, some ten such rounds for each 64 kB response.
 		ref, countOK := p.at, c.reo.countRule()
-		if at := c.tailRepairedAt(p.pn); !at.IsZero() {
+		if at := p.repairedAt; !at.IsZero() {
 			// and the receiver's report of what it rebuilt goes in up to
 			// rebuiltRepeat ACKs a copy's gap apart: one lost, the next
 			// must still be in time.
@@ -927,7 +954,8 @@ func (c *Conn) detectLost(now time.Time) {
 				c.tailOnFate(true)
 			}
 			c.lostCount++
-			c.reo.declared(p.pn, c.tailCovers(p.pn))
+			c.lostBytes += uint64(p.size)
+			c.reo.declared(p.pn, !p.repairedAt.IsZero())
 			c.onLost(p)
 			continue
 		}
@@ -1060,13 +1088,8 @@ func (c *Conn) onTimers(now time.Time) {
 		c.Close()
 		return
 	}
-	if c.cfg.Keepalive > 0 && !c.pingDue && c.inflight == 0 && now.Sub(c.lastSendAt) >= c.cfg.Keepalive {
-		c.mu.Lock()
-		open := len(c.streams) > 0
-		c.mu.Unlock()
-		if open {
-			c.pingDue = true
-		}
+	if c.keepsAlive() && !c.pingDue && now.Sub(c.lastSendAt) >= c.cfg.Keepalive {
+		c.pingDue = true
 	}
 	if !c.lossTime.IsZero() && !now.Before(c.lossTime) {
 		c.detectLost(now)
@@ -1104,7 +1127,7 @@ func (c *Conn) nextDeadline(now time.Time) time.Duration {
 	if c.cfg.IdleTimeout > 0 {
 		consider(c.lastRecv.Add(c.cfg.IdleTimeout + time.Millisecond))
 	}
-	if c.cfg.Keepalive > 0 && c.inflight == 0 {
+	if c.keepsAlive() {
 		consider(c.lastSendAt.Add(c.cfg.Keepalive))
 	}
 	consider(c.tail.due)
@@ -1114,14 +1137,39 @@ func (c *Conn) nextDeadline(now time.Time) time.Duration {
 	if c.inflight > 0 && !c.lastEliciting.IsZero() {
 		consider(c.ptoFrom().Add(c.pto()))
 	}
-	if c.wantSend() && c.inflight+c.cfg.MaxPacket() <= c.cc.cwnd() {
+	mp := c.cfg.MaxPacket()
+	if c.wantSend() && c.inflight+mp <= c.cc.cwnd() {
 		consider(c.nextSend.Add(-pacingQuantum))
 	}
 	d := next.Sub(now)
 	if d < 0 {
 		d = 0
 	}
+	if mp < minPacketBytes && d < noPacketPoll {
+		// No packet can go: the tunnel under the connection is between
+		// links. What is due stays due, and with nothing to send it by the
+		// loop came straight back, a processor's worth for as long as that
+		// lasted. It looks again a little later instead; nothing tells it
+		// when a packet can go.
+		d = noPacketPoll
+	}
 	return d
+}
+
+// keepsAlive says whether keepalive pings are in order: with a stream open
+// and nothing in flight. The timer that sends them and the deadline that
+// wakes the loop for it both ask here. (The deadline did not look at the
+// streams: with none open no ping was sent, the deadline stayed in the
+// past, and the loop woke at once, over and over -- a processor to each
+// connection from the keepalive's time after its last stream closed until
+// the idle timeout closed it.)
+func (c *Conn) keepsAlive() bool {
+	if c.cfg.Keepalive <= 0 || c.inflight != 0 {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.streams) > 0
 }
 
 // ---- sending ----
@@ -1302,14 +1350,13 @@ func (c *Conn) sendPacket(now time.Time, maxPacket int, withData bool) (bool, bo
 		}
 	}
 	c.emit(now, pn, b)
-	copies := packetCopies(frames)
+	copies := c.copiesFor(frames, len(b))
 	for i := 1; i <= copies; i++ {
 		lc := laterCopy{at: now.Add(time.Duration(i) * c.copyGap()), b: b}
 		k := sort.Search(len(c.laterCopies), func(k int) bool { return c.laterCopies[k].at.After(lc.at) })
 		c.laterCopies = slices.Insert(c.laterCopies, k, lc)
 	}
 	c.copiesSent += uint64(copies)
-	c.tailOnSent(pn, b, carriesData, c.newData, now)
 	if len(frames) == 0 {
 		return true, false
 	}
@@ -1345,6 +1392,9 @@ func (c *Conn) sendPacket(now time.Time, maxPacket int, withData bool) (bool, bo
 	c.unacked = append(c.unacked, p)
 	c.inflight += len(b)
 	c.lastEliciting = now
+	if carriesData {
+		c.tailOnSent(p, b, c.newData, now)
+	}
 	srtt := c.srtt
 	if srtt == 0 {
 		srtt = c.cfg.InitialRTT
@@ -1416,7 +1466,40 @@ func (c *Conn) sendCopies(now time.Time) {
 	}
 }
 
-// packetCopies is how many copies of a packet go besides itself.
+// copiesFor is how many copies of a packet of size bytes, just sent, go
+// besides itself: what its data has earned by being lost, as far as the
+// allowance goes.
+//
+// Copies are sent besides what the pacing allows, so they have an allowance of
+// their own: an eighth of what goes otherwise. Data lost twice is one packet
+// in twenty-five on a path that loses a fifth, and one in eleven on one that
+// loses three in ten, the most the rate makes up for; where it is most of
+// what goes, the losses were not the path's own. Behind a limiter, which
+// drops what is sent beyond its rate, startup's overshoot left thousands of
+// packets lost twice and thrice; in copies they went at three times the
+// pacing rate, were dropped for it and went again, nine in ten lost for
+// seconds, and nothing of that reached the rate control, which leaves copied
+// packets out of its count of the path's loss.
+func (c *Conn) copiesFor(frames []sentFrame, size int) int {
+	c.copyCredit = min(c.copyCredit+size/copyShare, copyCreditMax)
+	want := packetCopies(frames)
+	got := 0
+	for got < want && c.copyCredit >= size {
+		c.copyCredit -= size
+		got++
+	}
+	return got
+}
+
+// Copies may add an eighth to what is sent; what goes unused of that is kept
+// up to copyCreditMax bytes, for the copies that come together after a burst
+// of loss.
+const (
+	copyShare     = 8
+	copyCreditMax = 64 << 10
+)
+
+// packetCopies is how many copies of a packet its data has earned.
 func packetCopies(frames []sentFrame) int {
 	most := uint8(0)
 	for _, f := range frames {
@@ -1428,6 +1511,8 @@ func packetCopies(frames []sentFrame) int {
 }
 
 func (c *Conn) emit(now time.Time, pn uint64, b []byte) {
+	c.sentBytes += uint64(len(b))
+	c.sentPackets++
 	if c.cfg.SendBatch != nil {
 		c.outq = append(c.outq, b)
 		if len(c.outq) >= maxBatch {
@@ -1646,7 +1731,8 @@ func (c *Conn) fillStream(s *Stream, b []byte, maxPacket int, frames []sentFrame
 	}
 }
 
-// probeData repeats the oldest unacknowledged data for a probe timeout.
+// probeData repeats the oldest unacknowledged data, or end of a stream, for a
+// probe timeout.
 func (c *Conn) probeData(b []byte, maxPacket int) ([]byte, []sentFrame) {
 	for _, p := range c.unacked {
 		if p == nil {
@@ -1662,9 +1748,15 @@ func (c *Conn) probeData(b []byte, maxPacket int) ([]byte, []sentFrame) {
 				continue
 			}
 			s.mu.Lock()
-			ok := s.has(f.off, f.len) && !s.acked.covers(f.off, f.off+f.len) && !s.resetSent && !s.resetRecv &&
-				len(b)+streamFrameOverhead+int(f.len) <= maxPacket
-			if ok {
+			ok := s.has(f.off, f.len) && !s.acked.covers(f.off, f.off+f.len)
+			if !ok && f.fin && !s.finAcked {
+				// Its bytes are acknowledged, or it had none, and the stream's
+				// end is not: the end goes by itself. (No bytes count as
+				// acknowledged, so a lost end was probed with a PING, and went
+				// again a round trip after the PING's answer.)
+				f.off, f.len, ok = f.off+f.len, 0, true
+			}
+			if ok && !s.resetSent && !s.resetRecv && len(b)+streamFrameOverhead+int(f.len) <= maxPacket {
 				b = s.appendBytes(appendStreamHeader(b, f.id, f.off, f.len, f.fin), f.off, f.len)
 				// A probe is one more sending of this data, and is counted as
 				// one: data that was lost once and whose second sending has now

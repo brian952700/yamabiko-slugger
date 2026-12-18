@@ -9,7 +9,7 @@ public enum LinkEvent: Sendable {
     case shapeCfg(win: DropWindow, maxWire: Int)
     case fecCfg(redundancy: Int, lossPPM: Int)
     case nack(entries: [NackEntry])
-    case ack(path: UInt8)
+    case ack(path: UInt8, number: UInt64)
     case keepalive
 }
 
@@ -488,6 +488,22 @@ public final class TsubasaLink: @unchecked Sendable {
         seal(FrameCodec.buildKeepalive(padTo: 1))
     }
 
+    /// Seals a 1-byte keepalive specifically on `path` and returns `(wire, packetNumber)`
+    /// for post-handshake DPI/firewall survival verification (e.g. 5-packet UDP blackholes).
+    public func keepaliveOn(path: UInt8) -> (wire: Data, number: UInt64) {
+        let wire = sealOn(path: path, payload: FrameCodec.buildKeepalive(padTo: 1))
+        return (wire, Self.packetNumber(wire))
+    }
+
+    public static func packetNumber(_ wire: Data) -> UInt64 {
+        guard wire.count >= 12 else { return 0 }
+        var ctr: UInt64 = 0
+        for i in 0..<8 {
+            ctr = (ctr << 8) | UInt64(wire[wire.startIndex + 4 + i])
+        }
+        return TsubasaPacketHeader.parse(counter: ctr).number
+    }
+
     public func encodeAcks() -> [Data] {
         let enabled = counterLock.withLock { $0.acksOn }
         guard enabled else { return [] }
@@ -741,7 +757,7 @@ public final class TsubasaLink: @unchecked Sendable {
                 now: now
             )
             pathSet.pathAcked(path: ack.path, estimators: estimators, now: now)
-            return [.ack(path: ack.path)]
+            return [.ack(path: ack.path, number: num)]
 
         case .fecData:
             return decodeLock.withLock { dst in

@@ -44,12 +44,21 @@ final class StreamBBR {
             }
             maxValue = m
         }
+
+        mutating func reset(round: UInt64, value: Double) {
+            slots = [Slot](repeating: Slot(), count: 10)
+            maxValue = 0
+            update(round: round, value: value)
+        }
     }
 
     static let phaseUncounted: UInt8 = 3
 
     private static let highGain: Double = 2.885
     private static let maxRandomLoss: Double = 0.30
+    private static let lossRoundPackets = 32
+    private static let lossRoundsOver = 2
+    private static let alikeShare: Double = 0.6
     private static let startupQueueRTT: Double = 1.25
     private static let cssGain: Double = 1.0 + (2.885 - 1.0) / 4.0
     private static let startupQueueRounds = 3
@@ -79,7 +88,7 @@ final class StreamBBR {
     private var cycleIdx: Int = 2
     private var cycleAt: ContinuousClock.Instant = .now
     private var probeRTTUntil: ContinuousClock.Instant?
-    private var probeRTTRound: Bool = false
+    private var probeRTTFrom: UInt64 = 0
 
     private var roundMinRTT: Double = 0
     private var inflatedRound: Int = 0
@@ -90,6 +99,13 @@ final class StreamBBR {
     private(set) var fateRuns: Int = 0
     private var cruiseRuns: Int = 0
     private var congested: Bool = false
+
+    // Startup policer-overrun detection (mirrors `tsubasa/internal/stream/bbr.go` rc.2.5)
+    private var roundFate = PhaseFate()
+    private var roundAt: ContinuousClock.Instant?
+    private var lastRoundRate: Double = 0
+    private var prevRoundRate: Double = 0
+    private var lossRounds: Int = 0
 
     init(mss: Int) {
         self.mss = max(256, mss)
@@ -115,16 +131,37 @@ final class StreamBBR {
             checkFullPipe(rs)
             checkStartupQueue()
             roundMinRTT = 0
+
+            let f = roundFate
+            prevRoundRate = lastRoundRate
+            lastRoundRate = 0
+            if let rAt = roundAt {
+                let d = durationSeconds(now - rAt)
+                if d > 0 {
+                    lastRoundRate = f.delivered / d
+                }
+            }
+            if f.delivered + f.lost >= Double(Self.lossRoundPackets * mss) && f.lost > f.delivered {
+                lossRounds += 1
+            } else {
+                lossRounds = 0
+            }
+            roundFate = PhaseFate()
+            roundAt = now
+            checkOverrun()
         }
         if rs.rate > 0 && (!rs.appLimited || rs.rate > bw.maxValue) {
             bw.update(round: round, value: rs.rate)
             pathSampled = pathSampled || !rs.appLimited
         }
-        if rs.rtt > 0 && (minRTT == 0 || rs.rtt <= minRTT || durationSeconds(now - minAt) > Self.minRTTWindowSeconds) {
+        let prevMinRTT = minRTT
+        let minRTTExpired = minRTT > 0 && durationSeconds(now - minAt) > Self.minRTTWindowSeconds
+        if rs.rtt > 0 && (minRTT == 0 || rs.rtt <= minRTT || minRTTExpired) {
             minRTT = rs.rtt
             minAt = now
         }
 
+        let wasProbeRTT = (mode == .probeRTT)
         switch mode {
         case .startup:
             if filled {
@@ -139,26 +176,20 @@ final class StreamBBR {
         case .probeBW:
             advanceCycle(now: now, inflight: inflight)
         case .probeRTT:
-            if probeRTTUntil == nil && inflight <= Self.minCwndPackets * mss {
+            if probeRTTUntil == nil && inflight <= cwnd() {
                 probeRTTUntil = now + .milliseconds(200)
-                probeRTTRound = false
-                nextRoundAt = delivered
-            } else if let until = probeRTTUntil {
-                if rs.priorDelivered >= nextRoundAt {
-                    probeRTTRound = true
-                }
-                if probeRTTRound && now > until {
-                    minAt = now
-                    if filled {
-                        enterProbeBW(now: now)
-                    } else {
-                        enterStartup()
-                    }
+                probeRTTFrom = round
+            } else if let until = probeRTTUntil, round > probeRTTFrom && now > until {
+                minAt = now
+                if filled {
+                    enterProbeBW(now: now)
+                } else {
+                    enterStartup()
                 }
             }
         }
 
-        if mode != .probeRTT && minRTT > 0 && durationSeconds(now - minAt) > Self.minRTTWindowSeconds {
+        if !wasProbeRTT && mode != .probeRTT && minRTTExpired && (rs.rtt == 0 || rs.rtt > prevMinRTT) {
             mode = .probeRTT
             pacingGain = 1.0
             cwndGain = 1.0
@@ -193,6 +224,11 @@ final class StreamBBR {
     }
 
     func fateOf(phase: UInt8, bytes: Int, lost: Bool) {
+        if lost {
+            roundFate.lost += Double(bytes)
+        } else {
+            roundFate.delivered += Double(bytes)
+        }
         guard phase <= 2 else { return }
         let idx = Int(phase)
         if lost {
@@ -201,6 +237,19 @@ final class StreamBBR {
             fate[idx].delivered += Double(bytes)
         }
         foldFate()
+    }
+
+    /// Ends Startup early when a token-bucket policer (no queue) causes sustained >50% loss
+    /// with flat delivery across consecutive rounds, resetting the inflated burst bandwidth estimate.
+    private func checkOverrun() {
+        guard mode == .startup, lossRounds >= Self.lossRoundsOver else { return }
+        let hi = max(lastRoundRate, prevRoundRate)
+        let lo = min(lastRoundRate, prevRoundRate)
+        guard lo > 0, lo >= Self.alikeShare * hi else { return }
+        if hi < bw.maxValue {
+            bw.reset(round: round, value: hi)
+        }
+        filled = true
     }
 
     private func foldFate() {

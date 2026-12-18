@@ -41,9 +41,16 @@ public final class Obfuscator: @unchecked Sendable {
     public static let nonceLen = 12
     public static let overhead = prefixLen + nonceLen // 17
 
+    private final class CryptorBox: @unchecked Sendable {
+        let ref: CCCryptorRef
+        init(ref: CCCryptorRef) { self.ref = ref }
+        deinit { CCCryptorRelease(ref) }
+    }
+
     private let keyBytes: [UInt8]
     private let cidMask: (UInt8, UInt8, UInt8, UInt8)
     private let modeLock: OSAllocatedUnfairLock<ObfsMode>
+    private let cryptorPool = OSAllocatedUnfairLock<[CryptorBox]>(initialState: [])
 
     public init(psk: Data, mode: ObfsMode = .quic) {
         var keyInput = Data("tsubasa-obfs-v1\0".utf8)
@@ -149,7 +156,8 @@ public final class Obfuscator: @unchecked Sendable {
         return out
     }
 
-    /// Applies AES-256-CTR with big-endian counter (matching Go `cipher.NewCTR` with 12-byte nonce zero-padded to 16 bytes).
+    /// Applies AES-256-CTR with big-endian counter (matching Go `cipher.NewCTR` with 12-byte nonce zero-padded to 16 bytes),
+    /// pooling pre-expanded `CCCryptorRef` instances and resetting only the 16-byte IV per packet to avoid repeated key expansion.
     private func aesCTRXOR(
         nonce: UnsafePointer<UInt8>,
         src: UnsafePointer<UInt8>,
@@ -161,32 +169,48 @@ public final class Obfuscator: @unchecked Sendable {
             iv[i] = nonce[i]
         }
 
-        var cryptor: CCCryptorRef?
-        let createStatus = keyBytes.withUnsafeBytes { keyRaw in
-            CCCryptorCreateWithMode(
-                CCOperation(kCCEncrypt),
-                CCMode(kCCModeCTR),
-                CCAlgorithm(kCCAlgorithmAES),
-                CCPadding(ccNoPadding),
-                iv,
-                keyRaw.baseAddress,
-                kCCKeySizeAES256,
-                nil,
-                0,
-                0,
-                CCModeOptions(kCCModeOptionCTR_BE),
-                &cryptor
-            )
+        var maybeBox: CryptorBox?
+        if let reused = cryptorPool.withLock({ $0.popLast() }),
+           CCCryptorReset(reused.ref, iv) == kCCSuccess {
+            maybeBox = reused
         }
-        guard createStatus == kCCSuccess, let ref = cryptor else {
-            throw ObfsError.cryptorFailed(createStatus)
+        let box: CryptorBox
+        if let ready = maybeBox {
+            box = ready
+        } else {
+            var cryptor: CCCryptorRef?
+            let createStatus = keyBytes.withUnsafeBytes { keyRaw in
+                CCCryptorCreateWithMode(
+                    CCOperation(kCCEncrypt),
+                    CCMode(kCCModeCTR),
+                    CCAlgorithm(kCCAlgorithmAES),
+                    CCPadding(ccNoPadding),
+                    iv,
+                    keyRaw.baseAddress,
+                    kCCKeySizeAES256,
+                    nil,
+                    0,
+                    0,
+                    CCModeOptions(kCCModeOptionCTR_BE),
+                    &cryptor
+                )
+            }
+            guard createStatus == kCCSuccess, let ref = cryptor else {
+                throw ObfsError.cryptorFailed(createStatus)
+            }
+            box = CryptorBox(ref: ref)
         }
-        defer { CCCryptorRelease(ref) }
 
         var outMoved = 0
-        let updateStatus = CCCryptorUpdate(ref, src, count, dst, count, &outMoved)
+        let updateStatus = CCCryptorUpdate(box.ref, src, count, dst, count, &outMoved)
         guard updateStatus == kCCSuccess, outMoved == count else {
             throw ObfsError.cryptorFailed(updateStatus)
+        }
+
+        cryptorPool.withLock { pool in
+            if pool.count < 8 {
+                pool.append(box)
+            }
         }
     }
 }

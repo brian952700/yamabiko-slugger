@@ -31,7 +31,13 @@ import "time"
 type Resume struct {
 	Bandwidth float64       // bytes per second delivered
 	MinRTT    time.Duration // the shortest round trip
-	Loss      float64       // random loss, 0..1
+	Loss      float64       // random loss, 0..1; 0 when it was not measured
+	// Seen is the share of its packets the earlier connection lost towards
+	// its end, whatever lost them. The jump is judged against it: a
+	// connection that ended before it had told the path's own loss from the
+	// rest remembers no random loss, and judged against none, a jump on a
+	// path that loses a fifth of everything retreated every time.
+	Seen float64
 }
 
 type crState uint8
@@ -73,6 +79,7 @@ func (c *Conn) crStart(r *Resume) {
 		return
 	}
 	c.cr = careful{state: crRecon, hint: *r, outcome: "waiting"}
+	c.tailRemembered(max(r.Seen, r.Loss))
 }
 
 // crCheck moves Careful Resume along; the loop calls it at the start of each
@@ -125,7 +132,8 @@ func (c *Conn) crFate(p *sentPacket, lost bool) {
 	}
 	loss := cr.fate.lost / (cr.fate.lost + cr.fate.delivered)
 	queue := c.minRTT > 0 && cr.maxRTT > time.Duration(float64(c.minRTT)*crQueueRTT)+10*time.Millisecond
-	if loss > cr.hint.Loss+max(crExcessLoss, cr.hint.Loss/2) || queue {
+	usual := max(cr.hint.Loss, cr.hint.Seen)
+	if loss > usual+max(crExcessLoss, usual/2) || queue {
 		c.cc.retreat(crRetreatShare * cr.fate.delivered / max(cr.until.Sub(cr.jumpedAt), c.minRTT).Seconds())
 		cr.outcome = "retreated"
 	} else {

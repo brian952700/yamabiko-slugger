@@ -26,8 +26,10 @@ final class TCPTLSStream: @unchecked Sendable {
     }
     private let stateLock = OSAllocatedUnfairLock(initialState: State())
 
-    /// Connects TCP (optionally wrapped in TLS with strict CA or opt-in insecure verification),
-    /// completes the 1-RTT tsubasa handshake, and returns `(session, stream)`.
+    /// Connects TCP (wrapped in TLS by default, with strict CA verification when SNI is configured,
+    /// or certificate-agnostic TLS when SNI is empty — inner tsubasa X25519+PSK already authenticates
+    /// the peer; falls back to plaintext TCP only if TLS itself fails when no SNI is set),
+    /// completes the 1-RTT tsubasa handshake, and returns `(session, stream, rttMs)`.
     static func dialAndHandshake(
         endpoint: ServerEndpoint,
         psk: Data,
@@ -36,7 +38,63 @@ final class TCPTLSStream: @unchecked Sendable {
         queue: DispatchQueue,
         onMessage: @escaping @Sendable (Data) -> Void,
         onDisconnect: @escaping @Sendable (String) -> Void
-    ) throws -> (session: TsubasaSession, stream: TCPTLSStream) {
+    ) throws -> (session: TsubasaSession, stream: TCPTLSStream, rttMs: Int) {
+        let trimmedSNI = sni.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedSNI.isEmpty {
+            return try dialOnce(
+                endpoint: endpoint,
+                psk: psk,
+                useTLS: true,
+                sni: trimmedSNI,
+                insecure: insecure,
+                queue: queue,
+                onMessage: onMessage,
+                onDisconnect: onDisconnect
+            )
+        }
+
+        // Empty SNI: try TLS first (handles all dual-stack tsubasa-tun TLS listeners, both CA-signed
+        // and self-signed, while inner X25519+PSK enforces cryptographic peer authentication);
+        // fall back to plaintext TCP only if the server has no TLS listener.
+        do {
+            return try dialOnce(
+                endpoint: endpoint,
+                psk: psk,
+                useTLS: true,
+                sni: "",
+                insecure: true,
+                queue: queue,
+                onMessage: onMessage,
+                onDisconnect: onDisconnect
+            )
+        } catch TsubasaEngineError.cancelled {
+            throw TsubasaEngineError.cancelled
+        } catch TsubasaEngineError.handshakeTimeout {
+            throw TsubasaEngineError.handshakeTimeout
+        } catch {
+            return try dialOnce(
+                endpoint: endpoint,
+                psk: psk,
+                useTLS: false,
+                sni: "",
+                insecure: false,
+                queue: queue,
+                onMessage: onMessage,
+                onDisconnect: onDisconnect
+            )
+        }
+    }
+
+    private static func dialOnce(
+        endpoint: ServerEndpoint,
+        psk: Data,
+        useTLS: Bool,
+        sni: String,
+        insecure: Bool,
+        queue: DispatchQueue,
+        onMessage: @escaping @Sendable (Data) -> Void,
+        onDisconnect: @escaping @Sendable (String) -> Void
+    ) throws -> (session: TsubasaSession, stream: TCPTLSStream, rttMs: Int) {
         let tcpOpts = NWProtocolTCP.Options()
         tcpOpts.noDelay = true
         tcpOpts.enableKeepalive = true
@@ -45,18 +103,19 @@ final class TCPTLSStream: @unchecked Sendable {
         tcpOpts.keepaliveCount = 3
 
         let params: NWParameters
-        let trimmedSNI = sni.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedSNI.isEmpty {
+        if useTLS {
             let tlsOpts = NWProtocolTLS.Options()
             let secOpts = tlsOpts.securityProtocolOptions
             sec_protocol_options_set_min_tls_protocol_version(secOpts, .TLSv12)
-            trimmedSNI.withCString { cStr in
-                sec_protocol_options_set_tls_server_name(secOpts, cStr)
+            if !sni.isEmpty {
+                sni.withCString { cStr in
+                    sec_protocol_options_set_tls_server_name(secOpts, cStr)
+                }
             }
             "http/1.1".withCString { cStr in
                 sec_protocol_options_add_tls_application_protocol(secOpts, cStr)
             }
-            if insecure {
+            if insecure || sni.isEmpty {
                 sec_protocol_options_set_verify_block(secOpts, { _, _, completion in
                     completion(true)
                 }, queue)
@@ -118,17 +177,35 @@ final class TCPTLSStream: @unchecked Sendable {
         }
         if let err = readyResult.withLock({ $0 }) {
             conn.cancel()
+            if let engineErr = err as? TsubasaEngineError {
+                throw engineErr
+            }
             throw TsubasaEngineError.handshakeFailed("TCP/TLS connect: \(err.localizedDescription)")
         }
 
         // Send [uint16_be len][Handshake-Init]
-        let initiator = try TsubasaInitiator(psk: psk, caps: 0)
-        let hello = try initiator.makeHello()
+        let initiator: TsubasaInitiator
+        let hello: Data
+        do {
+            initiator = try TsubasaInitiator(psk: psk, caps: 0)
+            hello = try initiator.makeHello()
+        } catch {
+            conn.cancel()
+            throw error
+        }
+        let hsStart: ContinuousClock.Instant = .now
         try syncSendFramed(conn: conn, msg: hello, timeout: handshakeTimeoutSeconds)
 
         // Read [uint16_be len][Handshake-Resp]
         let resp = try syncReadFramed(conn: conn, timeout: handshakeTimeoutSeconds)
-        let session = try initiator.finish(response: resp)
+        let rttMs = max(1, Int((durationSeconds(.now - hsStart) * 1000.0).rounded()))
+        let session: TsubasaSession
+        do {
+            session = try initiator.finish(response: resp)
+        } catch {
+            conn.cancel()
+            throw error
+        }
 
         let stream = TCPTLSStream(
             conn: conn,
@@ -136,7 +213,7 @@ final class TCPTLSStream: @unchecked Sendable {
             onMessage: onMessage,
             onDisconnect: onDisconnect
         )
-        return (session, stream)
+        return (session, stream, rttMs)
     }
 
     private static func syncSendFramed(conn: NWConnection, msg: Data, timeout: Double) throws {

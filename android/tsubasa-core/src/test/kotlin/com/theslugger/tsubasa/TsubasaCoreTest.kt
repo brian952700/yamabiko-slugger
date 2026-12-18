@@ -802,4 +802,624 @@ class TsubasaCoreTest {
         if (payload.isNotEmpty()) System.arraycopy(payload, 0, b, 40, payload.size)
         return b
     }
+
+    // MARK: - tsubasa v1.0.0-rc.2.5 Regression & Verification Tests
+
+    @Test
+    fun streamBBRProbeRTTExitsAtHalfBDPWindow() {
+        var now = 1_000_000_000L
+        val bbr = com.theslugger.tsubasa.stream.StreamBBR(1200, now)
+        var delivered = 0L
+        val bw = 5_000_000.0 // 5 MB/s, 200ms minRTT => BDP = 1 MB, ProbeRTT cwnd = 500 KB >> 4*1200
+        // Fill pipe and transition through DRAIN to PROBE_BW
+        for (r in 0 until 8) {
+            now += 200_000_000L
+            val prior = delivered
+            delivered += 1_000_000L
+            bbr.onAck(
+                now,
+                delivered,
+                com.theslugger.tsubasa.stream.StreamBBR.RateSample(
+                    rate = bw,
+                    priorDelivered = prior,
+                    appLimited = false,
+                    rtt = 0.200
+                ),
+                inflight = 500_000
+            )
+        }
+        assertTrue(bbr.filled, "Expected pipe filled")
+        assertEquals(com.theslugger.tsubasa.stream.StreamBBR.Mode.PROBE_BW, bbr.mode)
+
+        // Advance past minRTTWindow (10s) without a new RTT sample so ProbeRTT is entered
+        now += 11_000_000_000L
+        bbr.onAck(
+            now,
+            delivered,
+            com.theslugger.tsubasa.stream.StreamBBR.RateSample(
+                rate = bw,
+                priorDelivered = delivered - 1200L,
+                appLimited = false,
+                rtt = 0.0
+            ),
+            inflight = bbr.bdp()
+        )
+        assertEquals(com.theslugger.tsubasa.stream.StreamBBR.Mode.PROBE_RTT, bbr.mode)
+
+        // Keep ProbeRTT's full half-BDP window in flight (>> 4*MSS); it MUST exit after 200ms + 1 round
+        val halfWindow = bbr.cwnd()
+        assertTrue(halfWindow > 4 * 1200 * 10, "Expected ProbeRTT cwnd to be half BDP, got $halfWindow")
+        for (i in 0 until 60) {
+            if (bbr.mode != com.theslugger.tsubasa.stream.StreamBBR.Mode.PROBE_RTT) break
+            now += 10_000_000L // 10ms steps (600ms total)
+            val prior = delivered
+            delivered += 25_000L
+            bbr.onAck(
+                now,
+                delivered,
+                com.theslugger.tsubasa.stream.StreamBBR.RateSample(
+                    rate = 2_500_000.0,
+                    priorDelivered = prior,
+                    appLimited = false,
+                    rtt = 0.200
+                ),
+                inflight = halfWindow
+            )
+        }
+        assertEquals(
+            com.theslugger.tsubasa.stream.StreamBBR.Mode.PROBE_BW,
+            bbr.mode,
+            "ProbeRTT must exit back to PROBE_BW with full half-BDP window in flight"
+        )
+    }
+
+    @Test
+    fun streamBBROverrunDetectsPolicerAndResetsBandwidth() {
+        fun near(got: Double, want: Double): Boolean = got > 0.99 * want && got < 1.01 * want
+
+        class Driver(val bbr: com.theslugger.tsubasa.stream.StreamBBR, var now: Long, var delivered: Long) {
+            fun rounds(n: Int, rate: Double, lostPct: Int) {
+                val pkt = 1200
+                for (r in 0 until n) {
+                    val prior = delivered
+                    val acked = (rate / 10.0 / pkt).toInt()
+                    val gone = acked * lostPct / maxOf(100 - lostPct, 1)
+                    val step = 100_000_000L / acked.toLong()
+                    for (i in 0 until acked) {
+                        bbr.fateOf(com.theslugger.tsubasa.stream.StreamBBR.PHASE_UNCOUNTED, pkt, lost = false)
+                        delivered += pkt.toLong()
+                        now += step
+                        bbr.onAck(
+                            now,
+                            delivered,
+                            com.theslugger.tsubasa.stream.StreamBBR.RateSample(
+                                rate = rate,
+                                priorDelivered = prior,
+                                appLimited = false,
+                                rtt = 0.100
+                            ),
+                            inflight = 50 * pkt
+                        )
+                        if (i == 0) {
+                            for (j in 0 until gone) {
+                                bbr.fateOf(com.theslugger.tsubasa.stream.StreamBBR.PHASE_UNCOUNTED, pkt, lost = true)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        fun startBurst(): Driver {
+            val now0 = 1_000_000_000_000L
+            val d = Driver(com.theslugger.tsubasa.stream.StreamBBR(1200, now0), now0, 0L)
+            d.rounds(1, 10e6, 0)
+            d.rounds(1, 20e6, 0)
+            d.rounds(1, 40e6, 60) // burst ends during this round
+            return d
+        }
+
+        // 1. Two consecutive rounds delivering alike (9 MB/s) while losing >50% -> overrun triggers and resets bw to 9 MB/s
+        val d1 = startBurst()
+        d1.rounds(2, 9e6, 60)
+        assertFalse(d1.bbr.filled, "First two rounds after burst (one still at 40 MB/s) must not trigger overrun")
+        assertTrue(near(d1.bbr.bandwidth, 40e6), "Expected 40e6, got ${d1.bbr.bandwidth}")
+        d1.rounds(1, 9e6, 60)
+        assertTrue(d1.bbr.filled, "Two consecutive alike loss rounds must end startup via overrun()")
+        assertTrue(near(d1.bbr.bandwidth, 9e6), "Expected bw reset to ~9e6, got ${d1.bbr.bandwidth}")
+
+        // 2. Random loss whose delivered rate keeps doubling must NOT trigger overrun
+        val d2 = startBurst()
+        for (rate in doubleArrayOf(80e6, 160e6, 320e6, 640e6)) {
+            d2.rounds(1, rate, 60)
+        }
+        assertFalse(d2.bbr.filled, "Doubling random-loss rounds must not exit startup")
+
+        // 3. Non-consecutive high-loss rounds (interrupted by low-loss round) must NOT trigger overrun
+        val d3 = startBurst()
+        d3.rounds(1, 9e6, 60)
+        d3.rounds(1, 9e6, 5)
+        d3.rounds(2, 9e6, 60)
+        assertTrue(near(d3.bbr.bandwidth, 40e6), "Non-consecutive loss rounds must leave bw at 40e6, got ${d3.bbr.bandwidth}")
+
+        // 4. Too few packets per round (< 32*mss) must NOT trigger overrun
+        val d4 = startBurst()
+        for (r in 0 until 5) {
+            val prior = d4.delivered
+            for (i in 0 until 3) {
+                d4.bbr.fateOf(com.theslugger.tsubasa.stream.StreamBBR.PHASE_UNCOUNTED, 1200, lost = false)
+                d4.delivered += 1200L
+                d4.now += 1_000_000L
+                d4.bbr.onAck(
+                    d4.now,
+                    d4.delivered,
+                    com.theslugger.tsubasa.stream.StreamBBR.RateSample(rate = 9e6, priorDelivered = prior, rtt = 0.100),
+                    inflight = 50 * 1200
+                )
+            }
+            for (i in 0 until 9) {
+                d4.bbr.fateOf(com.theslugger.tsubasa.stream.StreamBBR.PHASE_UNCOUNTED, 1200, lost = true)
+            }
+        }
+        assertTrue(near(d4.bbr.bandwidth, 40e6), "Small rounds (<32*mss) must not reset bw")
+
+        // 5. hold = true suppresses overrun()
+        val d5 = startBurst()
+        d5.bbr.hold = true
+        d5.rounds(4, 9e6, 60)
+        assertFalse(d5.bbr.filled, "hold=true must suppress overrun()")
+        assertTrue(near(d5.bbr.bandwidth, 40e6))
+    }
+
+    @Test
+    fun streamConnTailRepairedAtOver128PacketsAndReorderCovered() {
+        val conn = com.theslugger.tsubasa.stream.StreamConn(
+            com.theslugger.tsubasa.stream.StreamConfig(
+                send = { true },
+                maxPacket = { 1200 },
+                idleTimeoutSeconds = 0.0,
+                keepaliveSeconds = 0.0
+            )
+        )
+        try {
+            conn.runOnLoopForTest {
+                val now = 10_000_000_000L
+                conn.srtt = 0.100
+                conn.minRTT = 0.100
+                conn.haveAcked = true
+                // Send TAIL_RING_SIZE + 10 (138) packets so pn=1 is evicted from the 128-slot tailRing
+                val total = com.theslugger.tsubasa.stream.StreamConn.TAIL_RING_SIZE + 10
+                for (pktPN in 1L..total.toLong()) {
+                    val p = com.theslugger.tsubasa.stream.StreamConn.SentPacket(
+                        pn = pktPN,
+                        atNanos = now,
+                        size = 200,
+                        frames = emptyList()
+                    )
+                    conn.unacked.add(p)
+                    conn.inflight += p.size
+                    conn.tailOnSent(p, ByteArray(200), fresh = true, nowNanos = now)
+                }
+                // Mark pn=2 as covered by repairs whose time has expired; pn=1 was NOT repaired (just evicted from ring)
+                conn.unacked[1]!!.repairedAt = now - 1_000_000_000L
+                conn.largestAcked = 4L // 1 + PACKET_THRESH (3)
+                conn.detectLost(now + 10_000_000L)
+
+                assertEquals(null, conn.unacked[0], "pn=1 should be declared lost")
+                assertEquals(null, conn.unacked[1], "pn=2 should be declared lost")
+
+                // When both turn up in an ACK, ONLY pn=1 should count as spurious reordering (pn=2 had repairedAt != 0)
+                val reordered = conn.reo.acked(listOf(com.theslugger.tsubasa.stream.StreamAckRange(1L, 2L)), now)
+                assertEquals(1, reordered, "Expected only pn=1 counted as reordered when >128 packets in flight")
+
+                // Also verify reo.covered(pn) clears a packet already declared lost before tail repairs went out
+                conn.reo.declared(50L, repairable = false)
+                conn.reo.covered(50L)
+                assertEquals(
+                    0,
+                    conn.reo.acked(listOf(com.theslugger.tsubasa.stream.StreamAckRange(50L, 50L)), now),
+                    "reo.covered(pn) must clear pn from recent reordering tracker"
+                )
+            }
+        } finally {
+            conn.close()
+        }
+    }
+
+    @Test
+    fun streamConnTailColdStartMeanCopyCreditAndIdleClamping() {
+        var maxPkt = 0
+        val conn = com.theslugger.tsubasa.stream.StreamConn(
+            com.theslugger.tsubasa.stream.StreamConfig(
+                send = { true },
+                maxPacket = { maxPkt },
+                idleTimeoutSeconds = 0.0,
+                keepaliveSeconds = 0.050
+            )
+        )
+        try {
+            // 1. With no streams open, keepsAlive() must be false and nextDeadline must be null (0 Hz, no busy-loop)
+            conn.runOnLoopForTest {
+                assertFalse(conn.keepsAlive(), "keepsAlive() must be false when no streams are open")
+                assertEquals(null, conn.nextDeadline(System.nanoTime() + 1_000_000_000L))
+
+                // 2. Tail-FEC cold-start running mean: 50 packets with 10% loss => exact 0.10 immediately
+                for (i in 0 until 50) {
+                    conn.tailOnFate(lost = (i % 10 == 0))
+                }
+                assertEquals(50, conn.tailLossSeen)
+                assertTrue(
+                    kotlin.math.abs(conn.tailLossEWMA - 0.10) < 1e-9,
+                    "Expected 0.10 cold-start running mean, got ${conn.tailLossEWMA}"
+                )
+                for (i in 0 until 600) {
+                    conn.tailOnFate(lost = false)
+                }
+                assertEquals(512, conn.tailLossSeen, "tailLossSeen must cap at LOSS_SPAN (512)")
+
+                // 3. Copy allowance credit bucket: accrues size/8 up to 65536, deducts size per extra copy
+                val normalFrame = listOf(
+                    com.theslugger.tsubasa.stream.StreamConn.SentFrame(
+                        type = com.theslugger.tsubasa.stream.StreamFrameType.STREAM,
+                        tries = 0
+                    )
+                )
+                val twiceLostFrame = listOf(
+                    com.theslugger.tsubasa.stream.StreamConn.SentFrame(
+                        type = com.theslugger.tsubasa.stream.StreamFrameType.STREAM,
+                        tries = 2
+                    )
+                )
+                // Send 8 normal 1000-byte packets => 8 * 125 = 1000 bytes credit
+                for (i in 0 until 8) {
+                    assertEquals(0, conn.copiesFor(normalFrame, 1000))
+                }
+                assertEquals(1000, conn.copyCredit)
+                // First twice-lost packet (wants 1 copy): credit becomes 1125 -> grants 1 copy, leaves 125
+                assertEquals(1, conn.copiesFor(twiceLostFrame, 1000))
+                assertEquals(125, conn.copyCredit)
+                // Second twice-lost packet immediately after: credit becomes 250 < 1000 -> grants 0 copies!
+                assertEquals(0, conn.copiesFor(twiceLostFrame, 1000))
+                // Credit caps at 65536
+                for (i in 0 until 1000) {
+                    conn.copiesFor(normalFrame, 1000)
+                }
+                assertEquals(65536, conn.copyCredit)
+            }
+
+            // 4. With an open stream + queued data and maxPacket() < 256, nextDeadline must clamp to >= 20ms (noPacketPoll)
+            val s = conn.open("test:443")
+            s.write("waiting-for-link".toByteArray())
+            conn.runOnLoopForTest {
+                assertTrue(conn.keepsAlive(), "keepsAlive() must be true with open stream and inflight == 0")
+                val waitNanos = conn.nextDeadline(System.nanoTime() + 1_000_000_000L)
+                assertNotNull(waitNanos)
+                assertTrue(
+                    waitNanos >= 20_000_000L,
+                    "Expected nextDeadline clamped to >= 20ms when maxPacket < 256, got ${waitNanos / 1_000_000.0}ms"
+                )
+            }
+            s.close()
+        } finally {
+            conn.close()
+        }
+    }
+
+    @Test
+    fun streamConnPTOProbesLostPureFinAndAckedDataFin() {
+        data class Case(val name: String, val bytes: Long, val finAcked: Boolean, val wantFinProbe: Boolean)
+        val cases = listOf(
+            Case("pure FIN (0 bytes)", 0L, false, true),
+            Case("data+FIN whose bytes are acked", 4L, false, true),
+            Case("already acked FIN", 0L, true, false)
+        )
+        for (tc in cases) {
+            var probedPacket: ByteArray? = null
+            val conn = com.theslugger.tsubasa.stream.StreamConn(
+                com.theslugger.tsubasa.stream.StreamConfig(
+                    send = { pkt ->
+                        probedPacket = pkt.copyOf()
+                        true
+                    },
+                    maxPacket = { 1200 },
+                    idleTimeoutSeconds = 0.0,
+                    keepaliveSeconds = 0.0
+                )
+            )
+            try {
+                val s = conn.open("example.org:443")
+                // Wait for any open-triggered step, then drive probe deterministically on connExec
+                conn.runOnLoopForTest {
+                    probedPacket = null
+                    val end = 100L + tc.bytes
+                    s.withLock {
+                        s.openSent = true
+                        s.openAcked = true
+                        s.writeClosed = true
+                        s.finSent = true
+                        s.finAcked = tc.finAcked
+                        s.sendBase = end
+                        s.sendNext = end
+                        s.retx.trimBelow(end)
+                    }
+                    conn.unacked.clear()
+                    conn.unackedHead = 0
+                    conn.unacked.add(
+                        com.theslugger.tsubasa.stream.StreamConn.SentPacket(
+                            pn = 5L,
+                            atNanos = 1_000_000_000L,
+                            size = 16,
+                            frames = listOf(
+                                com.theslugger.tsubasa.stream.StreamConn.SentFrame(
+                                    type = com.theslugger.tsubasa.stream.StreamFrameType.STREAM,
+                                    id = s.id,
+                                    off = 100L,
+                                    len = tc.bytes,
+                                    fin = true
+                                )
+                            )
+                        )
+                    )
+                    conn.inflight = 16
+                    conn.probesDue = 1
+                    conn.sendPacket(2_000_000_000L, 1200, withData = true)
+
+                    val wire = probedPacket
+                    assertNotNull(wire, "${tc.name}: expected a probe packet to be sent")
+                    val parsed = com.theslugger.tsubasa.stream.StreamWireCodec.parsePacket(wire)
+                    assertNotNull(parsed, "${tc.name}: failed to parse probe packet")
+                    val hasFinProbe = parsed.frames.any { f ->
+                        f.type == com.theslugger.tsubasa.stream.StreamFrameType.STREAM &&
+                            f.fin && f.off == end && f.data.isEmpty()
+                    }
+                    assertEquals(tc.wantFinProbe, hasFinProbe, "${tc.name}: unexpected FIN probe presence")
+                    if (!tc.wantFinProbe) {
+                        assertTrue(
+                            parsed.frames.any { it.type == com.theslugger.tsubasa.stream.StreamFrameType.PING },
+                            "${tc.name}: expected PING fallback when FIN is already acked"
+                        )
+                    }
+                }
+            } finally {
+                conn.close()
+            }
+        }
+    }
+
+    @Test
+    fun pathEstimatorFixedRingLookupAndLazyAlloc() {
+        val est = com.theslugger.tsubasa.link.PathEstimator()
+        assertFalse(est.hasRing, "PathEstimator must not allocate send ring before first send")
+
+        val ringSize = com.theslugger.tsubasa.link.PathEstimator.SEND_RING
+        val sends = 3 * ringSize
+        val baseNanos = 1_000_000_000L
+        val ms = 1_000_000L
+        for (c in 1..sends) {
+            est.onSend(c.toLong(), 1000, baseNanos + c.toLong() * ms)
+        }
+        assertTrue(est.hasRing, "PathEstimator must allocate ring on first send")
+
+        // Packet `sends - ringSize` was overwritten by `sends`: must return 0.0 without clobbering `sends`
+        val evictedCtr = (sends - ringSize).toLong()
+        val evictedRtt = est.onAck(
+            com.theslugger.tsubasa.link.PathEstimator.AckReport(
+                ctr = evictedCtr,
+                number = evictedCtr,
+                packets = 1L,
+                bytes = 1000L,
+                recvAtMicros = evictedCtr * 1000L + 20_000L,
+                holdMicros = 0L
+            ),
+            nowNanos = baseNanos + evictedCtr * ms + 50L * ms
+        )
+        assertEquals(0.0, evictedRtt, "Overwritten counter must return 0.0 RTT")
+
+        // Every one of the last SEND_RING (4096) packets must match its exact 50ms RTT
+        var matched = 0
+        var pktCount = 1L
+        for (c in (sends - ringSize + 1)..sends) {
+            pktCount += 1L
+            val rtt = est.onAck(
+                com.theslugger.tsubasa.link.PathEstimator.AckReport(
+                    ctr = c.toLong(),
+                    number = c.toLong(),
+                    packets = pktCount,
+                    bytes = pktCount * 1000L,
+                    recvAtMicros = c.toLong() * 1000L + 20_000L,
+                    holdMicros = 0L
+                ),
+                nowNanos = baseNanos + c.toLong() * ms + 50L * ms
+            )
+            if (kotlin.math.abs(rtt - 0.050) < 1e-6) {
+                matched += 1
+            } else {
+                throw AssertionError("Counter $c returned RTT=$rtt, expected 0.050s")
+            }
+        }
+        assertEquals(ringSize, matched)
+
+        // Duplicate ACK of the same packet must return 0.0 (set cleared on match)
+        val dupRtt = est.onAck(
+            com.theslugger.tsubasa.link.PathEstimator.AckReport(
+                ctr = sends.toLong(),
+                number = sends.toLong(),
+                packets = pktCount,
+                bytes = pktCount * 1000L,
+                recvAtMicros = sends.toLong() * 1000L + 20_000L,
+                holdMicros = 0L
+            ),
+            nowNanos = baseNanos + sends.toLong() * ms + 50L * ms
+        )
+        assertEquals(0.0, dupRtt, "Duplicate ACK must return 0.0 after slot.set is cleared")
+    }
+
+    @Test
+    fun calibratorHighLossResilienceLaplaceCanary() {
+        val lo = 340
+        val hi = 560
+        val runs = 100
+
+        // 1. Real drop window [340, 560] under 20% and 30% random loss
+        for (loss in doubleArrayOf(0.20, 0.30)) {
+            var wrong = 0
+            var answered = 0
+            var maxCountRequested = 0
+            for (seed in 1L..runs.toLong()) {
+                val rng = kotlin.random.Random(seed * 1000L + (loss * 100).toLong())
+                lateinit var cal: com.theslugger.tsubasa.link.SizeWindowCalibrator
+                cal = com.theslugger.tsubasa.link.SizeWindowCalibrator(
+                    maxWireInit = 1360,
+                    sendReq = { gen, specs ->
+                        for (sp in specs) {
+                            if (sp.count > maxCountRequested) maxCountRequested = sp.count
+                        }
+                        if (rng.nextDouble() >= loss) {
+                            for (sp in specs) {
+                                for (k in 0 until sp.count) {
+                                    val passes = sp.size < lo || sp.size > hi
+                                    if (passes && rng.nextDouble() >= loss) {
+                                        cal.onProbe(gen, sp.size)
+                                    }
+                                }
+                            }
+                        }
+                        true
+                    },
+                    onResult = { _, _ -> },
+                    log = {},
+                    roundTimeoutMs = 0L
+                )
+                val win = cal.calibrateOnce() ?: continue
+                answered += 1
+                if (win.lo != lo || win.hi != hi) {
+                    wrong += 1
+                }
+            }
+            assertEquals(0, wrong, "Loss ${(loss * 100).toInt()}%: expected 0 wrong windows out of $answered answered")
+            assertTrue(answered >= runs * 9 / 10, "Loss ${(loss * 100).toInt()}%: only $answered/$runs answered")
+            assertTrue(maxCountRequested in 4..12, "Expected dynamic probe count in 4..12 (MAX_ASK=12), got $maxCountRequested")
+        }
+
+        // 2. Clean path with NO drop window under 25% random loss must never invent a false window
+        var invented = 0
+        var answeredClean = 0
+        for (seed in 1L..runs.toLong()) {
+            val rng = kotlin.random.Random(seed + 99_999L)
+            lateinit var cal: com.theslugger.tsubasa.link.SizeWindowCalibrator
+            cal = com.theslugger.tsubasa.link.SizeWindowCalibrator(
+                maxWireInit = 1360,
+                sendReq = { gen, specs ->
+                    if (rng.nextDouble() >= 0.25) {
+                        for (sp in specs) {
+                            for (k in 0 until sp.count) {
+                                if (rng.nextDouble() >= 0.25) {
+                                    cal.onProbe(gen, sp.size)
+                                }
+                            }
+                        }
+                    }
+                    true
+                },
+                onResult = { _, _ -> },
+                log = {},
+                roundTimeoutMs = 0L
+            )
+            val win = cal.calibrateOnce() ?: continue
+            answeredClean += 1
+            if (win.isActive) {
+                invented += 1
+            }
+        }
+        assertEquals(0, invented, "25% random loss must not invent a false drop window")
+        assertTrue(answeredClean >= runs * 9 / 10, "25% loss clean path: only $answeredClean/$runs answered")
+    }
+
+    @Test
+    fun streamBBRProbeRTTEntersAndExitsWithPositiveRTTAfterWindowExpiry() {
+        var now = 1_000_000_000L
+        val bbr = com.theslugger.tsubasa.stream.StreamBBR(1200, now)
+        var delivered = 0L
+        val bw = 5_000_000.0 // 5 MB/s, 200ms minRTT => BDP = 1 MB, ProbeRTT cwnd = 500 KB
+        for (r in 0 until 8) {
+            now += 200_000_000L
+            val prior = delivered
+            delivered += 1_000_000L
+            bbr.onAck(
+                now,
+                delivered,
+                com.theslugger.tsubasa.stream.StreamBBR.RateSample(
+                    rate = bw,
+                    priorDelivered = prior,
+                    appLimited = false,
+                    rtt = 0.200
+                ),
+                inflight = 500_000
+            )
+        }
+        assertTrue(bbr.filled)
+        assertEquals(com.theslugger.tsubasa.stream.StreamBBR.Mode.PROBE_BW, bbr.mode)
+
+        // Advance > 10s and feed a positive inflated RTT (0.240s > 0.200s):
+        // minRTTExpired MUST be captured before minAt refresh so ProbeRTT is actually entered.
+        now += 11_000_000_000L
+        bbr.onAck(
+            now,
+            delivered,
+            com.theslugger.tsubasa.stream.StreamBBR.RateSample(
+                rate = bw,
+                priorDelivered = delivered - 1200L,
+                appLimited = false,
+                rtt = 0.240
+            ),
+            inflight = bbr.bdp()
+        )
+        assertEquals(
+            com.theslugger.tsubasa.stream.StreamBBR.Mode.PROBE_RTT,
+            bbr.mode,
+            "ProbeRTT must trigger after >10s even when rs.rtt > 0"
+        )
+
+        // Arm and exit ProbeRTT cleanly back to PROBE_BW without re-entering on the exit ACK.
+        // Track live bbr.cwnd() because discovering the lower 0.200s RTT shrinks half-BDP from 600KB -> 500KB.
+        for (i in 0 until 60) {
+            if (bbr.mode != com.theslugger.tsubasa.stream.StreamBBR.Mode.PROBE_RTT) break
+            now += 10_000_000L
+            val prior = delivered
+            delivered += 25_000L
+            bbr.onAck(
+                now,
+                delivered,
+                com.theslugger.tsubasa.stream.StreamBBR.RateSample(
+                    rate = 2_500_000.0,
+                    priorDelivered = prior,
+                    appLimited = false,
+                    rtt = 0.200
+                ),
+                inflight = bbr.cwnd()
+            )
+        }
+        assertEquals(
+            com.theslugger.tsubasa.stream.StreamBBR.Mode.PROBE_BW,
+            bbr.mode,
+            "ProbeRTT must exit back to PROBE_BW after 200ms + 1 round"
+        )
+        assertEquals(0.200, bbr.minRTT, 1e-6)
+
+        // Fresh lower/equal RTT right after >10s should refresh minRTT without disrupting PROBE_BW.
+        now += 11_000_000_000L
+        bbr.onAck(
+            now,
+            delivered,
+            com.theslugger.tsubasa.stream.StreamBBR.RateSample(
+                rate = bw,
+                priorDelivered = delivered - 1200L,
+                appLimited = false,
+                rtt = 0.190
+            ),
+            inflight = bbr.bdp()
+        )
+        assertEquals(com.theslugger.tsubasa.stream.StreamBBR.Mode.PROBE_BW, bbr.mode)
+        assertEquals(0.190, bbr.minRTT, 1e-6)
+    }
 }

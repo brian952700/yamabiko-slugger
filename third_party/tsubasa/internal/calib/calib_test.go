@@ -125,3 +125,107 @@ func TestSettingsDefaultsDoNotMutateCallerSizes(t *testing.T) {
 		t.Fatalf("withDefaults mutated caller slice: %v", sizes)
 	}
 }
+
+// scripted is a calibrator on a path the test plays by hand: for each request,
+// in turn, how many of the size's probes and of the canary's arrive (-1: the
+// request itself is lost). asked records what each request asked for.
+func scripted(size, canary int, script [][2]int, asked *[][2]int) *Calibrator {
+	var c *Calibrator
+	c = New(Settings{RoundTimeout: time.Nanosecond, Repeat: 3, MinWire: 40, MaxWire: 1452}, func(gen uint32, specs []frame.ProbeSpec) error {
+		var want [2]int
+		for _, sp := range specs {
+			if int(sp.Size) == size {
+				want[0] = int(sp.Count)
+			} else {
+				want[1] = int(sp.Count)
+			}
+		}
+		*asked = append(*asked, want)
+		i := len(*asked) - 1
+		if i >= len(script) || script[i][0] < 0 {
+			return nil
+		}
+		for k := 0; k < min(script[i][0], want[0]); k++ {
+			c.OnProbe(gen, size)
+		}
+		for k := 0; k < min(script[i][1], want[1]); k++ {
+			c.OnProbe(gen, canary)
+		}
+		return nil
+	}, func(sizing.Window, int) {})
+	c.canary = canary
+	return c
+}
+
+// "This size is dropped" is believed when chance no longer explains the probes
+// that did not arrive, at the loss the canary's probes showed beside them: on
+// a path that loses nothing after two requests, on one that loses much after
+// more probes, asked for as the loss calls for and no more than maxAsk at a
+// time; and one arrival says the size passes, whatever went before.
+func TestDroppedIsBelievedWhenChanceNoLongerExplainsIt(t *testing.T) {
+	const size, canary = 400, 64
+	all := 99 // every probe asked for arrives
+
+	// Nothing lost: three probes, then the six more it takes (three that all
+	// arrive leave the loss at a fifth for all they say, and a fifth to the
+	// ninth power is under one in a million).
+	var asked [][2]int
+	drop, ok := scripted(size, canary, [][2]int{{0, all}, {0, all}}, &asked).dropped(context.Background(), size)
+	if !drop || !ok || len(asked) != 2 || asked[0] != [2]int{3, 3} || asked[1] != [2]int{6, 6} {
+		t.Errorf("a path that loses nothing: dropped %v ok %v after requests %v; want dropped after {3 3} and {6 6}", drop, ok, asked)
+	}
+
+	// One request alone is never believed, whatever it shows.
+	asked = nil
+	if drop, ok := scripted(size, canary, [][2]int{{0, all}}, &asked).dropped(context.Background(), size); drop || ok {
+		t.Errorf("one request that showed the canary and not the size, then silence: dropped %v ok %v; want no answer", drop, ok)
+	}
+
+	// The canary loses two probes in three: far more probes are needed, and
+	// they are asked for, sixteen at a time at most.
+	asked = nil
+	lossy := make([][2]int, 0, 12)
+	for i := 0; i < 12; i++ {
+		lossy = append(lossy, [2]int{0, 1}) // of whatever is asked, one canary probe arrives
+	}
+	drop, ok = scripted(size, canary, lossy, &asked).dropped(context.Background(), size)
+	sent := 0
+	for i, a := range asked {
+		if a[0] > maxAsk || a[0] != a[1] {
+			t.Errorf("request %d asked for %d probes of the size and %d of the canary; want as many of each, %d at most", i, a[0], a[1], maxAsk)
+		}
+		sent += a[0]
+	}
+	if len(asked) < 4 || asked[1][0] != maxAsk {
+		t.Errorf("a path whose canary loses most of its probes: requests %v; want the second and later ones to ask for %d", asked, maxAsk)
+	}
+	if drop || ok {
+		// One canary probe in sixteen arriving is a loss of fifteen in sixteen:
+		// no number of probes this question may ask for settles it.
+		t.Errorf("a path that loses fifteen probes in sixteen: dropped %v ok %v after %d probes; want no answer", drop, ok, sent)
+	}
+
+	// The size arrives at the third request: it passes, whatever went before.
+	asked = nil
+	if drop, ok := scripted(size, canary, [][2]int{{0, 2}, {-1, 0}, {1, 1}}, &asked).dropped(context.Background(), size); drop || !ok {
+		t.Errorf("the size arrived at the third request: dropped %v ok %v; want it to pass", drop, ok)
+	}
+
+	// Requests that bring nothing are not evidence: after askAttempts running
+	// the question has no answer; one that brings something starts the count again.
+	asked = nil
+	var silent [][2]int
+	for i := 0; i < askAttempts-1; i++ {
+		silent = append(silent, [2]int{-1, 0})
+	}
+	script := append(append(append([][2]int{}, silent...), [2]int{0, all}), silent...)
+	script = append(script, [2]int{0, all})
+	drop, ok = scripted(size, canary, script, &asked).dropped(context.Background(), size)
+	if !drop || !ok {
+		t.Errorf("%d requests lost, one answered, %d lost, one answered: dropped %v ok %v; want dropped", askAttempts-1, askAttempts-1, drop, ok)
+	}
+	asked = nil
+	if drop, ok := scripted(size, canary, nil, &asked).dropped(context.Background(), size); drop || ok || len(asked) != askAttempts {
+		t.Errorf("a path that answers nothing: dropped %v ok %v after %d requests; want no answer after %d", drop, ok, len(asked), askAttempts)
+	}
+}

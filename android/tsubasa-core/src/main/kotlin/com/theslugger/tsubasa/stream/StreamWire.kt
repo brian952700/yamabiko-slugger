@@ -692,6 +692,15 @@ internal class StreamReorderTracker(nowNanos: Long = System.nanoTime()) {
         nextIdx = (nextIdx + 1) % recent.size
     }
 
+    fun covered(pn: Long) {
+        val target = pn + 1L
+        for (i in recent.indices) {
+            if (recent[i] == target) {
+                recent[i] = 0L
+            }
+        }
+    }
+
     fun acked(ranges: List<StreamAckRange>, nowNanos: Long): Int {
         var n = 0
         for (i in recent.indices) {

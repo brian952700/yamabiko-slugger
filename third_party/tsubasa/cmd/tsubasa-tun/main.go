@@ -90,6 +90,7 @@ func main() {
 	password := flag.String("password", "", "PSK password (prefer TSUBASA_PASSWORD env)")
 	verbose := flag.Bool("v", false, "verbose logging")
 	showVersion := flag.Bool("version", false, "print the version and the wire protocol it speaks, and exit")
+	flag.Usage = usageByMode(flag.CommandLine)
 	flag.Parse()
 	if *showVersion {
 		version.Print("tsubasa-tun")
@@ -108,6 +109,9 @@ func main() {
 
 	if err := validateTransportFlags(*mode, *transport, *tcpListen); err != nil {
 		log.Fatal("tsubasa-tun: " + err.Error())
+	}
+	for _, w := range wrongModeFlags(flag.CommandLine, *mode) {
+		log.Printf("tsubasa-tun: %s", w)
 	}
 	if err := validateTCPFlags(*tcpListen, *tcpCert, *tcpKey); err != nil {
 		log.Fatal("tsubasa-tun: " + err.Error())
@@ -189,6 +193,9 @@ func main() {
 	defer stop()
 
 	if *mode == "server" {
+		if w := relay.ObfsWarning(*obfsOn, *listen); w != "" {
+			log.Printf("tsubasa-tun: %s", w)
+		}
 		err := runTunServer(ctx, dev, cfg, tunServerOptions{
 			listen: *listen, transport: *transport, idle: *idle, gateway: *gateway,
 			tunSubnet: tunSubnet, multi: *multi, tcpListen: *tcpListen,
@@ -217,6 +224,9 @@ func main() {
 		a, err := net.ResolveUDPAddr("udp", s)
 		if err != nil {
 			log.Fatalf("tsubasa-tun: resolve server %q: %v", s, err)
+		}
+		if w := relay.ObfsWarning(*obfsOn, s); w != "" {
+			log.Printf("tsubasa-tun: %s", w)
 		}
 		servers = append(servers, a)
 	}

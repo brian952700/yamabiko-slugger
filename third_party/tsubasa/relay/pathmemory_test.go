@@ -63,3 +63,22 @@ func TestPathMemoryGoesByTheNarrowestMatch(t *testing.T) {
 		t.Error("a path never measured full was remembered")
 	}
 }
+
+// What is remembered of a path's loss: the random loss when the connection
+// had measured it (none otherwise), and the share of packets it lost lately
+// whatever lost them, which the next connection's start is judged against.
+func TestPathMemoryKeepsTheLossThatWasSeen(t *testing.T) {
+	s := &Server{}
+	k := &serverKey{}
+	now := time.Unix(1_000_000, 0)
+	a := netip.MustParseAddr("203.0.113.7")
+	s.rememberPath(k, a, rstream.Stats{Filled: true, Bandwidth: 8e6, MinRTT: 200 * time.Millisecond, Loss: -1, PacketLoss: 0.18}, now)
+	r, _ := s.recallPath(k, a, now)
+	if r == nil || r.Loss != 0 || r.Seen != 0.18 {
+		t.Fatalf("random loss not measured, 18%% of packets lost: remembered %+v, want Loss 0 and Seen 0.18", r)
+	}
+	s.rememberPath(k, a, rstream.Stats{Filled: true, Bandwidth: 8e6, MinRTT: 200 * time.Millisecond, Loss: 0.15, PacketLoss: 0.18}, now)
+	if r, _ = s.recallPath(k, a, now); r == nil || r.Loss != 0.15 || r.Seen != 0.18 {
+		t.Fatalf("random loss 15%%, 18%% of packets lost: remembered %+v", r)
+	}
+}

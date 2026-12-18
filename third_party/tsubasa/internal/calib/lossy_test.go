@@ -37,13 +37,20 @@ func lossyCalibrator(pass func(int) bool, loss float64, seed int64) *Calibrator 
 }
 
 // On a lossy path a calibration may fail to get its answers, but what it does
-// report must be the window that is there. A lost probe request used to read as
-// "this size is dropped", which moved an edge, or invented a window, whenever
-// one was lost during the search.
+// report must be the window that is there. That holds for the runs here, not
+// for every run there could be: probes of a size that passes are all lost once
+// in a long while, however many are asked for. A size was taken for dropped
+// when two requests of three probes brought none of it, and over 200000 runs
+// with other draws (TestCalibrationSweep) one answer in 1200 was wrong at 20 %
+// loss, one in a hundred at 30 % and one in nineteen at 40 %; asking for as
+// many probes as the loss measured beside them calls for, none was at 20 %,
+// one in 25000 at 30 % and one in 6000 at 40 %. Earlier still, a lost probe
+// request read as "this size is dropped", which moved an edge, or invented a
+// window, whenever one was lost during the search.
 func TestCalibrateOnALossyPathIsRightOrSaysNothing(t *testing.T) {
 	const lo, hi = 340, 560
 	pass := func(sz int) bool { return sz < lo || sz > hi }
-	for _, loss := range []float64{0.05, 0.2} {
+	for _, loss := range []float64{0.05, 0.2, 0.3} {
 		wrong, answered := 0, 0
 		const runs = 300
 		for seed := int64(1); seed <= runs; seed++ {

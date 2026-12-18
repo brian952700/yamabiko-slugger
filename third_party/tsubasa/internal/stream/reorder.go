@@ -48,6 +48,18 @@ func (r *reorder) declared(pn uint64, repairable bool) {
 	r.next = (r.next + 1) % len(r.recent)
 }
 
+// covered notes a packet that a round of tail repairs covers. One found lost
+// before is forgotten: the repairs went out at the burst's end, after its
+// loss was known from the packets behind it, and the receiver may rebuild it
+// from them.
+func (r *reorder) covered(pn uint64) {
+	for i, v := range r.recent {
+		if v == pn+1 {
+			r.recent[i] = 0
+		}
+	}
+}
+
 // acked looks for packets found lost among those an ACK covers, widens the
 // time threshold for each, and says how many there were.
 func (r *reorder) acked(ranges []ackRange, now time.Time) int {

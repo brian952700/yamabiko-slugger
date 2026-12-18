@@ -34,8 +34,14 @@ import (
 type Estimator struct {
 	mu sync.Mutex
 
-	sent    map[uint64]sendInfo
-	maxSent int
+	// sent is the last sendRing sends, each at the place its counter's low
+	// bits give: what a report needs is the send record of one recent packet,
+	// and this holds every packet up to sendRing-1 behind the newest. (It was
+	// a map that grew to as many entries and then dropped one at random for
+	// each new one: a report a thousand packets behind found its record nine
+	// times in ten, one ten thousand behind half the time, and every send
+	// paid for the map.) Made at the first send.
+	sent []sendInfo
 
 	minRTT    time.Duration
 	minRTTAt  time.Time
@@ -108,15 +114,19 @@ func (w *windowedMin) add(v time.Duration, now time.Time) time.Duration {
 }
 
 type sendInfo struct {
-	at    time.Time
-	bytes int
+	ctr   uint64
+	at    time.Duration // since epoch
+	bytes int32
+	set   bool
 }
+
+// sendRing is how many sends are remembered: at 1200 bytes a packet, a third
+// of a second at 500 Mbit/s.
+const sendRing = 1 << 14
 
 // New returns an Estimator with 10-second min/max windows.
 func New() *Estimator {
 	return &Estimator{
-		sent:      make(map[uint64]sendInfo),
-		maxSent:   1 << 14,
 		rttWindow: 10 * time.Second,
 		bwWindow:  10 * time.Second,
 		owd:       windowedMin{window: 10 * time.Second},
@@ -130,16 +140,22 @@ func (e *Estimator) OnSend(ctr uint64, bytes int, now time.Time) {
 	if e.epoch.IsZero() {
 		e.epoch = now
 	}
-	e.sent[ctr] = sendInfo{at: now, bytes: bytes}
-	if len(e.sent) > e.maxSent { // bounded; cumulative acks make stale entries safe to drop
-		for k := range e.sent {
-			delete(e.sent, k)
-			if len(e.sent) <= e.maxSent {
-				break
-			}
-		}
+	if e.sent == nil {
+		e.sent = make([]sendInfo, sendRing)
 	}
+	e.sent[ctr%sendRing] = sendInfo{ctr: ctr, at: now.Sub(e.epoch), bytes: int32(bytes), set: true}
 	e.mu.Unlock()
+}
+
+// sentAt is the record of the send with counter ctr, if it is still kept.
+func (e *Estimator) sentAt(ctr uint64) *sendInfo {
+	if e.sent == nil {
+		return nil
+	}
+	if si := &e.sent[ctr%sendRing]; si.set && si.ctr == ctr {
+		return si
+	}
+	return nil
 }
 
 // OnAck takes the receiver's report a, observed at now, and returns what it
@@ -149,12 +165,12 @@ func (e *Estimator) OnAck(a Ack, now time.Time) Sample {
 	defer e.mu.Unlock()
 
 	var sample Sample
-	if si, ok := e.sent[a.Ctr]; ok {
+	if si := e.sentAt(a.Ctr); si != nil {
 		// The receiver held the report for a.Hold: that is not the path's time.
 		// On a path faster than the clocks' steps the difference, or the whole
 		// elapsed time, can come out as nothing; a round trip is never nothing, and
 		// the sample is still one.
-		if elapsed := now.Sub(si.at); elapsed >= 0 {
+		if elapsed := now.Sub(e.epoch) - si.at; elapsed >= 0 {
 			rtt := max(elapsed-a.Hold, time.Microsecond)
 			sample.RTT = rtt
 			e.lastRTT = rtt
@@ -164,11 +180,11 @@ func (e *Estimator) OnAck(a Ack, now time.Time) Sample {
 			// Arrival by the receiver's clock less departure by this one: the way
 			// out's delay plus the constant by which the clocks differ. Its excess
 			// over the window's minimum is the queue on the way out.
-			owd := a.RecvAt - si.at.Sub(e.epoch)
+			owd := a.RecvAt - si.at
 			sample.Queue = owd - e.owd.add(owd, now)
 			e.queue = sample.Queue
 		}
-		delete(e.sent, a.Ctr)
+		si.set = false // a report of the same packet again measures nothing new
 	}
 
 	if e.haveLast && (a.Bytes < e.last.Bytes || a.Packets < e.last.Packets || a.Number < e.last.Number) {

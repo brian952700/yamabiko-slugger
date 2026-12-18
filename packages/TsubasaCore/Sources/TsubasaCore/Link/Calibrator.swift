@@ -41,7 +41,14 @@ final class SizeWindowCalibrator: @unchecked Sendable {
         }
     }
 
-    private static let askAttempts = 5
+    private static let askAttempts = 8
+    private static let askRounds = 24
+    private static let dropDoubt = 1e-6
+    #if os(iOS)
+    private static let maxAsk = 10
+    #else
+    private static let maxAsk = 16
+    #endif
     private static let retryAfter: TimeInterval = 15.0
 
     private struct State {
@@ -251,21 +258,43 @@ final class SizeWindowCalibrator: @unchecked Sendable {
     }
 
     private func checkDropped(size: Int) -> Bool? {
-        var confirmed = false
-        var attempt = 0
-        while attempt < Self.askAttempts {
-            guard let counts = runRound(sizes: [size]) else { return nil }
+        var lost = 0
+        var canarySent = 0
+        var canaryGot = 0
+        var count = settings.repeatCount
+        var empty = 0
+        var rounds = 0
+        while empty < Self.askAttempts && rounds < Self.askRounds {
+            rounds += 1
+            guard let counts = askRound(size: size, count: count) else { return nil }
             if (counts[size] ?? 0) > 0 {
                 return false
             }
             if size != canary && (counts[canary] ?? 0) > 0 {
-                if confirmed { return true }
-                confirmed = true
+                empty = 0
+                lost += count
+                canarySent += count
+                canaryGot += min(counts[canary] ?? 0, count)
+                let loss = Double(canarySent - canaryGot + 1) / Double(canarySent + 2)
+                let need = Int(ceil(Foundation.log(Self.dropDoubt) / Foundation.log(loss)))
+                if lost >= need {
+                    return true
+                }
+                count = min(max(need - lost, settings.repeatCount), Self.maxAsk)
             } else {
-                attempt += 1
+                empty += 1
             }
         }
         return nil
+    }
+
+    private func askRound(size: Int, count: Int) -> [Int: Int]? {
+        let rep = UInt8(max(1, min(255, count)))
+        var specs: [ProbeSpec] = [ProbeSpec(size: UInt16(size), count: rep)]
+        if canary != 0 && canary != size {
+            specs.append(ProbeSpec(size: UInt16(canary), count: rep))
+        }
+        return runSpecs(specs)
     }
 
     private func runRound(sizes: [Int]) -> [Int: Int]? {
@@ -280,7 +309,10 @@ final class SizeWindowCalibrator: @unchecked Sendable {
         if canary != 0 && !askedCanary {
             specs.append(ProbeSpec(size: UInt16(canary), count: rep))
         }
+        return runSpecs(specs)
+    }
 
+    private func runSpecs(_ specs: [ProbeSpec]) -> [Int: Int]? {
         let gen: UInt32? = lock.withLock { st in
             guard !st.stopped else { return nil }
             st.gen &+= 1

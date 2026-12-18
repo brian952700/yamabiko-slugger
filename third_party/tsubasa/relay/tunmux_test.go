@@ -182,3 +182,55 @@ func TestFlowOf(t *testing.T) {
 		t.Fatalf("IPv6 UDP: %+v %v", k, ok)
 	}
 }
+
+// With a placer, a new connection goes to the port it names, stays there
+// whatever the placer says later, and is dropped where the placer names none;
+// what it says nothing of goes to the active port. DNS questions and ICMP
+// belong to no connection and are placed one by one.
+func TestTunMuxPlacesNewConnections(t *testing.T) {
+	dev := newFakeTun()
+	m := newTunMux(dev)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = m.Run(ctx) }()
+	a, b := m.Port(), m.Port()
+	m.Activate(a)
+	asked := 0
+	toB := map[byte]bool{1: true, 2: true, 7: true, 9: true} // by tag: what the placer sends to b
+	m.Place(func(pkt []byte) (*TunPort, bool) {
+		asked++
+		switch {
+		case net.IP(pkt[16:20]).String() == "203.0.113.7":
+			return nil, true // a lane that is closed
+		case toB[pkt[47]]:
+			return b, true
+		}
+		return nil, false
+	})
+
+	dev.in <- muxPkt(6, "10.0.0.2", "203.0.113.9", 40000, 443, 0x02, 1) // placed on b
+	readTag(t, b, 1)
+	dev.in <- muxPkt(6, "10.0.0.2", "203.0.113.9", 40000, 443, 0x10, 3) // the same connection, which the placer would now leave to a
+	readTag(t, b, 3)
+	if asked != 1 {
+		t.Fatalf("the placer was asked %d times about one connection", asked)
+	}
+	dev.in <- muxPkt(6, "10.0.0.2", "1.1.1.1", 40001, 443, 0x02, 4) // nothing said: the active port
+	readTag(t, a, 4)
+	dev.in <- muxPkt(6, "10.0.0.2", "203.0.113.7", 40002, 443, 0x02, 5) // nowhere
+	dev.in <- muxPkt(17, "10.0.0.2", "8.8.8.8", 50000, 53, 0, 7)        // a DNS question, to b
+	readTag(t, b, 7)
+	dev.in <- muxPkt(17, "10.0.0.2", "8.8.8.8", 50000, 53, 0, 8) // the next from the same socket, to a
+	readTag(t, a, 8)
+	dev.in <- muxPkt(1, "10.0.0.2", "203.0.113.9", 0, 0, 0, 9) // ICMP, to b
+	readTag(t, b, 9)
+	nothing(t, a, "the active port, of what was placed elsewhere or nowhere")
+	nothing(t, b, "the placed port, of what was not its")
+	if n := m.Flows(b); n != 1 {
+		t.Fatalf("the placed port carries %d connections, want 1", n)
+	}
+	// A port the placer names after it was retired has nothing: the active one does.
+	m.Retire(b)
+	dev.in <- muxPkt(6, "10.0.0.2", "203.0.113.9", 40003, 443, 0x02, 2)
+	readTag(t, a, 2)
+}

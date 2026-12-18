@@ -110,7 +110,7 @@ func (s *Server) rememberPath(key *serverKey, a netip.Addr, st rstream.Stats, no
 				}
 			}
 		}
-		s.pathMem[k] = pathMemory{rstream.Resume{Bandwidth: st.Bandwidth, MinRTT: st.MinRTT, Loss: max(st.Loss, 0)}, now}
+		s.pathMem[k] = pathMemory{rstream.Resume{Bandwidth: st.Bandwidth, MinRTT: st.MinRTT, Loss: max(st.Loss, 0), Seen: st.PacketLoss}, now}
 	}
 }
 
@@ -148,7 +148,11 @@ func (s *Server) watchPath(key *serverKey, a netip.Addr, level int, conn *rstrea
 			s.rememberPath(key, a, conn.Stats(), time.Now())
 			return
 		case <-t.C:
-			s.rememberPath(key, a, st, time.Now())
+			// As it is now, not as it was when the wait began: a client gone
+			// without a word leaves its connection to time out two minutes
+			// on, and one that came back within them found measures a tick
+			// old -- of a download that had ended since, none.
+			s.rememberPath(key, a, conn.Stats(), time.Now())
 		}
 	}
 }

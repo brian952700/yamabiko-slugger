@@ -525,7 +525,11 @@ public final class StreamConn: @unchecked Sendable {
     private static let maxShortBurst = 256 << 10
     private static let pacingQuantumSec = 0.001
     private static let minPacketBytes = 256
+    private static let noPacketPollSec = 0.020
     private static let maxCopies: UInt8 = 3
+    private static let copyShare = 8
+    private static let copyCreditMax = 64 << 10
+    private static let lossSpan = 512
 
     // Tail-FEC constants (matching `internal/stream/tail.go`)
     private static let tailMax = 64
@@ -577,6 +581,7 @@ public final class StreamConn: @unchecked Sendable {
         var rebuilt: Bool = false
         let copied: Bool
         let lastCopyAt: ContinuousClock.Instant?
+        var repairedAt: ContinuousClock.Instant? = nil
 
         init(
             pn: UInt64,
@@ -608,7 +613,7 @@ public final class StreamConn: @unchecked Sendable {
     private struct SentRecord {
         var pn: UInt64 = 0
         var bytes: Data? = nil
-        var repairedAt: ContinuousClock.Instant? = nil
+        var sent: SentPacket? = nil
     }
 
     private struct TailRepair {
@@ -721,6 +726,7 @@ public final class StreamConn: @unchecked Sendable {
     private var tailSentAt: ContinuousClock.Instant?
     private var tailBudget: Double = 0
     private var tailLossEWMA: Double = 0
+    private var tailLossSeen: Int = 0
     private var tailRepairsSent: UInt64 = 0
     private var tailSmall: Double = 0
     private var tailSmallAt: ContinuousClock.Instant = .now
@@ -732,6 +738,7 @@ public final class StreamConn: @unchecked Sendable {
 
     private var reo = StreamReorderTracker()
     private var laterCopies: [LaterCopy] = []
+    private var copyCredit: Int = 0
     private var newData: Bool = false
     private var backlog: UInt64 = 0
     private var burstLeft: Int = 0
@@ -1132,7 +1139,7 @@ public final class StreamConn: @unchecked Sendable {
 
             var ref = p.at
             var countOK = reo.countRule
-            if let repAt = tailRepairedAt(pn: p.pn) {
+            if let repAt = p.repairedAt {
                 ref = repAt + durationFromSeconds(Double(Self.rebuiltRepeat) * copyGapSeconds())
                 countOK = false
             }
@@ -1149,7 +1156,7 @@ public final class StreamConn: @unchecked Sendable {
                     tailOnFate(lost: true)
                 }
                 lostCount &+= 1
-                reo.declared(pn: p.pn, repairable: tailCovers(pn: p.pn))
+                reo.declared(pn: p.pn, repairable: p.repairedAt != nil)
                 onLost(p)
                 continue
             }
@@ -1229,16 +1236,18 @@ public final class StreamConn: @unchecked Sendable {
         return (s + 4.0 * v + cfg.maxAckDelaySeconds) * scale
     }
 
+    private func keepsAlive() -> Bool {
+        cfg.keepaliveSeconds > 0 && inflight == 0 && openStreamCount > 0
+    }
+
     private func onTimers(now: ContinuousClock.Instant) {
         if cfg.idleTimeoutSeconds > 0 && durationSeconds(now - lastRecv) > cfg.idleTimeoutSeconds {
             cfg.log?("stream: idle for \(Int(cfg.idleTimeoutSeconds))s -> closing")
             close()
             return
         }
-        if cfg.keepaliveSeconds > 0 && !pingDue && inflight == 0 && durationSeconds(now - lastSendAt) >= cfg.keepaliveSeconds {
-            if openStreamCount > 0 {
-                pingDue = true
-            }
+        if keepsAlive() && !pingDue && durationSeconds(now - lastSendAt) >= cfg.keepaliveSeconds {
+            pingDue = true
         }
         if let lt = lossTime, now >= lt {
             detectLost(now: now)
@@ -1273,7 +1282,7 @@ public final class StreamConn: @unchecked Sendable {
         if cfg.idleTimeoutSeconds > 0 {
             consider(lastRecv + durationFromSeconds(cfg.idleTimeoutSeconds + 0.005))
         }
-        if cfg.keepaliveSeconds > 0 && inflight == 0 && openStreamCount > 0 {
+        if keepsAlive() {
             consider(lastSendAt + durationFromSeconds(cfg.keepaliveSeconds))
         }
         consider(tailDue)
@@ -1283,7 +1292,8 @@ public final class StreamConn: @unchecked Sendable {
         if inflight > 0, let from = ptoFrom() {
             consider(from + durationFromSeconds(ptoSeconds()))
         }
-        if wantSend() && inflight + cfg.maxPacket() <= cc.cwnd() {
+        let mp = cfg.maxPacket()
+        if wantSend() && inflight + mp <= cc.cwnd() {
             consider(nextSend - durationFromSeconds(Self.pacingQuantumSec))
         }
 
@@ -1292,7 +1302,11 @@ public final class StreamConn: @unchecked Sendable {
             timer.schedule(deadline: .distantFuture)
             return
         }
-        let waitSec = max(0.0, durationSeconds(target - now))
+        var waitSec = max(0.0, durationSeconds(target - now))
+        if mp < Self.minPacketBytes && waitSec < Self.noPacketPollSec {
+            // Underlying link is momentarily unavailable: poll gently at 20ms instead of busy-spinning.
+            waitSec = Self.noPacketPollSec
+        }
         let waitNs = Int(min(waitSec, 3600.0) * 1_000_000_000.0)
         // Use tighter leeway for active RTT/pacing (<50ms), relaxed leeway for idle keepalive/timeout
         let leeway: DispatchTimeInterval = waitSec > 1.0 ? .milliseconds(250) : .microseconds(250)
@@ -1484,7 +1498,7 @@ public final class StreamConn: @unchecked Sendable {
         let pktData = Data(b)
         _ = cfg.send(pktData)
 
-        let copies = packetCopies(frames)
+        let copies = copiesFor(frames, size: b.count)
         if copies > 0 {
             let gap = copyGapSeconds()
             for i in 1...copies {
@@ -1493,7 +1507,6 @@ public final class StreamConn: @unchecked Sendable {
                 laterCopies.insert(lc, at: idx)
             }
         }
-        tailOnSent(pn: curPN, bytes: pktData, data: carriesData, fresh: newData, now: now)
 
         if frames.isEmpty {
             return (true, false)
@@ -1526,6 +1539,9 @@ public final class StreamConn: @unchecked Sendable {
         unacked.append(sp)
         inflight += b.count
         lastEliciting = now
+        if carriesData {
+            tailOnSent(packet: sp, bytes: pktData, fresh: newData, now: now)
+        }
 
         let rtt = srtt > 0 ? srtt : cfg.initialRTTSeconds
         var rate = cc.pacingRate(srtt: rtt)
@@ -1678,8 +1694,14 @@ public final class StreamConn: @unchecked Sendable {
             for var f in p.frames where f.type == .stream {
                 guard let s = stream(for: f.id) else { continue }
                 s.withLock {
-                    if s.hasLocked(off: f.off, length: f.len)
-                        && !s.acked.covers(f.off, f.off &+ f.len)
+                    var ok = s.hasLocked(off: f.off, length: f.len) && !s.acked.covers(f.off, f.off &+ f.len)
+                    if !ok && f.fin && !s.finAcked {
+                        // Pure FIN or acked-data FIN: re-probe the FIN itself instead of falling back to PING.
+                        f.off = f.off &+ f.len
+                        f.len = 0
+                        ok = true
+                    }
+                    if ok
                         && !s.resetSent && !s.resetRecv
                         && b.count + StreamWireConstants.streamFrameOverhead + Int(f.len) <= maxPacket
                     {
@@ -1772,6 +1794,17 @@ public final class StreamConn: @unchecked Sendable {
         }
     }
 
+    private func copiesFor(_ frames: [SentFrame], size: Int) -> Int {
+        copyCredit = min(copyCredit + size / Self.copyShare, Self.copyCreditMax)
+        let want = packetCopies(frames)
+        var got = 0
+        while got < want && copyCredit >= size {
+            copyCredit -= size
+            got += 1
+        }
+        return got
+    }
+
     private func packetCopies(_ frames: [SentFrame]) -> Int {
         var most: UInt8 = 0
         for f in frames where f.type == .stream {
@@ -1780,11 +1813,11 @@ public final class StreamConn: @unchecked Sendable {
         return max(Int(most) - 1, 0)
     }
 
-    // MARK: - Tail-FEC (bit-exact with `internal/stream/tail.go`)
+    // MARK: - Tail-FEC (bit-exact with `internal/stream/tail.go` rc.2.5)
 
-    private func tailOnSent(pn: UInt64, bytes: Data, data: Bool, fresh: Bool, now: ContinuousClock.Instant) {
-        guard data else { return }
-        tailRing[Int(pn % UInt64(Self.tailRingSize))] = SentRecord(pn: pn, bytes: bytes)
+    private func tailOnSent(packet: SentPacket, bytes: Data, fresh: Bool, now: ContinuousClock.Instant) {
+        let pn = packet.pn
+        tailRing[Int(pn % UInt64(Self.tailRingSize))] = SentRecord(pn: pn, bytes: bytes, sent: packet)
         tailPNs.append(pn)
         while tailPNs.count > Self.tailMax || (pn &- tailPNs[0]) >= Self.tailSpan {
             tailPNs.removeFirst()
@@ -1803,7 +1836,10 @@ public final class StreamConn: @unchecked Sendable {
 
     private func tailOnFate(lost: Bool) {
         let x = lost ? 1.0 : 0.0
-        tailLossEWMA += (x - tailLossEWMA) / 512.0
+        if tailLossSeen < Self.lossSpan {
+            tailLossSeen += 1
+        }
+        tailLossEWMA += (x - tailLossEWMA) / Double(tailLossSeen)
     }
 
     private func tailOnIdle(now: ContinuousClock.Instant) {
@@ -1865,7 +1901,8 @@ public final class StreamConn: @unchecked Sendable {
         enc.mixed = true
         for num in pns {
             let idx = Int(num % UInt64(Self.tailRingSize))
-            tailRing[idx].repairedAt = now
+            tailRing[idx].sent?.repairedAt = now
+            reo.covered(pn: num)
             guard let b = tailRing[idx].bytes else { return }
             bitmap |= 1 << (num &- first)
             let h = (b.count + 1) / 2
@@ -1886,16 +1923,6 @@ public final class StreamConn: @unchecked Sendable {
             _ = cfg.send(Data(buf))
         }
         tailSentAt = now
-    }
-
-    private func tailCovers(pn: UInt64) -> Bool {
-        let r = tailRing[Int(pn % UInt64(Self.tailRingSize))]
-        return r.pn != pn || r.repairedAt != nil
-    }
-
-    private func tailRepairedAt(pn: UInt64) -> ContinuousClock.Instant? {
-        let r = tailRing[Int(pn % UInt64(Self.tailRingSize))]
-        return r.pn == pn ? r.repairedAt : nil
     }
 
     private func tailOnRepair(_ f: StreamWireFrame, now: ContinuousClock.Instant) {

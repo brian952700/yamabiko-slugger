@@ -24,6 +24,7 @@ package calib
 import (
 	"context"
 	"log"
+	"math"
 	"sort"
 	"sync"
 	"time"
@@ -48,11 +49,20 @@ const (
 	maxProbeWire   = 0xFFFF
 	maxProbeRepeat = 0xFF
 
-	// askAttempts is how often one question is asked before the run gives up as
-	// inconclusive. An attempt comes back empty when its request is lost, so a
-	// question fails with about the fifth power of the loss rate: one in 3000 at
-	// 20 % loss, and a run asks about thirty.
-	askAttempts = 5
+	// askAttempts is how many requests running may come back empty before the
+	// run gives up on a question as inconclusive. A request comes back empty
+	// when it is lost, so a question on a path that is there fails with about
+	// the eighth power of the loss rate: one in 15000 at 30 % loss, and a run
+	// asks about thirty. askRounds bounds a question whatever comes back.
+	askAttempts = 8
+	askRounds   = 24
+
+	// A size is taken for dropped when a size the path passes would have lost
+	// that many probes running less often than once in dropDoubt, at the loss
+	// the probes of a size known to pass showed beside them (dropped, below).
+	// maxAsk is the most probes of one size asked for in one request.
+	dropDoubt = 1e-6
+	maxAsk    = 16
 	// retryAfter is how soon an inconclusive run is tried again, doubling up to
 	// the regular interval.
 	retryAfter = 15 * time.Second
@@ -372,15 +382,31 @@ func (c *Calibrator) upperEdge(ctx context.Context, loDrop, hiPass int) (int, bo
 	return loDrop, true
 }
 
-// dropped asks whether the path drops datagrams of size. One arrival says it does
-// not. No arrival says it does only if the canary came back to show the request
-// arrived, and then only when a second request agrees: three probes of a passing
-// size are all lost about as often as the cube of the loss rate, too often to
-// bisect on. ok is false when no attempt was answered at all, or ctx is done.
+// dropped asks whether the path drops datagrams of size. One arrival says it
+// does not. No arrival says it does only when a size known to pass (the canary)
+// came back beside it, to show the request arrived, and then only when chance
+// no longer explains it: probes of a size the path passes are all lost as
+// often as the loss rate to the power of their number, and on the paths this
+// is for that is often.
+//
+// Asking twice and believing two answers was right once in a thousand runs at
+// 20 % loss and once in a hundred at 30 %, each time a window or a path MTU
+// that is not there, kept for five minutes. How many probes it takes depends on
+// the loss, and the loss is measured where it matters: the canary's probes go
+// in the same flights, shuffled among the size's, and what they lose is what
+// the size's would. The size is taken for dropped when, at that loss (drawn
+// towards a half while little is known of it), a passing size would have lost
+// all its probes less often than dropDoubt; until then it is asked again, for
+// as many probes as that still takes. A path that loses nothing is believed
+// after two requests, as before; one that loses three in ten after two or
+// three, of more probes.
+//
+// ok is false when the requests stopped being answered, or ctx is done.
 func (c *Calibrator) dropped(ctx context.Context, size int) (drop, ok bool) {
-	confirmed := false
-	for attempt := 0; attempt < askAttempts; {
-		counts, live := c.round(ctx, []int{size})
+	var lost, canarySent, canaryGot int // in the requests that arrived: the size's probes, all lost, and the canary's
+	count := c.s.Repeat
+	for empty, rounds := 0, 0; empty < askAttempts && rounds < askRounds; rounds++ {
+		counts, live := c.ask(ctx, size, count)
 		if !live {
 			return false, false
 		}
@@ -388,12 +414,20 @@ func (c *Calibrator) dropped(ctx context.Context, size int) (drop, ok bool) {
 		case counts[size] > 0:
 			return false, true
 		case size != c.canary && counts[c.canary] > 0:
-			if confirmed {
+			empty = 0
+			lost += count
+			canarySent += count
+			canaryGot += min(counts[c.canary], count)
+			// The loss the canary showed, with one probe lost and one arrived
+			// added: three probes that all arrived do not say the path loses none.
+			loss := float64(canarySent-canaryGot+1) / float64(canarySent+2)
+			need := int(math.Ceil(math.Log(dropDoubt) / math.Log(loss)))
+			if lost >= need {
 				return true, true
 			}
-			confirmed = true // the request arrived and the size did not: ask once more
+			count = min(max(need-lost, c.s.Repeat), maxAsk)
 		default:
-			attempt++ // nothing came back: the request was lost, or the path is
+			empty++ // nothing came back: the request was lost, or the path is
 		}
 	}
 	return false, false
@@ -411,6 +445,20 @@ func (c *Calibrator) round(ctx context.Context, sizes []int) (map[int]int, bool)
 	if c.canary != 0 && !asked {
 		specs = append(specs, frame.ProbeSpec{Size: uint16(c.canary), Count: uint8(c.s.Repeat)})
 	}
+	return c.request(ctx, specs)
+}
+
+// ask sends one PROBEREQ for count probes of size and as many of the canary.
+func (c *Calibrator) ask(ctx context.Context, size, count int) (map[int]int, bool) {
+	specs := []frame.ProbeSpec{{Size: uint16(size), Count: uint8(count)}}
+	if c.canary != 0 && size != c.canary {
+		specs = append(specs, frame.ProbeSpec{Size: uint16(c.canary), Count: uint8(count)})
+	}
+	return c.request(ctx, specs)
+}
+
+// request sends specs as one PROBEREQ and tallies what arrives.
+func (c *Calibrator) request(ctx context.Context, specs []frame.ProbeSpec) (map[int]int, bool) {
 	c.mu.Lock()
 	c.gen++
 	gen := c.gen

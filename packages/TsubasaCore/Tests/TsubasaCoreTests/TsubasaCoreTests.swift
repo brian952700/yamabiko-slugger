@@ -26,6 +26,13 @@ final class TsubasaCoreTests: XCTestCase {
         let goWrapped = try XCTUnwrap(ConfigParsers.decodeHex("645a6326041809ec03458a0f4953e321f05e8ed74963570849597f81cb36606a7b2e47"))
         let obf = Obfuscator(psk: psk, mode: .quic)
         XCTAssertEqual(try obf.unwrap(goWrapped), expectedInner)
+        // Verify pooled CCCryptorReset produces exact roundtrips across multiple distinct nonces/modes
+        for i in 0..<32 {
+            let payload = Data((0..<(17 + i * 19)).map { UInt8(($0 &* 31 &+ i) & 0xFF) })
+            let w = obf.wrap(payload)
+            XCTAssertEqual(try obf.unwrap(w), payload)
+        }
+        XCTAssertEqual(try obf.unwrap(goWrapped), expectedInner)
     }
 
     func testFECAndFramesMatchGo() throws {
@@ -157,5 +164,131 @@ final class TsubasaCoreTests: XCTestCase {
         s.close()
         XCTAssertEqual(s.writeNonBlocking(Data([1, 2, 3])), -1)
         XCTAssertThrowsError(try s.write(Data([1, 2, 3])))
+    }
+
+    func testBBRProbeRTTExitsAndOverrunResetsBandwidth() {
+        let bbr = StreamBBR(mss: 1200)
+        var t: ContinuousClock.Instant = .now
+        var delivered: UInt64 = 0
+
+        // Seed high burst bandwidth (50 MB/s) and 50ms minRTT so probeRTT cwnd is ~1.25 MB >> 4*MSS
+        for _ in 0..<6 {
+            t = t + .milliseconds(50)
+            delivered += 200_000
+            let rs = StreamBBR.RateSample(rate: 50_000_000, priorDelivered: delivered - 100_000, appLimited: false, rtt: 0.050)
+            bbr.onAck(now: t, delivered: delivered, rs: rs, inflight: 200_000)
+        }
+        // Advance > 10s without a lower RTT sample to trigger ProbeRTT
+        t = t + .seconds(11)
+        delivered += 100_000
+        bbr.onAck(
+            now: t,
+            delivered: delivered,
+            rs: StreamBBR.RateSample(rate: 50_000_000, priorDelivered: delivered - 50_000, appLimited: false, rtt: 0.060),
+            inflight: 100_000
+        )
+        XCTAssertEqual(bbr.mode, .probeRTT)
+
+        // With inflight = 100_000 (>> 4*MSS = 4800, but <= 0.5*BDP = 1_250_000), ProbeRTT MUST arm and exit after 200ms + 1 round
+        t = t + .milliseconds(50)
+        delivered += 50_000
+        bbr.onAck(
+            now: t,
+            delivered: delivered,
+            rs: StreamBBR.RateSample(rate: 10_000_000, priorDelivered: delivered, appLimited: false, rtt: 0.050),
+            inflight: 100_000
+        )
+        t = t + .milliseconds(250)
+        delivered += 50_000
+        bbr.onAck(
+            now: t,
+            delivered: delivered,
+            rs: StreamBBR.RateSample(rate: 10_000_000, priorDelivered: delivered, appLimited: false, rtt: 0.050),
+            inflight: 100_000
+        )
+        XCTAssertNotEqual(bbr.mode, .probeRTT, "ProbeRTT must exit once inflight <= cwnd() and 200ms + 1 round elapses")
+
+        // Verify startup policer overrun() resets inflated burst bandwidth and marks filled
+        let bbr2 = StreamBBR(mss: 1200)
+        var t2: ContinuousClock.Instant = .now
+        var del2: UInt64 = 0
+        // Round 1: initial burst inflates bw to 30 MB/s
+        t2 = t2 + .milliseconds(100)
+        del2 += 100_000
+        bbr2.onAck(now: t2, delivered: del2, rs: StreamBBR.RateSample(rate: 30_000_000, priorDelivered: del2, appLimited: false, rtt: 0.100), inflight: 100_000)
+        XCTAssertFalse(bbr2.filled)
+        // Rounds 2 & 3: policer caps delivery at ~1 MB/s while dropping >50% of bytes (>= 32*1200 B/round)
+        for _ in 0..<2 {
+            bbr2.fateOf(phase: StreamBBR.phaseUncounted, bytes: 100_000, lost: false)
+            bbr2.fateOf(phase: StreamBBR.phaseUncounted, bytes: 200_000, lost: true)
+            t2 = t2 + .milliseconds(100)
+            del2 += 100_000
+            bbr2.onAck(now: t2, delivered: del2, rs: StreamBBR.RateSample(rate: 1_000_000, priorDelivered: del2, appLimited: false, rtt: 0.100), inflight: 100_000)
+        }
+        XCTAssertTrue(bbr2.filled, "Policer overrun must exit startup after 2 alike >50% loss rounds")
+        XCTAssertLessThan(bbr2.bandwidth, 5_000_000, "Policer overrun must reset inflated burst bandwidth down to delivered rate")
+    }
+
+    func testReorderTrackerClearsCoveredPacket() {
+        var reo = StreamReorderTracker()
+        let now: ContinuousClock.Instant = .now
+        reo.declared(pn: 42, repairable: false)
+        reo.covered(pn: 42)
+        let widened = reo.acked(ranges: [StreamAckRange(lo: 40, hi: 45)], now: now)
+        XCTAssertEqual(widened, 0)
+        XCTAssertEqual(reo.widen, 0)
+    }
+
+    func testPathEstimatorLazyRingAllocation() {
+        let est = PathEstimator()
+        XCTAssertFalse(est.isRingAllocated, "PathEstimator must not allocate ring before first onSend")
+
+        let t0: ContinuousClock.Instant = .now
+        let ackBeforeSend = PathEstimator.AckReport(
+            ctr: 1,
+            number: 1,
+            packets: 1,
+            bytes: 64,
+            recvAtMicros: 1000,
+            holdMicros: 0
+        )
+        let r0 = est.onAck(ackBeforeSend, now: t0)
+        XCTAssertEqual(r0.rttSeconds, 0)
+        XCTAssertEqual(r0.queueSeconds, 0)
+        XCTAssertFalse(est.isRingAllocated, "onAck on untouched path must keep ring unallocated")
+
+        est.onSend(ctr: 4, bytes: 64, now: t0)
+        XCTAssertTrue(est.isRingAllocated, "first onSend must allocate ring lazily")
+
+        let t1 = t0 + .milliseconds(45)
+        let ackAfterSend = PathEstimator.AckReport(
+            ctr: 4,
+            number: 4,
+            packets: 4,
+            bytes: 256,
+            recvAtMicros: 46_000,
+            holdMicros: 5_000
+        )
+        let r1 = est.onAck(ackAfterSend, now: t1)
+        XCTAssertEqual(r1.rttSeconds, 0.040, accuracy: 0.002)
+        XCTAssertEqual(est.minRTTSeconds(), 0.040, accuracy: 0.002)
+    }
+
+    func testSinglePathCanaryProbeReqAndVersion() throws {
+        XCTAssertEqual(TsubasaEngine.engineVersion, "2.2.5-swift")
+
+        let req = try FrameCodec.buildProbeReq(gen: 0, specs: [ProbeSpec(size: 64, count: 2)])
+        let parsedReq = try FrameCodec.parse(req)
+        XCTAssertEqual(parsedReq.type, .probeReq)
+        XCTAssertEqual(parsedReq.gen, 0)
+        XCTAssertEqual(parsedReq.specs.count, 1)
+        XCTAssertEqual(parsedReq.specs[0].size, 64)
+        XCTAssertEqual(parsedReq.specs[0].count, 2)
+
+        let probe = FrameCodec.buildProbe(gen: 0, size: 64, padTo: 64 - TsubasaCrypto.overhead - Obfuscator.overhead)
+        let parsedProbe = try FrameCodec.parse(probe)
+        XCTAssertEqual(parsedProbe.type, .probe)
+        XCTAssertEqual(parsedProbe.gen, 0)
+        XCTAssertEqual(parsedProbe.probeSize, 64)
     }
 }

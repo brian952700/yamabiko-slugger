@@ -25,11 +25,16 @@ import (
 //
 // A client is built on a Port (NewPacketClient, NewStreamPacketClient), which
 // is its device: inactive, it reads nothing.
+//
+// More than one client may carry new connections at once: a placer (Place)
+// says, for each new connection, which port has it, and the active port has
+// those it says nothing of.
 type TunMux struct {
 	app appPort // the device, through the routers
 
 	mu        sync.Mutex
 	active    *TunPort
+	place     TunPlacer
 	flows     map[muxFlow]*muxEntry
 	lastSweep time.Time
 
@@ -46,6 +51,14 @@ type TunPort struct {
 	retired atomic.Bool
 	lastUse atomic.Int64 // unix nanoseconds: the last packet of a connection it carries
 }
+
+// TunPlacer says which port a connection goes to, given its first packet.
+// placed false leaves it to the active port; placed with no port drops the
+// packet, for a connection whose client is not there to carry it. It is asked
+// once for a connection (TCP or UDP), which then stays where it was put, and
+// for every packet that belongs to none: ICMP, and DNS questions, each of
+// which may be about a name that goes another way than the last.
+type TunPlacer func(pkt []byte) (p *TunPort, placed bool)
 
 type muxFlow struct {
 	proto    uint8
@@ -104,10 +117,17 @@ func (m *TunMux) Activate(p *TunPort) {
 	m.mu.Unlock()
 }
 
-// Retire takes p out: the connections it carried go to the active port with
-// their next packet.
+// Retire takes p out: the connections it carried are placed anew with their
+// next packet.
 func (m *TunMux) Retire(p *TunPort) {
 	p.retired.Store(true)
+}
+
+// Place sets the placer; nil leaves every new connection to the active port.
+func (m *TunMux) Place(f TunPlacer) {
+	m.mu.Lock()
+	m.place = f
+	m.mu.Unlock()
 }
 
 // Run reads the device until ctx ends or the device fails.
@@ -148,38 +168,67 @@ func (m *TunMux) put(bp *[]byte) {
 	}
 }
 
-// portFor is the port a packet read from the device goes to.
+// portFor is the port a packet read from the device goes to; nil, none.
 func (m *TunMux) portFor(pkt []byte, now time.Time) *TunPort {
 	k, closing, ok := flowOf(pkt)
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if now.Sub(m.lastSweep) > muxSweepEvery {
 		m.sweepLocked(now)
 	}
-	if !ok {
-		if m.active != nil {
-			m.active.lastUse.Store(now.UnixNano())
+	place := m.place
+	if !ok || (place != nil && k.proto == 17 && k.dst.Port() == 53) {
+		// ICMP and the like: no connection to keep. Nor, with a placer, a
+		// DNS question: the next from the same socket may go another way.
+		m.mu.Unlock()
+		p := m.placed(place, pkt)
+		if p != nil {
+			p.lastUse.Store(now.UnixNano())
 		}
-		return m.active // ICMP and the like: no connection to keep
+		return p
 	}
+	if e := m.flows[k]; e != nil && !e.port.retired.Load() {
+		e.last = now
+		e.closing = e.closing || closing
+		e.port.lastUse.Store(now.UnixNano())
+		m.mu.Unlock()
+		return e.port
+	}
+	// A new connection, or one whose client has been retired. The placer is
+	// asked outside the lock: it has locks of its own. Only Run calls portFor,
+	// so nobody places the same connection meanwhile.
+	m.mu.Unlock()
+	p := m.placed(place, pkt)
+	if p == nil {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	e := m.flows[k]
-	if e == nil || e.port.retired.Load() {
-		if m.active == nil {
-			return nil
+	if e == nil {
+		if len(m.flows) >= muxMaxFlows {
+			return p // too many to remember: new ones are not kept apart
 		}
-		if e == nil {
-			if len(m.flows) >= muxMaxFlows {
-				return m.active // too many to remember: new ones are not kept apart
-			}
-			e = &muxEntry{}
-			m.flows[k] = e
-		}
-		e.port = m.active
+		e = &muxEntry{}
+		m.flows[k] = e
 	}
+	e.port = p
 	e.last = now
 	e.closing = e.closing || closing
-	e.port.lastUse.Store(now.UnixNano())
-	return e.port
+	p.lastUse.Store(now.UnixNano())
+	return p
+}
+
+// placed is where a packet that belongs to no connection yet goes: where the
+// placer says, or to the active port.
+func (m *TunMux) placed(place TunPlacer, pkt []byte) *TunPort {
+	if place != nil {
+		if p, ok := place(pkt); ok && (p == nil || !p.retired.Load()) {
+			return p
+		}
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.active
 }
 
 func (m *TunMux) maybeSweep(now time.Time) {

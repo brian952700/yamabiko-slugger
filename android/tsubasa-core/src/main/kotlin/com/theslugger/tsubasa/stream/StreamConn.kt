@@ -471,12 +471,15 @@ class StreamConn(val cfg: StreamConfig) {
         private const val MAX_SHORT_BURST = 256 shl 10
         private const val PACING_QUANTUM_SEC = 0.001
         private const val MIN_PACKET_BYTES = 256
+        private const val NO_PACKET_POLL_NANOS = 20_000_000L
         private const val MAX_COPIES = 3
+        private const val COPY_SHARE = 8
+        private const val COPY_CREDIT_MAX = 64 shl 10
 
         // Tail-FEC constants (matching `internal/stream/tail.go`)
         private const val TAIL_MAX = 64
         private const val TAIL_SPAN = 64L
-        private const val TAIL_RING_SIZE = 128
+        internal const val TAIL_RING_SIZE = 128
         private const val RECV_RING_SIZE = 256
         private const val TAIL_MIN_LOSS = 0.003
         private const val TAIL_FAIL = 0.03
@@ -487,13 +490,14 @@ class StreamConn(val cfg: StreamConfig) {
         private const val MAX_TAIL_SETS = 16
         private const val SMALL_PACKET_BYTES = 512
         private const val SMALL_PER_SEC = 50.0
+        private const val LOSS_SPAN = 512
         private const val REBUILT_REPEAT = 3
         private const val MAX_REBUILT_REPS = 8
 
         private fun secondsToNanos(sec: Double): Long = (maxOf(0.0, sec) * 1e9).toLong()
 
         private fun tailRepairsFor(p: Double, k: Int): Int {
-            if (k <= 1 || p >= 1.0) return maxOf(1, k)
+            if (k <= 1 || p >= 1.0) return maxOf(0, k)
             if (p <= 0.0) return 1
             val lostOfK = binomRow(k, p)
             var lo = 1
@@ -548,7 +552,7 @@ class StreamConn(val cfg: StreamConfig) {
         val code: Int = 0
     )
 
-    private data class SentFrame(
+    internal data class SentFrame(
         val type: StreamFrameType,
         val id: Long = 0L,
         val off: Long = 0L,
@@ -559,27 +563,28 @@ class StreamConn(val cfg: StreamConfig) {
         val tries: Int = 0
     )
 
-    private class SentPacket(
+    internal class SentPacket(
         val pn: Long,
         val atNanos: Long,
         val size: Int,
         val frames: List<SentFrame>,
-        val delivered: Long,
-        val deliveredAtNanos: Long,
-        val firstSentAtNanos: Long,
-        val appLimited: Boolean,
-        val phase: Int,
-        val copied: Boolean,
-        val lastCopyAtNanos: Long?
+        val delivered: Long = 0L,
+        val deliveredAtNanos: Long = atNanos,
+        val firstSentAtNanos: Long = atNanos,
+        val appLimited: Boolean = false,
+        val phase: Int = StreamBBR.PHASE_UNCOUNTED,
+        val copied: Boolean = false,
+        val lastCopyAtNanos: Long? = null
     ) {
         var gapSeen: Boolean = false
         var rebuilt: Boolean = false
+        var repairedAt: Long = 0L
     }
 
     private class SentRecord(
         var pn: Long = 0L,
         var bytes: ByteArray? = null,
-        var repairedAtNanos: Long? = null
+        var sent: SentPacket? = null
     )
 
     private class TailRepair(val seed: Long, val coded: ByteArray)
@@ -623,20 +628,20 @@ class StreamConn(val cfg: StreamConfig) {
     private var timerGen: Long = 0L
 
     private var pn: Long = 0L
-    private val unacked = ArrayList<SentPacket?>()
-    private var unackedHead: Int = 0
-    private var inflight: Int = 0
+    internal val unacked = ArrayList<SentPacket?>()
+    internal var unackedHead: Int = 0
+    internal var inflight: Int = 0
 
-    private var largestAcked: Long = 0L
-    private var haveAcked: Boolean = false
-    private var srtt: Double = 0.0
+    internal var largestAcked: Long = 0L
+    internal var haveAcked: Boolean = false
+    internal var srtt: Double = 0.0
     private var rttvar: Double = 0.0
     private var latestRTT: Double = 0.0
-    private var minRTT: Double = 0.0
+    internal var minRTT: Double = 0.0
     private var lossTimeNanos: Long? = null
     private var ptoCount: Int = 0
     private var lastElicitingNanos: Long? = null
-    private var probesDue: Int = 0
+    internal var probesDue: Int = 0
     private var delivered: Long = 0L
     private val initNow = System.nanoTime()
     private var deliveredAtNanos: Long = initNow
@@ -678,7 +683,8 @@ class StreamConn(val cfg: StreamConfig) {
     private var tailTau: Double = TAIL_TAU_START_SEC
     private var tailSentAtNanos: Long? = null
     private var tailBudget: Double = TAIL_START_PACKETS * cfg.initialMSS.toDouble()
-    private var tailLossEWMA: Double = 0.0
+    internal var tailLossEWMA: Double = 0.0
+    internal var tailLossSeen: Int = 0
     private var tailRepairsSent: Long = 0L
     private var tailSmall: Double = 0.0
     private var tailSmallAtNanos: Long = initNow
@@ -688,8 +694,9 @@ class StreamConn(val cfg: StreamConfig) {
     private var tailRebuilt: Long = 0L
     private val rebuiltReports = ArrayList<RebuiltReport>()
 
-    private val reo = StreamReorderTracker(initNow)
+    internal val reo = StreamReorderTracker(initNow)
     private val laterCopies = ArrayList<LaterCopy>()
+    internal var copyCredit: Int = 0
     private var newData: Boolean = false
     private var backlog: Long = 0L
     private var burstLeft: Int = 0
@@ -836,7 +843,7 @@ class StreamConn(val cfg: StreamConfig) {
             val r = recvRing[(rxPN and (RECV_RING_SIZE - 1).toLong()).toInt()]
             r.pn = rxPN
             r.bytes = packet
-            r.repairedAtNanos = null
+            r.sent = null
         }
         recvd.add(rxPN, rxPN + 1L)
         recvd.keepNewest(MAX_RECV_RANGES)
@@ -1090,7 +1097,7 @@ class StreamConn(val cfg: StreamConfig) {
         }
     }
 
-    private fun detectLost(nowNanos: Long) {
+    internal fun detectLost(nowNanos: Long) {
         lossTimeNanos = null
         if (!haveAcked) return
         val rtt = maxOf(latestRTT, srtt)
@@ -1107,8 +1114,8 @@ class StreamConn(val cfg: StreamConfig) {
 
             var ref = p.atNanos
             var countOK = reo.countRule
-            val repAt = tailRepairedAt(p.pn)
-            if (repAt != null) {
+            val repAt = p.repairedAt
+            if (repAt != 0L) {
                 ref = repAt + secondsToNanos(REBUILT_REPEAT.toDouble() * copyGapSeconds())
                 countOK = false
             }
@@ -1126,7 +1133,7 @@ class StreamConn(val cfg: StreamConfig) {
                     tailOnFate(lost = true)
                 }
                 lostCount += 1L
-                reo.declared(p.pn, repairable = tailCovers(p.pn))
+                reo.declared(p.pn, repairable = p.repairedAt != 0L)
                 onLost(p)
                 continue
             }
@@ -1206,16 +1213,17 @@ class StreamConn(val cfg: StreamConfig) {
         return (s + 4.0 * v + cfg.maxAckDelaySeconds) * scale
     }
 
+    internal fun keepsAlive(): Boolean =
+        cfg.keepaliveSeconds > 0.0 && inflight == 0 && openStreamCount > 0
+
     private fun onTimers(nowNanos: Long) {
         if (cfg.idleTimeoutSeconds > 0.0 && (nowNanos - lastRecvNanos) * 1e-9 > cfg.idleTimeoutSeconds) {
             cfg.log?.invoke("stream: idle for ${cfg.idleTimeoutSeconds.toInt()}s -> closing")
             close()
             return
         }
-        if (cfg.keepaliveSeconds > 0.0 && !pingDue && inflight == 0 && (nowNanos - lastSendAtNanos) * 1e-9 >= cfg.keepaliveSeconds) {
-            if (openStreamCount > 0) {
-                pingDue = true
-            }
+        if (keepsAlive() && !pingDue && (nowNanos - lastSendAtNanos) * 1e-9 >= cfg.keepaliveSeconds) {
+            pingDue = true
         }
         val lt = lossTimeNanos
         if (lt != null && (nowNanos - lt) >= 0L) {
@@ -1241,12 +1249,7 @@ class StreamConn(val cfg: StreamConfig) {
         }
     }
 
-    private fun rescheduleTimer(nowNanos: Long) {
-        deadlineFuture?.cancel(false)
-        deadlineFuture = null
-        timerGen += 1L
-        if (isClosed) return
-
+    internal fun nextDeadline(nowNanos: Long): Long? {
         var nextNanos: Long? = null
         fun consider(t: Long?) {
             if (t == null) return
@@ -1261,7 +1264,7 @@ class StreamConn(val cfg: StreamConfig) {
         if (cfg.idleTimeoutSeconds > 0.0) {
             consider(lastRecvNanos + secondsToNanos(cfg.idleTimeoutSeconds + 0.005))
         }
-        if (cfg.keepaliveSeconds > 0.0 && inflight == 0 && openStreamCount > 0) {
+        if (keepsAlive()) {
             consider(lastSendAtNanos + secondsToNanos(cfg.keepaliveSeconds))
         }
         consider(tailDueNanos)
@@ -1274,12 +1277,26 @@ class StreamConn(val cfg: StreamConfig) {
                 consider(from + secondsToNanos(ptoSeconds()))
             }
         }
-        if (wantSend() && inflight + cfg.maxPacket() <= cc.cwnd()) {
+        val mp = cfg.maxPacket()
+        if (wantSend() && inflight + mp <= cc.cwnd()) {
             consider(nextSendNanos - secondsToNanos(PACING_QUANTUM_SEC))
         }
 
-        val target = nextNanos ?: return // Truly 0 Hz when no deadline armed
-        val waitNanos = maxOf(0L, minOf(target - nowNanos, 3_600_000_000_000L))
+        val target = nextNanos ?: return null // Truly 0 Hz when no deadline armed
+        var waitNanos = maxOf(0L, minOf(target - nowNanos, 3_600_000_000_000L))
+        if (mp < MIN_PACKET_BYTES && waitNanos < NO_PACKET_POLL_NANOS) {
+            waitNanos = NO_PACKET_POLL_NANOS
+        }
+        return waitNanos
+    }
+
+    private fun rescheduleTimer(nowNanos: Long) {
+        deadlineFuture?.cancel(false)
+        deadlineFuture = null
+        timerGen += 1L
+        if (isClosed) return
+
+        val waitNanos = nextDeadline(nowNanos) ?: return
         val myGen = timerGen
         deadlineFuture = try {
             connExec.schedule({
@@ -1411,7 +1428,7 @@ class StreamConn(val cfg: StreamConfig) {
         }
     }
 
-    private fun sendPacket(nowNanos: Long, maxPacket: Int, withData: Boolean): Pair<Boolean, Boolean> {
+    internal fun sendPacket(nowNanos: Long, maxPacket: Int, withData: Boolean): Pair<Boolean, Boolean> {
         pn += 1L
         val curPN = pn
         newData = false
@@ -1477,7 +1494,7 @@ class StreamConn(val cfg: StreamConfig) {
         val pktData = b.toByteArray()
         cfg.send(pktData)
 
-        val copies = packetCopies(frames)
+        val copies = copiesFor(frames, pktData.size)
         if (copies > 0) {
             val gapNanos = secondsToNanos(copyGapSeconds())
             for (i in 1..copies) {
@@ -1493,7 +1510,6 @@ class StreamConn(val cfg: StreamConfig) {
                 laterCopies.add(pos, lc)
             }
         }
-        tailOnSent(curPN, pktData, carriesData, newData, nowNanos)
 
         if (frames.isEmpty()) {
             return true to false
@@ -1524,6 +1540,9 @@ class StreamConn(val cfg: StreamConfig) {
         unacked.add(sp)
         inflight += pktData.size
         lastElicitingNanos = nowNanos
+        if (carriesData) {
+            tailOnSent(sp, pktData, newData, nowNanos)
+        }
 
         val rtt = if (srtt > 0.0) srtt else cfg.initialRTTSeconds
         var rate = cc.pacingRate(rtt)
@@ -1684,16 +1703,23 @@ class StreamConn(val cfg: StreamConfig) {
                 if (f.type != StreamFrameType.STREAM) continue
                 val s = streamFor(f.id) ?: continue
                 s.withLock {
-                    if (s.hasLocked(f.off, f.len) &&
-                        !s.acked.covers(f.off, f.off + f.len) &&
+                    var probeOff = f.off
+                    var probeLen = f.len
+                    var ok = s.hasLocked(probeOff, probeLen) && !s.acked.covers(probeOff, probeOff + probeLen)
+                    if (!ok && f.fin && !s.finAcked) {
+                        probeOff = f.off + f.len
+                        probeLen = 0L
+                        ok = true
+                    }
+                    if (ok &&
                         !s.resetSent && !s.resetRecv &&
-                        b.size + StreamWireConstants.STREAM_FRAME_OVERHEAD + f.len.toInt() <= maxPacket
+                        b.size + StreamWireConstants.STREAM_FRAME_OVERHEAD + probeLen.toInt() <= maxPacket
                     ) {
-                        StreamWireCodec.appendStreamHeader(b, f.id, f.off, f.len, f.fin)
-                        if (f.len > 0L) {
-                            s.appendBytesLocked(b, f.off, f.len)
+                        StreamWireCodec.appendStreamHeader(b, f.id, probeOff, probeLen, f.fin)
+                        if (probeLen > 0L) {
+                            s.appendBytesLocked(b, probeOff, probeLen)
                         }
-                        frames.add(f.copy(tries = minOf(f.tries + 1, MAX_COPIES)))
+                        frames.add(f.copy(off = probeOff, len = probeLen, tries = minOf(f.tries + 1, MAX_COPIES)))
                         added = true
                     }
                 }
@@ -1778,6 +1804,17 @@ class StreamConn(val cfg: StreamConfig) {
         }
     }
 
+    internal fun copiesFor(frames: List<SentFrame>, size: Int): Int {
+        copyCredit = minOf(copyCredit + size / COPY_SHARE, COPY_CREDIT_MAX)
+        val want = packetCopies(frames)
+        var got = 0
+        while (got < want && copyCredit >= size) {
+            copyCredit -= size
+            got += 1
+        }
+        return got
+    }
+
     private fun packetCopies(frames: List<SentFrame>): Int {
         var most = 0
         for (i in frames.indices) {
@@ -1791,14 +1828,14 @@ class StreamConn(val cfg: StreamConfig) {
 
     // MARK: - Tail-FEC (bit-exact with `internal/stream/tail.go`)
 
-    private fun tailOnSent(pn: Long, bytes: ByteArray, data: Boolean, fresh: Boolean, nowNanos: Long) {
-        if (!data) return
-        val r = tailRing[(pn and (TAIL_RING_SIZE - 1).toLong()).toInt()]
-        r.pn = pn
+    internal fun tailOnSent(p: SentPacket, bytes: ByteArray, fresh: Boolean, nowNanos: Long) {
+        val pktPN = p.pn
+        val r = tailRing[(pktPN and (TAIL_RING_SIZE - 1).toLong()).toInt()]
+        r.pn = pktPN
         r.bytes = bytes
-        r.repairedAtNanos = null
-        tailPNs.addLast(pn)
-        while (tailPNs.size > TAIL_MAX || uGE(pn - tailPNs.first(), TAIL_SPAN)) {
+        r.sent = p
+        tailPNs.addLast(pktPN)
+        while (tailPNs.size > TAIL_MAX || uGE(pktPN - tailPNs.first(), TAIL_SPAN)) {
             tailPNs.removeFirst()
         }
         tailBudget = minOf(tailBudget + TAIL_BUDGET_SHARE * bytes.size.toDouble(), 64.0 * bytes.size.toDouble())
@@ -1814,9 +1851,12 @@ class StreamConn(val cfg: StreamConfig) {
         }
     }
 
-    private fun tailOnFate(lost: Boolean) {
+    internal fun tailOnFate(lost: Boolean) {
         val x = if (lost) 1.0 else 0.0
-        tailLossEWMA += (x - tailLossEWMA) / 512.0
+        if (tailLossSeen < LOSS_SPAN) {
+            tailLossSeen += 1
+        }
+        tailLossEWMA += (x - tailLossEWMA) / tailLossSeen.toDouble()
     }
 
     private fun tailOnIdle(nowNanos: Long) {
@@ -1881,7 +1921,8 @@ class StreamConn(val cfg: StreamConfig) {
         enc.mixed = true
         for (num in pns) {
             val r = tailRing[(num and (TAIL_RING_SIZE - 1).toLong()).toInt()]
-            r.repairedAtNanos = nowNanos
+            r.sent?.repairedAt = nowNanos
+            reo.covered(num)
             val b = r.bytes ?: return
             bitmap = bitmap or (1L shl (num - first).toInt())
             val h = (b.size + 1) / 2
@@ -1902,15 +1943,8 @@ class StreamConn(val cfg: StreamConfig) {
         tailSentAtNanos = nowNanos
     }
 
-    private fun tailCovers(pn: Long): Boolean {
-        val r = tailRing[(pn and (TAIL_RING_SIZE - 1).toLong()).toInt()]
-        return r.pn != pn || r.repairedAtNanos != null
-    }
-
-    private fun tailRepairedAt(pn: Long): Long? {
-        val r = tailRing[(pn and (TAIL_RING_SIZE - 1).toLong()).toInt()]
-        return if (r.pn == pn) r.repairedAtNanos else null
-    }
+    internal fun <T> runOnLoopForTest(block: () -> T): T =
+        connExec.submit(java.util.concurrent.Callable { block() }).get()
 
     private fun tailOnRepair(f: StreamWireFrame, nowNanos: Long) {
         val k = f.max.countOneBits()

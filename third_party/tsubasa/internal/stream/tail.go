@@ -59,9 +59,9 @@ const (
 )
 
 type sentRecord struct {
-	pn         uint64
-	b          []byte
-	repairedAt time.Time // when a round of repairs covering it went out
+	pn   uint64
+	b    []byte
+	sent *sentPacket
 }
 
 // tailSender is the sending side's state; the connection's goroutine owns it.
@@ -73,6 +73,7 @@ type tailSender struct {
 	sentAt   time.Time     // when repairs last went out
 	budget   float64       // bytes repairs may still take
 	lossEWMA float64       // share of packets lost, by count
+	lossSeen int           // packets it rests on, up to lossSpan
 	repairs  uint64        // repair packets sent
 	rounds   uint64        // rounds of them
 	early    uint64        // of those, ones the burst went on after
@@ -97,16 +98,13 @@ func (t *tailSender) init(mss int) {
 	t.budget = tailStart * float64(mss)
 }
 
-// tailOnSent records a packet sent. One with stream data in it joins the
-// group, and earns repair budget; fresh says some of its data was never sent
+// tailOnSent records a packet sent with stream data in it: it joins the
+// group, and earns repair budget. fresh says some of its data was never sent
 // before -- the burst goes on, where a retransmission is the end of one being
 // repaired.
-func (c *Conn) tailOnSent(pn uint64, b []byte, data, fresh bool, now time.Time) {
-	t := &c.tail
-	if !data {
-		return
-	}
-	t.ring[pn%tailRing] = sentRecord{pn: pn, b: b}
+func (c *Conn) tailOnSent(p *sentPacket, b []byte, fresh bool, now time.Time) {
+	t, pn := &c.tail, p.pn
+	t.ring[pn%tailRing] = sentRecord{pn: pn, b: b, sent: p}
 	t.pns = append(t.pns, pn)
 	for len(t.pns) > tailMax || pn-t.pns[0] >= tailSpan {
 		t.pns = t.pns[1:]
@@ -126,14 +124,44 @@ func (c *Conn) tailOnSent(pn uint64, b []byte, data, fresh bool, now time.Time) 
 	}
 }
 
-// tailOnFate tracks the share of packets lost.
+// lossSpan is how many packets the share of packets lost is taken over.
+const lossSpan = 512
+
+// tailOnFate tracks the share of packets lost: over all of them until there
+// have been lossSpan, then over about the last lossSpan.
+//
+// The repairs a burst gets are sized by it. It began at nothing and moved a
+// 512th of the way with each packet, so a connection on a path losing a tenth
+// believed in 1 % after a first response of fifty packets and in 4 % after
+// five: those responses went with too few repairs, lost packets no repair
+// rebuilt, and waited a round trip and a probe timeout for them -- 570 to
+// 620 ms for 64 kB on a 220 ms path where a protected response takes 275.
+// The mean of what has been seen is the estimate while that is little: after
+// the first response it is the path's loss as fifty packets show it.
 func (c *Conn) tailOnFate(lost bool) {
+	t := &c.tail
 	x := 0.0
 	if lost {
 		x = 1
 	}
-	c.tail.lossEWMA += (x - c.tail.lossEWMA) / 512
+	if t.lossSeen < lossSpan {
+		t.lossSeen++
+	}
+	t.lossEWMA += (x - t.lossEWMA) / float64(t.lossSeen)
 }
+
+// tailRemembered starts the share of packets lost from what an earlier
+// connection over the path saw, as much as lossHint packets of this one's
+// would say: its first response is then protected as the path calls for, and
+// what this connection sees takes over within a response or two.
+func (c *Conn) tailRemembered(loss float64) {
+	if loss > 0 && c.tail.lossSeen == 0 {
+		c.tail.lossEWMA, c.tail.lossSeen = min(loss, 1), lossHint
+	}
+}
+
+// lossHint is how many packets a remembered loss counts for.
+const lossHint = 64
 
 // tailOnIdle notes that the sender ran out of data with room to send more: the
 // burst may have ended.
@@ -205,7 +233,15 @@ func (c *Conn) tailOnTimer(now time.Time, maxPacket int) {
 	srcs := make([][]byte, 0, 2*k)
 	for _, pn := range pns {
 		r := &t.ring[pn%tailRing]
-		r.repairedAt = now
+		// The receiver may rebuild it: it is found lost by the repairs' time
+		// from here on, and its acknowledgement, if it was found lost
+		// already, is no sign of reordering. (Both were asked of this ring
+		// by packet number, and a slot that had gone to a later packet
+		// answered yes: with more than tailRing packets to a round trip
+		// every packet found lost counted as covered, and reordering was
+		// never seen.)
+		r.sent.repairedAt = now
+		c.reo.covered(pn)
 		b := r.b
 		bitmap |= 1 << (pn - first)
 		h := (len(b) + 1) / 2
@@ -332,23 +368,6 @@ func roundFails(p float64, k, r int) float64 {
 func binomPMF(n, k int, p float64) float64 {
 	lg := func(x int) float64 { v, _ := math.Lgamma(float64(x) + 1); return v }
 	return math.Exp(lg(n) - lg(k) - lg(n-k) + float64(k)*math.Log(p) + float64(n-k)*math.Log1p(-p))
-}
-
-// tailCovers says whether a round of repairs covered packet pn: one the
-// receiver may rebuild, whose acknowledgement may come late. A packet too old
-// to be kept any longer is taken to have been.
-func (c *Conn) tailCovers(pn uint64) bool {
-	r := c.tail.ring[pn%tailRing]
-	return r.pn != pn || !r.repairedAt.IsZero()
-}
-
-// tailRepairedAt is when a round of repairs covering packet pn went out, or
-// zero: none did, or its record is no longer kept.
-func (c *Conn) tailRepairedAt(pn uint64) time.Time {
-	if r := c.tail.ring[pn%tailRing]; r.pn == pn {
-		return r.repairedAt
-	}
-	return time.Time{}
 }
 
 // covered lists the packet numbers a repair set covers.

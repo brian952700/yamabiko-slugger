@@ -1,20 +1,22 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Yamabiko / Tsubasa 自建节点一键部署脚本 (v1.2.0-idle-quiesce / Streams BBR)
+# Yamabiko / Tsubasa 自建节点一键部署脚本 (v1.2.5-yamabiko / Streams BBR + 双栈 TLS)
 #
 # 功能特性:
-#   - 基于上游 AFK-in-RL/tsubasa (v1.0.0-rc.2.1) 自动应用 0 Hz 移动端空闲静默省电补丁
+#   - 基于上游 AFK-in-RL/tsubasa (v1.0.0-rc.2.5) 自动应用 0 Hz 移动端空闲静默省电补丁与 TCP/TLS 伪装补丁
 #   - 开启 -streams (端到端 BBR + Tail-FEC)、-multi (多设备)、-fec (HARQ)、-obfs (QUIC 混淆)
 #   - 自动配置持久化 nftables UDP 端口跳跃 (默认 15000-15999 -> :15300)
-#   - 可选 --domain 自动申请 Let's Encrypt 证书并开启 TCP/TLS 自动回落 + 续签自动重启
+#   - 默认自动生成自签 ECDSA P-256 证书 (/etc/tsubasa/tls/server.{crt,key})，开箱即用 UDP + TCP/TLS 双栈回落 + HTTP 伪装
+#   - 可选 --domain 自动申请 Let's Encrypt 证书并开启续签自动重启，或 --cert/--key 复用已有证书
+#   - 自动放行本机已启用的 UFW / firewalld / iptables 的 UDP 与 TCP 端口
 #   - 自动适配低内存 VPS (编译降并发/临时 swap + 运行期 GOMEMLIMIT)
 #   - 零破坏性共存：不降级已有高内核缓冲，不触碰 nginx/xray/sshd 等现有服务
 #   - 部署完毕自动验收并输出可直接导入全平台 Yamabiko 客户端的 tsubasa:// 链接
 #
 # 用法示例:
-#   bash yamabiko-node-install.sh                                  # 默认一键安装 (纯 UDP + 端口跳跃)
+#   bash yamabiko-node-install.sh                                  # 默认一键安装 (UDP + TCP/TLS 双栈 + 端口跳跃)
 #   bash yamabiko-node-install.sh --name 香港节点                   # 指定客户端显示备注名
-#   bash yamabiko-node-install.sh --domain vpn.example.com         # 开启 UDP + TCP/TLS 双栈自动回落
+#   bash yamabiko-node-install.sh --domain vpn.example.com         # 使用 Let's Encrypt 证书开启 CA 认证 TCP/TLS 回落
 #   bash yamabiko-node-install.sh --port 25300 --hop 25000-25999   # 自定义端口与跳跃段
 #   bash yamabiko-node-install.sh --no-hop                         # 关闭端口跳跃
 #   bash yamabiko-node-install.sh --upgrade                        # 无损升级二进制 (保留密钥与配置)
@@ -27,12 +29,15 @@ set -euo pipefail
 
 # ---------- 默认参数 ----------
 TSUBASA_REPO="https://github.com/AFK-in-RL/tsubasa.git"
-TSUBASA_REF="v1.0.0-rc.2.1"
-BUILD_VERSION="1.2.0-idle-quiesce"
+TSUBASA_REF="v1.0.0-rc.2.5"
+BUILD_VERSION="1.2.5-yamabiko"
 FALLBACK_GO_VER="go1.27.5"
 
 BIN_PATH="/usr/local/bin/tsubasa-tun"
 CONF_DIR="/etc/tsubasa"
+TLS_DIR="${CONF_DIR}/tls"
+DEFAULT_TLS_CERT="${TLS_DIR}/server.crt"
+DEFAULT_TLS_KEY="${TLS_DIR}/server.key"
 ENV_FILE="${CONF_DIR}/tun.env"
 HOP_NFT_FILE="${CONF_DIR}/porthop.nft"
 TUN_SERVICE="/etc/systemd/system/tsubasa-tun.service"
@@ -49,6 +54,8 @@ TUN_ADDR="10.9.0.1/24"
 DOMAIN=""
 CERT_PATH=""
 KEY_PATH=""
+SELF_SIGNED_CERT="0"
+TCP_MASQUERADE="https://news.ycombinator.com/"
 CUSTOM_PSK=""
 RESET_PSK="0"
 NODE_NAME=""
@@ -97,18 +104,19 @@ Yamabiko / Tsubasa 自建节点一键部署脚本
 
 安装 / 配置选项:
   --port <端口>            主监听 UDP 端口 (默认: 15300)
-  --tcp-port <端口>        TCP/TLS 回落监听端口 (默认与 --port 相同)
+  --tcp-port <端口>        TCP/TLS 回落监听端口 (默认与 --port 相同，默认开启双栈)
   --hop <起始-结束>        UDP 端口跳跃范围 (默认: 15000-15999)
   --no-hop                 禁用 UDP 端口跳跃
-  --domain <域名>          通过 Certbot 自动签发证书并开启 TCP/TLS 回落
+  --domain <域名>          通过 Certbot 自动签发 Let's Encrypt 证书 (不传则自动生成自签 ECDSA P-256 证书)
   --cert <路径>            复用已有 TLS 证书链 (需配合 --key)
   --key <路径>             复用已有 TLS 私钥 (需配合 --cert)
+  --masquerade <URL>       非 tsubasa TCP/TLS 主动探测伪装反代目标 (默认: https://news.ycombinator.com/)
   --psk <密钥>             指定连接密钥 (默认自动生成 32 位强密钥；重装默认沿用旧密钥)
   --reset-psk              重装时强制重新生成连接密钥
   --name <备注名>          分享链接 #后的节点名称 (默认自动检测地区/主机名)
   --tun-addr <CIDR>        服务端 TUN 网段 (默认: 10.9.0.1/24)
   --wan-if <网卡名>        手动指定公网出口网卡 (默认自动识别默认路由网卡)
-  --ref <tag/branch>       上游 tsubasa 源码版本 (默认: v1.0.0-rc.2.1)
+  --ref <tag/branch>       上游 tsubasa 源码版本 (默认: v1.0.0-rc.2.5)
   --binary <路径>          直接使用预编译好的 tsubasa-tun 二进制 (跳过 Go 编译)
 
 运维动作:
@@ -130,6 +138,7 @@ parse_args() {
             --domain)     [[ $# -ge 2 ]] || die "--domain 需要参数"; DOMAIN="$2"; shift 2 ;;
             --cert)       [[ $# -ge 2 ]] || die "--cert 需要参数"; CERT_PATH="$2"; shift 2 ;;
             --key)        [[ $# -ge 2 ]] || die "--key 需要参数"; KEY_PATH="$2"; shift 2 ;;
+            --masquerade) [[ $# -ge 2 ]] || die "--masquerade 需要参数"; TCP_MASQUERADE="$2"; shift 2 ;;
             --psk)        [[ $# -ge 2 ]] || die "--psk 需要参数"; CUSTOM_PSK="$2"; shift 2 ;;
             --reset-psk)  RESET_PSK="1"; shift ;;
             --name)       [[ $# -ge 2 ]] || die "--name 需要参数"; NODE_NAME="$2"; shift 2 ;;
@@ -351,7 +360,7 @@ build_or_install_binary() {
     req_go="$(awk '/^go[[:space:]]+[0-9]/ {print $2; exit}' "${BUILD_TMP_DIR}/src/go.mod" || echo "1.27.3")"
     ensure_go "${req_go}"
 
-    info "应用移动端 0 Hz 空闲静默省电补丁 (Idle Quiesce)..."
+    info "应用移动端 0 Hz 空闲静默省电补丁与 TCP/TLS 伪装回落补丁..."
     python3 - "${BUILD_TMP_DIR}/src" <<'PY'
 import sys
 from pathlib import Path
@@ -392,14 +401,21 @@ patch("link/paths.go", [
      "\tif !busy {\n\t\tif qa := ps.quietAfter.Load(); qa > 0 {\n\t\t\tref := lastData\n\t\t\tif ref == 0 { ref = ps.createdAt }\n\t\t\tif now.UnixNano()-ref >= qa { return nil }\n\t\t}\n\t}"),
 ])
 
-# 3. relay/relay.go: 服务端会话开启 5s 空闲静默（停止空闲 PathProbes 与重复 FECCFG）
+# 3. relay/relay.go: 服务端会话开启 5s 空闲静默（停止空闲 PathProbes 与重复 FECCFG）+ PQ HARQ 宣告保护 + TCPMasquerade 配置项
 patch("relay/relay.go", [
+    ("\tTransport  string             // datagram wire: \"\" / \"udp\" (default), \"faketcp\", or \"auto\" (UDP with fake-TCP fallback)",
+     "\tTransport     string             // datagram wire: \"\" / \"udp\" (default), \"faketcp\", or \"auto\" (UDP with fake-TCP fallback)\n"
+     "\tTCPMasquerade string             // Server (TCP/TLS): optional HTTP reverse-proxy target URL for non-tsubasa probes"),
     ("\tpathAckInterval = 250 * time.Millisecond\n)",
      "\tpathAckInterval = 250 * time.Millisecond\n\tserverQuietIdle = 5 * time.Second\n)"),
     ("\tl, err := link.New(sess, cfg.Win, cfg.MaxWire, cfg.Policy)\n\tif err != nil {\n\t\ts.cfg.logf(\"link: %v\", err)\n\t\treturn\n\t}",
      "\tl, err := link.New(sess, cfg.Win, cfg.MaxWire, cfg.Policy)\n\tif err != nil {\n\t\ts.cfg.logf(\"link: %v\", err)\n\t\treturn\n\t}\n\tl.SetQuietIdle(serverQuietIdle)"),
     ("\tannounced := !s.cfg.FEC.HARQ",
-     "\tannounced := !s.cfg.FEC.HARQ\n\thasSentAdapt := false\n\tlastSentR := -1\n\tlastSentDataNS := int64(0)"),
+     "\tannounceLeft := 0\n\tif s.cfg.FEC.HARQ {\n\t\tannounceLeft = 3\n\t}\n\thasSentAdapt := false\n\tlastSentR := -1\n\tlastSentDataNS := int64(0)"),
+    ("\t\t\tif !announced {\n\t\t\t\tannounced = true\n\t\t\t\t_, _ = s.writeTo(ss, ss.link.EncodeFecCfg(s.cfg.FEC.minR(), 0), peer)\n\t\t\t}",
+     "\t\t\tif announceLeft > 0 && !ss.link.PQPending() && ss.link.Received() {\n\t\t\t\tannounceLeft--\n\t\t\t\t_, _ = s.writeTo(ss, ss.link.EncodeFecCfg(s.cfg.FEC.minR(), 0), peer)\n\t\t\t}"),
+    ("\t\tcase <-adapt.C:\n\t\t\tpeer, _ := ss.snapshot()\n\t\t\tif peer == nil {\n\t\t\t\tcontinue\n\t\t\t}",
+     "\t\tcase <-adapt.C:\n\t\t\tpeer, _ := ss.snapshot()\n\t\t\tif peer == nil || ss.link.PQPending() || !ss.link.Received() {\n\t\t\t\tcontinue\n\t\t\t}"),
     ("\t\t\t_, _ = s.writeTo(ss, ss.link.EncodeFecCfg(r, int(loss*1e6)), peer)",
      "\t\t\tlastData := ss.link.LastDataTime()\n\t\t\tidle := lastData.IsZero() || time.Since(lastData) >= serverQuietIdle\n"
      "\t\t\tvar lastDataNS int64\n\t\t\tif !lastData.IsZero() { lastDataNS = lastData.UnixNano() }\n"
@@ -407,7 +423,204 @@ patch("relay/relay.go", [
      "\t\t\thasSentAdapt, lastSentR, lastSentDataNS = true, r, lastDataNS\n"
      "\t\t\t_, _ = s.writeTo(ss, ss.link.EncodeFecCfg(r, int(loss*1e6)), peer)"),
 ])
-print("Idle-quiesce patch applied cleanly.")
+
+# 4. relay/masquerade.go + relay/stream.go + streamconn/streamconn.go + cmd/tsubasa-tun/main.go:
+#    TCP/TLS 主动探测伪装 (-tcp-masquerade) 与 HTTP/1.1 ALPN 支持
+(root / "relay/masquerade.go").write_text('''// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+package relay
+
+import (
+\t"context"
+\t"io"
+\t"log"
+\t"net"
+\t"net/http"
+\t"net/http/httputil"
+\t"net/url"
+\t"sync"
+\t"time"
+)
+
+type prefixConn struct {
+\tnet.Conn
+\tpre  []byte
+\tdone chan struct{}
+\tonce sync.Once
+}
+
+func (c *prefixConn) Read(p []byte) (int, error) {
+\tif len(c.pre) > 0 {
+\t\tn := copy(p, c.pre)
+\t\tc.pre = c.pre[n:]
+\t\treturn n, nil
+\t}
+\treturn c.Conn.Read(p)
+}
+
+func (c *prefixConn) Close() error {
+\tc.once.Do(func() { close(c.done) })
+\treturn c.Conn.Close()
+}
+
+type singleConnListener struct {
+\tmu   sync.Mutex
+\tconn net.Conn
+\tdone <-chan struct{}
+\tctx  context.Context
+\taddr net.Addr
+}
+
+func (l *singleConnListener) Accept() (net.Conn, error) {
+\tl.mu.Lock()
+\tc := l.conn
+\tl.conn = nil
+\tl.mu.Unlock()
+\tif c != nil {
+\t\treturn c, nil
+\t}
+\tselect {
+\tcase <-l.done:
+\tcase <-l.ctx.Done():
+\t}
+\treturn nil, net.ErrClosed
+}
+
+func (l *singleConnListener) Close() error   { return nil }
+func (l *singleConnListener) Addr() net.Addr { return l.addr }
+
+var (
+\tmasqCacheMu sync.Mutex
+\tmasqProxies = make(map[string]*httputil.ReverseProxy)
+)
+
+func getMasqueradeProxy(rawURL string) *httputil.ReverseProxy {
+\tmasqCacheMu.Lock()
+\tdefer masqCacheMu.Unlock()
+\tif p, ok := masqProxies[rawURL]; ok {
+\t\treturn p
+\t}
+\ttarget, err := url.Parse(rawURL)
+\tif err != nil || target.Scheme == "" || target.Host == "" {
+\t\treturn nil
+\t}
+\trp := &httputil.ReverseProxy{
+\t\tRewrite: func(pr *httputil.ProxyRequest) {
+\t\t\tpr.SetURL(target)
+\t\t\tpr.Out.Host = target.Host
+\t\t},
+\t\tTransport: &http.Transport{
+\t\t\tProxy:                 http.ProxyFromEnvironment,
+\t\t\tDialContext:           (&net.Dialer{Timeout: 8 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+\t\t\tTLSHandshakeTimeout:   8 * time.Second,
+\t\t\tResponseHeaderTimeout: 10 * time.Second,
+\t\t\tMaxIdleConns:          16,
+\t\t\tIdleConnTimeout:       30 * time.Second,
+\t\t},
+\t\tErrorLog: log.New(io.Discard, "", 0),
+\t}
+\tmasqProxies[rawURL] = rp
+\treturn rp
+}
+
+func (s *StreamServer) serveMasquerade(ctx context.Context, conn net.Conn, pre []byte) {
+\tproxy := getMasqueradeProxy(s.cfg.TCPMasquerade)
+\tif proxy == nil {
+\t\treturn
+\t}
+\t_ = conn.SetDeadline(time.Time{})
+\tdone := make(chan struct{})
+\tpc := &prefixConn{Conn: conn, pre: pre, done: done}
+\tln := &singleConnListener{conn: pc, done: done, ctx: ctx, addr: conn.LocalAddr()}
+\tsrv := &http.Server{
+\t\tHandler:           proxy,
+\t\tReadHeaderTimeout: 10 * time.Second,
+\t\tIdleTimeout:       15 * time.Second,
+\t\tErrorLog:          log.New(io.Discard, "", 0),
+\t}
+\t_ = srv.Serve(ln)
+}
+''')
+
+patch("relay/stream.go", [
+    ('\t"crypto/tls"\n\t"errors"\n\t"fmt"',
+     '\t"crypto/tls"\n\t"encoding/binary"\n\t"errors"\n\t"fmt"\n\t"io"'),
+    ('\t// Handshake. On any failure we just close — a prober gets nothing back,\n'
+     '\t// exactly like the UDP path.\n'
+     '\tif err := conn.SetDeadline(time.Now().Add(streamHandshakeTimeout)); err != nil {\n'
+     '\t\treturn\n'
+     '\t}\n'
+     '\tbuf := make([]byte, maxDatagram)\n'
+     '\tn, err := sc.ReadMsg(buf)\n'
+     '\tif err != nil {\n'
+     '\t\treturn\n'
+     '\t}\n'
+     '\tresp, sess, key, err := s.keys.accept(s.cfg, buf[:n], -1, conn.RemoteAddr())\n'
+     '\tif err != nil {\n'
+     '\t\tif n, due := s.keys.failed.count(time.Now()); due {\n'
+     '\t\t\ts.cfg.logf("%d stream handshake(s) did not complete, the latest from %v: %v", n, conn.RemoteAddr(), err)\n'
+     '\t\t}\n'
+     '\t\tif resp != nil { // an answer that says why, for a peer that authenticated\n'
+     '\t\t\t_ = sc.WriteMsg(resp)\n'
+     '\t\t}\n'
+     '\t\treturn\n'
+     '\t}',
+     '\t// Handshake with optional HTTP reverse-proxy masquerade for non-tsubasa probes.\n'
+     '\tif err := conn.SetDeadline(time.Now().Add(streamHandshakeTimeout)); err != nil {\n'
+     '\t\treturn\n'
+     '\t}\n'
+     '\tvar hdr [2]byte\n'
+     '\tif _, err := io.ReadFull(conn, hdr[:]); err != nil {\n'
+     '\t\treturn\n'
+     '\t}\n'
+     '\tmsgLen := int(binary.BigEndian.Uint16(hdr[:]))\n'
+     '\tif msgLen < 72 || msgLen > 1024 {\n'
+     '\t\tif s.cfg.TCPMasquerade != "" {\n'
+     '\t\t\ts.serveMasquerade(ctx, conn, hdr[:])\n'
+     '\t\t}\n'
+     '\t\treturn\n'
+     '\t}\n'
+     '\tbuf := make([]byte, maxDatagram)\n'
+     '\tif _, err := io.ReadFull(conn, buf[:msgLen]); err != nil {\n'
+     '\t\treturn\n'
+     '\t}\n'
+     '\tresp, sess, key, err := s.keys.accept(s.cfg, buf[:msgLen], -1, conn.RemoteAddr())\n'
+     '\tif err != nil {\n'
+     '\t\tif n, due := s.keys.failed.count(time.Now()); due {\n'
+     '\t\t\ts.cfg.logf("%d stream handshake(s) did not complete, the latest from %v: %v", n, conn.RemoteAddr(), err)\n'
+     '\t\t}\n'
+     '\t\tif resp != nil {\n'
+     '\t\t\t_ = sc.WriteMsg(resp)\n'
+     '\t\t\treturn\n'
+     '\t\t}\n'
+     '\t\tif s.cfg.TCPMasquerade != "" {\n'
+     '\t\t\tpre := make([]byte, 2+msgLen)\n'
+     '\t\t\tcopy(pre[:2], hdr[:])\n'
+     '\t\t\tcopy(pre[2:], buf[:msgLen])\n'
+     '\t\t\ts.serveMasquerade(ctx, conn, pre)\n'
+     '\t\t}\n'
+     '\t\treturn\n'
+     '\t}'),
+])
+
+patch("streamconn/streamconn.go", [
+    ('return &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}, nil',
+     'return &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12, NextProtos: []string{"http/1.1"}}, nil'),
+])
+
+patch("cmd/tsubasa-tun/main.go", [
+    ('\ttcpKey := flag.String("tcp-key", "", "server: PEM private key for the TCP listener")',
+     '\ttcpKey := flag.String("tcp-key", "", "server: PEM private key for the TCP listener")\n'
+     '\ttcpMasquerade := flag.String("tcp-masquerade", "", "server: reverse-proxy non-tsubasa TCP/TLS probes to this URL (e.g. https://news.ycombinator.com/)")'),
+    ('\t\tAutotune: *autotune, Obfs: *obfsOn, ObfsPrefix: *obfsPrefix,',
+     '\t\tAutotune: *autotune, Obfs: *obfsOn, ObfsPrefix: *obfsPrefix, TCPMasquerade: *tcpMasquerade,'),
+    ('\t\tlog.Printf("tsubasa-tun dual server: UDP %s + TCP %s (tls=%v) | %s -> kernel | gateway=%v",\n'
+     '\t\t\tudpConn.LocalAddr(), opts.tcpListen, opts.tcpCert != "", dev.Name(), opts.gateway)',
+     '\t\tlog.Printf("tsubasa-tun dual server: UDP %s + TCP %s (tls=%v masquerade=%q) | %s -> kernel | gateway=%v",\n'
+     '\t\t\tudpConn.LocalAddr(), opts.tcpListen, opts.tcpCert != "", cfg.TCPMasquerade, dev.Name(), opts.gateway)'),
+])
+
+print("Idle-quiesce + TCP/TLS masquerade patches applied cleanly.")
 PY
 
     # 低内存 VPS 编译保护 (避免 512M 内存机编译 OOM)
@@ -476,38 +689,66 @@ configure_sysctl() {
     ok "内核参数就绪 (ip_forward=$(sysctl -n net.ipv4.ip_forward 2>/dev/null || echo '?'), cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo '?'), rmem_max=$(sysctl -n net.core.rmem_max 2>/dev/null || echo '?'))"
 }
 
-# ---------- 5. 可选申请 Let's Encrypt 证书 ----------
+# ---------- 5. 配置 TLS 证书 (自定义证书 / Let's Encrypt / 默认自签 ECDSA P-256) ----------
 setup_tls_cert() {
     if [[ -n "${CERT_PATH}" && -n "${KEY_PATH}" ]]; then
+        SELF_SIGNED_CERT="0"
         ok "复用已有 TLS 证书: ${CERT_PATH}"
         return
     fi
-    [[ -n "${DOMAIN}" ]] || return 0
 
-    local le_cert="/etc/letsencrypt/live/${DOMAIN}/fullchain.pem"
-    local le_key="/etc/letsencrypt/live/${DOMAIN}/privkey.pem"
+    if [[ -n "${DOMAIN}" ]]; then
+        local le_cert="/etc/letsencrypt/live/${DOMAIN}/fullchain.pem"
+        local le_key="/etc/letsencrypt/live/${DOMAIN}/privkey.pem"
 
-    if [[ -f "${le_cert}" && -f "${le_key}" ]]; then
-        ok "检测到域名 ${DOMAIN} 已有 Let's Encrypt 证书，直接复用"
-    else
-        info "通过 Certbot 为 ${DOMAIN} 申请 TLS 证书 (需要 TCP 80 端口空闲且 DNS A 记录已生效)..."
-        if ss -H -tlnp 2>/dev/null | awk '{print $4}' | grep -qE '(:|\.)80$'; then
-            warn "检测到 TCP 80 端口当前已被占用，若 Certbot standalone 签发失败，请改用 --cert/--key 复用现有证书"
+        if [[ -f "${le_cert}" && -f "${le_key}" ]]; then
+            ok "检测到域名 ${DOMAIN} 已有 Let's Encrypt 证书，直接复用"
+        else
+            info "通过 Certbot 为 ${DOMAIN} 申请 TLS 证书 (需要 TCP 80 端口空闲且 DNS A 记录已生效)..."
+            if ss -H -tlnp 2>/dev/null | awk '{print $4}' | grep -qE '(:|\.)80$'; then
+                warn "检测到 TCP 80 端口当前已被占用，若 Certbot standalone 签发失败，请改用 --cert/--key 复用现有证书"
+            fi
+            certbot certonly --standalone -d "${DOMAIN}" \
+                --non-interactive --agree-tos --register-unsafely-without-email
+            ok "证书签发成功: ${le_cert}"
         fi
-        certbot certonly --standalone -d "${DOMAIN}" \
-            --non-interactive --agree-tos --register-unsafely-without-email
-        ok "证书签发成功: ${le_cert}"
-    fi
 
-    CERT_PATH="${le_cert}"
-    KEY_PATH="${le_key}"
+        CERT_PATH="${le_cert}"
+        KEY_PATH="${le_key}"
+        SELF_SIGNED_CERT="0"
 
-    mkdir -p "$(dirname "${CERTBOT_HOOK}")"
-    cat > "${CERTBOT_HOOK}" <<'EOF'
+        mkdir -p "$(dirname "${CERTBOT_HOOK}")"
+        cat > "${CERTBOT_HOOK}" <<'EOF'
 #!/usr/bin/env bash
 systemctl restart tsubasa-tun.service 2>/dev/null || true
 EOF
-    chmod 0755 "${CERTBOT_HOOK}"
+        chmod 0755 "${CERTBOT_HOOK}"
+        return
+    fi
+
+    # 默认：自动生成自签 ECDSA P-256 证书，开箱启用 UDP + TCP/TLS 双栈自动回落
+    mkdir -p "${TLS_DIR}"
+    chmod 0755 "${TLS_DIR}"
+    if [[ -s "${DEFAULT_TLS_CERT}" && -s "${DEFAULT_TLS_KEY}" ]]; then
+        ok "检测到已有自签 TLS 证书，直接复用: ${DEFAULT_TLS_CERT}"
+    else
+        info "未指定 --domain/--cert，自动生成自签 ECDSA P-256 证书以启用 UDP + TCP/TLS 双栈回落..."
+        if ! openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+            -sha256 -nodes -days 3650 \
+            -subj "/CN=cdn.cloudflare.net" \
+            -keyout "${DEFAULT_TLS_KEY}" \
+            -out "${DEFAULT_TLS_CERT}" >/dev/null 2>&1; then
+            openssl ecparam -name prime256v1 -genkey -noout -out "${DEFAULT_TLS_KEY}"
+            openssl req -new -x509 -sha256 -key "${DEFAULT_TLS_KEY}" \
+                -out "${DEFAULT_TLS_CERT}" -days 3650 -subj "/CN=cdn.cloudflare.net" >/dev/null 2>&1
+        fi
+        chmod 0644 "${DEFAULT_TLS_CERT}"
+        chmod 0600 "${DEFAULT_TLS_KEY}"
+        ok "自签 ECDSA P-256 证书已生成: ${DEFAULT_TLS_CERT}"
+    fi
+    CERT_PATH="${DEFAULT_TLS_CERT}"
+    KEY_PATH="${DEFAULT_TLS_KEY}"
+    SELF_SIGNED_CERT="1"
 }
 
 # ---------- 6. 检查端口冲突 ----------
@@ -515,10 +756,8 @@ check_port_conflicts() {
     if ss -H -ulnp 2>/dev/null | grep -E "(:|\])${PORT}[[:space:]]" | grep -vq "tsubasa-tun"; then
         warn "UDP :${PORT} 似乎已被其他进程监听，请确认是否存在冲突 (可用 --port 修改)"
     fi
-    if [[ -n "${CERT_PATH}" ]]; then
-        if ss -H -tlnp 2>/dev/null | grep -E "(:|\])${TCP_PORT}[[:space:]]" | grep -vq "tsubasa-tun"; then
-            warn "TCP :${TCP_PORT} 似乎已被其他进程监听，请确认是否存在冲突 (可用 --tcp-port 修改)"
-        fi
+    if ss -H -tlnp 2>/dev/null | grep -E "(:|\])${TCP_PORT}[[:space:]]" | grep -vq "tsubasa-tun"; then
+        warn "TCP :${TCP_PORT} 似乎已被其他进程监听，请确认是否存在冲突 (可用 --tcp-port 修改)"
     fi
 }
 
@@ -550,13 +789,19 @@ configure_services() {
     fi
     final_name="$(sanitize_name "${final_name}")"
 
-    # 组装服务端启动参数
-    local flags="-mode server -listen :${PORT} -tun-addr ${TUN_ADDR} -gateway -multi -streams -fec -obfs -obfs-prefix none"
+    # 组装服务端启动参数 (默认同时启用 UDP + TCP/TLS 双栈与 HTTP 主动探测伪装)
+    local flags="-mode server -listen :${PORT} -tcp-listen :${TCP_PORT} -tcp-cert ${CERT_PATH} -tcp-key ${KEY_PATH}"
+    if [[ -n "${TCP_MASQUERADE}" ]] && ("${BIN_PATH}" -h 2>&1 || true) | grep -q -- '-tcp-masquerade'; then
+        flags="${flags} -tcp-masquerade ${TCP_MASQUERADE}"
+    fi
+    flags="${flags} -tun-addr ${TUN_ADDR} -gateway -multi -streams -fec -obfs -obfs-prefix none"
+
+    # 自签证书保持 SNI 为空，客户端回落 TCP/TLS 时自动协商免 CA 校验 TLS (内层仍由 X25519+PSK 强认证)；
+    # 仅使用 --domain 或自定义 --cert 时写入真实 SNI。
     local sni_val=""
-    if [[ -n "${CERT_PATH}" && -n "${KEY_PATH}" ]]; then
-        flags="-mode server -listen :${PORT} -tcp-listen :${TCP_PORT} -tcp-cert ${CERT_PATH} -tcp-key ${KEY_PATH} -tun-addr ${TUN_ADDR} -gateway -multi -streams -fec -obfs -obfs-prefix none"
+    if [[ "${SELF_SIGNED_CERT}" != "1" ]]; then
         sni_val="${DOMAIN}"
-        if [[ -z "${sni_val}" ]]; then
+        if [[ -z "${sni_val}" && -n "${CERT_PATH}" ]]; then
             sni_val="$(openssl x509 -in "${CERT_PATH}" -noout -subject 2>/dev/null | sed -n 's/.*CN[[:space:]]*=[[:space:]]*\([^,/]*\).*/\1/p' | tr -d '[:space:]' || true)"
         fi
     fi
@@ -654,34 +899,59 @@ EOF
 }
 
 # ---------- 8. 自动放行本机已启用的防火墙 (不主动开启未启用防火墙) ----------
+iptables_allow_rule() {
+    local bin="$1"
+    shift
+    if ! "${bin}" -C INPUT "$@" >/dev/null 2>&1; then
+        "${bin}" -I INPUT 1 "$@" >/dev/null 2>&1 || true
+    fi
+}
+
 configure_firewall() {
     if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
-        info "检测到 UFW 防火墙已启用，放行节点端口..."
+        info "检测到 UFW 防火墙已启用，放行节点 UDP/TCP 端口..."
         if [[ "${ENABLE_HOP}" == "1" ]]; then
             ufw allow "${HOP_RANGE/-/:}/udp" comment "Yamabiko Tsubasa Hop" >/dev/null 2>&1 || true
         fi
         ufw allow "${PORT}/udp" comment "Yamabiko Tsubasa UDP" >/dev/null 2>&1 || true
-        if [[ -n "${CERT_PATH}" ]]; then
-            ufw allow "${TCP_PORT}/tcp" comment "Yamabiko Tsubasa TLS" >/dev/null 2>&1 || true
-        fi
-        ok "UFW 规则已放行"
+        ufw allow "${TCP_PORT}/tcp" comment "Yamabiko Tsubasa TLS" >/dev/null 2>&1 || true
+        ok "UFW 规则已放行 (UDP ${PORT}, TCP ${TCP_PORT})"
     elif command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld 2>/dev/null; then
-        info "检测到 firewalld 已启用，放行节点端口..."
+        info "检测到 firewalld 已启用，放行节点 UDP/TCP 端口..."
         if [[ "${ENABLE_HOP}" == "1" ]]; then
             firewall-cmd --permanent --add-port="${HOP_RANGE}/udp" >/dev/null 2>&1 || true
         fi
         firewall-cmd --permanent --add-port="${PORT}/udp" >/dev/null 2>&1 || true
-        if [[ -n "${CERT_PATH}" ]]; then
-            firewall-cmd --permanent --add-port="${TCP_PORT}/tcp" >/dev/null 2>&1 || true
-        fi
+        firewall-cmd --permanent --add-port="${TCP_PORT}/tcp" >/dev/null 2>&1 || true
         firewall-cmd --reload >/dev/null 2>&1 || true
-        ok "firewalld 规则已放行"
+        ok "firewalld 规则已放行 (UDP ${PORT}, TCP ${TCP_PORT})"
+    elif command -v iptables >/dev/null 2>&1; then
+        local ipt_rules
+        ipt_rules="$(iptables -S INPUT 2>/dev/null || true)"
+        if printf '%s\n' "${ipt_rules}" | grep -qE '^(-P INPUT (DROP|REJECT)|.*-j (DROP|REJECT))'; then
+            info "检测到 iptables INPUT 链存在拦截策略，放行节点 UDP/TCP 端口..."
+            if [[ "${ENABLE_HOP}" == "1" ]]; then
+                iptables_allow_rule iptables -p udp --dport "${HOP_RANGE/-/:}" -j ACCEPT
+            fi
+            iptables_allow_rule iptables -p udp --dport "${PORT}" -j ACCEPT
+            iptables_allow_rule iptables -p tcp --dport "${TCP_PORT}" -j ACCEPT
+            if command -v ip6tables >/dev/null 2>&1 && ip6tables -S INPUT 2>/dev/null | grep -qE '^(-P INPUT (DROP|REJECT)|.*-j (DROP|REJECT))'; then
+                iptables_allow_rule ip6tables -p udp --dport "${PORT}" -j ACCEPT
+                iptables_allow_rule ip6tables -p tcp --dport "${TCP_PORT}" -j ACCEPT
+            fi
+            if command -v netfilter-persistent >/dev/null 2>&1; then
+                netfilter-persistent save >/dev/null 2>&1 || true
+            elif command -v service >/dev/null 2>&1 && [[ -x /etc/init.d/iptables ]]; then
+                service iptables save >/dev/null 2>&1 || true
+            fi
+            ok "iptables 规则已放行 (UDP ${PORT}, TCP ${TCP_PORT})"
+        fi
     fi
 }
 
 # ---------- 9. 验收检查 ----------
 verify_deployment() {
-    info "等待 tsubasa-tun 启动并验证虚拟网卡..."
+    info "等待 tsubasa-tun 启动并验证虚拟网卡与双栈监听..."
     local i
     for i in $(seq 1 15); do
         if systemctl is-active --quiet tsubasa-tun.service && ip link show dev tsub0 >/dev/null 2>&1; then
@@ -705,14 +975,17 @@ verify_deployment() {
         journalctl -u tsubasa-porthop.service -n 20 --no-pager >&2 || true
         exit 1
     fi
-    ok "服务验收通过: tsubasa-tun=active, tsub0=$(ip -4 -o addr show dev tsub0 | awk '{print $4; exit}')"
+    local udp_ok="no" tcp_ok="no"
+    if ss -H -ulnp 2>/dev/null | grep -qE "(:|\])${PORT}[[:space:]]"; then udp_ok="yes"; fi
+    if ss -H -tlnp 2>/dev/null | grep -qE "(:|\])${TCP_PORT}[[:space:]]"; then tcp_ok="yes"; fi
+    ok "服务验收通过: tsubasa-tun=active, tsub0=$(ip -4 -o addr show dev tsub0 | awk '{print $4; exit}'), UDP:${PORT}=${udp_ok}, TCP:${TCP_PORT}=${tcp_ok}"
 }
 
 # ---------- 10. 输出 tsubasa:// 分享链接 ----------
 print_share_link() {
     [[ -f "${ENV_FILE}" ]] || die "未找到配置文件 ${ENV_FILE}，请先执行安装"
 
-    local psk port tcp_port hop sni name pub_ip query link flags=""
+    local psk port tcp_port hop sni name pub_ip query link flags="" has_tcp="0" masq=""
     psk="$(read_env_var TSUBASA_PASSWORD)"
     port="$(read_env_var YAMABIKO_PORT)"
     tcp_port="$(read_env_var YAMABIKO_TCP_PORT)"
@@ -726,10 +999,14 @@ print_share_link() {
         port="$(printf '%s' "${flags}" | sed -nE 's/.*-listen[[:space:]]+[^[:space:]]*:([0-9]+).*/\1/p')"
         port="${port:-15300}"
     fi
+    if printf '%s' "${flags}" | grep -qE '(^|[[:space:]])-tcp-listen([[:space:]]|$)'; then
+        has_tcp="1"
+    fi
     if [[ -z "${tcp_port}" ]]; then
         tcp_port="$(printf '%s' "${flags}" | sed -nE 's/.*-tcp-listen[[:space:]]+[^[:space:]]*:([0-9]+).*/\1/p')"
         tcp_port="${tcp_port:-${port}}"
     fi
+    masq="$(printf '%s' "${flags}" | sed -nE 's/.*-tcp-masquerade[[:space:]]+([^[:space:]]+).*/\1/p')"
     if [[ -z "${sni}" ]]; then
         sni="$(printf '%s' "${flags}" | sed -nE 's#.*/etc/letsencrypt/live/([^/[:space:]]+)/fullchain\.pem.*#\1#p')"
     fi
@@ -760,10 +1037,14 @@ print_share_link() {
     printf "  服务端版本 : %s\n" "$("${BIN_PATH}" -version 2>&1 || echo "unknown")"
     printf "  公网地址   : %s:%s (网卡: %s)\n" "${pub_ip}" "${port}" "${WAN_IF:-auto}"
     printf "  端口跳跃   : %s\n" "${hop}"
-    if [[ -n "${sni}" ]]; then
-        printf "  TCP/TLS    : 已开启 (SNI: %s)\n" "${sni}"
+    if [[ "${has_tcp}" == "1" ]]; then
+        if [[ -n "${sni}" ]]; then
+            printf "  TCP/TLS    : 已开启 (TCP :%s, SNI: %s%s)\n" "${tcp_port}" "${sni}" "${masq:+, 伪装: ${masq}}"
+        else
+            printf "  TCP/TLS    : 已开启 (TCP :%s, 自签 ECDSA P-256 证书，UDP/TLS 双栈自动回落%s)\n" "${tcp_port}" "${masq:+, 伪装: ${masq}}"
+        fi
     else
-        printf "  TCP/TLS    : 未开启 (纯 UDP 模式，后续可用 --domain 开启)\n"
+        printf "  TCP/TLS    : 未开启 (纯 UDP 模式)\n"
     fi
     printf "  连接密钥   : %s\n" "${psk}"
     printf '\n'
@@ -771,7 +1052,7 @@ print_share_link() {
     printf "  %s\n" "${link}"
     printf '\n'
     printf "${C_YELLOW}  提示:${C_RESET} 请确认云厂商安全组已放行 UDP %s" "$([[ "${hop}" != "off" ]] && echo "${hop}" || echo "${port}")"
-    if [[ -n "${sni}" ]]; then
+    if [[ "${has_tcp}" == "1" ]]; then
         printf " 与 TCP %s" "${tcp_port}"
     fi
     printf "。\n"
@@ -788,32 +1069,77 @@ do_upgrade() {
     install_deps 0
     build_or_install_binary
 
-    # 若老配置尚未开启 -streams，自动追加
-    local cur_flags
+    local cur_flags existing_port existing_tcp_port existing_hop need_fw="0"
     cur_flags="$(read_env_var TSUBASA_FLAGS)"
+    existing_port="$(read_env_var YAMABIKO_PORT)"
+    if [[ -z "${existing_port}" ]]; then
+        existing_port="$(printf '%s' "${cur_flags}" | sed -nE 's/.*-listen[[:space:]]+[^[:space:]]*:([0-9]+).*/\1/p')"
+    fi
+    PORT="${existing_port:-${PORT}}"
+
+    existing_tcp_port="$(read_env_var YAMABIKO_TCP_PORT)"
+    if [[ -z "${existing_tcp_port}" ]]; then
+        existing_tcp_port="$(printf '%s' "${cur_flags}" | sed -nE 's/.*-tcp-listen[[:space:]]+[^[:space:]]*:([0-9]+).*/\1/p')"
+    fi
+    TCP_PORT="${TCP_PORT:-${existing_tcp_port:-${PORT}}}"
+
+    existing_hop="$(read_env_var YAMABIKO_HOP)"
+    if [[ -n "${existing_hop}" && "${existing_hop}" != "off" ]]; then
+        HOP_RANGE="${existing_hop}"
+        ENABLE_HOP="1"
+    elif [[ -f "${HOP_SERVICE}" ]]; then
+        ENABLE_HOP="1"
+    else
+        ENABLE_HOP="0"
+    fi
+
+    # 若老配置尚未开启 -streams，自动追加
     if [[ -n "${cur_flags}" ]] && ! printf '%s' "${cur_flags}" | grep -qE '(^|[[:space:]])-streams([[:space:]]|$)'; then
         info "检测到旧版配置未包含 -streams，自动追加端到端 BBR + Tail-FEC 流加速参数..."
-        python3 - "${ENV_FILE}" <<'PY'
+        cur_flags="${cur_flags} -streams"
+    fi
+
+    # 若老配置尚未开启 TCP/TLS 双栈，自动生成自签 ECDSA P-256 证书并开启双栈 + 伪装
+    if [[ -n "${cur_flags}" ]] && ! printf '%s' "${cur_flags}" | grep -qE '(^|[[:space:]])-tcp-listen([[:space:]]|$)'; then
+        info "检测到旧版配置未开启 TCP/TLS 双栈，自动配置自签 ECDSA P-256 证书并启用双栈回落..."
+        setup_tls_cert
+        cur_flags="${cur_flags} -tcp-listen :${TCP_PORT} -tcp-cert ${CERT_PATH} -tcp-key ${KEY_PATH}"
+        if [[ -n "${TCP_MASQUERADE}" ]] && ("${BIN_PATH}" -h 2>&1 || true) | grep -q -- '-tcp-masquerade'; then
+            cur_flags="${cur_flags} -tcp-masquerade ${TCP_MASQUERADE}"
+        fi
+        need_fw="1"
+    fi
+
+    if [[ -n "${cur_flags}" ]]; then
+        python3 - "${ENV_FILE}" "${cur_flags}" "${TCP_PORT}" <<'PY'
 import sys
 from pathlib import Path
 p = Path(sys.argv[1])
+new_flags = sys.argv[2]
+tcp_port = sys.argv[3]
 lines = p.read_text().splitlines()
 out = []
+has_tcp_port = False
 for line in lines:
     if line.startswith("TSUBASA_FLAGS="):
-        line = line.rstrip() + " -streams"
-    out.append(line)
+        out.append("TSUBASA_FLAGS=" + new_flags)
+    elif line.startswith("YAMABIKO_TCP_PORT="):
+        out.append("YAMABIKO_TCP_PORT=" + tcp_port)
+        has_tcp_port = True
+    else:
+        out.append(line)
+if not has_tcp_port:
+    out.append("YAMABIKO_TCP_PORT=" + tcp_port)
 p.write_text("\n".join(out) + "\n")
 PY
         chmod 0600 "${ENV_FILE}"
     fi
 
-    systemctl restart tsubasa-tun.service
-    if [[ -f "${HOP_SERVICE}" ]]; then
-        ENABLE_HOP="1"
-    else
-        ENABLE_HOP="0"
+    if [[ "${need_fw}" == "1" ]]; then
+        configure_firewall
     fi
+
+    systemctl restart tsubasa-tun.service
     verify_deployment
     print_share_link
 }
@@ -828,6 +1154,11 @@ do_status() {
     printf "tun 服务  : %s\n" "$(systemctl is-active tsubasa-tun.service 2>/dev/null || true)"
     printf "跳跃服务  : %s\n" "$(systemctl is-active tsubasa-porthop.service 2>/dev/null || echo '未启用')"
     printf "虚拟网卡  : %s\n" "$(ip -4 -o addr show dev tsub0 2>/dev/null | awk '{print $4; exit}' || echo '未启动')"
+    local udp_listen tcp_listen
+    udp_listen="$(ss -H -ulnp 2>/dev/null | awk '/tsubasa-tun/ {print $4}' | paste -sd, - || true)"
+    tcp_listen="$(ss -H -tlnp 2>/dev/null | awk '/tsubasa-tun/ {print $4}' | paste -sd, - || true)"
+    printf "UDP 监听  : %s\n" "${udp_listen:-无}"
+    printf "TCP 监听  : %s\n" "${tcp_listen:-无}"
     printf "可用内存  : %s MiB / %s MiB\n" "$(awk '/MemAvailable/ {print int($2/1024)}' /proc/meminfo 2>/dev/null || echo '?')" "$(get_ram_mb)"
 
     if nft list table ip tsubasa_hop >/dev/null 2>&1; then

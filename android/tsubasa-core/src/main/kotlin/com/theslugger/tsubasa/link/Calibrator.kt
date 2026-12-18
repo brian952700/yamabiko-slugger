@@ -6,17 +6,20 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
+import kotlin.math.ceil
+import kotlin.math.ln
 
 /**
- * In-band `PROBEREQ` / `PROBE` drop-window calibrator matching Swift `SizeWindowCalibrator`
- * (`discoverMTU = false`, ceiling = `maxWire = 1360`, cooperatively cancellable).
+ * In-band `PROBEREQ` / `PROBE` drop-window calibrator matching `tsubasa/internal/calib/calib.go`
+ * (rc.2.5 Laplace-smoothed canary loss sizing; `discoverMTU = false`, ceiling = `maxWire = 1360`).
  */
 internal class SizeWindowCalibrator(
     maxWireInit: Int = 1360,
     private val sendReq: (Long, List<ProbeSpec>) -> Boolean,
     private val onResult: (DropWindow, Int) -> Unit,
     private val shouldRunPeriodic: () -> Boolean = { true },
-    private val log: (String) -> Unit
+    private val log: (String) -> Unit,
+    private val roundTimeoutMs: Long = ROUND_TIMEOUT_MS
 ) {
     companion object {
         private const val REPEAT_COUNT = 3
@@ -24,7 +27,10 @@ internal class SizeWindowCalibrator(
         private const val INITIAL_DELAY_MS = 2000L
         private const val INTERVAL_MS = 1_800_000L
         private const val MIN_WIRE = 48
-        private const val ASK_ATTEMPTS = 5
+        private const val ASK_ATTEMPTS = 8
+        private const val ASK_ROUNDS = 24
+        private const val DROP_DOUBT = 1e-6
+        private const val MAX_ASK = 12
         private const val RETRY_AFTER_MS = 15_000L
     }
 
@@ -106,7 +112,7 @@ internal class SizeWindowCalibrator(
         }
     }
 
-    private fun calibrateOnce(): DropWindow? {
+    internal fun calibrateOnce(): DropWindow? {
         canary = 0
         val passed = HashMap<Int, Boolean>()
         var anyPass = false
@@ -199,16 +205,32 @@ internal class SizeWindowCalibrator(
     }
 
     private fun checkDropped(size: Int): Boolean? {
-        var confirmed = false
-        var attempt = 0
-        while (attempt < ASK_ATTEMPTS) {
-            val counts = runRound(listOf(size)) ?: return null
-            if ((counts[size] ?: 0) > 0) return false
-            if (size != canary && (counts[canary] ?: 0) > 0) {
-                if (confirmed) return true
-                confirmed = true
-            } else {
-                attempt += 1
+        var lost = 0
+        var canarySent = 0
+        var canaryGot = 0
+        var count = REPEAT_COUNT
+        var empty = 0
+        var rounds = 0
+        while (empty < ASK_ATTEMPTS && rounds < ASK_ROUNDS) {
+            rounds += 1
+            val counts = ask(size, count) ?: return null
+            val gotSize = counts[size] ?: 0
+            val gotCanary = counts[canary] ?: 0
+            when {
+                gotSize > 0 -> return false
+                size != canary && gotCanary > 0 -> {
+                    empty = 0
+                    lost += count
+                    canarySent += count
+                    canaryGot += minOf(gotCanary, count)
+                    val loss = (canarySent - canaryGot + 1).toDouble() / (canarySent + 2).toDouble()
+                    val need = ceil(ln(DROP_DOUBT) / ln(loss)).toInt()
+                    if (lost >= need) return true
+                    count = minOf(maxOf(need - lost, REPEAT_COUNT), MAX_ASK)
+                }
+                else -> {
+                    empty += 1
+                }
             }
         }
         return null
@@ -224,7 +246,19 @@ internal class SizeWindowCalibrator(
         if (canary != 0 && !askedCanary) {
             specs.add(ProbeSpec(canary, REPEAT_COUNT))
         }
+        return request(specs)
+    }
 
+    private fun ask(size: Int, count: Int): Map<Int, Int>? {
+        val specs = ArrayList<ProbeSpec>(2)
+        specs.add(ProbeSpec(size, count))
+        if (canary != 0 && size != canary) {
+            specs.add(ProbeSpec(canary, count))
+        }
+        return request(specs)
+    }
+
+    private fun request(specs: List<ProbeSpec>): Map<Int, Int>? {
         val g = lock.withLock {
             if (stopped) return null
             gen = (gen + 1L) and 0xFFFF_FFFFL
@@ -232,7 +266,7 @@ internal class SizeWindowCalibrator(
             gen
         }
         sendReq(g, specs)
-        if (!sleepOrStop(ROUND_TIMEOUT_MS)) {
+        if (!sleepOrStop(roundTimeoutMs)) {
             lock.withLock { pending.remove(g) }
             return null
         }

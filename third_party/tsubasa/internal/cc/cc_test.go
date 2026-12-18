@@ -298,3 +298,49 @@ func TestEstimatorSkipsAnOutage(t *testing.T) {
 		t.Fatalf("loss = %.3f with 400 of 1600 packets sent into an outage that was not skipped", loss)
 	}
 }
+
+// A report says how one recent packet fared, and the round trip comes from
+// that packet's send record: kept for every packet up to sendRing-1 behind the
+// newest, whatever was sent since, and for no packet twice.
+func TestEstimatorKeepsTheSendRecordOfEveryRecentPacket(t *testing.T) {
+	p := newPath()
+	const sends = 3 * sendRing
+	for c := uint64(1); c <= sends; c++ {
+		p.send(c, 1000, time.Duration(c)*msec)
+	}
+	// One packet further behind than the ring reaches has been written over
+	// by the newest, and gets nothing: not the newest's record, which is still
+	// there for the newest's own report below.
+	if s := p.ack(sends-sendRing, 20*msec, 0, 30*msec); s.RTT != 0 {
+		t.Fatalf("a packet %d behind the newest: round trip %v from a record that is another packet's", sendRing, s.RTT)
+	}
+	// Every one of the last sendRing packets, the oldest first: each has its
+	// record, and the round trip is that packet's own.
+	found := 0
+	for c := uint64(sends - sendRing + 1); c <= sends; c++ {
+		if s := p.ack(c, 20*msec, 0, 30*msec); s.RTT == 50*msec {
+			found++
+		} else if s.RTT != 0 {
+			t.Fatalf("packet %d: round trip %v, want 50ms", c, s.RTT)
+		}
+	}
+	if found != sendRing {
+		t.Fatalf("%d of the last %d packets had their send record", found, sendRing)
+	}
+	// A second report of the same packet measures nothing new.
+	if s := p.ack(sends, 20*msec, 0, 30*msec); s.RTT != 0 {
+		t.Fatalf("a second report of one packet gave a round trip of %v", s.RTT)
+	}
+	// An estimator that never sent holds no ring.
+	if e := New(); e.sent != nil {
+		t.Fatal("an estimator that has sent nothing holds a ring")
+	}
+}
+
+func BenchmarkEstimatorOnSend(b *testing.B) {
+	e := New()
+	now := time.Unix(1000, 0)
+	for i := 0; i < b.N; i++ {
+		e.OnSend(uint64(i), 1200, now)
+	}
+}

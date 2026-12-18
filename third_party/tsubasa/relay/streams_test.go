@@ -335,12 +335,14 @@ func TestNewSessionIsReadAtOnce(t *testing.T) {
 // finds the server remembering its path: the new connection starts from it.
 func TestStreamsResumeFromTheRememberedPath(t *testing.T) {
 	old := pathMemoryEvery
-	pathMemoryEvery = 100 * time.Millisecond
+	const every = 1500 * time.Millisecond
+	pathMemoryEvery = every
 	defer func() { pathMemoryEvery = old }()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	cli, _ := streamPair(ctx, t, true, 0)
 	srv := servers[cli]
+	opened := time.Now()
 	c, err := cli.OpenStream("source.test:9")
 	if err != nil {
 		t.Fatal(err)
@@ -352,12 +354,15 @@ func TestStreamsResumeFromTheRememberedPath(t *testing.T) {
 	if n, err := io.Copy(io.Discard, c); err != nil || n != 16<<20 {
 		t.Fatalf("downloaded %d bytes: %v", n, err)
 	}
-	time.Sleep(300 * time.Millisecond)
+	// The measures are kept at the first tick after the download, as they are
+	// then: not a tick later, as they were at the tick before.
+	ticks := time.Since(opened)/every + 1
+	time.Sleep(time.Until(opened.Add(ticks*every + 400*time.Millisecond)))
 	srv.streamMu.Lock()
 	remembered := len(srv.pathMem)
 	srv.streamMu.Unlock()
 	if remembered != 3 {
-		t.Fatalf("%d paths remembered after a transfer, want 1 at 3 widths", remembered)
+		t.Fatalf("%d paths remembered at the first tick after a transfer (%d ticks of %v after the connection opened), want 1 at 3 widths", remembered, ticks, every)
 	}
 
 	// The same client address, a new stream connection: what became of the memory.

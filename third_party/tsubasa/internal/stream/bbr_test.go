@@ -201,3 +201,144 @@ func TestAnApplicationLimitedEstimateDoesNotShrinkTheWindow(t *testing.T) {
 		t.Fatalf("window %d after a 414 B/s sample that measured the path: it should follow the estimate down", w)
 	}
 }
+
+// probing returns a controller in ProbeBW whose estimate is est.
+func probing(est float64) *bbr {
+	b := newBBR(1200)
+	b.filled = true
+	b.enterProbeBW(time.Unix(1000, 0))
+	b.minRTT = 100 * time.Millisecond
+	b.bw.update(b.round, est)
+	return b
+}
+
+// rounds feeds n rounds of acknowledgements to b, each a round trip of 100 ms
+// that delivers at rate (bytes per second) and loses lost of every hundred
+// packets sent.
+func rounds(b *bbr, now *time.Time, delivered *uint64, n int, rate float64, lost int) {
+	const pkt = 1200
+	for r := 0; r < n; r++ {
+		prior := *delivered
+		acked := int(rate / 10 / pkt)           // what a round of 100 ms delivers
+		gone := acked * lost / max(100-lost, 1) // and loses with it
+		step := 100 * time.Millisecond / time.Duration(acked)
+		for i := 0; i < acked; i++ {
+			b.fateOf(phaseUncounted, pkt, false)
+			*delivered += pkt
+			*now = now.Add(step)
+			b.onAck(*now, *delivered, rateSample{rate: rate, priorDelivered: prior, rtt: 100 * time.Millisecond}, 50*pkt)
+			if i == 0 {
+				for j := 0; j < gone; j++ {
+					b.fateOf(phaseUncounted, pkt, true) // after the round's first acknowledgement: counted in this round
+				}
+			}
+		}
+	}
+}
+
+// Startup doubles what it sends each round. Rounds that lose more than they
+// deliver and deliver alike are a path that passes a rate and no more:
+// startup is over and the estimate is what they delivered, not the burst
+// before them. Rounds whose deliveries double with the sending are a path
+// that loses at random, however much; and after startup rounds alone bring
+// nothing down.
+func TestStartupOverALimiterEndsAtWhatWasDelivered(t *testing.T) {
+	start := func() (*bbr, *time.Time, *uint64) {
+		b := newBBR(1200)
+		now, delivered := time.Unix(1000, 0), uint64(0)
+		rounds(b, &now, &delivered, 1, 10e6, 0)
+		rounds(b, &now, &delivered, 1, 20e6, 0)
+		rounds(b, &now, &delivered, 1, 40e6, 60) // the burst ends in this round
+		return b, &now, &delivered
+	}
+	b, now, delivered := start()
+	rounds(b, now, delivered, 2, 9e6, 60)
+	if b.filled || !near(b.bw.get(), 40e6) {
+		t.Fatalf("two rounds delivering 9e6 after the burst, one of them counted with the burst's: filled %v, estimate %.3g; want startup going on at 4e7", b.filled, b.bw.get())
+	}
+	rounds(b, now, delivered, 1, 9e6, 60)
+	if !b.filled || !near(b.bw.get(), 9e6) {
+		t.Errorf("two rounds running that lost more than they delivered and delivered alike: filled %v, estimate %.3g; want startup over at 9e6", b.filled, b.bw.get())
+	}
+
+	// What arrives doubles with what is sent: random loss, however much.
+	b, now, delivered = start()
+	for _, rate := range []float64{80e6, 160e6, 320e6, 640e6} {
+		rounds(b, now, delivered, 1, rate, 60)
+	}
+	if b.filled {
+		t.Errorf("rounds losing six in ten whose deliveries doubled with the sending: startup ended at %.3g", b.bw.get())
+	}
+
+	// A round that lost little between them: not two running.
+	b, now, delivered = start()
+	rounds(b, now, delivered, 1, 9e6, 60)
+	rounds(b, now, delivered, 1, 9e6, 5)
+	rounds(b, now, delivered, 2, 9e6, 60)
+	if !near(b.bw.get(), 40e6) {
+		t.Errorf("rounds losing more than they delivered, not two running when looked at: estimate %.3g, want it left at 4e7", b.bw.get())
+	}
+
+	// Rounds of a few packets, most of them lost: too few to say that.
+	b, now, delivered = start()
+	for r := 0; r < 5; r++ {
+		prior := *delivered
+		for i := 0; i < 3; i++ {
+			b.fateOf(phaseUncounted, 1200, false)
+			*delivered += 1200
+			*now = now.Add(time.Millisecond)
+			b.onAck(*now, *delivered, rateSample{rate: 9e6, priorDelivered: prior, rtt: 100 * time.Millisecond}, 50*1200)
+		}
+		for i := 0; i < 9; i++ {
+			b.fateOf(phaseUncounted, 1200, true)
+		}
+	}
+	if !near(b.bw.get(), 40e6) {
+		t.Errorf("five rounds of twelve packets, nine of them lost: estimate %.3g, want it left at 4e7", b.bw.get())
+	}
+
+	// A jump onto a remembered rate is judged by its own rule (Careful
+	// Resume), and startup's is held until it has been.
+	b, now, delivered = start()
+	b.hold = true
+	rounds(b, now, delivered, 4, 9e6, 60)
+	if b.filled || !near(b.bw.get(), 40e6) {
+		t.Errorf("a jump being validated, rounds losing more than they delivered: filled %v, estimate %.3g; want neither touched", b.filled, b.bw.get())
+	}
+
+	// After startup, rounds alone bring nothing down: a stretch of loss on a
+	// path that was measured is not a new measure of it.
+	p := probing(40e6)
+	tm, dl := time.Unix(1000, 0), uint64(0)
+	rounds(p, &tm, &dl, 6, 9e6, 60)
+	if !near(p.bw.get(), 40e6) {
+		t.Errorf("after startup, six rounds losing more than they delivered: the estimate went from 4e7 to %.3g", p.bw.get())
+	}
+}
+
+// near reports whether got is within a hundredth of want.
+func near(got, want float64) bool { return got > 0.99*want && got < 1.01*want }
+
+// ProbeRTT ends: 200 ms and a round after what is in flight is down to its
+// window, a sender with data to send is back in ProbeBW.
+func TestProbeRTTEndsForASenderWithData(t *testing.T) {
+	b := probing(5e6)
+	b.minRTT = 200 * time.Millisecond
+	now := time.Now()
+	b.minAt = now.Add(-minRTTWindow - time.Second)
+	delivered := uint64(1 << 20)
+	b.onAck(now, delivered, rateSample{rate: 5e6, priorDelivered: delivered - 1200}, b.bdp())
+	if b.mode != bbrProbeRTT {
+		t.Fatalf("ten seconds without a look at the minimum: mode %v, want probe-rtt", b.mode)
+	}
+	half := b.cwnd()
+	for i := 0; i < 60 && b.mode == bbrProbeRTT; i++ { // 600 ms of acknowledgements, the window kept full
+		now = now.Add(10 * time.Millisecond)
+		prior := delivered
+		delivered += 25000
+		b.onAck(now, delivered, rateSample{rate: 2.5e6, priorDelivered: prior, rtt: 200 * time.Millisecond}, half)
+	}
+	if b.mode != bbrProbeBW {
+		t.Fatalf("600 ms with the window of ProbeRTT full: mode %v, want probe-bw", b.mode)
+	}
+}

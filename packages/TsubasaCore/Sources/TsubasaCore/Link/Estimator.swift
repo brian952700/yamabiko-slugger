@@ -4,17 +4,18 @@ import os
 /// Per-path RTT, delivery rate, queueing delay, and egress loss estimator,
 /// matching `tsubasa/internal/cc/cc.go`.
 ///
-/// Uses a fixed-size power-of-2 O(1) ring buffer keyed by monotonic packet counter
-/// (`ctr & ringMask`) instead of a hash dictionary — zero allocations, zero pruning,
-/// fixed ~128 KiB per path, eliminating O(N^2) stalls during high-throughput bursts.
+/// Uses a lazily allocated power-of-2 O(1) ring buffer keyed by monotonic packet counter
+/// (`ctr & ringMask`) instead of a hash dictionary — zero pruning, zero RAM on unused paths
+/// or TCP/TLS sessions, and fixed ~160 KiB per active path on iOS, matching Go `cc.go`.
 final class PathEstimator: @unchecked Sendable {
     private static let lossTauSeconds: Double = 15.0
     #if os(iOS)
     private static let minLossPackets: Double = 20.0
+    private static let ringSize = 4096 // power of 2 (~128 KiB/path under 50 MiB Jetsam)
     #else
     private static let minLossPackets: Double = 50.0
+    private static let ringSize = 16384 // power of 2 (matches tsubasa rc.2.5 sendRing)
     #endif
-    private static let ringSize = 4096 // power of 2
     private static let ringMask: UInt64 = UInt64(ringSize - 1)
     private static let rttWindow: Duration = .seconds(10)
     private static let bwWindow: Duration = .seconds(10)
@@ -64,7 +65,7 @@ final class PathEstimator: @unchecked Sendable {
     }
 
     private struct State {
-        var ring = [SendSlot](repeating: SendSlot(), count: PathEstimator.ringSize)
+        var ring: [SendSlot] = []
         var minRTTSeconds: Double = 0
         var minRTTAt: ContinuousClock.Instant?
         var lastRTTSeconds: Double = 0
@@ -84,6 +85,9 @@ final class PathEstimator: @unchecked Sendable {
     func onSend(ctr: UInt64, bytes: Int, now: ContinuousClock.Instant = .now) {
         let idx = Int(ctr & Self.ringMask)
         lock.withLock { st in
+            if st.ring.isEmpty {
+                st.ring = [SendSlot](repeating: SendSlot(), count: Self.ringSize)
+            }
             if st.epoch == nil {
                 st.epoch = now
             }
@@ -97,7 +101,7 @@ final class PathEstimator: @unchecked Sendable {
             var rttOut = 0.0
             var queueOut = 0.0
 
-            if st.ring[idx].valid && st.ring[idx].ctr == a.ctr {
+            if !st.ring.isEmpty && st.ring[idx].valid && st.ring[idx].ctr == a.ctr {
                 let si = st.ring[idx]
                 st.ring[idx].valid = false
                 let elapsed = durationSeconds(now - si.at)
@@ -189,5 +193,9 @@ final class PathEstimator: @unchecked Sendable {
 
     func btlBwBytesPerSec() -> Double {
         lock.withLock { $0.btlBwBytesPerSec }
+    }
+
+    var isRingAllocated: Bool {
+        lock.withLock { !$0.ring.isEmpty }
     }
 }

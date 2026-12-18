@@ -121,6 +121,7 @@ func (s *Server) newServerStreams(ctx context.Context, k streamKey, ss *serverSe
 		s.streamConns[k] = st
 		go s.acceptStreams(ctx, k, st)
 		go s.watchPath(ss.key, addr, level, st.conn)
+		traceStream(s.cfg.logf, fmt.Sprintf("to %v", addr), st.conn)
 	}
 	return st
 }
@@ -484,6 +485,7 @@ func (c *Client) streamConn() *clientStreams {
 		Logf:        c.cfg.logf,
 	})
 	c.streams = cs
+	traceStream(c.cfg.logf, "to the exit", cs.conn)
 	return cs
 }
 

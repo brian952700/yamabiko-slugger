@@ -6,13 +6,13 @@ import kotlin.math.exp
 
 /**
  * Per-path RTT, delivery rate, queueing delay, and egress loss estimator,
- * O(1) 4096-slot ring buffer matching Swift `PathEstimator`.
+ * O(1) lazy 4096-slot ring buffer matching `tsubasa/internal/cc/cc.go` (rc.2.5).
  */
 internal class PathEstimator(private val minLossPackets: Double = 20.0) {
     companion object {
         private const val LOSS_TAU_SECONDS = 15.0
-        private const val RING_SIZE = 4096
-        private const val RING_MASK = (RING_SIZE - 1).toLong()
+        internal const val SEND_RING = 4096
+        private const val RING_MASK = (SEND_RING - 1).toLong()
         private const val RTT_WINDOW_NANOS = 10_000_000_000L
         private const val BW_WINDOW_NANOS = 10_000_000_000L
     }
@@ -27,14 +27,14 @@ internal class PathEstimator(private val minLossPackets: Double = 20.0) {
     )
 
     private class SendSlot {
-        var valid = false
         var ctr = 0L
         var atNanos = 0L
         var bytes = 0
+        var set = false
     }
 
     private val lock = ReentrantLock()
-    private val ring = Array(RING_SIZE) { SendSlot() }
+    private var ring: Array<SendSlot>? = null
     private var minRTTSeconds = 0.0
     private var minRTTAtNanos = 0L
     private var lastRTTSeconds = 0.0
@@ -48,6 +48,8 @@ internal class PathEstimator(private val minLossPackets: Double = 20.0) {
     private var lossAtNanos = 0L
     private var hasLossAt = false
 
+    internal val hasRing: Boolean get() = lock.withLock { ring != null }
+
     fun onSend(ctr: Long, bytes: Int, nowNanos: Long = System.nanoTime()) {
         val idx = (ctr and RING_MASK).toInt()
         lock.withLock {
@@ -55,11 +57,12 @@ internal class PathEstimator(private val minLossPackets: Double = 20.0) {
                 epochNanos = nowNanos
                 hasEpoch = true
             }
-            val slot = ring[idx]
-            slot.valid = true
+            val r = ring ?: Array(SEND_RING) { SendSlot() }.also { ring = it }
+            val slot = r[idx]
             slot.ctr = ctr
             slot.atNanos = nowNanos
             slot.bytes = bytes
+            slot.set = true
         }
     }
 
@@ -67,18 +70,21 @@ internal class PathEstimator(private val minLossPackets: Double = 20.0) {
         val idx = (a.ctr and RING_MASK).toInt()
         return lock.withLock {
             var rttOut = 0.0
-            val slot = ring[idx]
-            if (slot.valid && slot.ctr == a.ctr) {
-                slot.valid = false
-                val elapsed = (nowNanos - slot.atNanos) * 1e-9
-                if (elapsed >= 0.0) {
-                    val hold = a.holdMicros / 1_000_000.0
-                    val rtt = maxOf(elapsed - hold, 0.000_001)
-                    rttOut = rtt
-                    lastRTTSeconds = rtt
-                    if (minRTTSeconds == 0.0 || rtt < minRTTSeconds || (nowNanos - minRTTAtNanos) > RTT_WINDOW_NANOS) {
-                        minRTTSeconds = rtt
-                        minRTTAtNanos = nowNanos
+            val r = ring
+            if (r != null) {
+                val slot = r[idx]
+                if (slot.set && slot.ctr == a.ctr) {
+                    slot.set = false
+                    val elapsed = (nowNanos - slot.atNanos) * 1e-9
+                    if (elapsed >= 0.0) {
+                        val hold = a.holdMicros / 1_000_000.0
+                        val rtt = maxOf(elapsed - hold, 0.000_001)
+                        rttOut = rtt
+                        lastRTTSeconds = rtt
+                        if (minRTTSeconds == 0.0 || rtt < minRTTSeconds || (nowNanos - minRTTAtNanos) > RTT_WINDOW_NANOS) {
+                            minRTTSeconds = rtt
+                            minRTTAtNanos = nowNanos
+                        }
                     }
                 }
             }

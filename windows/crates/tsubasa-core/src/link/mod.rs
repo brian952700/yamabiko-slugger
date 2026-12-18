@@ -171,10 +171,12 @@ struct AckReport {
 }
 
 #[derive(Clone, Copy, Default)]
-struct SendSlot {
-    valid: bool,
+struct SendInfo {
     ctr: u64,
-    at: Option<Instant>,
+    at: Duration, // since epoch
+    #[allow(dead_code)]
+    bytes: i32,
+    set: bool,
 }
 
 struct WindowedMin {
@@ -223,7 +225,7 @@ impl WindowedMin {
 }
 
 struct EstimatorState {
-    ring: Vec<SendSlot>,
+    sent: Vec<SendInfo>,
     min_rtt_s: f64,
     min_rtt_at: Option<Instant>,
     last_rtt_s: f64,
@@ -244,15 +246,14 @@ pub struct PathEstimator {
 impl PathEstimator {
     const LOSS_TAU_S: f64 = 15.0;
     const MIN_LOSS_PACKETS: f64 = 50.0;
-    const RING_SIZE: usize = 4096;
-    const RING_MASK: u64 = (Self::RING_SIZE - 1) as u64;
+    pub const SEND_RING: usize = 1 << 14; // 16384
     const RTT_WINDOW: Duration = Duration::from_secs(10);
     const BW_WINDOW: Duration = Duration::from_secs(10);
 
     pub fn new() -> Self {
         Self {
             state: Mutex::new(EstimatorState {
-                ring: vec![SendSlot::default(); Self::RING_SIZE],
+                sent: Vec::new(),
                 min_rtt_s: 0.0,
                 min_rtt_at: None,
                 last_rtt_s: 0.0,
@@ -268,51 +269,57 @@ impl PathEstimator {
         }
     }
 
-    pub fn on_send(&self, ctr: u64, _bytes: usize, now: Instant) {
-        let idx = (ctr & Self::RING_MASK) as usize;
+    pub fn on_send(&self, ctr: u64, bytes: usize, now: Instant) {
+        let idx = (ctr as usize) & (Self::SEND_RING - 1);
         let mut st = self.state.lock();
-        if st.epoch.is_none() {
-            st.epoch = Some(now);
+        let epoch = *st.epoch.get_or_insert(now);
+        if st.sent.is_empty() {
+            st.sent.resize(Self::SEND_RING, SendInfo::default());
         }
-        st.ring[idx] = SendSlot {
-            valid: true,
+        st.sent[idx] = SendInfo {
             ctr,
-            at: Some(now),
+            at: now.saturating_duration_since(epoch),
+            bytes: bytes as i32,
+            set: true,
         };
     }
 
-    fn on_ack(&self, a: AckReport, now: Instant) {
-        let idx = (a.ctr & Self::RING_MASK) as usize;
+    fn on_ack(&self, a: AckReport, now: Instant) -> Option<f64> {
+        let idx = (a.ctr as usize) & (Self::SEND_RING - 1);
         let mut st = self.state.lock();
-        if st.ring[idx].valid && st.ring[idx].ctr == a.ctr {
-            let si = st.ring[idx];
-            st.ring[idx].valid = false;
-            if let Some(sent_at) = si.at {
-                let elapsed = now.saturating_duration_since(sent_at).as_secs_f64();
-                let hold = (a.hold_micros as f64) / 1_000_000.0;
-                let rtt = (elapsed - hold).max(0.000_001);
-                st.last_rtt_s = rtt;
-                if st.min_rtt_s == 0.0
-                    || rtt < st.min_rtt_s
-                    || st
-                        .min_rtt_at
-                        .is_some_and(|t| now.saturating_duration_since(t) > Self::RTT_WINDOW)
-                {
-                    st.min_rtt_s = rtt;
-                    st.min_rtt_at = Some(now);
-                }
-                if let Some(epoch) = st.epoch {
-                    let recv_at_s = (a.recv_at_micros as f64) / 1_000_000.0;
-                    let send_off_s = sent_at.saturating_duration_since(epoch).as_secs_f64();
-                    let owd = recv_at_s - send_off_s;
-                    let _ = st.owd.add(owd, now);
+        let mut rtt_sample = None;
+        if !st.sent.is_empty() && st.sent[idx].set && st.sent[idx].ctr == a.ctr {
+            let si = st.sent[idx];
+            st.sent[idx].set = false;
+            if let Some(epoch) = st.epoch {
+                if let Some(now_off) = now.checked_duration_since(epoch) {
+                    if let Some(elapsed_dur) = now_off.checked_sub(si.at) {
+                        let elapsed = elapsed_dur.as_secs_f64();
+                        let hold = (a.hold_micros as f64) / 1_000_000.0;
+                        let rtt = (elapsed - hold).max(0.000_001);
+                        rtt_sample = Some(rtt);
+                        st.last_rtt_s = rtt;
+                        if st.min_rtt_s == 0.0
+                            || rtt < st.min_rtt_s
+                            || st
+                                .min_rtt_at
+                                .is_some_and(|t| now.saturating_duration_since(t) > Self::RTT_WINDOW)
+                        {
+                            st.min_rtt_s = rtt;
+                            st.min_rtt_at = Some(now);
+                        }
+                        let recv_at_s = (a.recv_at_micros as f64) / 1_000_000.0;
+                        let send_off_s = si.at.as_secs_f64();
+                        let owd = recv_at_s - send_off_s;
+                        let _ = st.owd.add(owd, now);
+                    }
                 }
             }
         }
 
         if let Some(last) = st.last_ack {
             if a.bytes < last.bytes || a.packets < last.packets || a.number < last.number {
-                return;
+                return rtt_sample;
             }
             let dt = (a.recv_at_micros.wrapping_sub(last.recv_at_micros) as f64) / 1_000_000.0;
             let db = (a.bytes - last.bytes) as f64;
@@ -337,6 +344,7 @@ impl PathEstimator {
             Self::decay_loss(&mut st, now);
         }
         st.last_ack = Some(a);
+        rtt_sample
     }
 
     fn decay_loss(st: &mut EstimatorState, now: Instant) {
@@ -1915,6 +1923,7 @@ struct CalibState {
 pub struct SizeWindowCalibrator {
     sizes: Vec<usize>,
     max_wire: usize,
+    round_timeout: Duration,
     state: Arc<Mutex<CalibState>>,
     stop_notify: Arc<tokio::sync::Notify>,
 }
@@ -1925,7 +1934,10 @@ impl SizeWindowCalibrator {
     const INITIAL_DELAY: Duration = Duration::from_secs(2);
     const INTERVAL: Duration = Duration::from_secs(300);
     const RETRY_AFTER: Duration = Duration::from_secs(15);
-    const ASK_ATTEMPTS: usize = 5;
+    const ASK_ATTEMPTS: usize = 8;
+    const ASK_ROUNDS: usize = 24;
+    const DROP_DOUBT: f64 = 1e-6;
+    const MAX_ASK: usize = 16;
     const MIN_WIRE: usize = 48;
 
     pub fn new(max_wire: usize) -> Self {
@@ -1946,6 +1958,7 @@ impl SizeWindowCalibrator {
         Self {
             sizes,
             max_wire: ceiling,
+            round_timeout: Self::ROUND_TIMEOUT,
             state: Arc::new(Mutex::new(CalibState {
                 stopped: false,
                 gen: 0,
@@ -2007,10 +2020,38 @@ impl SizeWindowCalibrator {
         if self.state.lock().stopped {
             return false;
         }
+        if d.is_zero() {
+            return true;
+        }
         tokio::select! {
             _ = tokio::time::sleep(d) => !self.state.lock().stopped,
             _ = self.stop_notify.notified() => false,
         }
+    }
+
+    async fn request(
+        &self,
+        specs: Vec<ProbeSpec>,
+        send_req: &Arc<dyn Fn(u32, Vec<ProbeSpec>) -> bool + Send + Sync>,
+    ) -> Option<HashMap<usize, usize>> {
+        let gen = {
+            let mut st = self.state.lock();
+            if st.stopped {
+                return None;
+            }
+            st.gen = st.gen.wrapping_add(1);
+            let g = st.gen;
+            st.pending.insert(g, HashMap::new());
+            g
+        };
+        let _ = send_req(gen, specs);
+        if !self.sleep_or_stop(self.round_timeout).await {
+            self.state.lock().pending.remove(&gen);
+            return None;
+        }
+        let mut st = self.state.lock();
+        let res = st.pending.remove(&gen).unwrap_or_default();
+        if st.stopped { None } else { Some(res) }
     }
 
     async fn run_round(
@@ -2036,24 +2077,29 @@ impl SizeWindowCalibrator {
                 count: Self::REPEAT_COUNT,
             });
         }
-        let gen = {
-            let mut st = self.state.lock();
-            if st.stopped {
-                return None;
-            }
-            st.gen = st.gen.wrapping_add(1);
-            let g = st.gen;
-            st.pending.insert(g, HashMap::new());
-            g
-        };
-        let _ = send_req(gen, specs);
-        if !self.sleep_or_stop(Self::ROUND_TIMEOUT).await {
-            self.state.lock().pending.remove(&gen);
-            return None;
+        self.request(specs, send_req).await
+    }
+
+    async fn ask(
+        &self,
+        size: usize,
+        canary: usize,
+        count: usize,
+        send_req: &Arc<dyn Fn(u32, Vec<ProbeSpec>) -> bool + Send + Sync>,
+    ) -> Option<HashMap<usize, usize>> {
+        let cnt = count.min(0xFF) as u8;
+        let mut specs = Vec::with_capacity(2);
+        specs.push(ProbeSpec {
+            size: size as u16,
+            count: cnt,
+        });
+        if canary != 0 && size != canary {
+            specs.push(ProbeSpec {
+                size: canary as u16,
+                count: cnt,
+            });
         }
-        let mut st = self.state.lock();
-        let res = st.pending.remove(&gen).unwrap_or_default();
-        if st.stopped { None } else { Some(res) }
+        self.request(specs, send_req).await
     }
 
     async fn check_dropped(
@@ -2062,20 +2108,35 @@ impl SizeWindowCalibrator {
         canary: usize,
         send_req: &Arc<dyn Fn(u32, Vec<ProbeSpec>) -> bool + Send + Sync>,
     ) -> Option<bool> {
-        let mut confirmed = false;
-        let mut attempt = 0;
-        while attempt < Self::ASK_ATTEMPTS {
-            let counts = self.run_round(&[size], canary, send_req).await?;
+        let mut lost = 0usize;
+        let mut canary_sent = 0usize;
+        let mut canary_got = 0usize;
+        let mut count = Self::REPEAT_COUNT as usize;
+        let mut empty = 0usize;
+        let mut rounds = 0usize;
+        while empty < Self::ASK_ATTEMPTS && rounds < Self::ASK_ROUNDS {
+            rounds += 1;
+            let counts = self.ask(size, canary, count, send_req).await?;
             if *counts.get(&size).unwrap_or(&0) > 0 {
                 return Some(false);
             }
-            if size != canary && *counts.get(&canary).unwrap_or(&0) > 0 {
-                if confirmed {
+            let got_canary = *counts.get(&canary).unwrap_or(&0);
+            if size != canary && got_canary > 0 {
+                empty = 0;
+                lost += count;
+                canary_sent += count;
+                canary_got += got_canary.min(count);
+                let loss = ((canary_sent - canary_got + 1) as f64) / ((canary_sent + 2) as f64);
+                let need = (Self::DROP_DOUBT.ln() / loss.ln()).ceil() as usize;
+                if lost >= need {
                     return Some(true);
                 }
-                confirmed = true;
+                count = need
+                    .saturating_sub(lost)
+                    .max(Self::REPEAT_COUNT as usize)
+                    .min(Self::MAX_ASK);
             } else {
-                attempt += 1;
+                empty += 1;
             }
         }
         None
@@ -2162,5 +2223,194 @@ impl SizeWindowCalibrator {
             lo_edge, hi_edge, self.max_wire
         ));
         Some(DropWindow::new(lo_edge, hi_edge))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn path_estimator_ring_lookup_16384() {
+        let est = PathEstimator::new();
+        // Lazy allocation: no ring allocated before first send.
+        assert!(est.state.lock().sent.is_empty());
+
+        let base = Instant::now();
+        let sends = 3 * PathEstimator::SEND_RING as u64;
+        for c in 1..=sends {
+            est.on_send(c, 1000, base + Duration::from_millis(c));
+        }
+        assert_eq!(est.state.lock().sent.len(), PathEstimator::SEND_RING);
+
+        // One packet further behind than SEND_RING has been overwritten by `sends`:
+        // must NOT match `sends`'s slot and must NOT clear `sends`'s record.
+        let evicted = sends - PathEstimator::SEND_RING as u64;
+        let evicted_rtt = est.on_ack(
+            AckReport {
+                ctr: evicted,
+                number: evicted,
+                packets: 1,
+                bytes: 1000,
+                recv_at_micros: (evicted + 20) * 1000,
+                hold_micros: 0,
+            },
+            base + Duration::from_millis(evicted + 50),
+        );
+        assert!(
+            evicted_rtt.is_none(),
+            "evicted counter must not match newer packet's slot"
+        );
+
+        // Every one of the last 16384 packets has its exact send record (50ms RTT).
+        let mut found = 0usize;
+        let mut pkts = 1u64;
+        for c in (sends - PathEstimator::SEND_RING as u64 + 1)..=sends {
+            pkts += 1;
+            let sample = est.on_ack(
+                AckReport {
+                    ctr: c,
+                    number: c,
+                    packets: pkts,
+                    bytes: pkts * 1000,
+                    recv_at_micros: (c + 20) * 1000,
+                    hold_micros: 0,
+                },
+                base + Duration::from_millis(c + 50),
+            );
+            let rtt = sample.expect("recent send record must be found");
+            assert!(
+                (rtt - 0.050).abs() < 1e-6,
+                "ctr {c}: expected 50ms RTT, got {rtt}"
+            );
+            found += 1;
+        }
+        assert_eq!(found, PathEstimator::SEND_RING);
+
+        // Second report of the same packet must return None (set cleared to false).
+        let dup = est.on_ack(
+            AckReport {
+                ctr: sends,
+                number: sends,
+                packets: pkts,
+                bytes: pkts * 1000,
+                recv_at_micros: (sends + 20) * 1000,
+                hold_micros: 0,
+            },
+            base + Duration::from_millis(sends + 50),
+        );
+        assert!(
+            dup.is_none(),
+            "duplicate ACK of same counter must not yield a second RTT sample"
+        );
+    }
+
+    struct SplitMix64(u64);
+    impl SplitMix64 {
+        fn next_f64(&mut self) -> f64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            ((z >> 11) as f64) / ((1u64 << 53) as f64)
+        }
+    }
+
+    #[tokio::test]
+    async fn calibrator_high_loss_laplace_check_dropped() {
+        let lo = 340usize;
+        let hi = 560usize;
+        let max_seen_count = Arc::new(AtomicUsize::new(0));
+
+        // 1. 20% and 30% packet loss with a real [340, 560] drop window:
+        //    every answered run must report the exact window, and >= 90% must answer.
+        for loss in [0.20f64, 0.30f64] {
+            let mut wrong = 0usize;
+            let mut answered = 0usize;
+            let runs = 100usize;
+            for seed in 1..=(runs as u64) {
+                let mut cal = SizeWindowCalibrator::new(1360);
+                cal.round_timeout = Duration::ZERO;
+                let cal = Arc::new(cal);
+                let rng = Arc::new(Mutex::new(SplitMix64(seed * 0x1234_5678 + (loss * 100.0) as u64)));
+                let cal_cb = Arc::clone(&cal);
+                let mc_cb = Arc::clone(&max_seen_count);
+                let send_req: Arc<dyn Fn(u32, Vec<ProbeSpec>) -> bool + Send + Sync> =
+                    Arc::new(move |gen, specs| {
+                        let mut r = rng.lock();
+                        if r.next_f64() < loss {
+                            return true; // request lost
+                        }
+                        for sp in specs {
+                            mc_cb.fetch_max(sp.count as usize, Ordering::Relaxed);
+                            for _ in 0..sp.count {
+                                let sz = sp.size as usize;
+                                if (sz < lo || sz > hi) && r.next_f64() >= loss {
+                                    cal_cb.on_probe(gen, sz);
+                                }
+                            }
+                        }
+                        true
+                    });
+                let noop_log: Arc<dyn Fn(String) + Send + Sync> = Arc::new(|_| {});
+                if let Some(win) = cal.calibrate_once(&send_req, &noop_log).await {
+                    answered += 1;
+                    if win.lo != lo || win.hi != hi {
+                        wrong += 1;
+                    }
+                }
+            }
+            assert_eq!(wrong, 0, "loss {loss}: {wrong}/{answered} answers were wrong");
+            assert!(
+                answered >= runs * 9 / 10,
+                "loss {loss}: only {answered}/{runs} runs answered"
+            );
+        }
+
+        // Verify dynamic probe scaling above REPEAT_COUNT (3) up to MAX_ASK (16) occurred.
+        let peak_ask = max_seen_count.load(Ordering::Relaxed);
+        assert!(
+            peak_ask > SizeWindowCalibrator::REPEAT_COUNT as usize
+                && peak_ask <= SizeWindowCalibrator::MAX_ASK,
+            "expected dynamic ask count in (3..=16], got {peak_ask}"
+        );
+
+        // 2. 20% packet loss with NO drop window: must never invent a phantom window.
+        let mut invented = 0usize;
+        let mut answered = 0usize;
+        let runs = 100usize;
+        for seed in 1..=(runs as u64) {
+            let mut cal = SizeWindowCalibrator::new(1360);
+            cal.round_timeout = Duration::ZERO;
+            let cal = Arc::new(cal);
+            let rng = Arc::new(Mutex::new(SplitMix64(seed * 0xDEAD_BEEF)));
+            let cal_cb = Arc::clone(&cal);
+            let send_req: Arc<dyn Fn(u32, Vec<ProbeSpec>) -> bool + Send + Sync> =
+                Arc::new(move |gen, specs| {
+                    let mut r = rng.lock();
+                    if r.next_f64() < 0.20 {
+                        return true;
+                    }
+                    for sp in specs {
+                        for _ in 0..sp.count {
+                            if r.next_f64() >= 0.20 {
+                                cal_cb.on_probe(gen, sp.size as usize);
+                            }
+                        }
+                    }
+                    true
+                });
+            let noop_log: Arc<dyn Fn(String) + Send + Sync> = Arc::new(|_| {});
+            if let Some(win) = cal.calibrate_once(&send_req, &noop_log).await {
+                answered += 1;
+                if win.is_active() {
+                    invented += 1;
+                }
+            }
+        }
+        assert_eq!(invented, 0, "invented {invented} phantom windows at 20% loss");
+        assert!(answered >= runs * 9 / 10);
     }
 }

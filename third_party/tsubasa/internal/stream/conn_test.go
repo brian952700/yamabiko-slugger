@@ -41,6 +41,13 @@ type simLink struct {
 	slowExtra time.Duration
 	// hold, when set, keeps a packet back this much longer than the path would.
 	hold func(p []byte) time.Duration
+	// A limiter that queues nothing, when policeRate is set: tokens gather at
+	// policeRate up to policeBurst bytes, and a packet with no tokens for it
+	// is dropped.
+	policeRate, policeBurst float64
+	tokens                  float64
+	tokensAt                time.Time
+	policed                 int
 }
 
 func (l *simLink) send(p []byte) error {
@@ -52,6 +59,21 @@ func (l *simLink) send(p []byte) error {
 		return nil
 	}
 	now := time.Now()
+	if l.policeRate > 0 {
+		if l.tokensAt.IsZero() {
+			l.tokens = l.policeBurst
+		} else {
+			l.tokens = min(l.policeBurst, l.tokens+now.Sub(l.tokensAt).Seconds()*l.policeRate)
+		}
+		l.tokensAt = now
+		if l.tokens < float64(len(p)) {
+			l.lost++
+			l.policed++
+			l.mu.Unlock()
+			return nil
+		}
+		l.tokens -= float64(len(p))
+	}
 	start := now
 	if l.nextFree.After(start) {
 		start = l.nextFree
@@ -1088,6 +1110,23 @@ func TestResumeRetreatsFromAnOverstatedMemory(t *testing.T) {
 	}
 }
 
+// On a path that loses a fifth of everything, a connection that ended before
+// it had told the path's own loss from the rest remembers no random loss. Its
+// successor's jump loses a fifth as well, and is judged against what was seen
+// then: it stands. Against a memory that saw no loss at all the same jump
+// retreats, as it should: the path has changed.
+func TestResumeIsJudgedAgainstTheLossThatWasSeen(t *testing.T) {
+	lossy := pathSpec{rate: 40e6 / 8, delay: 115 * time.Millisecond, loss: 0.18, queueLimit: 200 * time.Millisecond}
+	_, st := startWindow(t, lossy, &Resume{Bandwidth: 4e6, MinRTT: 230 * time.Millisecond, Seen: 0.18})
+	if st.Resume != "validated" {
+		t.Errorf("a path losing 18%%, remembered as losing 18%% of its packets: resume outcome %q, want validated", st.Resume)
+	}
+	_, st = startWindow(t, lossy, &Resume{Bandwidth: 4e6, MinRTT: 230 * time.Millisecond})
+	if st.Resume != "retreated" {
+		t.Errorf("a path losing 18%%, remembered as losing nothing: resume outcome %q, want retreated", st.Resume)
+	}
+}
+
 // A memory of another path (a round trip a tenth of this one's) is not used.
 func TestResumeIgnoresAnotherPathsMemory(t *testing.T) {
 	_, st := startWindow(t, resumePath, &Resume{Bandwidth: 5e6, MinRTT: 23 * time.Millisecond, Loss: 0.075})
@@ -1140,9 +1179,14 @@ func TestReorderThresholdNarrowsWhenQuiet(t *testing.T) {
 	var r reorder
 	t0 := time.Now()
 	r.declared(10, false)
-	r.declared(11, true) // a tail repair may rebuild it: not a sign of reordering
+	r.declared(11, true)  // a tail repair may rebuild it: not a sign of reordering
+	r.declared(12, false) // nor this one, which repairs covered after it was found lost
+	r.covered(12)
 	if n := r.acked([]ackRange{{lo: 9, hi: 12}}, t0); n != 1 {
 		t.Fatalf("%d late packets counted, want 1", n)
+	}
+	if n := r.acked([]ackRange{{lo: 9, hi: 12}}, t0); n != 0 {
+		t.Fatalf("%d late packets counted when the same packets were acknowledged again, want none", n)
 	}
 	if r.countRule() || r.extra(100*time.Millisecond) != 25*time.Millisecond {
 		t.Fatalf("after one late packet: count rule %v, extra %v", r.countRule(), r.extra(100*time.Millisecond))
@@ -1155,6 +1199,32 @@ func TestReorderThresholdNarrowsWhenQuiet(t *testing.T) {
 	r.decay(t0.Add(reorderQuietRTTs*srtt), srtt)
 	if !r.countRule() || r.extra(100*time.Millisecond) != 0 {
 		t.Fatal("still widened after a quiet spell")
+	}
+}
+
+// A packet found lost counts as reordered when it turns up, however many
+// have gone since. With more than tailRing packets to a round trip none did:
+// the thresholds, once narrowed again, stayed narrow, and reordering was
+// sent again as loss for as long as the transfer went on. One that a round of
+// repairs covered does not count: the receiver may have rebuilt it.
+func TestReorderingIsSeenOnAFastPath(t *testing.T) {
+	c := newConn(Config{Client: true, Send: func([]byte) error { return nil }})
+	c.srtt, c.minRTT, c.haveAcked = 100*time.Millisecond, 100*time.Millisecond, true
+	now := time.Now()
+	for pn := uint64(1); pn <= tailRing+10; pn++ {
+		p := &sentPacket{pn: pn, at: now, size: 200}
+		c.unacked = append(c.unacked, p)
+		c.inflight += p.size
+		c.tailOnSent(p, make([]byte, 200), true, now)
+	}
+	c.unacked[1].repairedAt = now.Add(-time.Second) // the second: covered, and its repairs' time is over
+	c.largestAcked = 1 + packetThresh
+	c.detectLost(now.Add(10 * time.Millisecond))
+	if c.unacked[0] != nil || c.unacked[1] != nil {
+		t.Fatal("the first two packets were not found lost: the test checks nothing")
+	}
+	if n := c.reo.acked([]ackRange{{lo: 1, hi: 2}}, now); n != 1 {
+		t.Fatalf("%d packets counted as reordered when both turned up, want the first alone", n)
 	}
 }
 
@@ -1548,4 +1618,44 @@ func isData(p []byte) bool {
 		}
 	}
 	return false
+}
+
+// A probe timeout sends a stream's end again when that is what was lost: an
+// end that went with no bytes, or whose bytes are acknowledged since. One
+// that is acknowledged does not go again.
+func TestAProbeTimeoutSendsALostEndOfStream(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		bytes    uint64 // in the lost frame, acknowledged since
+		finAcked bool
+		want     bool
+	}{
+		{"an end with no bytes", 0, false, true},
+		{"an end whose bytes are acknowledged", 4, false, true},
+		{"an end that is acknowledged", 0, true, false},
+	} {
+		var probe []byte
+		c := newConn(Config{Client: true, Send: func(p []byte) error { probe = append([]byte(nil), p...); return nil }})
+		s, err := c.Open("example.org:443")
+		if err != nil {
+			t.Fatal(err)
+		}
+		end := 100 + tc.bytes
+		s.openSent, s.openAcked, s.writeClosed, s.finSent, s.finAcked = true, true, true, true, tc.finAcked
+		s.sendBase, s.sendNext = end, end
+		c.unacked = []*sentPacket{{pn: 5, size: 16, frames: []sentFrame{{typ: fStream, id: s.id, off: 100, len: tc.bytes, fin: true}}}}
+		c.inflight, c.probesDue = 16, 1
+		c.sendPacket(time.Now(), 1200, true)
+		_, frames, err := parsePacket(probe)
+		if err != nil {
+			t.Fatalf("%s: the probe: %v", tc.name, err)
+		}
+		got := false
+		for _, f := range frames {
+			got = got || f.typ == fStream && f.fin && f.off == end && len(f.data) == 0
+		}
+		if got != tc.want {
+			t.Errorf("%s: the probe carries the end: %v, want %v", tc.name, got, tc.want)
+		}
+	}
 }
