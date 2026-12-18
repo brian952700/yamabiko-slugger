@@ -33,15 +33,17 @@ type bbr struct {
 	cycleIdx      int
 	cycleAt       time.Time
 	probeStartBw  float64 // bw when the current ProbeBW probe-up phase began
-	probeStreak   int     // consecutive successful probe-up rounds (BBRv3-style fast ramp)
+	probeStreak   int     // consecutive successful probe-up rounds
+	probeLost     float64 // bytes lost during the current ProbeBW probe-up round
 	probeRTTUntil time.Time
 	probeRTTFrom  uint64 // the round its time began in
 	rng           *rand.Rand
 
 	// Startup ends early when the round trip grows: a queue is building, and
 	// what startup sends beyond it would overflow the bottleneck's buffer.
-	roundMinRTT   time.Duration // the shortest sample of the round under way
-	inflatedRound int           // consecutive rounds whose shortest sample showed a queue
+	roundMinRTT     time.Duration // the shortest sample of the round under way
+	lastRoundMinRTT time.Duration // shortest sample of the round that just ended
+	inflatedRound   int           // consecutive rounds whose shortest sample showed a queue
 	hold          bool          // a Careful Resume jump is being validated: startup's exits wait
 	ceiling       float64       // after a validated jump: the remembered rate, where startup stops
 
@@ -145,6 +147,7 @@ func (b *bbr) onAck(now time.Time, delivered uint64, rs rateSample, inflight int
 		b.nextRoundAt = delivered
 		b.checkFullPipe(rs)
 		b.checkStartupQueue(rs, b.roundFate.delivered)
+		b.lastRoundMinRTT = b.roundMinRTT
 		b.roundMinRTT = 0
 		f := b.roundFate
 		b.prevRound, b.lastRound = b.lastRound, 0
@@ -163,9 +166,12 @@ func (b *bbr) onAck(now time.Time, delivered uint64, rs rateSample, inflight int
 		b.bw.update(b.round, rs.rate)
 		b.pathSampled = b.pathSampled || !rs.appLimited
 	}
-	if rs.rtt > 0 && (b.minRTT == 0 || rs.rtt <= b.minRTT || now.Sub(b.minAt) > minRTTWindow) {
+	prevMinRTT := b.minRTT
+	minRTTExpired := b.minRTT > 0 && !b.minAt.IsZero() && now.Sub(b.minAt) > minRTTWindow
+	if rs.rtt > 0 && (b.minRTT == 0 || rs.rtt <= b.minRTT || minRTTExpired) {
 		b.minRTT, b.minAt = rs.rtt, now
 	}
+	wasProbeRTT := b.mode == bbrProbeRTT
 	switch b.mode {
 	case bbrStartup:
 		if b.filled {
@@ -199,7 +205,7 @@ func (b *bbr) onAck(now time.Time, delivered uint64, rs rateSample, inflight int
 			}
 		}
 	}
-	if b.mode != bbrProbeRTT && b.minRTT > 0 && now.Sub(b.minAt) > minRTTWindow {
+	if !wasProbeRTT && b.mode != bbrProbeRTT && minRTTExpired && (rs.rtt == 0 || rs.rtt > prevMinRTT) {
 		b.mode, b.pacingGain, b.cwndGain = bbrProbeRTT, 1, 1
 		b.probeRTTUntil = time.Time{}
 	}
@@ -264,6 +270,9 @@ func (b *bbr) phase(appLimited bool) uint8 {
 func (b *bbr) fateOf(phase uint8, bytes int, lost bool) {
 	if lost {
 		b.roundFate.lost += float64(bytes)
+		if b.mode == bbrProbeBW && b.pacingGain > 1 {
+			b.probeLost += float64(bytes)
+		}
 	} else {
 		b.roundFate.delivered += float64(bytes)
 	}
@@ -274,6 +283,54 @@ func (b *bbr) fateOf(phase uint8, bytes int, lost bool) {
 		b.fate[phase].lost += float64(bytes)
 	} else {
 		b.fate[phase].delivered += float64(bytes)
+	}
+	b.foldFate()
+}
+
+// unrecordLoss rolls back bytes previously counted as lost when a reordered
+// packet is acknowledged after all, preventing spurious loss from tripping
+// overdriven/congested or aborting ProbeBW upward probing.
+func (b *bbr) unrecordLoss(phase uint8, bytes int) {
+	if bytes <= 0 {
+		return
+	}
+	fb := float64(bytes)
+	if b.roundFate.lost > 0 {
+		d := min(b.roundFate.lost, fb)
+		b.roundFate.lost -= d
+		b.roundFate.delivered += d
+	}
+	if b.probeLost > 0 {
+		b.probeLost = max(0, b.probeLost-fb)
+	}
+	if phase > 2 {
+		return
+	}
+	taken := min(b.fate[phase].lost, fb)
+	b.fate[phase].lost -= taken
+	b.fate[phase].delivered += taken
+	if rem := fb - taken; rem > 0 {
+		// Part or all of this spurious loss had already folded into lossDown/lossUp.
+		minBytes := float64(min(max(64<<10, b.bdp()/2), 512<<10))
+		delta := rem / minBytes
+		switch phase {
+		case 0:
+			if b.fateRuns > 0 {
+				w := 0.25
+				if b.fateRuns == 1 {
+					w = 1.0
+				}
+				b.lossDown = max(0, b.lossDown-delta*w)
+			}
+		case 1:
+			if b.cruiseRuns > 0 {
+				w := 0.25
+				if b.cruiseRuns == 1 {
+					w = 1.0
+				}
+				b.lossUp = max(0, b.lossUp-delta*w)
+			}
+		}
 	}
 	b.foldFate()
 }
@@ -385,6 +442,7 @@ func (b *bbr) enterProbeBW(now time.Time) {
 	b.pacingGain = probeBWGains[b.cycleIdx]
 	b.probeStartBw = 0
 	b.probeStreak = 0
+	b.probeLost = 0
 	b.cycleAt = now
 }
 
@@ -395,26 +453,29 @@ func (b *bbr) advanceCycle(now time.Time, inflight int) {
 		if !elapsed || inflight < b.bdpGain(b.pacingGain) {
 			return
 		}
-		// BBRv3-style PROBE_UP continuation: if probing above the estimate actually
-		// delivered >=15% more bandwidth with no congestion and no growing queue,
-		// keep probing upward instead of sleeping for 6 idle Cruise RTTs.
-		queueOK := b.minRTT == 0 || b.roundMinRTT == 0 ||
-			b.roundMinRTT <= time.Duration(float64(b.minRTT)*startupQueueRTT)+2*time.Millisecond
-		if !b.congested && queueOK && b.probeStartBw > 0 && b.bw.get() >= b.probeStartBw*1.15 && b.probeStreak < 6 {
+		// Bounded PROBE_UP continuation: if probing at 1.25x uncovered >=15% more
+		// bandwidth with zero loss in the probe round, no congestion, and no
+		// growing queue, allow up to 3 consecutive 1.25x probe rounds (cwndGain=2)
+		// without escalating to 1.5x/2.5x overshoot that floods bottleneck buffers.
+		rttSample := b.roundMinRTT
+		if rttSample == 0 {
+			rttSample = b.lastRoundMinRTT
+		}
+		queueOK := b.minRTT == 0 || rttSample == 0 ||
+			rttSample <= time.Duration(float64(b.minRTT)*startupQueueRTT)+2*time.Millisecond
+		if !b.congested && queueOK && b.probeLost == 0 && b.roundFate.lost == 0 &&
+			b.probeStartBw > 0 && b.bw.get() >= b.probeStartBw*1.15 && b.probeStreak < 3 {
 			b.probeStreak++
 			b.probeStartBw = b.bw.get()
-			if b.probeStreak >= 2 {
-				b.pacingGain = 1.5
-				b.cwndGain = 2.5
-			} else {
-				b.pacingGain = 1.25
-				b.cwndGain = 2.25
-			}
+			b.probeLost = 0
+			b.pacingGain = 1.25
+			b.cwndGain = 2
 			b.cycleAt = now
 			return
 		}
 		b.probeStreak = 0
 		b.probeStartBw = 0
+		b.probeLost = 0
 		b.cwndGain = 2
 	case b.pacingGain < 1:
 		if !elapsed && inflight > b.bdp() {
@@ -431,6 +492,7 @@ func (b *bbr) advanceCycle(now time.Time, inflight int) {
 	if b.cycleIdx == 0 {
 		b.probeStartBw = b.bw.get()
 		b.probeStreak = 0
+		b.probeLost = 0
 	}
 	b.cycleAt = now
 }

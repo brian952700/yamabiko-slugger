@@ -9,7 +9,8 @@ import TsubasaCore
 /// Zero Go runtime, zero CGO bridging overhead, ~6-10 MiB steady-state RSS
 /// (leaving ~40+ MiB Jetsam headroom under iOS's 50 MiB extension ceiling).
 public final class PacketTunnelProvider: NEPacketTunnelProvider {
-    private static let cachedIPv4Protocols: [NSNumber] = Array(repeating: NSNumber(value: AF_INET), count: 128)
+    private static let maxWriteBatch = 32
+    private static let cachedIPv4Protocols: [NSNumber] = Array(repeating: NSNumber(value: AF_INET), count: maxWriteBatch)
 
     private let engine = TsubasaEngine()
     private let tunnelQueue = DispatchQueue(label: "com.theslugger.yamabiko.packet-tunnel", qos: .userInitiated)
@@ -212,11 +213,23 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         guard !stopping else { return }
 
         autoreleasepool {
-            if count <= Self.cachedIPv4Protocols.count {
-                packetFlow.writePackets(packets, withProtocols: Array(Self.cachedIPv4Protocols.prefix(count)))
-            } else {
-                let protos = Array(repeating: NSNumber(value: AF_INET), count: count)
+            if count <= Self.maxWriteBatch {
+                let protos = count == Self.maxWriteBatch
+                    ? Self.cachedIPv4Protocols
+                    : Array(Self.cachedIPv4Protocols.prefix(count))
                 packetFlow.writePackets(packets, withProtocols: protos)
+            } else {
+                var offset = 0
+                while offset < count {
+                    let end = min(offset + Self.maxWriteBatch, count)
+                    let chunk = Array(packets[offset..<end])
+                    let n = end - offset
+                    let protos = n == Self.maxWriteBatch
+                        ? Self.cachedIPv4Protocols
+                        : Array(Self.cachedIPv4Protocols.prefix(n))
+                    packetFlow.writePackets(chunk, withProtocols: protos)
+                    offset = end
+                }
             }
         }
     }

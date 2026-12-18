@@ -275,7 +275,7 @@ final class TsubasaCoreTests: XCTestCase {
     }
 
     func testSinglePathCanaryProbeReqAndVersion() throws {
-        XCTAssertEqual(TsubasaEngine.engineVersion, "2.2.7-swift")
+        XCTAssertEqual(TsubasaEngine.engineVersion, "2.2.8-swift")
 
         let req = try FrameCodec.buildProbeReq(gen: 0, specs: [ProbeSpec(size: 64, count: 2)])
         let parsedReq = try FrameCodec.parse(req)
@@ -390,5 +390,354 @@ final class TsubasaCoreTests: XCTestCase {
             )
         }
         XCTAssertTrue(bbr.filled, "Real non-app-limited queue inflation over 3 rounds must still exit Startup")
+    }
+
+    func testPathSetAntiThrashAndPinnedStreamPathResolution() {
+        let ps = PathSet()
+        let ests = (0..<TsubasaCrypto.maxPaths).map { _ in PathEstimator() }
+        let t0: ContinuousClock.Instant = .now
+        ps.openPaths(4, now: t0)
+        ps.noteDataActivity(now: t0)
+
+        // Seed Path 0 with real data traffic & ~10% loss; Paths 1..3 carry ONLY keepalives (0% loss).
+        var t = t0
+        for i: UInt64 in 1...100 {
+            let ctr = i
+            ests[0].onSend(ctr: ctr, bytes: 1360, now: t)
+            ps.noteSend(path: 0, isData: true, now: t)
+            ests[1].onSend(ctr: ctr, bytes: 46, now: t)
+            ps.noteSend(path: 1, isData: false, now: t)
+            t = t + .milliseconds(10)
+            // Path 0 reports 90/100 delivered (10% loss), Path 1 reports 100/100 (0% loss)
+            let p0Delivered = (i * 9) / 10
+            _ = ests[0].onAck(.init(ctr: ctr, number: i, packets: max(1, p0Delivered), bytes: max(1, p0Delivered) * 1360, recvAtMicros: i * 10_000, holdMicros: 0), now: t)
+            _ = ests[1].onAck(.init(ctr: ctr, number: i, packets: i, bytes: i * 46, recvAtMicros: i * 10_000, holdMicros: 0), now: t)
+        }
+        ps.noteDataActivity(now: t)
+        ps.pathAcked(path: 0, estimators: ests, now: t)
+        ps.pathAcked(path: 1, estimators: ests, now: t + .milliseconds(300))
+
+        // Keepalive-only standby Path 1 must NEVER evict living data Path 0.
+        XCTAssertEqual(ps.pickSteady(), 0, "Keepalive-only standby path must not evict living data steady path")
+
+        // Pinned shard resolution uses open & alive Path 2, then falls back to steady (0) when Path 2 dies.
+        XCTAssertEqual(ps.resolveStreamPath(2, now: t + .milliseconds(300)), 2)
+        for _ in 0..<PathSet.deadPackets {
+            ps.noteSend(path: 2, isData: true, now: t)
+        }
+        let afterDead = t + .seconds(Int(PathSet.deadAfterSeconds) + 1)
+        XCTAssertEqual(ps.resolveStreamPath(2, now: afterDead), ps.pickSteady(), "Dead pinned path must fall back to steady")
+
+        // Once Path 1 carries real data packets too, it may take over steady, and 10s cooldown prevents rapid thrashing.
+        let tData = afterDead + .milliseconds(100)
+        for _ in 0..<PathSet.minDataPacketsForEviction {
+            ps.noteSend(path: 1, isData: true, now: tData)
+        }
+        ps.noteDataActivity(now: tData)
+        ps.pathAcked(path: 1, estimators: ests, now: tData)
+        XCTAssertEqual(ps.pickSteady(), 1, "Data-carrying lower-loss path should take over steady")
+
+        // Immediately after switching to Path 1, even if Path 0 improves, <10s cooldown keeps Path 1 steady.
+        ps.noteDataActivity(now: tData + .seconds(2))
+        ps.pathAcked(path: 0, estimators: ests, now: tData + .seconds(2))
+        XCTAssertEqual(ps.pickSteady(), 1, "10s hysteresis cooldown must prevent steady thrashing")
+
+        // If current steady Path 1 actually dies, failover is immediate despite cooldown.
+        for _ in 0..<PathSet.deadPackets {
+            ps.noteSend(path: 1, isData: true, now: tData + .seconds(2))
+        }
+        let t1Dead = tData + .seconds(2 + Int(PathSet.deadAfterSeconds) + 1)
+        ps.noteDataActivity(now: t1Dead)
+        ps.pathAcked(path: 0, estimators: ests, now: t1Dead)
+        XCTAssertNotEqual(ps.pickSteady(), 1, "Dead steady path must fail over immediately")
+    }
+
+    func testStreamBBRBoundedProbeAndSpuriousLossRollback() {
+        let bbr = StreamBBR(mss: 1200)
+        var t: ContinuousClock.Instant = .now
+        var delivered: UInt64 = 0
+
+        // Complete Startup (3 flat rounds -> filled -> drain -> probeBW)
+        for _ in 0..<5 {
+            t = t + .milliseconds(50)
+            delivered += 200_000
+            bbr.onAck(now: t, delivered: delivered, rs: .init(rate: 4_000_000, priorDelivered: delivered - 100_000, appLimited: false, rtt: 0.050), inflight: 200_000)
+        }
+        // Drain to BDP so ProbeBW begins
+        t = t + .milliseconds(50)
+        delivered += 50_000
+        bbr.onAck(now: t, delivered: delivered, rs: .init(rate: 4_000_000, priorDelivered: delivered - 50_000, appLimited: false, rtt: 0.050), inflight: 100_000)
+        XCTAssertEqual(bbr.mode, .probeBW)
+
+        // Drive 15 probe cycles with rising bandwidth: pacingGain must NEVER reach 1.5x and cwndGain must stay <= 2.0x.
+        var bw = 4_000_000.0
+        for _ in 0..<15 {
+            bw *= 1.25
+            t = t + .milliseconds(60)
+            delivered += 400_000
+            let inflight = max(bbr.bdp(gain: 1.5), 400_000)
+            bbr.onAck(now: t, delivered: delivered, rs: .init(rate: bw, priorDelivered: delivered - 200_000, appLimited: false, rtt: 0.050), inflight: inflight)
+            XCTAssertLessThanOrEqual(bbr.pacingGain, 1.25, "ProbeBW pacingGain must not overshoot to 1.5x")
+            XCTAssertLessThanOrEqual(bbr.cwndGain, 2.0, "ProbeBW cwndGain must not overshoot to 2.5x")
+        }
+
+        // Spurious loss rollback must undo false loss spikes so jitter does not lock `congested = true`.
+        let bbr2 = StreamBBR(mss: 1200)
+        bbr2.fateOf(phase: 0, bytes: 100_000, lost: false) // 0% baseline lossDown
+        bbr2.fateOf(phase: 1, bytes: 40_000, lost: false)
+        bbr2.fateOf(phase: 1, bytes: 30_000, lost: true)   // spurious reordering bursts
+        bbr2.rollbackSpuriousLoss(phase: 1, bytes: 30_000)
+        XCTAssertFalse(bbr2.congested, "Rolling back spurious losses must clear false congestion state")
+    }
+
+    func testStreamOOOCapInvariantAndNoSilentDropAck() throws {
+        let sentPackets = OSAllocatedUnfairLock<[Data]>(initialState: [])
+        let cfg = StreamConfig(
+            send: { pkt in
+                sentPackets.withLock { $0.append(pkt) }
+                return true
+            },
+            maxPacket: { 1200 },
+            initialMSS: 1200
+        )
+        let conn = StreamConn(config: cfg)
+        defer { conn.close() }
+        let s = try conn.open(addr: "example.com:443")
+
+        // Invariant: OOO capacity MUST always be >= advertised streamWindow
+        XCTAssertGreaterThanOrEqual(s.oooCapBytes, Int(cfg.streamWindow))
+
+        // Verify readChunkAndState single-lock semantics
+        let chunk = Data(repeating: 0xAB, count: 4096)
+        let r1 = s.ingestData(off: 0, data: chunk, fin: false)
+        XCTAssertTrue(r1.accepted)
+        let snap = s.readChunkAndState(maxBytes: 1200)
+        if case .data(let d) = snap.result {
+            XCTAssertEqual(d.count, 1200)
+        } else {
+            XCTFail("Expected data chunk")
+        }
+        XCTAssertEqual(snap.remainingReadBytes, 4096 - 1200)
+        XCTAssertEqual(snap.availableWriteCapacity, cfg.sendBuffer)
+
+        // Duplicate/overlapping OOO segments (e.g. maxCopies=3 or Tail-FEC) must deduplicate without inflating segBytes.
+        let dupChunk = Data(repeating: 0xEF, count: 65536)
+        for _ in 0..<20 {
+            let dupRes = s.ingestData(off: 100_000, data: dupChunk, fin: false)
+            XCTAssertTrue(dupRes.accepted, "Duplicate OOO segment must be deduplicated cleanly")
+        }
+
+        // Fill OOO buffer right up to oooCapBytes, then confirm overflow returns accepted=false
+        // without advancing recvHigh so StreamConn never ACKs unstored bytes.
+        let bigChunk = Data(repeating: 0xCD, count: 65536)
+        var off: UInt64 = 100_000 + 65536 // leave a gap at recvNext = 4096, after the 64 KiB deduped segment
+        let cap = s.oooCapBytes
+        var stored = dupChunk.count
+        while stored + bigChunk.count <= cap {
+            let res = s.ingestData(off: off, data: bigChunk, fin: false)
+            XCTAssertTrue(res.accepted)
+            stored += bigChunk.count
+            off += UInt64(bigChunk.count)
+        }
+        let overflow = s.ingestData(off: off, data: bigChunk, fin: true)
+        XCTAssertFalse(overflow.accepted, "OOO overflow must report accepted=false so caller refuses to ACK")
+        XCTAssertEqual(overflow.deltaHigh, 0, "Rejected OOO segment must not advance recvHigh")
+    }
+
+    func testPathSetBootstrapRetryThenZeroHzIdle() {
+        let ps = PathSet()
+        let ests = (0..<TsubasaCrypto.maxPaths).map { _ in PathEstimator() }
+        let t0: ContinuousClock.Instant = .now
+        ps.openPaths(4, now: t0) // NOT busy (no data activity yet)
+
+        // Within 2.5s bootstrap window, unacked standby Path 1 gets up to 3 initial probes even when !busy.
+        var p1Count = 0
+        var t = t0
+        for _ in 0..<12 {
+            t = t + .milliseconds(200)
+            if ps.dueProbes(estimators: ests, now: t).contains(1) {
+                p1Count += 1
+            }
+        }
+        XCTAssertEqual(p1Count, PathSet.initialProbeMaxAttempts, "Unacked standby path should retry 3 times within 2.5s bootstrap window")
+
+        // After 2.5s bootstrap window while !busy, strictly 0 Hz (no probes emitted).
+        let afterWindow = t0 + .milliseconds(3000)
+        XCTAssertTrue(ps.dueProbes(estimators: ests, now: afterWindow).isEmpty, "Idle PathSet must emit 0 probes after 2.5s bootstrap window")
+    }
+
+    func testLocalTCPBridgeBatchCapTimestampsSACKAndNewReno() throws {
+        // Helpers to build and parse raw IPv4/TCP test packets
+        func buildTestTCP(
+            srcIP: UInt32, srcPort: UInt16, dstIP: UInt32, dstPort: UInt16,
+            seq: UInt32, ack: UInt32, flags: UInt8, window: UInt16,
+            options: [UInt8] = [], payload: Data = Data()
+        ) -> Data {
+            let optPad = (options.count + 3) & ~3
+            let tcpHdr = 20 + optPad
+            let total = 20 + tcpHdr + payload.count
+            var b = [UInt8](repeating: 0, count: total)
+            b[0] = 0x45
+            b[2] = UInt8((total >> 8) & 0xFF); b[3] = UInt8(total & 0xFF)
+            b[8] = 64; b[9] = 6
+            b[12] = UInt8((srcIP >> 24) & 0xFF); b[13] = UInt8((srcIP >> 16) & 0xFF)
+            b[14] = UInt8((srcIP >> 8) & 0xFF); b[15] = UInt8(srcIP & 0xFF)
+            b[16] = UInt8((dstIP >> 24) & 0xFF); b[17] = UInt8((dstIP >> 16) & 0xFF)
+            b[18] = UInt8((dstIP >> 8) & 0xFF); b[19] = UInt8(dstIP & 0xFF)
+            b[20] = UInt8(srcPort >> 8); b[21] = UInt8(srcPort & 0xFF)
+            b[22] = UInt8(dstPort >> 8); b[23] = UInt8(dstPort & 0xFF)
+            b[24] = UInt8((seq >> 24) & 0xFF); b[25] = UInt8((seq >> 16) & 0xFF)
+            b[26] = UInt8((seq >> 8) & 0xFF); b[27] = UInt8(seq & 0xFF)
+            b[28] = UInt8((ack >> 24) & 0xFF); b[29] = UInt8((ack >> 16) & 0xFF)
+            b[30] = UInt8((ack >> 8) & 0xFF); b[31] = UInt8(ack & 0xFF)
+            b[32] = UInt8((tcpHdr / 4) << 4)
+            b[33] = flags
+            b[34] = UInt8(window >> 8); b[35] = UInt8(window & 0xFF)
+            for i in 0..<options.count { b[40 + i] = options[i] }
+            if !payload.isEmpty { payload.copyBytes(to: &b[20 + tcpHdr], count: payload.count) }
+            return Data(b)
+        }
+
+        struct CapturedPkt {
+            let seq: UInt32
+            let ack: UInt32
+            let flags: UInt8
+            let totalLen: Int
+            let payloadLen: Int
+            let sackPerm: Bool
+            let tsVal: UInt32?
+            let tsEcr: UInt32?
+        }
+
+        func inspect(_ pkt: Data) -> CapturedPkt {
+            let ihl = Int(pkt[0] & 0x0F) * 4
+            let total = Int((UInt16(pkt[2]) << 8) | UInt16(pkt[3]))
+            let tcpHdr = Int((pkt[ihl + 12] >> 4) & 0x0F) * 4
+            let seq = (UInt32(pkt[ihl + 4]) << 24) | (UInt32(pkt[ihl + 5]) << 16) | (UInt32(pkt[ihl + 6]) << 8) | UInt32(pkt[ihl + 7])
+            let ack = (UInt32(pkt[ihl + 8]) << 24) | (UInt32(pkt[ihl + 9]) << 16) | (UInt32(pkt[ihl + 10]) << 8) | UInt32(pkt[ihl + 11])
+            let flags = pkt[ihl + 13]
+            var sackPerm = false
+            var tsVal: UInt32?
+            var tsEcr: UInt32?
+            var oi = ihl + 20
+            let end = ihl + tcpHdr
+            while oi < end {
+                let k = pkt[oi]
+                if k == 0 { break }
+                if k == 1 { oi += 1; continue }
+                let len = Int(pkt[oi + 1])
+                if k == 4 && len == 2 { sackPerm = true }
+                if k == 8 && len == 10 {
+                    tsVal = (UInt32(pkt[oi + 2]) << 24) | (UInt32(pkt[oi + 3]) << 16) | (UInt32(pkt[oi + 4]) << 8) | UInt32(pkt[oi + 5])
+                    tsEcr = (UInt32(pkt[oi + 6]) << 24) | (UInt32(pkt[oi + 7]) << 16) | (UInt32(pkt[oi + 8]) << 8) | UInt32(pkt[oi + 9])
+                }
+                oi += max(1, len)
+            }
+            return CapturedPkt(seq: seq, ack: ack, flags: flags, totalLen: total, payloadLen: total - ihl - tcpHdr, sackPerm: sackPerm, tsVal: tsVal, tsEcr: tsEcr)
+        }
+
+        let conn = StreamConn(config: StreamConfig(send: { _ in true }, maxPacket: { 1200 }, initialMSS: 1200))
+        defer { conn.close() }
+        let createdStreams = OSAllocatedUnfairLock<[TsubasaStream]>(initialState: [])
+        let delivered = OSAllocatedUnfairLock<([CapturedPkt], Int)>(initialState: ([], 0))
+        let rxSem = DispatchSemaphore(value: 0)
+
+        let bridge = LocalTCPBridge(
+            tunMTU: 1280,
+            openStream: { addr in
+                let s = try conn.open(addr: addr)
+                createdStreams.withLock { $0.append(s) }
+                return s
+            },
+            deliverToTUN: { batch in
+                let parsed = batch.map(inspect)
+                delivered.withLock { st in
+                    st.0.append(contentsOf: parsed)
+                    if batch.count > st.1 { st.1 = batch.count }
+                }
+                rxSem.signal()
+            }
+        )
+        defer { bridge.stop() }
+
+        let srcIP: UInt32 = 0x0A09_002A
+        let dstIP: UInt32 = 0x0101_0101
+        let clientTS: UInt32 = 0x1122_3344
+        let synOpts: [UInt8] = [
+            2, 4, 0x04, 0xD8, // MSS 1240
+            4, 2,             // SACK Permitted
+            8, 10, 0x11, 0x22, 0x33, 0x44, 0, 0, 0, 0, // Timestamps
+            1, 3, 3, 7,       // WScale(7)
+        ]
+        let syn = buildTestTCP(srcIP: srcIP, srcPort: 50001, dstIP: dstIP, dstPort: 443, seq: 1000, ack: 0, flags: 0x02, window: 65535, options: synOpts)
+        XCTAssertTrue(bridge.interceptOutbound([syn], allowNewStreams: true).isEmpty)
+        XCTAssertEqual(rxSem.wait(timeout: .now() + 2.0), .success)
+
+        let synAck = try XCTUnwrap(delivered.withLock { $0.0.first })
+        XCTAssertEqual(synAck.flags & 0x12, 0x12, "Expected SYN-ACK")
+        XCTAssertTrue(synAck.sackPerm, "SYN-ACK must negotiate SACK Permitted (Kind 4)")
+        XCTAssertNotNil(synAck.tsVal, "SYN-ACK must emit TCP Timestamps (Kind 8)")
+        XCTAssertEqual(synAck.tsEcr, clientTS, "SYN-ACK must echo client TSval in TSecr")
+
+        // Complete handshake with large scaled window (512 KiB = 4096 << 7)
+        let ackOpts: [UInt8] = [1, 1, 8, 10, 0x11, 0x22, 0x33, 0x55, 0, 0, 0, 1]
+        let hsAck = buildTestTCP(srcIP: srcIP, srcPort: 50001, dstIP: dstIP, dstPort: 443, seq: 1001, ack: synAck.seq &+ 1, flags: 0x10, window: 4096, options: ackOpts)
+        _ = bridge.interceptOutbound([hsAck], allowNewStreams: true)
+        Thread.sleep(forTimeInterval: 0.02)
+
+        // Inject 100 KiB (~84 segments) into the stream: bridge MUST deliver in utun-safe <=32-pkt batches
+        // and EVERY data segment must stay <= tunMTU (1280) with Timestamps echoing 0x11223355.
+        let s = try XCTUnwrap(createdStreams.withLock { $0.first })
+        let payload100K = Data(repeating: 0x55, count: 100 * 1024)
+        let ing = s.ingestData(off: 0, data: payload100K, fin: false)
+        ing.notify?()
+
+        // Wait until >= 80 data segments arrive
+        let deadline = Date().addingTimeInterval(2.0)
+        while Date() < deadline {
+            let count = delivered.withLock { $0.0.filter { $0.payloadLen > 0 }.count }
+            if count >= 80 { break }
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        let (allPkts, maxBatch) = delivered.withLock { $0 }
+        let dataPkts = allPkts.filter { $0.payloadLen > 0 }
+        XCTAssertGreaterThanOrEqual(dataPkts.count, 80)
+        XCTAssertLessThanOrEqual(maxBatch, 32, "Every deliverToTUN batch must be <= 32 packets to protect Darwin utun ring")
+        for dp in dataPkts {
+            XCTAssertLessThanOrEqual(dp.totalLen, 1280, "Segment with 12B Timestamps must not exceed tunMTU")
+            XCTAssertNotNil(dp.tsVal)
+            XCTAssertEqual(dp.tsEcr, 0x1122_3355)
+        }
+
+        // Simulate burst loss of segments [1], [2], [3]: peer ACKs up to seg[1].seq and SACKs seg[4]..seg[7].
+        let seg1 = dataPkts[1]
+        let seg2 = dataPkts[2]
+        let seg3 = dataPkts[3]
+        let sackLeft = dataPkts[4].seq
+        let sackRight = dataPkts[7].seq &+ UInt32(dataPkts[7].payloadLen)
+        let sackOpt: [UInt8] = [
+            1, 1, 5, 10,
+            UInt8((sackLeft >> 24) & 0xFF), UInt8((sackLeft >> 16) & 0xFF), UInt8((sackLeft >> 8) & 0xFF), UInt8(sackLeft & 0xFF),
+            UInt8((sackRight >> 24) & 0xFF), UInt8((sackRight >> 16) & 0xFF), UInt8((sackRight >> 8) & 0xFF), UInt8(sackRight & 0xFF),
+        ]
+        // First advance sndUna to seg1.seq, then send 3 DupACKs with SACK block after 5ms so minSegRetxGapSec elapsed
+        Thread.sleep(forTimeInterval: 0.01)
+        let beforeRetxCount = delivered.withLock { $0.0.count }
+        let dupAck = buildTestTCP(srcIP: srcIP, srcPort: 50001, dstIP: dstIP, dstPort: 443, seq: 1001, ack: seg1.seq, flags: 0x10, window: 4096, options: sackOpt)
+        _ = bridge.interceptOutbound([dupAck, dupAck, dupAck, dupAck], allowNewStreams: true)
+        Thread.sleep(forTimeInterval: 0.025)
+
+        let retxSeqs = Set(delivered.withLock { Array($0.0.dropFirst(beforeRetxCount)) }.map(\.seq))
+        XCTAssertTrue(retxSeqs.contains(seg1.seq), "SACK fast recovery must immediately retransmit lost seg1")
+        XCTAssertTrue(retxSeqs.contains(seg2.seq), "SACK continuous recovery must immediately retransmit lost seg2 without 40ms cooldown")
+        XCTAssertTrue(retxSeqs.contains(seg3.seq), "SACK continuous recovery must immediately retransmit lost seg3 without 80ms RTO")
+
+        // Also verify NewReno Partial ACK: acknowledge seg1 (advancing sndUna to seg2.seq) -> seg2 retransmitted immediately!
+        let beforePartial = delivered.withLock { $0.0.count }
+        let partialAck = buildTestTCP(srcIP: srcIP, srcPort: 50001, dstIP: dstIP, dstPort: 443, seq: 1001, ack: seg2.seq, flags: 0x10, window: 4096)
+        _ = bridge.interceptOutbound([partialAck], allowNewStreams: true)
+        Thread.sleep(forTimeInterval: 0.02)
+        let partialSeqs = Set(delivered.withLock { Array($0.0.dropFirst(beforePartial)) }.map(\.seq))
+        XCTAssertTrue(partialSeqs.contains(seg2.seq), "NewReno Partial ACK must immediately retransmit next unacked segment")
     }
 }

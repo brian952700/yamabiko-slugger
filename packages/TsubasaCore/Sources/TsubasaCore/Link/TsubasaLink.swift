@@ -179,6 +179,21 @@ public final class TsubasaLink: @unchecked Sendable {
         return sealOn(path: pathSet.pickSteady(), payload: plain)
     }
 
+    /// Seals a stream-layer packet pinned onto `path` when valid, open, and not dead,
+    /// falling back to `pickSteady()` otherwise. Enables zero-reordering per-flow multi-path sharding.
+    public func encodeStreamOn(path: UInt8, token: UInt32, packet: Data) throws -> Data {
+        let p = streamParams()
+        let chunks = try p.plan(appLength: packet.count)
+        guard chunks.count == 1, !chunks[0].isFrag else {
+            throw FrameError.outOfBounds
+        }
+        let plain = try FrameCodec.buildStream(token: token, data: packet, padTo: chunks[0].padTo)
+        let now: ContinuousClock.Instant = .now
+        pathSet.noteDataActivity(now: now)
+        let resolved = pathSet.resolveStreamPath(path, now: now)
+        return sealOn(path: resolved, payload: plain)
+    }
+
     public func allPathsDead() -> Bool {
         pathSet.allPathsDead()
     }
@@ -284,7 +299,8 @@ public final class TsubasaLink: @unchecked Sendable {
         }
         estimators[Int(path)].onSend(ctr: ctr, bytes: wire.count, now: now)
         if let first = payload.first, first != FrameType.ack.rawValue {
-            pathSet.noteSend(path: path, now: now)
+            let isData = first != FrameType.keepalive.rawValue
+            pathSet.noteSend(path: path, isData: isData, now: now)
         }
         return wire
     }

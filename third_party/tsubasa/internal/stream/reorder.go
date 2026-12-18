@@ -19,9 +19,16 @@ import "time"
 // A packet a tail repair may have rebuilt is acknowledged late without having
 // been reordered: those are not counted.
 
+type lostRecord struct {
+	pn     uint64 // pn+1 when populated; 0 is an empty slot
+	phase  uint8
+	size   int
+	copied bool
+}
+
 type reorder struct {
 	widen     int // the time threshold's extra, in quarters of the minimum round trip
-	recent    [64]uint64
+	recent    [64]lostRecord
 	next      int
 	quietFrom time.Time // since when no packet found lost has turned up
 }
@@ -41,10 +48,16 @@ func (r *reorder) extra(minRTT time.Duration) time.Duration {
 
 // declared notes a packet found lost; repairable says a tail repair covers it.
 func (r *reorder) declared(pn uint64, repairable bool) {
+	r.declaredMeta(pn, repairable, phaseUncounted, 0, true)
+}
+
+// declaredMeta notes a packet found lost along with its fate metadata so a
+// subsequent spurious acknowledgement can roll back false loss in BBR and tail FEC.
+func (r *reorder) declaredMeta(pn uint64, repairable bool, phase uint8, size int, copied bool) {
 	if repairable {
 		return
 	}
-	r.recent[r.next] = pn + 1 // 0 is an empty slot
+	r.recent[r.next] = lostRecord{pn: pn + 1, phase: phase, size: size, copied: copied}
 	r.next = (r.next + 1) % len(r.recent)
 }
 
@@ -53,9 +66,9 @@ func (r *reorder) declared(pn uint64, repairable bool) {
 // loss was known from the packets behind it, and the receiver may rebuild it
 // from them.
 func (r *reorder) covered(pn uint64) {
-	for i, v := range r.recent {
-		if v == pn+1 {
-			r.recent[i] = 0
+	for i := range r.recent {
+		if r.recent[i].pn == pn+1 {
+			r.recent[i] = lostRecord{}
 		}
 	}
 }
@@ -63,17 +76,24 @@ func (r *reorder) covered(pn uint64) {
 // acked looks for packets found lost among those an ACK covers, widens the
 // time threshold for each, and says how many there were.
 func (r *reorder) acked(ranges []ackRange, now time.Time) int {
-	n := 0
-	for i, v := range r.recent {
-		if v == 0 || !inRanges(ranges, v-1) {
+	return len(r.ackedRecords(ranges, now))
+}
+
+// ackedRecords returns the metadata of packets found lost that ranges now
+// acknowledge, widening the time threshold for each.
+func (r *reorder) ackedRecords(ranges []ackRange, now time.Time) []lostRecord {
+	var out []lostRecord
+	for i, rec := range r.recent {
+		if rec.pn == 0 || !inRanges(ranges, rec.pn-1) {
 			continue
 		}
-		r.recent[i] = 0
-		n++
+		r.recent[i] = lostRecord{}
+		rec.pn--
+		out = append(out, rec)
 		r.widen = min(r.widen+1, maxReorderWiden)
 		r.quietFrom = now
 	}
-	return n
+	return out
 }
 
 // decay narrows the time threshold a step after a quiet spell.

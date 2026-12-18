@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -1657,5 +1658,85 @@ func TestAProbeTimeoutSendsALostEndOfStream(t *testing.T) {
 		if got != tc.want {
 			t.Errorf("%s: the probe carries the end: %v, want %v", tc.name, got, tc.want)
 		}
+	}
+}
+
+// When a packet falsely declared lost arrives in a later ACK, both BBR fate
+// counts and tail-FEC lossEWMA are rolled back cleanly.
+func TestSpuriousLossRollsBackTailAndBBR(t *testing.T) {
+	c := newConn(Config{Client: true, Send: func([]byte) error { return nil }})
+	c.srtt, c.minRTT, c.haveAcked = 80*time.Millisecond, 80*time.Millisecond, true
+	now := time.Now()
+	for i := 0; i < 10; i++ {
+		c.tailOnFate(false) // establish 0% baseline over 10 packets
+	}
+	p1 := &sentPacket{pn: 1, at: now, size: 1200, phase: 1}
+	p5 := &sentPacket{pn: 5, at: now, size: 1200, phase: 1}
+	c.unacked = []*sentPacket{p1, p5}
+	c.inflight = 2400
+	c.largestAcked = 1 + packetThresh
+	c.detectLost(now.Add(10 * time.Millisecond))
+	if c.cc.fate[1].lost != 1200 || c.tail.lossEWMA <= 0 || c.lostBytes != 1200 {
+		t.Fatalf("after false loss: fateLost=%.0f tailEWMA=%.4f lostBytes=%d", c.cc.fate[1].lost, c.tail.lossEWMA, c.lostBytes)
+	}
+	// Late ACK arrives acknowledging pn 1 (spurious) and pn 5.
+	c.onAck(&frame{typ: fAck, ranges: []ackRange{{lo: 1, hi: 5}}}, now.Add(20*time.Millisecond))
+	if c.spurious != 1 {
+		t.Fatalf("spurious=%d, want 1", c.spurious)
+	}
+	if c.cc.fate[1].lost != 0 {
+		t.Fatalf("BBR cruise lost bytes after rollback = %.0f, want 0", c.cc.fate[1].lost)
+	}
+	if c.tail.lossEWMA > 1e-9 {
+		t.Fatalf("tail lossEWMA after spurious rollback = %.6f, want ~0", c.tail.lossEWMA)
+	}
+	if c.lostBytes != 0 {
+		t.Fatalf("lostBytes after spurious rollback = %d, want 0", c.lostBytes)
+	}
+}
+
+// On ordered pure-loss links, gap arrivals still trigger an immediate 0ms ACK;
+// once reordering jitter is observed (a non-duplicate packet arriving with
+// pn < largestRecv), gap/out-of-order immediate ACKs are throttled within 1-2ms
+// to prevent 1:1 ACK storms while keeping ackDue bounded.
+func TestGapAckThrottlesJitterStorm(t *testing.T) {
+	c := newConn(Config{Client: true, Send: func([]byte) error { return nil }})
+	t0 := time.Unix(5000, 0)
+	mkPkt := func(pn uint64) []byte {
+		b := binary.AppendUvarint(nil, pn)
+		return append(b, fPing)
+	}
+	// Receive pn 1 and send an ACK so lastAckAt is set.
+	c.onPacket(mkPkt(1), t0)
+	c.ackNow = true
+	c.sendPacket(t0, 1200, false)
+	if c.ackNow || c.lastAckAt != t0 {
+		t.Fatalf("expected ack sent at t0: ackNow=%v lastAckAt=%v", c.ackNow, c.lastAckAt)
+	}
+	// Pure-loss (no reordering yet): gap pn 3 triggers immediate 0ms ackNow.
+	c.onPacket(mkPkt(3), t0.Add(200*time.Microsecond))
+	if !c.ackNow {
+		t.Fatal("ordered pure-loss gap should trigger immediate 0ms ackNow")
+	}
+	c.sendPacket(t0.Add(200*time.Microsecond), 1200, false)
+
+	// 200us later, late reordered packet pn 2 arrives (pn < largestRecv): enters
+	// reordering mode and throttles immediate ackNow while arming bounded ackDue.
+	c.onPacket(mkPkt(2), t0.Add(400*time.Microsecond))
+	if c.ackNow {
+		t.Fatal("late reordered arrival 200us after last ACK triggered immediate ackNow (ACK storm)")
+	}
+	if c.ackDue.IsZero() || c.ackDue.After(t0.Add(2200*time.Microsecond)) {
+		t.Fatalf("expected bounded ackDue within 2ms, got %v", c.ackDue.Sub(t0))
+	}
+	// 400us after last ACK, subsequent gap pn 5 is also throttled during reordering window.
+	c.onPacket(mkPkt(5), t0.Add(600*time.Microsecond))
+	if c.ackNow {
+		t.Fatal("gap arrival 400us after last ACK during reordering triggered immediate ackNow")
+	}
+	// Once 2ms has elapsed since lastAckAt, a new gap triggers immediate ackNow.
+	c.onPacket(mkPkt(7), t0.Add(2500*time.Microsecond))
+	if !c.ackNow {
+		t.Fatal("gap arrival after throttle window did not trigger immediate ackNow")
 	}
 }

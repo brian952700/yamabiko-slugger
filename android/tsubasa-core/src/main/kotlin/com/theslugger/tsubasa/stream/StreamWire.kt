@@ -679,6 +679,9 @@ internal class StreamReorderTracker(nowNanos: Long = System.nanoTime()) {
     var widen: Int = 0
         private set
     private val recent = LongArray(64)
+    private val recentPhase = IntArray(64)
+    private val recentSize = IntArray(64)
+    private val recentCopied = BooleanArray(64)
     private var nextIdx = 0
     private var quietFromNanos = nowNanos
 
@@ -686,9 +689,18 @@ internal class StreamReorderTracker(nowNanos: Long = System.nanoTime()) {
 
     fun extraSeconds(minRTT: Double): Double = (minRTT / 4.0) * widen.toDouble()
 
-    fun declared(pn: Long, repairable: Boolean) {
+    fun declared(
+        pn: Long,
+        repairable: Boolean,
+        phase: Int = StreamBBR.PHASE_UNCOUNTED,
+        size: Int = 0,
+        copied: Boolean = false
+    ) {
         if (repairable) return
         recent[nextIdx] = pn + 1L // 0 = empty slot
+        recentPhase[nextIdx] = phase
+        recentSize[nextIdx] = size
+        recentCopied[nextIdx] = copied
         nextIdx = (nextIdx + 1) % recent.size
     }
 
@@ -697,19 +709,31 @@ internal class StreamReorderTracker(nowNanos: Long = System.nanoTime()) {
         for (i in recent.indices) {
             if (recent[i] == target) {
                 recent[i] = 0L
+                recentSize[i] = 0
             }
         }
     }
 
-    fun acked(ranges: List<StreamAckRange>, nowNanos: Long): Int {
+    fun acked(
+        ranges: List<StreamAckRange>,
+        nowNanos: Long,
+        onSpurious: ((phase: Int, size: Int, copied: Boolean) -> Unit)? = null
+    ): Int {
         var n = 0
         for (i in recent.indices) {
             val v = recent[i]
             if (v == 0L || !StreamWireCodec.inRanges(ranges, v - 1L)) continue
+            val phase = recentPhase[i]
+            val size = recentSize[i]
+            val copied = recentCopied[i]
             recent[i] = 0L
+            recentSize[i] = 0
             n += 1
             widen = minOf(widen + 1, MAX_WIDEN)
             quietFromNanos = nowNanos
+            if (size > 0) {
+                onSpurious?.invoke(phase, size, copied)
+            }
         }
         return n
     }

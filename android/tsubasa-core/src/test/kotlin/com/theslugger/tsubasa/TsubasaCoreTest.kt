@@ -1422,4 +1422,343 @@ class TsubasaCoreTest {
         assertEquals(com.theslugger.tsubasa.stream.StreamBBR.Mode.PROBE_BW, bbr.mode)
         assertEquals(0.190, bbr.minRTT, 1e-6)
     }
+
+    // MARK: - v2.2.8 Regression & Sync Tests
+
+    @Test
+    fun engineVersionIs228Kotlin() {
+        assertEquals("2.2.8-kotlin", com.theslugger.tsubasa.transport.TsubasaEngine.ENGINE_VERSION)
+    }
+
+    @Test
+    fun streamBBRProbeUpTightenedAndSpuriousLossUndo() {
+        var now = 1_000_000_000L
+        val bbr = com.theslugger.tsubasa.stream.StreamBBR(1200, now)
+        var delivered = 0L
+        var bw = 5_000_000.0
+
+        // 1. Fill pipe and transition through DRAIN into PROBE_BW
+        for (r in 0 until 8) {
+            now += 50_000_000L
+            val prior = delivered
+            delivered += 250_000L
+            bbr.onAck(
+                now,
+                delivered,
+                com.theslugger.tsubasa.stream.StreamBBR.RateSample(
+                    rate = bw,
+                    priorDelivered = prior,
+                    appLimited = false,
+                    rtt = 0.050
+                ),
+                inflight = 200_000
+            )
+        }
+        assertTrue(bbr.filled)
+        assertEquals(com.theslugger.tsubasa.stream.StreamBBR.Mode.PROBE_BW, bbr.mode)
+
+        // Advance through initial cruise (cycleIdx 5..7) until PROBE_UP (1.25x)
+        var guard = 0
+        while (bbr.currentPacingGain <= 1.0 && guard < 10) {
+            now += 60_000_000L
+            val prior = delivered
+            delivered += 250_000L
+            bbr.onAck(
+                now,
+                delivered,
+                com.theslugger.tsubasa.stream.StreamBBR.RateSample(
+                    rate = bw,
+                    priorDelivered = prior,
+                    appLimited = false,
+                    rtt = 0.050
+                ),
+                inflight = bbr.bdp(1.0)
+            )
+            guard += 1
+        }
+        assertEquals(1.25, bbr.currentPacingGain, 1e-9, "Must enter PROBE_UP at 1.25x")
+        assertEquals(2.0, bbr.currentCwndGain, 1e-9)
+
+        // Feed >=15% growing BW each round with zero loss and flat RTT:
+        // must never overshoot 1.25x / 2.0x and must exit to 0.75x drain after at most 3 streak extensions.
+        var probeUpSteps = 0
+        for (step in 0 until 8) {
+            bw *= 1.25
+            now += 60_000_000L
+            val prior = delivered
+            delivered += (bw * 0.060).toLong()
+            bbr.onAck(
+                now,
+                delivered,
+                com.theslugger.tsubasa.stream.StreamBBR.RateSample(
+                    rate = bw,
+                    priorDelivered = prior,
+                    appLimited = false,
+                    rtt = 0.050
+                ),
+                inflight = (bw * 0.050 * 2.0).toInt()
+            )
+            assertTrue(bbr.currentPacingGain <= 1.25 + 1e-9, "pacingGain must never exceed 1.25, got ${bbr.currentPacingGain}")
+            assertTrue(bbr.currentCwndGain <= 2.0 + 1e-9, "cwndGain must never exceed 2.0, got ${bbr.currentCwndGain}")
+            if (bbr.currentPacingGain > 1.0) {
+                probeUpSteps += 1
+            } else {
+                break
+            }
+        }
+        assertEquals(3, probeUpSteps, "Continuous PROBE_UP must allow exactly 3 streak extensions before draining")
+        assertEquals(0.75, bbr.currentPacingGain, 1e-9, "Must transition to 0.75x drain after streak cap")
+
+        // 2. Loss guard: even with >=15% BW jump, any round loss aborts continuous PROBE_UP immediately
+        guard = 0
+        while (bbr.currentPacingGain <= 1.0 && guard < 12) {
+            now += 60_000_000L
+            val prior = delivered
+            delivered += (bw * 0.060).toLong()
+            bbr.onAck(
+                now,
+                delivered,
+                com.theslugger.tsubasa.stream.StreamBBR.RateSample(
+                    rate = bw,
+                    priorDelivered = prior,
+                    appLimited = false,
+                    rtt = 0.050
+                ),
+                inflight = (bw * 0.050).toInt()
+            )
+            guard += 1
+        }
+        assertEquals(1.25, bbr.currentPacingGain, 1e-9)
+        bbr.fateOf(1, 1200, lost = true)
+        bw *= 1.30
+        now += 60_000_000L
+        val priorLoss = delivered
+        delivered += (bw * 0.060).toLong()
+        bbr.onAck(
+            now,
+            delivered,
+            com.theslugger.tsubasa.stream.StreamBBR.RateSample(
+                rate = bw,
+                priorDelivered = priorLoss,
+                appLimited = false,
+                rtt = 0.050
+            ),
+            inflight = (bw * 0.050 * 2.0).toInt()
+        )
+        assertEquals(0.75, bbr.currentPacingGain, 1e-9, "PROBE_UP must stop and drain when round loss occurred")
+
+        // 3. Spurious loss rollback via undoLost clears false congested lock
+        val b2 = com.theslugger.tsubasa.stream.StreamBBR(1200, now)
+        b2.fateOf(0, 70_000, lost = false) // fold phase 0 at 0% loss
+        assertFalse(b2.isCongested)
+        // Simulate 10 packets (12000B) falsely declared lost during cruise + 60000B delivered -> folds congested=true
+        for (i in 0 until 10) b2.fateOf(1, 1200, lost = true)
+        b2.fateOf(1, 60_000, lost = false)
+        assertTrue(b2.isCongested, "Expected congested=true after false loss burst")
+        // Roll back the 10 false losses
+        for (i in 0 until 10) b2.undoLost(1, 1200)
+        assertFalse(b2.isCongested, "undoLost must clear false congested lock")
+    }
+
+    @Test
+    fun pathSetPreventsKeepalivePingPongAndEnforcesSteadyCooldown() {
+        val ps = com.theslugger.tsubasa.link.PathSet()
+        val ests = Array(com.theslugger.tsubasa.crypto.TsubasaCrypto.MAX_PATHS) {
+            com.theslugger.tsubasa.link.PathEstimator(minLossPackets = 20.0)
+        }
+        var now = 10_000_000_000L
+        ps.openPaths(4, now)
+
+        val nextNum = LongArray(4)
+        val recvPkts = LongArray(4)
+        val recvBytes = LongArray(4)
+        fun feedPath(path: Int, count: Int, dropEvery: Int, isData: Boolean, tNanos: Long) {
+            if (isData) ps.noteDataActivity(tNanos)
+            val pktBytes = if (isData) 1360 else 46
+            if (nextNum[path] == 0L) {
+                nextNum[path] = 1L
+                recvPkts[path] = 1L
+                recvBytes[path] = pktBytes.toLong()
+                ests[path].onSend(1L, pktBytes, tNanos - 50_000_000L)
+                ps.noteSend(path, tNanos - 50_000_000L, isData = isData)
+                ests[path].onAck(
+                    com.theslugger.tsubasa.link.PathEstimator.AckReport(
+                        ctr = 1L,
+                        number = 1L,
+                        packets = 1L,
+                        bytes = pktBytes.toLong(),
+                        recvAtMicros = (tNanos - 30_000_000L) / 1000L,
+                        holdMicros = 0L
+                    ),
+                    tNanos - 10_000_000L
+                )
+            }
+            for (i in 0 until count) {
+                nextNum[path] += 1L
+                val ctr = nextNum[path]
+                val t = tNanos + i * 100_000L
+                ests[path].onSend(ctr, pktBytes, t)
+                ps.noteSend(path, t, isData = isData)
+                if (dropEvery <= 0 || (i % dropEvery) != 0) {
+                    recvPkts[path] += 1L
+                    recvBytes[path] += pktBytes.toLong()
+                }
+            }
+            val lastCtr = nextNum[path]
+            val ackTime = tNanos + count * 100_000L + 20_000_000L
+            ests[path].onAck(
+                com.theslugger.tsubasa.link.PathEstimator.AckReport(
+                    ctr = lastCtr,
+                    number = lastCtr,
+                    packets = recvPkts[path],
+                    bytes = recvBytes[path],
+                    recvAtMicros = ackTime / 1000L,
+                    holdMicros = 0L
+                ),
+                ackTime
+            )
+            ps.pathAcked(path, ests, ackTime)
+        }
+
+        // 1. Path 0 carries real data with 10% loss; Paths 1-3 carry ONLY 46B keepalives with 0% loss.
+        feedPath(0, 40, dropEvery = 10, isData = true, tNanos = now)
+        for (p in 1..3) {
+            feedPath(p, 40, dropEvery = 0, isData = false, tNanos = now + 300_000_000L)
+        }
+        assertEquals(0, ps.pickSteady(), "Keepalive-only idle paths must NOT evict live data-carrying steady path")
+        assertTrue(ps.activeIDs().contains(0), "Data-carrying Path 0 must remain in active set")
+
+        // 2. Once Path 1 carries real data with 0% loss while Path 0 has ~15% loss, steady switches 0 -> 1.
+        now += 1_000_000_000L
+        feedPath(0, 60, dropEvery = 5, isData = true, tNanos = now)
+        feedPath(1, 60, dropEvery = 0, isData = true, tNanos = now + 300_000_000L)
+        assertEquals(1, ps.pickSteady(), "Data-proven Path 1 should take over steady from degraded Path 0")
+
+        // 3. Within < 10s cooldown (+4s), Path 1 degrades to 20% loss while Path 0 recovers to 0% (both alive):
+        //    steady MUST stay on 1 until >= 10s cooldown elapses!
+        now += 4_000_000_000L
+        feedPath(0, 200, dropEvery = 0, isData = true, tNanos = now)
+        feedPath(1, 200, dropEvery = 4, isData = true, tNanos = now + 300_000_000L)
+        assertEquals(1, ps.pickSteady(), "Steady path must respect >=10s cooldown when current path is alive")
+
+        // 4. After >= 10s cooldown (+7s more => +11s total), steady switches cleanly back to Path 0.
+        now += 7_000_000_000L
+        feedPath(0, 80, dropEvery = 0, isData = true, tNanos = now)
+        feedPath(1, 80, dropEvery = 4, isData = true, tNanos = now + 300_000_000L)
+        assertEquals(0, ps.pickSteady(), "Steady path should switch after >=10s cooldown expires")
+
+        // 5. Immediately (+1s, well inside 10s cooldown), Path 0 goes DEAD -> must switch away immediately!
+        now += 1_000_000_000L
+        ps.noteDataActivity(now)
+        for (i in 0 until com.theslugger.tsubasa.link.PathSet.DEAD_PACKETS.toInt()) {
+            ps.noteSend(0, now, isData = true)
+        }
+        val afterDead = now + ((com.theslugger.tsubasa.link.PathSet.DEAD_AFTER_SECONDS + 1.0) * 1e9).toLong()
+        ps.noteDataActivity(afterDead)
+        feedPath(1, 30, dropEvery = 0, isData = true, tNanos = afterDead)
+        assertTrue(ps.pickSteady() != 0, "Dead steady path must fail over immediately, bypassing 10s cooldown")
+    }
+
+    @Test
+    fun streamConnOooCapGapAckThrottleAndSpuriousLossRollback() {
+        val connBig = com.theslugger.tsubasa.stream.StreamConn(
+            com.theslugger.tsubasa.stream.StreamConfig(
+                send = { true },
+                maxPacket = { 1200 },
+                streamWindow = 12L shl 20,
+                connWindow = 24L shl 20,
+                idleTimeoutSeconds = 0.0,
+                keepaliveSeconds = 0.0
+            )
+        )
+        try {
+            val sBig = connBig.open("window.test:443")
+            assertTrue(
+                sBig.oooCap.toLong() >= connBig.cfg.streamWindow,
+                "oooCap (${sBig.oooCap}) must be >= streamWindow (${connBig.cfg.streamWindow})"
+            )
+            sBig.close()
+        } finally {
+            connBig.close()
+        }
+
+        val conn = com.theslugger.tsubasa.stream.StreamConn(
+            com.theslugger.tsubasa.stream.StreamConfig(
+                send = { true },
+                maxPacket = { 1200 },
+                idleTimeoutSeconds = 0.0,
+                keepaliveSeconds = 0.0
+            )
+        )
+        try {
+            val s = conn.open("jitter.test:443")
+            assertTrue(
+                s.oooCap.toLong() >= conn.cfg.streamWindow,
+                "default oooCap (${s.oooCap}) must be >= streamWindow (${conn.cfg.streamWindow})"
+            )
+            conn.runOnLoopForTest {
+                // 1. Gap immediate ACK throttling: reordered packets arriving 0.2ms apart must not set ackNow every packet.
+                fun pingPkt(pn: Long): ByteArray {
+                    val b = com.theslugger.tsubasa.stream.StreamByteBuf(16)
+                    com.theslugger.tsubasa.stream.StreamWireCodec.appendUvarint(b, pn)
+                    b.appendByte(com.theslugger.tsubasa.stream.StreamFrameType.PING.code.toInt())
+                    return b.toByteArray()
+                }
+                var t = 10_000_000_000L
+                conn.onPacket(pingPkt(1L), t)
+                assertFalse(conn.ackNow, "in-order first packet should not set ackNow")
+
+                var immediateAcks = 0
+                for (pn in longArrayOf(3L, 2L, 5L, 4L, 7L, 6L)) {
+                    t += 200_000L // 0.2ms apart (< 2ms gap cooldown)
+                    conn.ackNow = false
+                    conn.onPacket(pingPkt(pn), t)
+                    if (conn.ackNow) immediateAcks += 1
+                }
+                assertEquals(1, immediateAcks, "Jitter gap/late packets within 2ms cooldown must fire at most 1 immediate ACK")
+
+                // 2. Spurious loss rollback: declare pn=1 lost via detectLost, then ACK pn=1 -> rolls back tailLossEWMA & BBR
+                val t2 = t + 100_000_000L
+                conn.srtt = 0.050
+                conn.minRTT = 0.050
+                conn.haveAcked = true
+                conn.unacked.clear()
+                conn.unackedHead = 0
+                conn.tailLossEWMA = 0.0
+                conn.tailLossSeen = 0
+                for (pn in 1L..5L) {
+                    conn.unacked.add(
+                        com.theslugger.tsubasa.stream.StreamConn.SentPacket(
+                            pn = pn,
+                            atNanos = t2,
+                            size = 1200,
+                            frames = emptyList(),
+                            phase = 1
+                        )
+                    )
+                    conn.inflight += 1200
+                }
+                conn.largestAcked = 4L // 1 + PACKET_THRESH(3) => declares pn=1 lost
+                conn.detectLost(t2 + 5_000_000L)
+                assertTrue(conn.tailLossEWMA > 0.5, "Expected tailLossEWMA spiked after loss declaration, got ${conn.tailLossEWMA}")
+
+                // Deliver ACK for pn=1 (confirmed spurious loss!)
+                val ackBuf = com.theslugger.tsubasa.stream.StreamByteBuf(32)
+                com.theslugger.tsubasa.stream.StreamWireCodec.appendUvarint(ackBuf, 100L)
+                com.theslugger.tsubasa.stream.StreamWireCodec.appendAck(
+                    ackBuf,
+                    listOf(com.theslugger.tsubasa.stream.StreamAckRange(1L, 1L)),
+                    0L
+                )
+                conn.onPacket(ackBuf.toByteArray(), t2 + 10_000_000L)
+                assertTrue(
+                    conn.tailLossEWMA < 1e-9,
+                    "Expected tailLossEWMA rolled back to 0.0 on spurious loss, got ${conn.tailLossEWMA}"
+                )
+            }
+            s.close()
+        } finally {
+            conn.close()
+        }
+    }
 }

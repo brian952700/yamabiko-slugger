@@ -41,6 +41,8 @@ internal class PathSet {
         private const val JOIN_DOUBT = 1.5
         private const val BUSY_FOR_SECONDS = 2.0
         private const val EVAL_EVERY_SECONDS = 0.250
+        private const val DATA_SAMPLE_WINDOW_SECONDS = 15.0
+        const val STEADY_COOLDOWN_SECONDS = 10.0
     }
 
     private class PathSend {
@@ -50,6 +52,7 @@ internal class PathSet {
         var ackedSent = 0L
         var sent = 0L
         var lastSendNanos: Long? = null
+        var lastDataSendNanos: Long? = null
         var unackedSinceNanos: Long? = null
     }
 
@@ -57,6 +60,7 @@ internal class PathSet {
     private val send = Array(TsubasaCrypto.MAX_PATHS) { PathSend() }.apply { this[0].open = true }
     private var active = intArrayOf(0)
     private var steady = 0
+    private var lastSteadySwitchNanos: Long? = null
     private var turn = 0
     private var multi = false
     private val heard = BooleanArray(TsubasaCrypto.MAX_PATHS)
@@ -108,10 +112,11 @@ internal class PathSet {
         lastDataNanos = nowNanos
     }
 
-    fun noteSend(path: Int, nowNanos: Long = System.nanoTime()) = lock.withLock {
+    fun noteSend(path: Int, nowNanos: Long = System.nanoTime(), isData: Boolean = false) = lock.withLock {
         val s = send[path]
         s.sent += 1L
         s.lastSendNanos = nowNanos
+        if (isData) s.lastDataSendNanos = nowNanos
         if (s.unackedSinceNanos == null) s.unackedSinceNanos = nowNanos
     }
 
@@ -205,7 +210,8 @@ internal class PathSet {
         val n: Double,
         val known: Boolean,
         val rtt: Double,
-        val dead: Boolean
+        val dead: Boolean,
+        val hasData: Boolean
     ) {
         val atBest: Double
             get() = if (n > 0.0) loss - JOIN_DOUBT * sqrt(loss * (1.0 - loss) / n) else loss
@@ -214,6 +220,11 @@ internal class PathSet {
     private fun deadLocked(s: PathSend, nowNanos: Long): Boolean {
         val since = s.unackedSinceNanos ?: return false
         return (s.sent - s.ackedSent) >= DEAD_PACKETS && (nowNanos - since) * 1e-9 > DEAD_AFTER_SECONDS
+    }
+
+    private fun hasRecentDataLocked(s: PathSend, nowNanos: Long): Boolean {
+        val lds = s.lastDataSendNanos ?: return false
+        return (nowNanos - lds) * 1e-9 < DATA_SAMPLE_WINDOW_SECONDS
     }
 
     private fun evaluateLocked(estimators: Array<PathEstimator>, nowNanos: Long) {
@@ -236,27 +247,49 @@ internal class PathSet {
                     n = samples,
                     known = lossKnown && samples >= JOIN_SAMPLES,
                     rtt = estimators[i].minRTTSeconds(),
-                    dead = deadLocked(send[i], nowNanos)
+                    dead = deadLocked(send[i], nowNanos),
+                    hasData = hasRecentDataLocked(send[i], nowNanos)
                 )
             )
         }
         active = choose(cands, active)
-        steadyLocked(cands)
+        steadyLocked(cands, nowNanos)
     }
 
-    private fun steadyLocked(cands: List<Candidate>) {
-        if (active.contains(steady)) return
-        var best = active[0]
+    private fun steadyLocked(cands: List<Candidate>, nowNanos: Long) {
+        val cur = cands.firstOrNull { it.id == steady }
+        val curDead = cur?.dead ?: true
+        if (!curDead) {
+            if (active.contains(steady)) return
+            val lastSw = lastSteadySwitchNanos
+            if (lastSw != null && (nowNanos - lastSw) * 1e-9 < STEADY_COOLDOWN_SECONDS) {
+                return
+            }
+        }
+        // Never allow a keepalive-only (no data samples) path to evict a live data-carrying steady path.
+        val requireData = !curDead && (cur?.hasData == true)
+        var best = -1
         var bestCand: Candidate? = null
         for (c in cands) {
-            if (!active.contains(c.id) || !c.known) continue
+            if (!active.contains(c.id) || c.dead || !c.known) continue
+            if (requireData && !c.hasData) continue
             val prev = bestCand
-            if (prev == null || c.loss < prev.loss || (c.loss == prev.loss && c.rtt < prev.rtt)) {
+            val isBetter = prev == null ||
+                (c.hasData != prev.hasData && c.hasData) ||
+                (c.hasData == prev.hasData && (c.loss < prev.loss || (c.loss == prev.loss && c.rtt < prev.rtt)))
+            if (isBetter) {
                 best = c.id
                 bestCand = c
             }
         }
-        steady = best
+        if (best < 0) {
+            if (requireData) return
+            best = cands.firstOrNull { active.contains(it.id) && !it.dead }?.id ?: active[0]
+        }
+        if (best != steady) {
+            steady = best
+            lastSteadySwitchNanos = nowNanos
+        }
     }
 
     private fun choose(cands: List<Candidate>, current: IntArray): IntArray {
@@ -270,17 +303,28 @@ internal class PathSet {
             if (firstAlive != null) return intArrayOf(firstAlive.id)
             return current
         }
+        // Compare data-carrying paths against the best data-carrying path so idle 46B keepalive
+        // paths (0% loss) never evict a live path carrying real data traffic.
+        val dataBest = measured.firstOrNull { it.hasData }
         val best = measured[0]
-        val margin = maxOf(LOSS_MARGIN_ABS, LOSS_MARGIN_REL * best.loss)
         val out = ArrayList<Int>()
         out.add(best.id)
         for (i in 1 until measured.size) {
             val c = measured[i]
             val isCur = current.contains(c.id)
-            val lossLimit = if (isCur) 2.0 * margin else margin
+            val ref = if (c.hasData && dataBest != null) dataBest else best
+            val refMargin = maxOf(LOSS_MARGIN_ABS, LOSS_MARGIN_REL * ref.loss)
+            val lossLimit = if (isCur) 2.0 * refMargin else refMargin
             val rttLimit = if (isCur) RTT_STAY_SECONDS else RTT_JOIN_SECONDS
-            if (c.atBest <= best.loss + lossLimit && c.rtt <= best.rtt + rttLimit) {
+            if (c.id == ref.id || (c.atBest <= ref.loss + lossLimit && c.rtt <= ref.rtt + rttLimit)) {
                 out.add(c.id)
+            }
+        }
+        if (dataBest == null) {
+            for (c in cands) {
+                if (c.hasData && !c.dead && current.contains(c.id) && !out.contains(c.id)) {
+                    out.add(c.id)
+                }
             }
         }
         out.sort()

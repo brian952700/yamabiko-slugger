@@ -729,9 +729,17 @@ impl StreamByteQueue {
 
 // MARK: - Adaptive Reordering Tolerance (mirrors `internal/stream/reorder.go`)
 
+#[derive(Clone, Copy, Default)]
+struct ReorderSlot {
+    pn_plus_one: u64, // 0 = empty slot
+    phase: u8,
+    size: usize,
+    copied: bool,
+}
+
 pub struct StreamReorderTracker {
     widen: usize,
-    recent: [u64; 64],
+    recent: [ReorderSlot; 64],
     next_idx: usize,
     quiet_from: Instant,
 }
@@ -743,7 +751,7 @@ impl StreamReorderTracker {
     pub fn new(now: Instant) -> Self {
         Self {
             widen: 0,
-            recent: [0u64; 64],
+            recent: [ReorderSlot::default(); 64],
             next_idx: 0,
             quiet_from: now,
         }
@@ -760,33 +768,62 @@ impl StreamReorderTracker {
     }
 
     pub fn declared(&mut self, pn: u64, repairable: bool) {
+        self.declared_meta(pn, repairable, 3, 0, false);
+    }
+
+    pub fn declared_meta(
+        &mut self,
+        pn: u64,
+        repairable: bool,
+        phase: u8,
+        size: usize,
+        copied: bool,
+    ) {
         if repairable {
             return;
         }
-        self.recent[self.next_idx] = pn.wrapping_add(1); // 0 = empty slot
+        self.recent[self.next_idx] = ReorderSlot {
+            pn_plus_one: pn.wrapping_add(1),
+            phase,
+            size,
+            copied,
+        };
         self.next_idx = (self.next_idx + 1) % self.recent.len();
     }
 
     pub fn covered(&mut self, pn: u64) {
         let target = pn.wrapping_add(1);
         for slot in self.recent.iter_mut() {
-            if *slot == target {
-                *slot = 0;
+            if slot.pn_plus_one == target {
+                *slot = ReorderSlot::default();
             }
         }
     }
 
     pub fn acked(&mut self, ranges: &[StreamAckRange], now: Instant) -> usize {
+        self.acked_with(ranges, now, |_, _, _| {})
+    }
+
+    pub fn acked_with<F>(&mut self, ranges: &[StreamAckRange], now: Instant, mut on_spurious: F) -> usize
+    where
+        F: FnMut(u8, usize, bool),
+    {
         let mut n = 0usize;
         for slot in self.recent.iter_mut() {
-            let v = *slot;
+            let v = slot.pn_plus_one;
             if v == 0 || !StreamWireCodec::in_ranges(ranges, v - 1) {
                 continue;
             }
-            *slot = 0;
+            let phase = slot.phase;
+            let size = slot.size;
+            let copied = slot.copied;
+            *slot = ReorderSlot::default();
             n += 1;
             self.widen = (self.widen + 1).min(Self::MAX_WIDEN);
             self.quiet_from = now;
+            if size > 0 {
+                on_spurious(phase, size, copied);
+            }
         }
         n
     }

@@ -416,10 +416,16 @@ func (l *Link) sealOn(path uint8, pl []byte) []byte {
 	wire := l.sess.SealPath(path, pl)
 	now := time.Now()
 	l.paths[path].est.OnSend(binary.BigEndian.Uint64(wire[4:12]), len(wire), now)
-	if len(pl) > 0 && frame.Type(pl[0]) != frame.TypeAck {
-		// A report calls for no report back, so it says nothing about whether the
-		// path still answers: only the rest is counted as sent and awaiting one.
-		l.ps.noteSend(path, now)
+	if len(pl) > 0 {
+		ft := frame.Type(pl[0])
+		if ft != frame.TypeAck {
+			// A report calls for no report back, so it says nothing about whether the
+			// path still answers: only the rest is counted as sent and awaiting one.
+			isData := ft == frame.TypeData || ft == frame.TypeFrag ||
+				ft == frame.TypeFecData || ft == frame.TypeFecDataR ||
+				ft == frame.TypeFecRepair || ft == frame.TypeStream
+			l.ps.noteSend(path, now, isData)
+		}
 	}
 	return wire
 }
@@ -598,6 +604,14 @@ func (l *Link) MaxStreamPayload() int {
 // clear of the forbidden window. It bypasses FEC and the resequencing of
 // application datagrams: the stream layer repairs and orders its own.
 func (l *Link) EncodeStream(token uint32, pkt []byte) ([]byte, error) {
+	return l.EncodeStreamOn(l.ps.pickSteady(), token, pkt)
+}
+
+// EncodeStreamOn seals one stream-layer packet pinned to path when that path
+// is open and alive, falling back to pickSteady otherwise. This allows
+// multi-path stream sharding where each client StreamConn stays on one 5-tuple
+// without per-packet reordering.
+func (l *Link) EncodeStreamOn(path uint8, token uint32, pkt []byte) ([]byte, error) {
 	if l.PQPending() {
 		return nil, ErrNotReady
 	}
@@ -613,8 +627,12 @@ func (l *Link) EncodeStream(token uint32, pkt []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	l.ps.lastData.Store(time.Now().UnixNano())
-	return l.sealOn(l.ps.pickSteady(), f), nil
+	now := time.Now()
+	l.ps.lastData.Store(now.UnixNano())
+	if !l.ps.isPathUsable(path, now) {
+		path = l.ps.pickSteady()
+	}
+	return l.sealOn(path, f), nil
 }
 
 // tryEmbedLocked attaches the front pending repair to a source as a FECDATAR,

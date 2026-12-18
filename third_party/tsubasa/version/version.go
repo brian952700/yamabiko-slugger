@@ -18,7 +18,7 @@ import (
 // What two ends need in common is not this but the wire protocol version they
 // settle on in the handshake (crypto.Version): releases that speak the same one
 // work together whatever their own numbers.
-var Version = "1.2.7-yamabiko"
+var Version = "1.2.8-yamabiko"
 
 // String is the line a command prints for -version.
 func String(command string) string {

@@ -409,6 +409,7 @@ struct PathSend {
     acked_sent: u64,
     sent: u64,
     last_send: Option<Instant>,
+    last_data_send: Option<Instant>,
     unacked_since: Option<Instant>,
 }
 
@@ -416,6 +417,7 @@ struct PathSetState {
     send: Vec<PathSend>,
     active: Vec<u8>,
     steady: u8,
+    last_steady_switch: Option<Instant>,
     turn: u32,
     multi: bool,
     heard: [bool; MAX_PATHS],
@@ -443,6 +445,8 @@ impl PathSet {
     const JOIN_DOUBT: f64 = 1.5;
     const BUSY_FOR_S: f64 = 2.0;
     const EVAL_EVERY_S: f64 = 0.250;
+    const DATA_SAMPLE_WINDOW_S: f64 = 15.0;
+    const STEADY_COOLDOWN_S: f64 = 10.0;
 
     fn new() -> Self {
         let mut send = vec![PathSend::default(); MAX_PATHS];
@@ -452,6 +456,7 @@ impl PathSet {
                 send,
                 active: vec![0],
                 steady: 0,
+                last_steady_switch: None,
                 turn: 0,
                 multi: false,
                 heard: [false; MAX_PATHS],
@@ -516,11 +521,14 @@ impl PathSet {
         st.last_data = Some(now);
     }
 
-    fn note_send(&self, path: u8, now: Instant) {
+    fn note_send(&self, path: u8, now: Instant, is_data: bool) {
         let mut st = self.state.lock();
         let s = &mut st.send[path as usize];
         s.sent = s.sent.wrapping_add(1);
         s.last_send = Some(now);
+        if is_data {
+            s.last_data_send = Some(now);
+        }
         if s.unacked_since.is_none() {
             s.unacked_since = Some(now);
         }
@@ -630,6 +638,11 @@ impl PathSet {
             && now.saturating_duration_since(since).as_secs_f64() > Self::DEAD_AFTER_S
     }
 
+    fn has_recent_data_locked(s: &PathSend, now: Instant) -> bool {
+        s.last_data_send
+            .is_some_and(|t| now.saturating_duration_since(t).as_secs_f64() < Self::DATA_SAMPLE_WINDOW_S)
+    }
+
     fn evaluate_locked(st: &mut PathSetState, estimators: &[PathEstimator], now: Instant) {
         if !st.multi {
             return;
@@ -662,6 +675,7 @@ impl PathSet {
                 known: loss_known && samples >= Self::JOIN_SAMPLES,
                 rtt: estimators[i].min_rtt_s(),
                 dead: Self::dead_locked(s, now),
+                has_data: Self::has_recent_data_locked(s, now),
             });
         }
 
@@ -677,7 +691,7 @@ impl PathSet {
             } else if let Some(first) = cands.iter().find(|c| !c.dead) {
                 st.active = vec![first.id];
             }
-            Self::steady_locked(st, &cands);
+            Self::steady_locked(st, &cands, now);
             return;
         }
         measured.sort_by(|a, b| {
@@ -686,46 +700,99 @@ impl PathSet {
                 .then_with(|| a.rtt.total_cmp(&b.rtt))
                 .then_with(|| a.id.cmp(&b.id))
         });
+        // Compare data-carrying paths against the best data-carrying path so idle 46B keepalive
+        // paths (0% loss) never evict a live path carrying real data traffic.
+        let data_best = measured.iter().copied().find(|c| c.has_data);
         let best = measured[0];
-        let margin = Self::LOSS_MARGIN_ABS.max(Self::LOSS_MARGIN_REL * best.loss);
         let mut out = vec![best.id];
         for c in &measured[1..] {
             let is_cur = st.active.contains(&c.id);
-            let loss_limit = if is_cur { 2.0 * margin } else { margin };
+            let reference = if c.has_data {
+                data_best.unwrap_or(best)
+            } else {
+                best
+            };
+            let ref_margin = Self::LOSS_MARGIN_ABS.max(Self::LOSS_MARGIN_REL * reference.loss);
+            let loss_limit = if is_cur { 2.0 * ref_margin } else { ref_margin };
             let rtt_limit = if is_cur {
                 Self::RTT_STAY_S
             } else {
                 Self::RTT_JOIN_S
             };
-            if c.at_best() <= best.loss + loss_limit && c.rtt <= best.rtt + rtt_limit {
+            if c.id == reference.id
+                || (c.at_best() <= reference.loss + loss_limit
+                    && c.rtt <= reference.rtt + rtt_limit)
+            {
                 out.push(c.id);
+            }
+        }
+        if data_best.is_none() {
+            for c in &cands {
+                if c.has_data && !c.dead && st.active.contains(&c.id) && !out.contains(&c.id) {
+                    out.push(c.id);
+                }
             }
         }
         out.sort();
         st.active = out;
-        Self::steady_locked(st, &cands);
+        Self::steady_locked(st, &cands, now);
     }
 
-    fn steady_locked(st: &mut PathSetState, cands: &[Cand]) {
-        if st.active.contains(&st.steady) {
-            return;
+    fn steady_locked(st: &mut PathSetState, cands: &[Cand], now: Instant) {
+        let cur = cands.iter().find(|c| c.id == st.steady);
+        let cur_dead = cur.is_none_or(|c| c.dead);
+        if !cur_dead {
+            if st.active.contains(&st.steady) {
+                return;
+            }
+            if st
+                .last_steady_switch
+                .is_some_and(|t| now.saturating_duration_since(t).as_secs_f64() < Self::STEADY_COOLDOWN_S)
+            {
+                return;
+            }
         }
-        let mut best = st.active[0];
+        // Never allow a keepalive-only (no data samples) path to evict a live data-carrying steady path.
+        let require_data = !cur_dead && cur.is_some_and(|c| c.has_data);
+        let mut best: Option<u8> = None;
         let mut best_cand: Option<&Cand> = None;
         for c in cands {
-            if !st.active.contains(&c.id) || !c.known {
+            if !st.active.contains(&c.id) || c.dead || !c.known {
+                continue;
+            }
+            if require_data && !c.has_data {
                 continue;
             }
             let is_better = match best_cand {
                 None => true,
-                Some(bc) => c.loss < bc.loss || (c.loss == bc.loss && c.rtt < bc.rtt),
+                Some(bc) => {
+                    (c.has_data != bc.has_data && c.has_data)
+                        || (c.has_data == bc.has_data
+                            && (c.loss < bc.loss || (c.loss == bc.loss && c.rtt < bc.rtt)))
+                }
             };
             if is_better {
-                best = c.id;
+                best = Some(c.id);
                 best_cand = Some(c);
             }
         }
-        st.steady = best;
+        let chosen = match best {
+            Some(id) => id,
+            None => {
+                if require_data {
+                    return;
+                }
+                cands
+                    .iter()
+                    .find(|c| st.active.contains(&c.id) && !c.dead)
+                    .map(|c| c.id)
+                    .unwrap_or(st.active[0])
+            }
+        };
+        if chosen != st.steady {
+            st.steady = chosen;
+            st.last_steady_switch = Some(now);
+        }
     }
 }
 
@@ -736,6 +803,7 @@ struct Cand {
     known: bool,
     rtt: f64,
     dead: bool,
+    has_data: bool,
 }
 
 impl Cand {
@@ -1114,8 +1182,21 @@ impl TsubasaLink {
             wire[4], wire[5], wire[6], wire[7], wire[8], wire[9], wire[10], wire[11],
         ]);
         self.estimators[path as usize].on_send(ctr, wire.len(), now);
-        if payload.first().copied() != Some(FrameType::Ack as u8) {
-            self.path_set.note_send(path, now);
+        if let Some(&first) = payload.first() {
+            if first != FrameType::Ack as u8 {
+                let is_data = matches!(
+                    FrameType::from_u8(first),
+                    Some(
+                        FrameType::Data
+                            | FrameType::Frag
+                            | FrameType::FecData
+                            | FrameType::FecDataR
+                            | FrameType::FecRepair
+                            | FrameType::Stream
+                    )
+                );
+                self.path_set.note_send(path, now, is_data);
+            }
         }
         wire
     }
@@ -2412,5 +2493,107 @@ mod tests {
         }
         assert_eq!(invented, 0, "invented {invented} phantom windows at 20% loss");
         assert!(answered >= runs * 9 / 10);
+    }
+
+    #[test]
+    fn path_set_prevents_keepalive_ping_pong_and_enforces_cooldown() {
+        let ps = PathSet::new();
+        let ests: Vec<PathEstimator> = (0..MAX_PATHS).map(|_| PathEstimator::new()).collect();
+        let base = Instant::now();
+        let mut now = base + Duration::from_secs(1);
+        ps.open_paths(4, now);
+
+        let mut next_num = [0u64; 4];
+        let mut recv_pkts = [0u64; 4];
+        let mut recv_bytes = [0u64; 4];
+
+        let mut feed_path = |path: usize, count: usize, drop_every: usize, is_data: bool, t: Instant| {
+            if is_data {
+                ps.note_data_activity(t);
+            }
+            let pkt_bytes = if is_data { 1360usize } else { 46usize };
+            if next_num[path] == 0 {
+                next_num[path] = 1;
+                recv_pkts[path] = 1;
+                recv_bytes[path] = pkt_bytes as u64;
+                let seed_send = t - Duration::from_millis(50);
+                ests[path].on_send(1, pkt_bytes, seed_send);
+                ps.note_send(path as u8, seed_send, is_data);
+                let seed_ack = t - Duration::from_millis(10);
+                ests[path].on_ack(
+                    AckReport {
+                        ctr: 1,
+                        number: 1,
+                        packets: 1,
+                        bytes: pkt_bytes as u64,
+                        recv_at_micros: seed_ack.duration_since(base).as_micros() as u64,
+                        hold_micros: 0,
+                    },
+                    seed_ack,
+                );
+            }
+            for i in 0..count {
+                next_num[path] += 1;
+                let ctr = next_num[path];
+                let st = t + Duration::from_micros((i as u64) * 100);
+                ests[path].on_send(ctr, pkt_bytes, st);
+                ps.note_send(path as u8, st, is_data);
+                if drop_every == 0 || (i % drop_every) != 0 {
+                    recv_pkts[path] += 1;
+                    recv_bytes[path] += pkt_bytes as u64;
+                }
+            }
+            let last_ctr = next_num[path];
+            let ack_t = t + Duration::from_micros((count as u64) * 100) + Duration::from_millis(20);
+            ests[path].on_ack(
+                AckReport {
+                    ctr: last_ctr,
+                    number: last_ctr,
+                    packets: recv_pkts[path],
+                    bytes: recv_bytes[path],
+                    recv_at_micros: ack_t.duration_since(base).as_micros() as u64,
+                    hold_micros: 0,
+                },
+                ack_t,
+            );
+            ps.path_acked(path as u8, &ests, ack_t);
+        };
+
+        // 1. Path 0 carries real data (10% loss); Paths 1-3 carry only 46B keepalives (0% loss).
+        feed_path(0, 80, 10, true, now);
+        for p in 1..4 {
+            feed_path(p, 80, 0, false, now + Duration::from_millis(300));
+        }
+        assert_eq!(ps.pick_steady(), 0, "keepalive-only paths must not evict data steady path");
+        assert!(ps.active_ids().contains(&0), "data Path 0 must remain active");
+
+        // 2. Data-proven Path 1 (0% loss) takes over from degraded Path 0 (20% loss).
+        now += Duration::from_secs(1);
+        feed_path(0, 120, 5, true, now);
+        feed_path(1, 120, 0, true, now + Duration::from_millis(300));
+        assert_eq!(ps.pick_steady(), 1, "data-proven Path 1 should become steady");
+
+        // 3. Within < 10s cooldown (+4s), Path 1 degrades while Path 0 recovers (both alive): must hold Path 1.
+        now += Duration::from_secs(4);
+        feed_path(0, 300, 0, true, now);
+        feed_path(1, 300, 4, true, now + Duration::from_millis(300));
+        assert_eq!(ps.pick_steady(), 1, "must hold steady path during 10s cooldown");
+
+        // 4. After >= 10s cooldown (+7s more => +11s total), steady switches cleanly back to Path 0.
+        now += Duration::from_secs(7);
+        feed_path(0, 160, 0, true, now);
+        feed_path(1, 160, 4, true, now + Duration::from_millis(300));
+        assert_eq!(ps.pick_steady(), 0, "must switch after 10s cooldown elapses");
+
+        // 5. Dead steady path immediately fails over even within < 10s cooldown.
+        now += Duration::from_secs(1);
+        ps.note_data_activity(now);
+        for _ in 0..PathSet::DEAD_PACKETS {
+            ps.note_send(0, now, true);
+        }
+        let after_dead = now + Duration::from_secs_f64(PathSet::DEAD_AFTER_S + 1.0);
+        ps.note_data_activity(after_dead);
+        feed_path(1, 80, 0, true, after_dead);
+        assert_ne!(ps.pick_steady(), 0, "dead steady path must fail over immediately");
     }
 }

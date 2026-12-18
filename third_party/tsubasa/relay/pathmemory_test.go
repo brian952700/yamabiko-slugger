@@ -82,3 +82,30 @@ func TestPathMemoryKeepsTheLossThatWasSeen(t *testing.T) {
 		t.Fatalf("random loss 15%%, 18%% of packets lost: remembered %+v", r)
 	}
 }
+
+// Low/stalled exits (e.g. 0.91 Mbps) must not poison CGNAT /24 & /16 memory,
+// and a slower session on another IP must not overwrite a faster shared prefix.
+func TestPathMemoryIgnoresLowRateAndProtectsCGNATPrefixes(t *testing.T) {
+	s := &Server{}
+	k := &serverKey{}
+	now := time.Unix(2_000_000, 0)
+	// 0.91 Mbps (~114 KB/s) stalled sample is ignored completely.
+	s.rememberPath(k, netip.MustParseAddr("198.51.100.10"), rstream.Stats{
+		Filled: true, Bandwidth: 114 << 10, MinRTT: 80 * time.Millisecond,
+	}, now)
+	if r, _ := s.recallPath(k, netip.MustParseAddr("198.51.100.10"), now); r != nil {
+		t.Fatalf("tiny stalled rate should not be remembered, got %+v", r)
+	}
+	// Fast 100 Mbps (12.5 MB/s) measurement populates /32, /24, /16.
+	s.rememberPath(k, netip.MustParseAddr("198.51.100.10"), rstream.Stats{
+		Filled: true, Bandwidth: 12.5e6, MinRTT: 80 * time.Millisecond,
+	}, now)
+	// A slower 10 Mbps (1.25 MB/s) session from another IP updates its own /32
+	// without downgrading the shared /24 or /16 CGNAT entries.
+	s.rememberPath(k, netip.MustParseAddr("198.51.100.20"), rstream.Stats{
+		Filled: true, Bandwidth: 1.25e6, MinRTT: 80 * time.Millisecond,
+	}, now.Add(time.Minute))
+	if r, lvl := s.recallPath(k, netip.MustParseAddr("198.51.100.30"), now.Add(2*time.Minute)); lvl != 1 || r == nil || r.Bandwidth != 6.25e6 {
+		t.Fatalf("/24 CGNAT memory was poisoned by slower sibling: lvl=%d r=%+v", lvl, r)
+	}
+}

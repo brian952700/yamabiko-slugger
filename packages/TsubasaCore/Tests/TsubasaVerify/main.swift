@@ -795,10 +795,241 @@ func runHighThroughputStress() throws {
     )
 }
 
+func runV228DataplaneChecks() throws {
+    print("\n=== 4. v2.2.8 Dataplane Fixes (LocalTCPBridge <=32/TS/SACK/NewReno + Single-Lock Stream Read) ===")
+    check(TsubasaEngine.engineVersion == "2.2.8-swift", "TsubasaEngine.engineVersion == 2.2.8-swift (\(TsubasaEngine.engineVersion))")
+
+    func appendUvarint(_ out: inout [UInt8], _ value: UInt64) {
+        var v = value
+        while v >= 0x80 {
+            out.append(UInt8(v & 0x7F) | 0x80)
+            v >>= 7
+        }
+        out.append(UInt8(v))
+    }
+
+    // 4A. Verify LocalTCPBridge <=32 utun batch cap, Timestamps, SACK, NewReno, and single-lock readChunkAndState
+    do {
+        func buildTCP(
+            srcIP: UInt32, srcPort: UInt16, dstIP: UInt32, dstPort: UInt16,
+            seq: UInt32, ack: UInt32, flags: UInt8, window: UInt16,
+            options: [UInt8] = [], payload: Data = Data()
+        ) -> Data {
+            let optPad = (options.count + 3) & ~3
+            let tcpHdr = 20 + optPad
+            let total = 20 + tcpHdr + payload.count
+            var b = [UInt8](repeating: 0, count: total)
+            b[0] = 0x45
+            b[2] = UInt8((total >> 8) & 0xFF); b[3] = UInt8(total & 0xFF)
+            b[8] = 64; b[9] = 6
+            b[12] = UInt8((srcIP >> 24) & 0xFF); b[13] = UInt8((srcIP >> 16) & 0xFF)
+            b[14] = UInt8((srcIP >> 8) & 0xFF); b[15] = UInt8(srcIP & 0xFF)
+            b[16] = UInt8((dstIP >> 24) & 0xFF); b[17] = UInt8((dstIP >> 16) & 0xFF)
+            b[18] = UInt8((dstIP >> 8) & 0xFF); b[19] = UInt8(dstIP & 0xFF)
+            b[20] = UInt8(srcPort >> 8); b[21] = UInt8(srcPort & 0xFF)
+            b[22] = UInt8(dstPort >> 8); b[23] = UInt8(dstPort & 0xFF)
+            b[24] = UInt8((seq >> 24) & 0xFF); b[25] = UInt8((seq >> 16) & 0xFF)
+            b[26] = UInt8((seq >> 8) & 0xFF); b[27] = UInt8(seq & 0xFF)
+            b[28] = UInt8((ack >> 24) & 0xFF); b[29] = UInt8((ack >> 16) & 0xFF)
+            b[30] = UInt8((ack >> 8) & 0xFF); b[31] = UInt8(ack & 0xFF)
+            b[32] = UInt8((tcpHdr / 4) << 4)
+            b[33] = flags
+            b[34] = UInt8(window >> 8); b[35] = UInt8(window & 0xFF)
+            for i in 0..<options.count { b[40 + i] = options[i] }
+            if !payload.isEmpty { payload.copyBytes(to: &b[20 + tcpHdr], count: payload.count) }
+            return Data(b)
+        }
+
+        struct Info: Sendable {
+            let seq: UInt32
+            let flags: UInt8
+            let totalLen: Int
+            let payloadLen: Int
+            let sackPerm: Bool
+            let tsVal: UInt32?
+            let tsEcr: UInt32?
+        }
+
+        let inspect: @Sendable (Data) -> Info = { pkt in
+            let ihl = Int(pkt[0] & 0x0F) * 4
+            let total = Int((UInt16(pkt[2]) << 8) | UInt16(pkt[3]))
+            let tcpHdr = Int((pkt[ihl + 12] >> 4) & 0x0F) * 4
+            let seq = (UInt32(pkt[ihl + 4]) << 24) | (UInt32(pkt[ihl + 5]) << 16) | (UInt32(pkt[ihl + 6]) << 8) | UInt32(pkt[ihl + 7])
+            let flags = pkt[ihl + 13]
+            var sackPerm = false
+            var tsVal: UInt32?
+            var tsEcr: UInt32?
+            var oi = ihl + 20
+            let end = ihl + tcpHdr
+            while oi < end {
+                let k = pkt[oi]
+                if k == 0 { break }
+                if k == 1 { oi += 1; continue }
+                let len = Int(pkt[oi + 1])
+                if k == 4 && len == 2 { sackPerm = true }
+                if k == 8 && len == 10 {
+                    tsVal = (UInt32(pkt[oi + 2]) << 24) | (UInt32(pkt[oi + 3]) << 16) | (UInt32(pkt[oi + 4]) << 8) | UInt32(pkt[oi + 5])
+                    tsEcr = (UInt32(pkt[oi + 6]) << 24) | (UInt32(pkt[oi + 7]) << 16) | (UInt32(pkt[oi + 8]) << 8) | UInt32(pkt[oi + 9])
+                }
+                oi += max(1, len)
+            }
+            return Info(seq: seq, flags: flags, totalLen: total, payloadLen: total - ihl - tcpHdr, sackPerm: sackPerm, tsVal: tsVal, tsEcr: tsEcr)
+        }
+
+        // Feed real StreamConn packet framing into a local StreamConn to pump 100 KiB into LocalTCPBridge
+        let sc = StreamConn(config: StreamConfig(send: { _ in true }, maxPacket: { 1280 }, initialMSS: 1200))
+        defer { sc.close() }
+        let delivered = OSAllocatedUnfairLock<([Info], Int)>(initialState: ([], 0))
+        let rxSem = DispatchSemaphore(value: 0)
+        let bridge = LocalTCPBridge(
+            tunMTU: 1280,
+            openStream: { addr in try sc.open(addr: addr) },
+            deliverToTUN: { batch in
+                let parsed = batch.map(inspect)
+                delivered.withLock { st in
+                    st.0.append(contentsOf: parsed)
+                    if batch.count > st.1 { st.1 = batch.count }
+                }
+                rxSem.signal()
+            }
+        )
+        defer { bridge.stop() }
+
+        let srcIP: UInt32 = 0x0A09_002A
+        let dstIP: UInt32 = 0x0101_0101
+        let clientTS: UInt32 = 0x1122_3344
+        let synOpts: [UInt8] = [
+            2, 4, 0x04, 0xD8,
+            4, 2,
+            8, 10, 0x11, 0x22, 0x33, 0x44, 0, 0, 0, 0,
+            1, 3, 3, 7,
+        ]
+        _ = bridge.interceptOutbound([buildTCP(srcIP: srcIP, srcPort: 50002, dstIP: dstIP, dstPort: 443, seq: 1000, ack: 0, flags: 0x02, window: 65535, options: synOpts)], allowNewStreams: true)
+        _ = rxSem.wait(timeout: .now() + 2.0)
+        let synAck = delivered.withLock { $0.0.first }
+        check(
+            synAck != nil && (synAck!.flags & 0x12) == 0x12 && synAck!.sackPerm && synAck!.tsVal != nil && synAck!.tsEcr == clientTS,
+            "LocalTCPBridge SYN-ACK negotiates SACK Permitted (Kind 4) + RFC 7323 Timestamps (Kind 8, TSecr echo)"
+        )
+
+        if let sa = synAck {
+            let ackOpts: [UInt8] = [1, 1, 8, 10, 0x11, 0x22, 0x33, 0x55, 0, 0, 0, 1]
+            _ = bridge.interceptOutbound([buildTCP(srcIP: srcIP, srcPort: 50002, dstIP: dstIP, dstPort: 443, seq: 1001, ack: sa.seq &+ 1, flags: 0x10, window: 4096, options: ackOpts)], allowNewStreams: true)
+            Thread.sleep(forTimeInterval: 0.02)
+
+            // Inject 100 STREAM packets (100 KiB total) directly into StreamConn (stream id=1)
+            var streamPkts: [Data] = []
+            for i in 0..<100 {
+                var pkt: [UInt8] = []
+                appendUvarint(&pkt, UInt64(i + 1))
+                pkt.append(0x01) // fStream
+                pkt.append(0x00) // flags = 0
+                appendUvarint(&pkt, 1) // stream id = 1
+                appendUvarint(&pkt, UInt64(i * 1024))
+                appendUvarint(&pkt, 1024)
+                pkt.append(contentsOf: [UInt8](repeating: 0x5A, count: 1024))
+                streamPkts.append(Data(pkt))
+            }
+            sc.receiveBatch(streamPkts)
+
+            let deadline = Date().addingTimeInterval(2.0)
+            while Date() < deadline {
+                let n = delivered.withLock { $0.0.filter { $0.payloadLen > 0 }.count }
+                if n >= 80 { break }
+                Thread.sleep(forTimeInterval: 0.01)
+            }
+            let (pkts, maxB) = delivered.withLock { $0 }
+            let dataPkts = pkts.filter { $0.payloadLen > 0 }
+            let allMTUOK = dataPkts.allSatisfy { $0.totalLen <= 1280 && $0.tsVal != nil && $0.tsEcr == 0x1122_3355 }
+            check(dataPkts.count >= 80 && maxB <= 32, "LocalTCPBridge hard-caps utun bursts: delivered \(dataPkts.count) segs with maxBatch=\(maxB) <= 32")
+            check(allMTUOK, "All LocalTCPBridge data segments carry Timestamps echo and stay <= tunMTU (1280 B)")
+
+            // Verify SACK + NewReno continuous burst recovery (<25ms for 3 dropped segments)
+            if dataPkts.count >= 10 {
+                let seg1 = dataPkts[1], seg2 = dataPkts[2], seg3 = dataPkts[3]
+                let sL = dataPkts[4].seq
+                let sR = dataPkts[7].seq &+ UInt32(dataPkts[7].payloadLen)
+                let sackOpt: [UInt8] = [
+                    1, 1, 5, 10,
+                    UInt8((sL >> 24) & 0xFF), UInt8((sL >> 16) & 0xFF), UInt8((sL >> 8) & 0xFF), UInt8(sL & 0xFF),
+                    UInt8((sR >> 24) & 0xFF), UInt8((sR >> 16) & 0xFF), UInt8((sR >> 8) & 0xFF), UInt8(sR & 0xFF),
+                ]
+                Thread.sleep(forTimeInterval: 0.01)
+                let beforeIdx = delivered.withLock { $0.0.count }
+                let dAck = buildTCP(srcIP: srcIP, srcPort: 50002, dstIP: dstIP, dstPort: 443, seq: 1001, ack: seg1.seq, flags: 0x10, window: 4096, options: sackOpt)
+                _ = bridge.interceptOutbound([dAck, dAck, dAck, dAck], allowNewStreams: true)
+                Thread.sleep(forTimeInterval: 0.025)
+                let retx = Set(delivered.withLock { Array($0.0.dropFirst(beforeIdx)) }.map(\.seq))
+                check(
+                    retx.contains(seg1.seq) && retx.contains(seg2.seq) && retx.contains(seg3.seq),
+                    "LocalTCPBridge SACK continuous recovery immediately retransmits 3 dropped segments in <25ms"
+                )
+
+                // NewReno Partial ACK without SACK blocks
+                let beforePartial = delivered.withLock { $0.0.count }
+                let pAck = buildTCP(srcIP: srcIP, srcPort: 50002, dstIP: dstIP, dstPort: 443, seq: 1001, ack: seg2.seq, flags: 0x10, window: 4096)
+                _ = bridge.interceptOutbound([pAck], allowNewStreams: true)
+                Thread.sleep(forTimeInterval: 0.02)
+                let pRetx = Set(delivered.withLock { Array($0.0.dropFirst(beforePartial)) }.map(\.seq))
+                check(pRetx.contains(seg2.seq), "LocalTCPBridge NewReno Partial ACK immediately retransmits next lost segment")
+            }
+        }
+    }
+
+    // 4B. Verify mid-batch ACK flush on large 64-pkt inbound burst + OOO duplicate dedup
+    do {
+        let ackCount = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let scBurst = StreamConn(config: StreamConfig(
+            send: { _ in
+                ackCount.withLock { $0 += 1 }
+                return true
+            },
+            maxPacket: { 1280 },
+            initialMSS: 1200
+        ))
+        defer { scBurst.close() }
+        let bs = try scBurst.open(addr: "1.1.1.1:443")
+        Thread.sleep(forTimeInterval: 0.02)
+        ackCount.withLock { $0 = 0 }
+
+        // Feed 64 packets in one batch: 10 duplicate OOO packets + 54 contiguous packets
+        var burst: [Data] = []
+        for d in 0..<10 {
+            var pkt: [UInt8] = []
+            appendUvarint(&pkt, UInt64(d + 1))
+            pkt.append(0x01); pkt.append(0x00)
+            appendUvarint(&pkt, 1)
+            appendUvarint(&pkt, 50_000) // exact duplicate OOO offset 10x
+            appendUvarint(&pkt, 1024)
+            pkt.append(contentsOf: [UInt8](repeating: 0x33, count: 1024))
+            burst.append(Data(pkt))
+        }
+        for i in 0..<54 {
+            var pkt: [UInt8] = []
+            appendUvarint(&pkt, UInt64(11 + i))
+            pkt.append(0x01); pkt.append(0x00)
+            appendUvarint(&pkt, 1)
+            appendUvarint(&pkt, UInt64(i * 1024))
+            appendUvarint(&pkt, 1024)
+            pkt.append(contentsOf: [UInt8](repeating: 0x44, count: 1024))
+            burst.append(Data(pkt))
+        }
+        scBurst.receiveBatch(burst)
+        Thread.sleep(forTimeInterval: 0.04)
+        let emittedAcks = ackCount.withLock { $0 }
+        let readSnap = bs.readChunkAndState(maxBytes: 65536)
+        let gotBytes: Int
+        if case .data(let d) = readSnap.result { gotBytes = d.count } else { gotBytes = 0 }
+        check(emittedAcks >= 3, "StreamConn emits mid-batch ACKs on 64-pkt burst (acks=\(emittedAcks) >= 3)")
+        check(gotBytes == 54 * 1024, "StreamConn OOO dedup + in-order delivery exact (\(gotBytes) == \(54 * 1024) B)")
+    }
+}
+
 do {
     try runGoldenVectors()
     try runLiveGoInterop()
     try runHighThroughputStress()
+    try runV228DataplaneChecks()
     if failures > 0 {
         fputs("\nFAILED: \(failures) check(s) failed\n", stderr)
         exit(1)

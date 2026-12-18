@@ -48,6 +48,10 @@ type Config struct {
 	// SendBuffer bounds the bytes a stream holds that the peer has not yet
 	// acknowledged; Write blocks beyond it.
 	SendBuffer int
+	// SendBufferFunc, when set, dynamically computes the per-stream send buffer
+	// bound given the number of currently open streams on this connection.
+	// Falls back to SendBuffer when nil or returning <= 0.
+	SendBufferFunc func(activeStreams int) int
 	// MaxAckDelay is how long a receiver may hold an acknowledgement back.
 	MaxAckDelay time.Duration
 	// MaxStreams bounds the streams the peer may have open at once.
@@ -134,10 +138,11 @@ type Conn struct {
 	closeO sync.Once
 	accept chan *Stream
 
-	mu      sync.Mutex // guards streams, nextID, closed
-	streams map[uint64]*Stream
-	nextID  uint64
-	closed  bool
+	mu          sync.Mutex // guards streams, nextID, closed
+	streams     map[uint64]*Stream
+	streamCount atomic.Int32 // len(streams), mirrored for lock-free SendBufferFunc
+	nextID      uint64
+	closed      bool
 
 	// Everything below belongs to the connection's goroutine.
 	pn       uint64
@@ -171,8 +176,11 @@ type Conn struct {
 	afSeq        uint64        // ours: the latest sent, and what it asked
 	afThresh     int
 	afDelay      time.Duration
-	ackDue       time.Time
-	ackNow       bool
+	ackDue        time.Time
+	lastAckAt     time.Time // when an ACK was last sent (throttles jitter gap-ACK storms)
+	lastReorderAt time.Time // when a non-duplicate wire packet last arrived out of order
+	inTailDecode  bool      // true while re-injecting a Tail-FEC rebuilt packet into onPacket
+	ackNow        bool
 
 	connPeerMax  uint64 // the peer lets us send this many new bytes in all
 	connSent     uint64
@@ -382,6 +390,17 @@ func (c *Conn) dump(now time.Time) string {
 // Done is closed when the connection is.
 func (c *Conn) Done() <-chan struct{} { return c.done }
 
+// sendBufferLimit returns the current per-stream send buffer limit without
+// taking c.mu (safe to call while holding Stream.mu).
+func (c *Conn) sendBufferLimit() int {
+	if c.cfg.SendBufferFunc != nil {
+		if n := c.cfg.SendBufferFunc(int(c.streamCount.Load())); n > 0 {
+			return n
+		}
+	}
+	return c.cfg.SendBuffer
+}
+
 // Open starts a stream to addr (the far end connects there). Data written to it
 // goes out at once, in the same packet as the request when it is there in time:
 // nothing waits for the far end to answer.
@@ -397,6 +416,7 @@ func (c *Conn) Open(addr string) (*Stream, error) {
 	s := newStream(c, c.nextID, addr, true)
 	c.nextID += 2
 	c.streams[s.id] = s
+	c.streamCount.Store(int32(len(c.streams)))
 	c.mu.Unlock()
 	c.signal()
 	return s, nil
@@ -565,19 +585,25 @@ func (c *Conn) onPacket(p []byte, now time.Time) {
 	}
 	if pn > c.largestRecv || c.largestAt.IsZero() {
 		if !c.largestAt.IsZero() && pn != c.largestRecv+1 {
-			c.ackNow = true // a gap: tell the sender at once
+			c.wantGapAck(now, false) // 0ms immediate ACK on pure-loss links; throttled under reordering jitter
 			// and again once enough later packets are in for its rule to
 			// take the missing one for lost, as TCP's duplicate ACKs do
 			if m := c.largestRecv + 1; pn < m+packetThresh {
 				c.gapAckAt = m + packetThresh
 			}
 		} else if c.gapAckAt != 0 && pn >= c.gapAckAt {
-			c.ackNow = true
+			c.wantGapAck(now, false)
 			c.gapAckAt = 0
 		}
 		c.largestRecv, c.largestAt = pn, now
-	} else if eliciting {
-		c.ackNow = true // late or repeated: the sender may be retransmitting already
+	} else {
+		reordered := !dup && !c.inTailDecode && pn < c.largestRecv
+		if reordered {
+			c.lastReorderAt = now
+		}
+		if eliciting {
+			c.wantGapAck(now, reordered) // late or repeated: throttled under reordering jitter
+		}
 	}
 	if eliciting {
 		c.elicitedNoAk++
@@ -661,6 +687,27 @@ func (c *Conn) onPacket(p []byte, now time.Time) {
 	}
 }
 
+// wantGapAck requests an immediate ACK for a gap or out-of-order packet.
+// On ordered pure-loss links it fires immediately (0ms extra delay); when
+// packet reordering has been observed recently (within 1s), it throttles
+// back-to-back gap ACKs to at most once per 1-2ms or every half ackThresh
+// eliciting packets to prevent 1:1 jitter ACK storms.
+func (c *Conn) wantGapAck(now time.Time, reordered bool) {
+	if !reordered && (c.lastReorderAt.IsZero() || now.Sub(c.lastReorderAt) >= time.Second) {
+		c.ackNow = true
+		return
+	}
+	gapMin := min(max(c.ackDelay/2, time.Millisecond), 2*time.Millisecond)
+	if c.lastAckAt.IsZero() || now.Sub(c.lastAckAt) >= gapMin || c.elicitedNoAk+1 >= max(2, c.ackThresh/2) {
+		c.ackNow = true
+		return
+	}
+	due := c.lastAckAt.Add(gapMin)
+	if c.ackDue.IsZero() || due.Before(c.ackDue) {
+		c.ackDue = due
+	}
+}
+
 func (c *Conn) stream(id uint64) *Stream {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -692,6 +739,7 @@ func (c *Conn) peerStream(id uint64) *Stream {
 	}
 	s := newStream(c, id, "", false)
 	c.streams[id] = s
+	c.streamCount.Store(int32(len(c.streams)))
 	return s
 }
 
@@ -754,9 +802,20 @@ func (c *Conn) onAck(f *frame, now time.Time) {
 	}
 	largest := f.ranges[0].hi
 	lowest := f.ranges[len(f.ranges)-1].lo
-	if n := c.reo.acked(f.ranges, now); n > 0 {
-		c.spurious += uint64(n)
-		c.note("%d packet(s) found lost were acknowledged after all: reordering; loss after 9/8 RTT + %d/4 min RTT", n, c.reo.widen)
+	if sp := c.reo.ackedRecords(f.ranges, now); len(sp) > 0 {
+		for _, rec := range sp {
+			if rec.size > 0 {
+				c.cc.unrecordLoss(rec.phase, rec.size)
+				if c.lostBytes >= uint64(rec.size) {
+					c.lostBytes -= uint64(rec.size)
+				}
+			}
+			if !rec.copied {
+				c.tailOnSpurious()
+			}
+		}
+		c.spurious += uint64(len(sp))
+		c.note("%d packet(s) found lost were acknowledged after all: reordering; loss after 9/8 RTT + %d/4 min RTT", len(sp), c.reo.widen)
 	}
 	var newestAcked *sentPacket
 	ackedAny := false
@@ -777,7 +836,7 @@ func (c *Conn) onAck(f *frame, now time.Time) {
 		c.cc.fateOf(p.phase, p.size, false)
 		c.crFate(p, false)
 		if !p.copied {
-			c.tailOnFate(p.gapSeen || p.rebuilt) // lost on the way, whether rebuilt or not
+			c.tailOnFate((p.gapSeen && !p.repairedAt.IsZero()) || p.rebuilt) // lost on the way, whether rebuilt or not
 		}
 		c.inflight -= p.size
 		c.delivered += uint64(p.size)
@@ -955,7 +1014,7 @@ func (c *Conn) detectLost(now time.Time) {
 			}
 			c.lostCount++
 			c.lostBytes += uint64(p.size)
-			c.reo.declared(p.pn, !p.repairedAt.IsZero())
+			c.reo.declaredMeta(p.pn, !p.repairedAt.IsZero(), p.phase, p.size, p.copied)
 			c.onLost(p)
 			continue
 		}
@@ -1332,6 +1391,7 @@ func (c *Conn) sendPacket(now time.Time, maxPacket int, withData bool) (bool, bo
 	}
 	if hasAck {
 		c.ackNow, c.ackDue, c.elicitedNoAk = false, time.Time{}, 0
+		c.lastAckAt = now
 		c.rebuiltSent()
 		if len(c.rebuiltReports) > 0 {
 			// Reports of rebuilt packets go in three ACKs, but a response
@@ -1800,6 +1860,7 @@ func (c *Conn) reap() {
 		if done {
 			c.connConsumedBase += consumed
 			delete(c.streams, id)
+			c.streamCount.Store(int32(len(c.streams)))
 			if !s.local {
 				c.closedPeer[id] = time.Now()
 			}

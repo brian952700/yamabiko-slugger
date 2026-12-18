@@ -494,9 +494,10 @@ type Server struct {
 	current    atomic.Pointer[serverSession]
 	singleOnce sync.Once
 
-	streamMu    sync.Mutex
-	streamConns map[streamKey]*serverStreams                             // each client's stream connection (Streams)
-	streamDial  func(ctx context.Context, addr string) (net.Conn, error) // tests: in place of dialStreamTarget
+	streamMu      sync.Mutex
+	streamConns   map[streamKey]*serverStreams                             // each client's stream connection (Streams)
+	activeStreams atomic.Int32                                             // total open server streams across all StreamConns
+	streamDial    func(ctx context.Context, addr string) (net.Conn, error) // tests: in place of dialStreamTarget
 	udpDial     func(ctx context.Context, addr string) (net.Conn, error) // tests: in place of dialUDPTarget
 	udpIdle     time.Duration                                            // tests: in place of udpFlowIdle
 	streamFails eventLog
@@ -844,7 +845,7 @@ func (s *Server) handle(ctx context.Context, pkt []byte, addr *net.UDPAddr, key 
 				}
 			}
 		case link.EventStream:
-			s.onStream(ctx, ss, ev)
+			s.onStream(ctx, ss, ev, path)
 		}
 	}
 }

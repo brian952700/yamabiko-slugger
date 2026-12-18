@@ -110,10 +110,12 @@ internal class StreamBBR(mssRaw: Int, nowNanos: Long = System.nanoTime()) {
     private var cycleAtNanos = nowNanos
     private var probeStartBw: Double = 0.0
     private var probeStreak: Int = 0
+    private var probeLost: Double = 0.0
     private var probeRTTUntilNanos: Long? = null
     private var probeRTTFrom: Long = 0L
 
     private var roundMinRTT: Double = 0.0
+    private var lastRoundMinRTT: Double = 0.0
     private var inflatedRound: Int = 0
     internal var hold: Boolean = false
 
@@ -138,6 +140,9 @@ internal class StreamBBR(mssRaw: Int, nowNanos: Long = System.nanoTime()) {
     }
 
     val bandwidth: Double get() = bw.maxValue
+    internal val currentPacingGain: Double get() = pacingGain
+    internal val currentCwndGain: Double get() = cwndGain
+    internal val isCongested: Boolean get() = congested
 
     private fun enterStartup() {
         mode = Mode.STARTUP
@@ -154,6 +159,7 @@ internal class StreamBBR(mssRaw: Int, nowNanos: Long = System.nanoTime()) {
             nextRoundAt = delivered
             checkFullPipe(rs)
             checkStartupQueue(rs, roundFate.delivered)
+            lastRoundMinRTT = roundMinRTT
             roundMinRTT = 0.0
             val fDelivered = roundFate.delivered
             val fLost = roundFate.lost
@@ -258,6 +264,7 @@ internal class StreamBBR(mssRaw: Int, nowNanos: Long = System.nanoTime()) {
     fun fateOf(phase: Int, bytes: Int, lost: Boolean) {
         if (lost) {
             roundFate.lost += bytes.toDouble()
+            probeLost += bytes.toDouble()
         } else {
             roundFate.delivered += bytes.toDouble()
         }
@@ -268,6 +275,36 @@ internal class StreamBBR(mssRaw: Int, nowNanos: Long = System.nanoTime()) {
             fate[phase].delivered += bytes.toDouble()
         }
         foldFate()
+    }
+
+    /**
+     * Rolls back a spurious loss declaration once a delayed packet arrives out-of-order,
+     * preventing jitter-induced false losses from locking `congested = true` or aborting probes.
+     */
+    fun undoLost(phase: Int, bytes: Int) {
+        if (bytes <= 0) return
+        val b = bytes.toDouble()
+        val roundUndo = minOf(roundFate.lost, b)
+        roundFate.lost -= roundUndo
+        roundFate.delivered += roundUndo
+        probeLost = maxOf(0.0, probeLost - b)
+        if (phase !in 0..2) return
+        val bucket = fate[phase]
+        val bucketUndo = minOf(bucket.lost, b)
+        bucket.lost -= bucketUndo
+        bucket.delivered += bucketUndo
+        val rem = b - bucketUndo
+        if (rem > 0.0) {
+            val minBytes = minOf(maxOf(65536, bdp() / 2), 512 * 1024).toDouble()
+            if (phase == 0 && fateRuns > 0) {
+                val scale = if (fateRuns == 1) 1.0 else 0.25
+                lossDown = maxOf(0.0, lossDown - (rem / minBytes) * scale)
+            } else if (phase == 1 && cruiseRuns > 0) {
+                val scale = if (cruiseRuns == 1) 1.0 else 0.25
+                lossUp = maxOf(0.0, lossUp - (rem / minBytes) * scale)
+            }
+        }
+        congested = cruiseRuns > 0 && fateRuns > 0 && lossUp > lossDown + maxOf(0.02, lossDown / 2.0)
     }
 
     private fun foldFate() {
@@ -331,6 +368,7 @@ internal class StreamBBR(mssRaw: Int, nowNanos: Long = System.nanoTime()) {
         pacingGain = PROBE_BW_GAINS[cycleIdx]
         probeStartBw = 0.0
         probeStreak = 0
+        probeLost = 0.0
         cycleAtNanos = nowNanos
     }
 
@@ -339,23 +377,24 @@ internal class StreamBBR(mssRaw: Int, nowNanos: Long = System.nanoTime()) {
         when {
             pacingGain > 1.0 -> {
                 if (!elapsed || inflight < bdp(pacingGain)) return
-                val queueOK = minRTT <= 0.0 || roundMinRTT <= 0.0 ||
-                    roundMinRTT <= minRTT * STARTUP_QUEUE_RTT + 0.002
-                if (!congested && queueOK && probeStartBw > 0.0 && bw.maxValue >= probeStartBw * 1.15 && probeStreak < 6) {
+                val effRoundMinRTT = if (roundMinRTT > 0.0) roundMinRTT else lastRoundMinRTT
+                val queueOK = minRTT <= 0.0 || effRoundMinRTT <= 0.0 ||
+                    effRoundMinRTT <= minRTT * STARTUP_QUEUE_RTT + 0.002
+                val lossOK = probeLost <= 0.0 && roundFate.lost <= 0.0
+                if (!congested && queueOK && lossOK && probeStartBw > 0.0 &&
+                    bw.maxValue >= probeStartBw * 1.15 && probeStreak < 3
+                ) {
                     probeStreak += 1
                     probeStartBw = bw.maxValue
-                    if (probeStreak >= 2) {
-                        pacingGain = 1.5
-                        cwndGain = 2.5
-                    } else {
-                        pacingGain = 1.25
-                        cwndGain = 2.25
-                    }
+                    probeLost = 0.0
+                    pacingGain = 1.25
+                    cwndGain = 2.0
                     cycleAtNanos = nowNanos
                     return
                 }
                 probeStreak = 0
                 probeStartBw = 0.0
+                probeLost = 0.0
                 cwndGain = 2.0
             }
             pacingGain < 1.0 -> if (!elapsed && inflight > bdp()) return
@@ -367,6 +406,7 @@ internal class StreamBBR(mssRaw: Int, nowNanos: Long = System.nanoTime()) {
         if (cycleIdx == 0) {
             probeStartBw = bw.maxValue
             probeStreak = 0
+            probeLost = 0.0
         }
         cycleAtNanos = nowNanos
     }

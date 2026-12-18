@@ -94,10 +94,12 @@ pub struct StreamBBR {
     cycle_at: Instant,
     probe_start_bw: f64,
     probe_streak: usize,
+    probe_lost: f64,
     probe_rtt_until: Option<Instant>,
     probe_rtt_from: u64,
 
     round_min_rtt: f64,
+    last_round_min_rtt: f64,
     inflated_round: usize,
     pub hold: bool,
 
@@ -154,9 +156,11 @@ impl StreamBBR {
             cycle_at: now,
             probe_start_bw: 0.0,
             probe_streak: 0,
+            probe_lost: 0.0,
             probe_rtt_until: None,
             probe_rtt_from: 0,
             round_min_rtt: 0.0,
+            last_round_min_rtt: 0.0,
             inflated_round: 0,
             hold: false,
             fate: [PhaseFate::default(); 3],
@@ -193,6 +197,7 @@ impl StreamBBR {
             self.next_round_at = delivered;
             self.check_full_pipe(rs);
             self.check_startup_queue(rs, self.round_fate.delivered);
+            self.last_round_min_rtt = self.round_min_rtt;
             self.round_min_rtt = 0.0;
             let f = self.round_fate;
             self.prev_round = self.last_round;
@@ -323,6 +328,7 @@ impl StreamBBR {
     pub fn fate_of(&mut self, phase: u8, bytes: usize, lost: bool) {
         if lost {
             self.round_fate.lost += bytes as f64;
+            self.probe_lost += bytes as f64;
         } else {
             self.round_fate.delivered += bytes as f64;
         }
@@ -336,6 +342,40 @@ impl StreamBBR {
             self.fate[idx].delivered += bytes as f64;
         }
         self.fold_fate();
+    }
+
+    /// Rolls back a spurious loss declaration once a delayed packet arrives out-of-order,
+    /// preventing jitter-induced false losses from locking `congested = true` or aborting probes.
+    pub fn undo_lost(&mut self, phase: u8, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        let b = bytes as f64;
+        let round_undo = self.round_fate.lost.min(b);
+        self.round_fate.lost -= round_undo;
+        self.round_fate.delivered += round_undo;
+        self.probe_lost = (self.probe_lost - b).max(0.0);
+        if phase > 2 {
+            return;
+        }
+        let idx = phase as usize;
+        let bucket_undo = self.fate[idx].lost.min(b);
+        self.fate[idx].lost -= bucket_undo;
+        self.fate[idx].delivered += bucket_undo;
+        let rem = b - bucket_undo;
+        if rem > 0.0 {
+            let min_bytes = (self.bdp(1.0) / 2).clamp(65536, 512 * 1024) as f64;
+            if phase == 0 && self.fate_runs > 0 {
+                let scale = if self.fate_runs == 1 { 1.0 } else { 0.25 };
+                self.loss_down = (self.loss_down - (rem / min_bytes) * scale).max(0.0);
+            } else if phase == 1 && self.cruise_runs > 0 {
+                let scale = if self.cruise_runs == 1 { 1.0 } else { 0.25 };
+                self.loss_up = (self.loss_up - (rem / min_bytes) * scale).max(0.0);
+            }
+        }
+        self.congested = self.cruise_runs > 0
+            && self.fate_runs > 0
+            && self.loss_up > self.loss_down + (0.02_f64).max(self.loss_down / 2.0);
     }
 
     fn fold_fate(&mut self) {
@@ -417,6 +457,7 @@ impl StreamBBR {
         self.pacing_gain = Self::PROBE_BW_GAINS[self.cycle_idx];
         self.probe_start_bw = 0.0;
         self.probe_streak = 0;
+        self.probe_lost = 0.0;
         self.cycle_at = now;
     }
 
@@ -426,29 +467,33 @@ impl StreamBBR {
             if !elapsed || inflight < self.bdp(self.pacing_gain) {
                 return;
             }
+            let eff_round_min_rtt = if self.round_min_rtt > 0.0 {
+                self.round_min_rtt
+            } else {
+                self.last_round_min_rtt
+            };
             let queue_ok = self.min_rtt <= 0.0
-                || self.round_min_rtt <= 0.0
-                || self.round_min_rtt <= self.min_rtt * Self::STARTUP_QUEUE_RTT + 0.002;
+                || eff_round_min_rtt <= 0.0
+                || eff_round_min_rtt <= self.min_rtt * Self::STARTUP_QUEUE_RTT + 0.002;
+            let loss_ok = self.probe_lost <= 0.0 && self.round_fate.lost <= 0.0;
             if !self.congested
                 && queue_ok
+                && loss_ok
                 && self.probe_start_bw > 0.0
                 && self.bw.max_value >= self.probe_start_bw * 1.15
-                && self.probe_streak < 6
+                && self.probe_streak < 3
             {
                 self.probe_streak += 1;
                 self.probe_start_bw = self.bw.max_value;
-                if self.probe_streak >= 2 {
-                    self.pacing_gain = 1.5;
-                    self.cwnd_gain = 2.5;
-                } else {
-                    self.pacing_gain = 1.25;
-                    self.cwnd_gain = 2.25;
-                }
+                self.probe_lost = 0.0;
+                self.pacing_gain = 1.25;
+                self.cwnd_gain = 2.0;
                 self.cycle_at = now;
                 return;
             }
             self.probe_streak = 0;
             self.probe_start_bw = 0.0;
+            self.probe_lost = 0.0;
             self.cwnd_gain = 2.0;
         } else if self.pacing_gain < 1.0 {
             if !elapsed && inflight > self.bdp(1.0) {
@@ -463,6 +508,7 @@ impl StreamBBR {
         if self.cycle_idx == 0 {
             self.probe_start_bw = self.bw.max_value;
             self.probe_streak = 0;
+            self.probe_lost = 0.0;
         }
         self.cycle_at = now;
     }
@@ -808,5 +854,136 @@ mod tests {
         }
         assert!(!b.filled, "app-limited jitter must not end startup");
         assert_eq!(b.mode, BbrMode::Startup);
+    }
+
+    #[test]
+    fn probe_up_tightened_caps_and_loss_guard_plus_undo_lost() {
+        let t0 = Instant::now();
+        let mut b = StreamBBR::new(1200, t0);
+        let mut now = t0;
+        let mut delivered = 0u64;
+        let mut bw = 5_000_000.0;
+
+        for _ in 0..8 {
+            now += Duration::from_millis(50);
+            let prior = delivered;
+            delivered += 250_000;
+            b.on_ack(
+                now,
+                delivered,
+                RateSample {
+                    rate: bw,
+                    prior_delivered: prior,
+                    app_limited: false,
+                    rtt: 0.050,
+                },
+                200_000,
+            );
+        }
+        assert!(b.filled);
+        assert_eq!(b.mode, BbrMode::ProbeBw);
+
+        // Advance through initial cruise (cycle_idx 5..7) until PROBE_UP (1.25x)
+        let mut guard = 0;
+        while b.pacing_gain <= 1.0 && guard < 10 {
+            now += Duration::from_millis(60);
+            let prior = delivered;
+            delivered += 250_000;
+            b.on_ack(
+                now,
+                delivered,
+                RateSample {
+                    rate: bw,
+                    prior_delivered: prior,
+                    app_limited: false,
+                    rtt: 0.050,
+                },
+                (bw * 0.050) as usize,
+            );
+            guard += 1;
+        }
+        assert!((b.pacing_gain - 1.25).abs() < 1e-9);
+        assert!((b.cwnd_gain - 2.0).abs() < 1e-9);
+
+        // Growing BW with zero loss and flat RTT: caps at 1.25x / 2.0x and exits to 0.75x after 3 extensions.
+        let mut probe_up_steps = 0;
+        for _ in 0..8 {
+            bw *= 1.25;
+            now += Duration::from_millis(60);
+            let prior = delivered;
+            delivered += (bw * 0.060) as u64;
+            b.on_ack(
+                now,
+                delivered,
+                RateSample {
+                    rate: bw,
+                    prior_delivered: prior,
+                    app_limited: false,
+                    rtt: 0.050,
+                },
+                (bw * 0.050 * 2.0) as usize,
+            );
+            assert!(b.pacing_gain <= 1.25 + 1e-9, "pacing_gain overshoot: {}", b.pacing_gain);
+            assert!(b.cwnd_gain <= 2.0 + 1e-9, "cwnd_gain overshoot: {}", b.cwnd_gain);
+            if b.pacing_gain > 1.0 {
+                probe_up_steps += 1;
+            } else {
+                break;
+            }
+        }
+        assert_eq!(probe_up_steps, 3, "expected exactly 3 streak extensions before draining");
+        assert!((b.pacing_gain - 0.75).abs() < 1e-9);
+
+        // Loss guard: any round loss aborts PROBE_UP immediately even when BW jumps >= 15%.
+        guard = 0;
+        while b.pacing_gain <= 1.0 && guard < 12 {
+            now += Duration::from_millis(60);
+            let prior = delivered;
+            delivered += (bw * 0.060) as u64;
+            b.on_ack(
+                now,
+                delivered,
+                RateSample {
+                    rate: bw,
+                    prior_delivered: prior,
+                    app_limited: false,
+                    rtt: 0.050,
+                },
+                (bw * 0.050) as usize,
+            );
+            guard += 1;
+        }
+        assert!((b.pacing_gain - 1.25).abs() < 1e-9);
+        b.fate_of(1, 1200, true);
+        bw *= 1.30;
+        now += Duration::from_millis(60);
+        let prior = delivered;
+        delivered += (bw * 0.060) as u64;
+        b.on_ack(
+            now,
+            delivered,
+            RateSample {
+                rate: bw,
+                prior_delivered: prior,
+                app_limited: false,
+                rtt: 0.050,
+            },
+            (bw * 0.050 * 2.0) as usize,
+        );
+        assert!((b.pacing_gain - 0.75).abs() < 1e-9, "loss during probe must drain immediately");
+
+        // undo_lost rolls back spurious losses and clears false congested lock.
+        let mut b2 = StreamBBR::new(1200, now);
+        b2.fate_of(0, 70_000, false);
+        assert!(!b2.congested);
+        for _ in 0..10 {
+            b2.fate_of(1, 1200, true);
+        }
+        b2.fate_of(1, 60_000, false);
+        assert!(b2.congested);
+        for _ in 0..10 {
+            b2.undo_lost(1, 1200);
+        }
+        assert!(!b2.congested, "undo_lost must clear false congested lock");
     }
 }

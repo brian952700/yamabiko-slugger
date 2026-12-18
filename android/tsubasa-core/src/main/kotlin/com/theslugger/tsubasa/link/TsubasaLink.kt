@@ -285,7 +285,16 @@ class TsubasaLink(
         }
         estimators[path].onSend(ctr, wire.size, now)
         if (payload.isNotEmpty() && payload[0] != FrameType.ACK.code) {
-            pathSet.noteSend(path, now)
+            val isData = when (payload[0]) {
+                FrameType.DATA.code,
+                FrameType.FRAG.code,
+                FrameType.FEC_DATA.code,
+                FrameType.FEC_DATA_R.code,
+                FrameType.FEC_REPAIR.code,
+                FrameType.STREAM.code -> true
+                else -> false
+            }
+            pathSet.noteSend(path, now, isData)
         }
         return wire
     }

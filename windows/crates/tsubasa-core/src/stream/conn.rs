@@ -217,10 +217,7 @@ impl StreamMutableState {
         self.recv_next = self.recv_next.wrapping_add(n);
     }
 
-    fn keep_segment(&mut self, off: u64, data: Vec<u8>) {
-        if self.seg_bytes + data.len() > StreamConfig::PROTOCOL_INITIAL_STREAM_WINDOW as usize {
-            return;
-        }
+    fn keep_segment(&mut self, off: u64, data: Vec<u8>, ooo_cap: usize) {
         let mut lo = 0usize;
         let mut hi = self.segs.len();
         while lo < hi {
@@ -230,6 +227,22 @@ impl StreamMutableState {
             } else {
                 hi = mid;
             }
+        }
+        let end = off.wrapping_add(data.len() as u64);
+        if lo < self.segs.len() && self.segs[lo].off == off && self.segs[lo].data.len() >= data.len()
+        {
+            return;
+        }
+        if lo > 0
+            && self.segs[lo - 1]
+                .off
+                .wrapping_add(self.segs[lo - 1].data.len() as u64)
+                >= end
+        {
+            return;
+        }
+        if self.seg_bytes + data.len() > ooo_cap {
+            return;
         }
         self.seg_bytes += data.len();
         self.segs.insert(lo, OutOfOrderSegment { off, data });
@@ -243,6 +256,7 @@ struct StreamInner {
     conn_wake: Arc<Notify>,
     send_buffer_limit: usize,
     refill_window: u64,
+    ooo_cap: usize,
     state: Mutex<StreamMutableState>,
     cond: Condvar,
     read_notify: Notify,
@@ -263,6 +277,7 @@ impl TsubasaStream {
         send_buffer_limit: usize,
         refill_window: u64,
     ) -> Self {
+        let ooo_cap = StreamConfig::PROTOCOL_INITIAL_STREAM_WINDOW.max(refill_window) as usize;
         Self {
             inner: Arc::new(StreamInner {
                 id,
@@ -271,6 +286,7 @@ impl TsubasaStream {
                 conn_wake,
                 send_buffer_limit,
                 refill_window,
+                ooo_cap,
                 state: Mutex::new(StreamMutableState {
                     send_q: StreamByteQueue::new(),
                     send_base: 0,
@@ -699,7 +715,7 @@ impl TsubasaStream {
         let mut delivered = false;
         if end > st.recv_next && !data.is_empty() {
             if off > st.recv_next {
-                st.keep_segment(off, data);
+                st.keep_segment(off, data, self.inner.ooo_cap);
             } else {
                 let skip = (st.recv_next - off) as usize;
                 let slice = if skip == 0 {
@@ -996,6 +1012,7 @@ struct StreamConnLoop {
     largest_at: Option<Instant>,
     elicited_no_ack: usize,
     gap_ack_at: u64,
+    last_gap_ack: Option<Instant>,
     ack_thresh: usize,
     ack_delay: f64,
     peer_af_seq: u64,
@@ -1115,6 +1132,7 @@ impl StreamConnLoop {
             largest_at: None,
             elicited_no_ack: 0,
             gap_ack_at: 0,
+            last_gap_ack: None,
             ack_thresh: Self::ACK_EVERY,
             ack_delay,
             peer_af_seq: 0,
@@ -1274,21 +1292,32 @@ impl StreamConnLoop {
             }
         }
 
+        let gap_cooldown_s = (0.002_f64)
+            .max(self.srtt / 16.0)
+            .min(self.cfg.max_ack_delay_s);
+        let maybe_gap_ack = |ack_now: &mut bool, last_gap_ack: &mut Option<Instant>| {
+            if last_gap_ack
+                .is_none_or(|t| now.saturating_duration_since(t).as_secs_f64() >= gap_cooldown_s)
+            {
+                *ack_now = true;
+                *last_gap_ack = Some(now);
+            }
+        };
         if self.largest_at.is_none() || rx_pn > self.largest_recv {
             if self.largest_at.is_some() && rx_pn != self.largest_recv.wrapping_add(1) {
-                self.ack_now = true;
+                maybe_gap_ack(&mut self.ack_now, &mut self.last_gap_ack);
                 let missing = self.largest_recv.wrapping_add(1);
                 if rx_pn < missing.wrapping_add(Self::PACKET_THRESH) {
                     self.gap_ack_at = missing.wrapping_add(Self::PACKET_THRESH);
                 }
             } else if self.gap_ack_at != 0 && rx_pn >= self.gap_ack_at {
-                self.ack_now = true;
+                maybe_gap_ack(&mut self.ack_now, &mut self.last_gap_ack);
                 self.gap_ack_at = 0;
             }
             self.largest_recv = rx_pn;
             self.largest_at = Some(now);
         } else if eliciting {
-            self.ack_now = true;
+            maybe_gap_ack(&mut self.ack_now, &mut self.last_gap_ack);
         }
         if eliciting {
             self.elicited_no_ack += 1;
@@ -1385,7 +1414,17 @@ impl StreamConnLoop {
         }
         let largest = f.ranges[0].hi;
         let lowest = f.ranges[f.ranges.len() - 1].lo;
-        let _ = self.reo.acked(&f.ranges, now);
+        let mut spurious: Vec<(u8, usize, bool)> = Vec::new();
+        let _ = self.reo.acked_with(&f.ranges, now, |phase, size, copied| {
+            spurious.push((phase, size, copied));
+        });
+        for (phase, size, copied) in spurious {
+            self.cc.undo_lost(phase, size);
+            if !copied {
+                self.tail_undo_lost();
+            }
+            self.lost_count = self.lost_count.saturating_sub(1);
+        }
 
         let mut newest_acked: Option<(u64, Instant, u64, Instant, Instant, bool)> = None;
         let mut acked_any = false;
@@ -1416,7 +1455,7 @@ impl StreamConnLoop {
         for p in acked_packets {
             self.cc.fate_of(p.phase, p.size, false);
             if !p.copied {
-                self.tail_on_fate(p.gap_seen || p.rebuilt);
+                self.tail_on_fate((p.gap_seen && p.repaired_at.is_some()) || p.rebuilt);
             }
             self.inflight = self.inflight.saturating_sub(p.size);
             self.delivered = self.delivered.wrapping_add(p.size as u64);
@@ -1592,7 +1631,8 @@ impl StreamConnLoop {
                 self.tail_on_fate(true);
             }
             self.lost_count = self.lost_count.wrapping_add(1);
-            self.reo.declared(p.pn, p.repaired_at.is_some());
+            self.reo
+                .declared_meta(p.pn, p.repaired_at.is_some(), p.phase, p.size, p.copied);
             self.on_lost(&p.frames);
         }
     }
@@ -2008,6 +2048,7 @@ impl StreamConnLoop {
             self.ack_now = false;
             self.ack_due = None;
             self.elicited_no_ack = 0;
+            self.last_gap_ack = Some(now);
             self.rebuilt_sent();
             if !self.rebuilt_reports.is_empty() {
                 self.ack_due = Some(now + Duration::from_secs_f64(self.copy_gap_seconds()));
@@ -2451,6 +2492,13 @@ impl StreamConnLoop {
             self.tail_loss_seen += 1;
         }
         self.tail_loss_ewma += (x - self.tail_loss_ewma) / (self.tail_loss_seen as f64);
+    }
+
+    fn tail_undo_lost(&mut self) {
+        if self.tail_loss_seen > 0 {
+            self.tail_loss_ewma =
+                (self.tail_loss_ewma - 1.0 / (self.tail_loss_seen as f64)).max(0.0);
+        }
     }
 
     fn tail_on_idle(&mut self, now: Instant) {
@@ -3125,5 +3173,101 @@ mod tests {
         mp.store(0, Ordering::Relaxed);
         let dl = drv.next_deadline(now).expect("must schedule poll deadline");
         assert_eq!(dl.duration_since(now), StreamConnLoop::NO_PACKET_POLL);
+    }
+
+    #[test]
+    fn ooo_cap_gap_ack_throttle_and_spurious_loss_rollback() {
+        assert_eq!(crate::transport::TsubasaEngine::ENGINE_VERSION, "2.2.8-rust");
+
+        // 1. ooo_cap >= max(PROTOCOL_INITIAL_STREAM_WINDOW, stream_window)
+        let wake = Arc::new(Notify::new());
+        let big_win = 12u64 << 20;
+        let big_stream = TsubasaStream::new(
+            Arc::clone(&wake),
+            1,
+            "window.test:443".to_string(),
+            true,
+            4 << 20,
+            big_win,
+        );
+        assert!(
+            big_stream.inner.ooo_cap as u64 >= big_win,
+            "ooo_cap ({}) must be >= stream_window ({})",
+            big_stream.inner.ooo_cap,
+            big_win
+        );
+
+        // 2. Gap immediate ACK throttling under sub-millisecond jitter
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let mp = Arc::new(AtomicUsize::new(1280));
+        let (mut drv, _shared) = make_test_loop(Arc::clone(&sent), mp);
+
+        let make_ping = |pn: u64| {
+            let mut b = Vec::new();
+            StreamWireCodec::append_uvarint(&mut b, pn);
+            b.push(StreamFrameType::Ping as u8);
+            b
+        };
+        let mut t = Instant::now();
+        drv.on_packet(make_ping(1), t);
+        assert!(!drv.ack_now, "in-order packet 1 must not trigger immediate ACK");
+
+        let mut immediate_acks = 0usize;
+        for pn in [3u64, 2, 5, 4, 7, 6] {
+            t += Duration::from_micros(200);
+            drv.ack_now = false;
+            drv.on_packet(make_ping(pn), t);
+            if drv.ack_now {
+                immediate_acks += 1;
+            }
+        }
+        assert_eq!(
+            immediate_acks, 1,
+            "jitter gap/late packets within 2ms cooldown must fire at most 1 immediate ACK"
+        );
+
+        // 3. Spurious loss rollback restores tail_loss_ewma and lost_count
+        let t2 = t + Duration::from_millis(100);
+        drv.srtt = 0.050;
+        drv.min_rtt = 0.050;
+        drv.have_acked = true;
+        drv.unacked.clear();
+        drv.tail_loss_ewma = 0.0;
+        drv.tail_loss_seen = 0;
+        drv.lost_count = 0;
+        for pn in 1..=5u64 {
+            drv.unacked.push_back(Some(SentPacket {
+                pn,
+                at: t2,
+                size: 1200,
+                frames: vec![],
+                delivered: 0,
+                delivered_at: t2,
+                first_sent_at: t2,
+                app_limited: false,
+                phase: 1,
+                gap_seen: false,
+                rebuilt: false,
+                copied: false,
+                last_copy_at: None,
+                repaired_at: None,
+            }));
+            drv.inflight += 1200;
+        }
+        drv.largest_acked = 4; // 1 + PACKET_THRESH(3) => declares pn=1 lost
+        drv.detect_lost(t2 + Duration::from_millis(5));
+        assert!(drv.tail_loss_ewma > 0.5);
+        assert_eq!(drv.lost_count, 1);
+
+        let mut ack_pkt = Vec::new();
+        StreamWireCodec::append_uvarint(&mut ack_pkt, 100);
+        StreamWireCodec::append_ack(&mut ack_pkt, &[StreamAckRange { lo: 1, hi: 1 }], 0);
+        drv.on_packet(ack_pkt, t2 + Duration::from_millis(10));
+        assert!(
+            drv.tail_loss_ewma < 1e-9,
+            "expected tail_loss_ewma rolled back to 0.0, got {}",
+            drv.tail_loss_ewma
+        );
+        assert_eq!(drv.lost_count, 0, "expected lost_count decremented on spurious loss");
     }
 }

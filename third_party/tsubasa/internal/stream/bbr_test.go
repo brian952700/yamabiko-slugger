@@ -359,41 +359,149 @@ func TestProbeRTTEndsForASenderWithData(t *testing.T) {
 	}
 }
 
-// In ProbeBW, when a 1.25x probe uncovers >=15% more bandwidth with no queue
-// and no congestion, BBR continues probing upward (1.25x -> 1.5x) rather than
-// dropping straight to Drain + 6 Cruise RTTs; once growth plateaus it drains.
+// In ProbeBW, when a 1.25x probe uncovers >=15% more bandwidth with zero loss,
+// no queue, and no congestion, BBR continues probing at bounded 1.25x / cwndGain=2
+// for at most 3 rounds (never escalating to 1.5x/2.5x overshoot), and exits
+// immediately to Drain (0.75x) on plateau, streak cap, or any probe loss.
 func TestProbeBWFastRampContinuesWhenBandwidthGrows(t *testing.T) {
 	b := probing(6e6)
 	b.minRTT = 60 * time.Millisecond
 	now := time.Unix(2000, 0)
 	b.cycleIdx = 0
 	b.pacingGain = 1.25
+	b.cwndGain = 2
 	b.probeStartBw = 6e6
 	b.probeStreak = 0
 	b.cycleAt = now
 
-	// Round 1: bw grows +25% (6 -> 7.5 MB/s) with flat RTT -> continues probing at 1.25x.
-	now = now.Add(65 * time.Millisecond)
-	b.bw.update(1, 7.5e6)
-	b.roundMinRTT = 62 * time.Millisecond
-	b.advanceCycle(now, b.bdpGain(1.25))
-	if b.pacingGain != 1.25 || b.probeStreak != 1 {
-		t.Fatalf("after +25%% probe growth: gain=%.2f streak=%d, want 1.25 / 1", b.pacingGain, b.probeStreak)
+	// Rounds 1..3: bw grows +25% each round with zero loss and flat RTT ->
+	// continues probing strictly at 1.25x / cwndGain=2.
+	for step, nextBw := range []float64{7.5e6, 9.5e6, 12.0e6} {
+		now = now.Add(65 * time.Millisecond)
+		b.bw.update(uint64(step+1), nextBw)
+		b.roundMinRTT = 62 * time.Millisecond
+		b.advanceCycle(now, b.bdpGain(1.25))
+		if b.pacingGain != 1.25 || b.cwndGain != 2 || b.probeStreak != step+1 {
+			t.Fatalf("step %d: gain=%.2f cwndGain=%.2f streak=%d, want 1.25 / 2.00 / %d",
+				step+1, b.pacingGain, b.cwndGain, b.probeStreak, step+1)
+		}
 	}
 
-	// Round 2: bw grows +25% again (7.5 -> 9.5 MB/s) -> escalates to 1.5x.
+	// Round 4: streak cap reached (probeStreak == 3) -> must exit to Drain (0.75x).
 	now = now.Add(65 * time.Millisecond)
-	b.bw.update(2, 9.5e6)
+	b.bw.update(4, 15.0e6)
 	b.advanceCycle(now, b.bdpGain(1.25))
-	if b.pacingGain != 1.5 || b.probeStreak != 2 {
-		t.Fatalf("after 2nd +25%% probe growth: gain=%.2f streak=%d, want 1.50 / 2", b.pacingGain, b.probeStreak)
+	if b.pacingGain != 0.75 || b.cwndGain != 2 || b.probeStreak != 0 {
+		t.Fatalf("after streak cap: gain=%.2f cwndGain=%.2f streak=%d, want 0.75 / 2.00 / 0",
+			b.pacingGain, b.cwndGain, b.probeStreak)
 	}
 
-	// Round 3: bw plateaus (9.5 -> 9.8 MB/s, <15%) -> exits to Drain (0.75x).
-	now = now.Add(65 * time.Millisecond)
-	b.bw.update(3, 9.8e6)
-	b.advanceCycle(now, b.bdpGain(1.5))
-	if b.pacingGain != 0.75 || b.probeStreak != 0 {
-		t.Fatalf("after plateau: gain=%.2f streak=%d, want 0.75 / 0", b.pacingGain, b.probeStreak)
+	// Any loss during PROBE_UP must immediately stop continuation and enter Drain.
+	b2 := probing(6e6)
+	b2.minRTT = 60 * time.Millisecond
+	t2 := time.Unix(3000, 0)
+	b2.cycleIdx = 0
+	b2.pacingGain = 1.25
+	b2.cwndGain = 2
+	b2.probeStartBw = 6e6
+	b2.cycleAt = t2
+	b2.fateOf(2, 1200, true) // 1 packet lost in probe round
+	t2 = t2.Add(65 * time.Millisecond)
+	b2.bw.update(1, 8.0e6)
+	b2.roundMinRTT = 61 * time.Millisecond
+	b2.advanceCycle(t2, b2.bdpGain(1.25))
+	if b2.pacingGain != 0.75 || b2.probeStreak != 0 {
+		t.Fatalf("probe round with loss did not exit to Drain: gain=%.2f streak=%d", b2.pacingGain, b2.probeStreak)
+	}
+}
+
+// Spurious loss from reordering rolled back via unrecordLoss must undo false
+// loss bytes in both open fate buckets and folded lossUp/congested state.
+func TestUnrecordLossRollsBackSpuriousFate(t *testing.T) {
+	b := newBBR(1200)
+	b.bw.update(1, 10e6)
+	b.minRTT = 80 * time.Millisecond
+	// Open bucket rollback: 20 packets falsely declared lost in cruising phase.
+	for i := 0; i < 20; i++ {
+		b.fateOf(1, 1200, true)
+	}
+	if b.fate[1].lost != 24000 || b.roundFate.lost != 24000 {
+		t.Fatalf("before rollback: fate[1].lost=%.0f roundFate.lost=%.0f", b.fate[1].lost, b.roundFate.lost)
+	}
+	for i := 0; i < 20; i++ {
+		b.unrecordLoss(1, 1200)
+	}
+	if b.fate[1].lost != 0 || b.fate[1].delivered != 24000 || b.roundFate.lost != 0 {
+		t.Fatalf("after open rollback: fate[1]=%+v roundFate=%+v", b.fate[1], b.roundFate)
+	}
+
+	// Folded rollback: baseline 0% draining loss, then a folded 10% spurious cruise burst.
+	fold(b, 2, 0.0, 0.0)
+	b.lossUp = 0.08
+	b.cruiseRuns = 1
+	b.congested = true
+	// Rolling back the entire bucket worth of spurious cruise loss clears congestion.
+	minBytes := min(max(64<<10, b.bdp()/2), 512<<10)
+	b.unrecordLoss(1, minBytes/10)
+	if b.congested {
+		t.Fatalf("expected folded spurious rollback to clear congestion: lossDown=%.3f lossUp=%.3f", b.lossDown, b.lossUp)
+	}
+}
+
+// When minRTTWindow expires during a sustained download and the arriving ACK
+// carries a queue-inflated RTT sample (> prevMinRTT), BBR must still enter
+// ProbeRTT instead of silently overwriting minAt and skipping ProbeRTT.
+func TestProbeRTTTriggersWhenMinRTTExpiresWithQueuedSample(t *testing.T) {
+	b := probing(10e6)
+	b.minRTT = 70 * time.Millisecond
+	now := time.Unix(4000, 0)
+	b.minAt = now.Add(-minRTTWindow - time.Second)
+	delivered := uint64(1 << 20)
+
+	// Queued sample (120ms > 70ms) after expiry must enter ProbeRTT.
+	b.onAck(now, delivered, rateSample{rate: 10e6, priorDelivered: delivered - 1200, rtt: 120 * time.Millisecond}, b.bdp())
+	if b.mode != bbrProbeRTT {
+		t.Fatalf("expired minRTT with queued sample 120ms: mode=%v, want probe-rtt", b.mode)
+	}
+
+	// Fresh minimum sample (65ms <= 70ms) after expiry renews minRTT without ProbeRTT.
+	b2 := probing(10e6)
+	b2.minRTT = 70 * time.Millisecond
+	b2.minAt = now.Add(-minRTTWindow - time.Second)
+	b2.onAck(now, delivered, rateSample{rate: 10e6, priorDelivered: delivered - 1200, rtt: 65 * time.Millisecond}, b2.bdp())
+	if b2.mode != bbrProbeBW || b2.minRTT != 65*time.Millisecond {
+		t.Fatalf("expired minRTT with fresh lower sample 65ms: mode=%v minRTT=%v, want probe-bw / 65ms", b2.mode, b2.minRTT)
+	}
+}
+
+// Careful Resume must skip slow remembered rates below the cold-start initial
+// window rate and must not impose a hard Startup ceiling after validation.
+func TestResumeSkipsSlowMemoryAndLeavesStartupUncapped(t *testing.T) {
+	c := newConn(Config{
+		Client: true,
+		Send:   func([]byte) error { return nil },
+		Resume: &Resume{Bandwidth: 114 << 10, MinRTT: 80 * time.Millisecond}, // ~0.91 Mbps
+	})
+	c.minRTT = 80 * time.Millisecond
+	c.backlog = 1 << 20
+	c.crCheck(time.Now())
+	if c.cr.outcome != "not used: remembered rate below initial window" || c.cc.hold {
+		t.Fatalf("slow memory should be skipped: outcome=%q hold=%v", c.cr.outcome, c.cc.hold)
+	}
+
+	// Validated jump must set minAt (avoiding spurious ProbeRTT) and leave Startup uncapped.
+	b := newBBR(1200)
+	t0 := time.Unix(5000, 0)
+	b.jump(Resume{Bandwidth: 5e6, MinRTT: 100 * time.Millisecond}, 100*time.Millisecond, t0)
+	if b.minAt.IsZero() {
+		t.Fatal("jump left minAt zero, which would falsely trigger ProbeRTT")
+	}
+	b.onAck(t0.Add(100*time.Millisecond), 1200, rateSample{rate: 2.5e6, rtt: 120 * time.Millisecond}, 1200)
+	if b.mode == bbrProbeRTT {
+		t.Fatal("first ACK after jump spuriously entered ProbeRTT")
+	}
+	b.resumeStartup(0)
+	if b.ceiling != 0 || b.hold || b.filled {
+		t.Fatalf("validated resume should leave Startup uncapped: ceiling=%.0f hold=%v filled=%v", b.ceiling, b.hold, b.filled)
 	}
 }

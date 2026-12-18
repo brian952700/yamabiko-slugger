@@ -86,8 +86,10 @@ func (s *Stream) Write(p []byte) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for len(p) > 0 {
-		for s.err == nil && !s.writeClosed && s.sendQ.len() >= s.c.cfg.SendBuffer {
+		limit := s.c.sendBufferLimit()
+		for s.err == nil && !s.writeClosed && s.sendQ.len() >= limit {
 			s.cond.Wait()
+			limit = s.c.sendBufferLimit()
 		}
 		if s.err != nil {
 			return n, s.err
@@ -95,7 +97,10 @@ func (s *Stream) Write(p []byte) (int, error) {
 		if s.writeClosed {
 			return n, net.ErrClosed
 		}
-		take := s.c.cfg.SendBuffer - s.sendQ.len()
+		take := limit - s.sendQ.len()
+		if take <= 0 {
+			continue
+		}
 		if take > len(p) {
 			take = len(p)
 		}

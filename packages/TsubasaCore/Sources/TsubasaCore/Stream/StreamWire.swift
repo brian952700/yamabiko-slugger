@@ -598,8 +598,15 @@ struct StreamReorderTracker {
     private static let maxWiden = 4
     private static let quietRTTs = 64.0
 
+    private struct Slot {
+        var pnPlus1: UInt64 = 0 // 0 = empty slot
+        var phase: UInt8 = 0
+        var bytes: Int = 0
+        var copied: Bool = false
+    }
+
     private(set) var widen: Int = 0
-    private var recent = [UInt64](repeating: 0, count: 64)
+    private var recent = [Slot](repeating: Slot(), count: 64)
     private var nextIdx: Int = 0
     private var quietFrom: ContinuousClock.Instant = .now
 
@@ -609,9 +616,9 @@ struct StreamReorderTracker {
         (minRTT / 4.0) * Double(widen)
     }
 
-    mutating func declared(pn: UInt64, repairable: Bool) {
+    mutating func declared(pn: UInt64, repairable: Bool, phase: UInt8 = 3, bytes: Int = 0, copied: Bool = false) {
         guard !repairable else { return }
-        recent[nextIdx] = pn + 1 // 0 = empty slot
+        recent[nextIdx] = Slot(pnPlus1: pn + 1, phase: phase, bytes: bytes, copied: copied)
         nextIdx = (nextIdx + 1) % recent.count
     }
 
@@ -619,22 +626,27 @@ struct StreamReorderTracker {
     /// rebuilt ACK is not misread as path reordering.
     mutating func covered(pn: UInt64) {
         let needle = pn + 1
-        for i in 0..<recent.count where recent[i] == needle {
-            recent[i] = 0
+        for i in 0..<recent.count where recent[i].pnPlus1 == needle {
+            recent[i].pnPlus1 = 0
         }
     }
 
-    mutating func acked(ranges: [StreamAckRange], now: ContinuousClock.Instant) -> Int {
+    mutating func acked(
+        ranges: [StreamAckRange],
+        now: ContinuousClock.Instant,
+        onSpurious: ((_ phase: UInt8, _ bytes: Int, _ copied: Bool) -> Void)? = nil
+    ) -> Int {
         var n = 0
         for i in 0..<recent.count {
-            let v = recent[i]
-            if v == 0 || !StreamWireCodec.inRanges(ranges, pn: v - 1) {
+            let slot = recent[i]
+            if slot.pnPlus1 == 0 || !StreamWireCodec.inRanges(ranges, pn: slot.pnPlus1 - 1) {
                 continue
             }
-            recent[i] = 0
+            recent[i].pnPlus1 = 0
             n += 1
             widen = min(widen + 1, Self.maxWiden)
             quietFrom = now
+            onSpurious?(slot.phase, slot.bytes, slot.copied)
         }
         return n
     }

@@ -17,6 +17,8 @@ import (
 	"time"
 
 	"github.com/AFK-in-RL/tsubasa/crypto"
+	rstream "github.com/AFK-in-RL/tsubasa/internal/stream"
+	"github.com/AFK-in-RL/tsubasa/link"
 	"github.com/AFK-in-RL/tsubasa/sizing"
 )
 
@@ -425,5 +427,191 @@ func TestUDPGoesAsDatagrams(t *testing.T) {
 	}
 	if took := time.Since(start); took > 2*time.Second {
 		t.Fatalf("an idle flow was closed after %v", took)
+	}
+}
+
+func TestServerSendBufferDynamicScaling(t *testing.T) {
+	// Low-RAM host (GOMEMLIMIT <= 256 MiB): 1-2 -> 4M, 3-4 -> 2M, >=5 -> 1M.
+	for _, lim := range []int64{180 << 20, 256 << 20} {
+		for _, tc := range []struct{ streams, want int }{
+			{1, 4 << 20}, {2, 4 << 20},
+			{3, 2 << 20}, {4, 2 << 20},
+			{5, 1 << 20}, {16, 1 << 20},
+		} {
+			if got := serverSendBuffer(lim, tc.streams); got != tc.want {
+				t.Errorf("memLimit=%dMiB streams=%d: got %d, want %d", lim>>20, tc.streams, got, tc.want)
+			}
+		}
+	}
+	// High-RAM / unlimited host: 1-4 -> 6M, >=5 -> 4M.
+	for _, lim := range []int64{-1, 0, 512 << 20, 768 << 20} {
+		for _, tc := range []struct{ streams, want int }{
+			{1, 6 << 20}, {4, 6 << 20},
+			{5, 4 << 20}, {16, 4 << 20},
+		} {
+			if got := serverSendBuffer(lim, tc.streams); got != tc.want {
+				t.Errorf("memLimit=%d streams=%d: got %d, want %d", lim, tc.streams, got, tc.want)
+			}
+		}
+	}
+}
+
+// Two stream tokens arriving on different UDP paths (path 0 and path 1) of one
+// multipath session receive their server replies pinned back to those exact paths.
+func TestServerPinsStreamRepliesToInboundPath(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var dials atomic.Int32
+	echo := tcpEcho(ctx, t, &dials)
+	cfg := Config{
+		PSK:     crypto.DerivePSK("path-pinned-stream-test-key-long"),
+		Win:     sizing.Window{Lo: 312, Hi: 532},
+		MaxWire: 1452,
+		Policy:  sizing.Auto,
+		Idle:    30 * time.Second,
+		Streams: true,
+		NoPQ:    true,
+		Logger:  testLogger(t),
+	}
+	srvConn := udpListen(t)
+	defer srvConn.Close()
+	srv := NewServer(srvConn, startEcho(ctx, t), cfg)
+	srv.streamDial = func(ctx context.Context, _ string) (net.Conn, error) {
+		var d net.Dialer
+		return d.DialContext(ctx, "tcp", echo)
+	}
+	go srv.Run(ctx)
+
+	srvAddr := srvConn.LocalAddr().(*net.UDPAddr)
+	c0, err := net.DialUDP("udp", nil, srvAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c0.Close()
+	c1, err := net.DialUDP("udp", nil, srvAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c1.Close()
+
+	init, err := cfg.newInitiator()
+	if err != nil {
+		t.Fatal(err)
+	}
+	hello, err := init.Hello()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c0.Write(hello); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, maxDatagram)
+	_ = c0.SetReadDeadline(time.Now().Add(2 * time.Second))
+	n, err := c0.Read(buf)
+	if err != nil {
+		t.Fatalf("handshake read: %v", err)
+	}
+	sess, err := init.Finish(buf[:n])
+	if err != nil {
+		t.Fatalf("handshake finish: %v", err)
+	}
+	cl, err := link.New(sess, cfg.Win, cfg.MaxWire, cfg.Policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cl.OpenPaths(2)
+
+	const tok0, tok1 uint32 = 0x1001, 0x2002
+	var tok0On0, tok0On1, tok1On0, tok1On1 atomic.Int64
+
+	sc0 := rstream.New(rstream.Config{
+		Client:    true,
+		MaxPacket: cl.MaxStreamPayload,
+		Send: func(p []byte) error {
+			w, err := cl.EncodeStreamOn(0, tok0, p)
+			if err != nil {
+				return err
+			}
+			_, err = c0.Write(w)
+			return err
+		},
+	})
+	defer sc0.Close()
+	sc1 := rstream.New(rstream.Config{
+		Client:    true,
+		MaxPacket: cl.MaxStreamPayload,
+		Send: func(p []byte) error {
+			w, err := cl.EncodeStreamOn(1, tok1, p)
+			if err != nil {
+				return err
+			}
+			_, err = c1.Write(w)
+			return err
+		},
+	})
+	defer sc1.Close()
+
+	readLoop := func(sock *net.UDPConn, sockIdx uint8) {
+		rb := make([]byte, maxDatagram)
+		for {
+			_ = sock.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+			rn, err := sock.Read(rb)
+			if err != nil {
+				if ctx.Err() != nil {
+					return
+				}
+				continue
+			}
+			evs, path, err := cl.DecodeOn(rb[:rn])
+			if err != nil {
+				continue
+			}
+			for _, ev := range evs {
+				if ev.Type != link.EventStream {
+					continue
+				}
+				switch ev.Token {
+				case tok0:
+					if sockIdx == 0 && path == 0 {
+						tok0On0.Add(1)
+					} else {
+						tok0On1.Add(1)
+					}
+					sc0.Receive(ev.Data)
+				case tok1:
+					if sockIdx == 1 && path == 1 {
+						tok1On1.Add(1)
+					} else {
+						tok1On0.Add(1)
+					}
+					sc1.Receive(ev.Data)
+				}
+			}
+		}
+	}
+	go readLoop(c0, 0)
+	go readLoop(c1, 1)
+
+	s0, err := sc0.Open("echo.test:7")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s1, err := sc1.Open("echo.test:7")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan struct{}, 2)
+	go func() { echoOver(t, s0, 256<<10); done <- struct{}{} }()
+	go func() { echoOver(t, s1, 256<<10); done <- struct{}{} }()
+	<-done
+	<-done
+
+	if tok0On0.Load() == 0 || tok0On1.Load() != 0 {
+		t.Fatalf("token0 replies: on path0=%d, wrong=%d (want >0, 0)", tok0On0.Load(), tok0On1.Load())
+	}
+	if tok1On1.Load() == 0 || tok1On0.Load() != 0 {
+		t.Fatalf("token1 replies: on path1=%d, wrong=%d (want >0, 0)", tok1On1.Load(), tok1On0.Load())
 	}
 }

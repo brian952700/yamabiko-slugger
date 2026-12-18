@@ -50,7 +50,7 @@ class TsubasaEngine(
     private val tcpProtector: ((Socket) -> Boolean)? = null
 ) {
     companion object {
-        const val ENGINE_VERSION = "2.2.7-kotlin"
+        const val ENGINE_VERSION = "2.2.8-kotlin"
         private const val IDLE_QUIET_SECONDS = 5.5
     }
 

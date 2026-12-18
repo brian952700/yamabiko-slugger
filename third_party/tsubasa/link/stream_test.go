@@ -5,6 +5,7 @@ package link
 import (
 	"bytes"
 	"testing"
+	"time"
 
 	"github.com/AFK-in-RL/tsubasa/sizing"
 )
@@ -64,5 +65,47 @@ func TestStreamPacketsStayUnderAWindowThatReachesTheMTU(t *testing.T) {
 	}
 	if _, err := cli.EncodeStream(1, make([]byte, max+1)); err == nil {
 		t.Fatal("a packet over MaxStreamPayload was accepted")
+	}
+}
+
+// EncodeStreamOn pins stream packets to an open, live path and falls back to
+// pickSteady when the requested path is unopened or dead.
+func TestEncodeStreamOnPinsPathAndFallsBackWhenDead(t *testing.T) {
+	cli, srv := pair(t)
+	cli.OpenPaths(4)
+	payload := []byte("sharded-stream-packet")
+
+	// Open live path 2 stays pinned on path 2.
+	w2, err := cli.EncodeStreamOn(2, 1002, payload)
+	if err != nil {
+		t.Fatalf("EncodeStreamOn(2): %v", err)
+	}
+	if p := pathOf(w2); p != 2 {
+		t.Fatalf("EncodeStreamOn(2) went on path %d, want 2", p)
+	}
+	evs, gotPath, err := srv.DecodeOn(w2)
+	if err != nil || gotPath != 2 || len(evs) != 1 || evs[0].Token != 1002 {
+		t.Fatalf("DecodeOn: path=%d evs=%v err=%v", gotPath, evs, err)
+	}
+
+	// Unopened path 5 falls back to steady (0).
+	w5, err := cli.EncodeStreamOn(5, 1005, payload)
+	if err != nil {
+		t.Fatalf("EncodeStreamOn(5): %v", err)
+	}
+	if p := pathOf(w5); p != 0 {
+		t.Fatalf("unopened path 5 went on path %d, want fallback 0", p)
+	}
+
+	// Mark path 2 dead: EncodeStreamOn(2) must fall back to steady (0).
+	cli.ps.send[2].sent.Store(deadPackets + 5)
+	cli.ps.send[2].ackedSent.Store(0)
+	cli.ps.send[2].unackedSince.Store(time.Now().Add(-deadAfter - time.Second).UnixNano())
+	wDead, err := cli.EncodeStreamOn(2, 1002, payload)
+	if err != nil {
+		t.Fatalf("EncodeStreamOn(dead 2): %v", err)
+	}
+	if p := pathOf(wDead); p != 0 {
+		t.Fatalf("dead path 2 went on path %d, want fallback 0", p)
 	}
 }

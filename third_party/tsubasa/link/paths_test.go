@@ -296,11 +296,13 @@ func TestIdleLinkKeepsItsActivePaths(t *testing.T) {
 }
 
 // A stream connection's packets keep to one path: the active one that loses
-// least, then has the shortest round trip, and they stay on it while it is
-// active rather than follow every small change in which is best.
+// least, then has the shortest round trip. They stay on it while it is active,
+// hold an alive path during steadyCooldown to prevent thrashing, switch
+// immediately if it dies, and switch cleanly once the cooldown expires.
 func TestSteadyPathStaysWhileActive(t *testing.T) {
 	var ps pathSet
 	ps.init()
+	t0 := time.Unix(1000, 0)
 	cands := []candidate{
 		{id: 0, loss: 0.05, known: true, rtt: 230 * time.Millisecond},
 		{id: 1, loss: 0.02, known: true, rtt: 235 * time.Millisecond},
@@ -308,19 +310,52 @@ func TestSteadyPathStaysWhileActive(t *testing.T) {
 		{id: 3, loss: 0.01, known: false, rtt: 200 * time.Millisecond}, // not measured enough
 	}
 	ps.steady.Store(9) // none in use yet
-	ps.steadyLocked(cands, []uint8{1, 2})
+	ps.steadyLocked(cands, []uint8{1, 2}, t0)
 	if got := ps.pickSteady(); got != 2 {
 		t.Fatalf("steady path %d, want 2 (least loss, then the shorter round trip)", got)
 	}
 	// Path 1 becomes a little better: path 2 is still active, so it stays.
 	cands[1].loss = 0.015
-	ps.steadyLocked(cands, []uint8{1, 2})
+	ps.steadyLocked(cands, []uint8{1, 2}, t0.Add(time.Second))
 	if got := ps.pickSteady(); got != 2 {
 		t.Fatalf("steady path moved to %d while 2 was still active", got)
 	}
-	// Path 2 is dropped from the active set: the best of the rest takes over.
-	ps.steadyLocked(cands, []uint8{0, 1})
+	// Path 2 is dropped from active while still alive, within steadyCooldown: stays on 2.
+	ps.steadyLocked(cands, []uint8{0, 1}, t0.Add(2*time.Second))
+	if got := ps.pickSteady(); got != 2 {
+		t.Fatalf("steady path moved to %d during cooldown while 2 was alive", got)
+	}
+	// Once steadyCooldown expires, dropping 2 switches cleanly to 1.
+	ps.steadyLocked(cands, []uint8{0, 1}, t0.Add(steadyCooldown+time.Second))
 	if got := ps.pickSteady(); got != 1 {
-		t.Fatalf("steady path %d, want 1", got)
+		t.Fatalf("steady path %d after cooldown, want 1", got)
+	}
+	// If the current steady path dies, it switches immediately even within cooldown.
+	cands[1].dead = true
+	ps.steadyLocked(cands, []uint8{0}, t0.Add(steadyCooldown+2*time.Second))
+	if got := ps.pickSteady(); got != 0 {
+		t.Fatalf("steady path %d after current path died, want immediate switch to 0", got)
+	}
+}
+
+// Keepalive-only paths (hasData=false, 0% probe loss) must not evict an active
+// data-carrying path from the active set, preventing single-path stream thrashing.
+func TestKeepaliveOnlyPathDoesNotEvictDataPath(t *testing.T) {
+	cands := []candidate{
+		{id: 0, loss: 0.08, n: 10000, known: true, rtt: 70 * msT, hasData: true},
+		{id: 1, loss: 0.00, n: 100, known: true, rtt: 70 * msT, hasData: false},
+		{id: 2, loss: 0.00, n: 100, known: true, rtt: 70 * msT, hasData: false},
+		{id: 3, loss: 0.00, n: 100, known: true, rtt: 70 * msT, hasData: false},
+	}
+	got := choose(cands, []uint8{0})
+	if !isActive(got, 0) {
+		t.Fatalf("data-carrying path 0 was evicted by keepalive-only paths: active=%v", got)
+	}
+	// Once another data-carrying path proves clearly better, eviction still works.
+	cands[1].hasData = true
+	cands[1].n = 10000
+	got2 := choose(cands, []uint8{0, 1})
+	if isActive(got2, 0) || !isActive(got2, 1) {
+		t.Fatalf("worse data path 0 should be evicted once path 1 proves cleaner under data: active=%v", got2)
 	}
 }

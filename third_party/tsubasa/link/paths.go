@@ -73,6 +73,10 @@ const (
 
 	// The active paths are chosen again this often.
 	evalEvery = 250 * time.Millisecond
+
+	// Minimum time a live steady path is held before switching away from it,
+	// preventing path thrashing between data-carrying and keepalive-only paths.
+	steadyCooldown = 10 * time.Second
 )
 
 // PathStat is what a link knows of one path.
@@ -87,17 +91,18 @@ type PathStat struct {
 	Recv   uint64        // and received
 }
 
-// pathSend is the sending side of one path's state. The plain fields are under
-// pathSet.mu.
+// pathSend is the sending side of one path's state. Plain fields are under
+// pathSet.mu; atomic fields are read on the packet send/receive hot path.
 type pathSend struct {
-	open      bool
+	open      atomic.Bool
 	lastProbe time.Time
-	ackedSent uint64 // sent, when the last report for the path arrived
+	ackedSent atomic.Uint64 // sent, when the last report for the path arrived
 
 	// Of the datagrams that call for a report from the other end (everything but
 	// reports themselves):
 	sent         atomic.Uint64 // how many were sent on the path
 	lastSend     atomic.Int64  // when the last went, unix nanoseconds
+	lastDataSend atomic.Int64  // when the last application/stream datagram went, unix nanoseconds
 	unackedSince atomic.Int64  // when the first went that no report has followed; 0 if none
 }
 
@@ -107,6 +112,7 @@ type pathSet struct {
 	send       [crypto.MaxPaths]pathSend
 	active     atomic.Pointer[[]uint8] // never empty
 	steady     atomic.Uint32           // the one path a stream connection's packets keep to (pickSteady)
+	steadyAt   time.Time               // when steady last switched (under mu)
 	turn       atomic.Uint32
 	multi      atomic.Bool // more than one path is open
 	heard      [crypto.MaxPaths]atomic.Bool
@@ -117,7 +123,7 @@ type pathSet struct {
 }
 
 func (ps *pathSet) init() {
-	ps.send[0].open = true
+	ps.send[0].open.Store(true)
 	ps.createdAt = time.Now().UnixNano()
 	first := []uint8{0}
 	ps.active.Store(&first)
@@ -143,11 +149,33 @@ func (ps *pathSet) pickSteady() uint8 {
 	return uint8(ps.steady.Load())
 }
 
+// isPathUsable reports whether path is open and not currently declared dead.
+// Lock-free so EncodeStreamOn can pin packets on the hot path.
+func (ps *pathSet) isPathUsable(path uint8, now time.Time) bool {
+	if int(path) >= len(ps.send) {
+		return false
+	}
+	s := &ps.send[path]
+	return s.open.Load() && !ps.deadLocked(int(path), now)
+}
+
 // steadyLocked chooses the steady path again from the candidates and the new
-// active set: the one in use while it is still active, else the active one
-// that loses least, then has the shortest round trip.
-func (ps *pathSet) steadyLocked(cands []candidate, active []uint8) {
-	if isActive(active, uint8(ps.steady.Load())) {
+// active set: the one in use while it is still active, or while it is alive
+// within steadyCooldown of the last switch, else the active one that loses
+// least, then has the shortest round trip. A dead path is left immediately.
+func (ps *pathSet) steadyLocked(cands []candidate, active []uint8, now time.Time) {
+	cur := uint8(ps.steady.Load())
+	if isActive(active, cur) {
+		return
+	}
+	curAlive := false
+	for _, c := range cands {
+		if c.id == cur {
+			curAlive = !c.dead
+			break
+		}
+	}
+	if curAlive && !ps.steadyAt.IsZero() && now.Sub(ps.steadyAt) < steadyCooldown {
 		return
 	}
 	best, found := active[0], false
@@ -161,6 +189,7 @@ func (ps *pathSet) steadyLocked(cands []candidate, active []uint8) {
 		}
 	}
 	ps.steady.Store(uint32(best))
+	ps.steadyAt = now
 }
 
 func isActive(active []uint8, id uint8) bool {
@@ -174,12 +203,13 @@ func isActive(active []uint8, id uint8) bool {
 
 // candidate is one path as the choice sees it.
 type candidate struct {
-	id    uint8
-	loss  float64
-	n     float64 // packets behind loss
-	known bool    // loss is measured
-	rtt   time.Duration
-	dead  bool
+	id      uint8
+	loss    float64
+	n       float64 // packets behind loss
+	known   bool    // loss is measured
+	rtt     time.Duration
+	dead    bool
+	hasData bool // carried application/stream traffic recently (not keepalive-only)
 }
 
 // atBest is the least the candidate's loss may be, given how little it was
@@ -235,13 +265,36 @@ func choose(cands []candidate, current []uint8) []uint8 {
 	if m := lossMarginRel * best.loss; m > margin {
 		margin = m
 	}
+	// Never let an idle keepalive-only path (which sends tiny 46B probes that
+	// rarely trigger queue/policer drops) evict a currently active path carrying
+	// real data traffic. Compare active data-carrying paths against the best
+	// data-carrying path instead, while still allowing clean probe paths to join.
+	var bestData candidate
+	hasBestData := false
+	for _, c := range measured {
+		if c.hasData {
+			bestData = c
+			hasBestData = true
+			break
+		}
+	}
+	dataMargin := lossMarginAbs
+	if hasBestData {
+		if m := lossMarginRel * bestData.loss; m > dataMargin {
+			dataMargin = m
+		}
+	}
 	out := []uint8{best.id}
 	for _, c := range measured[1:] {
-		lossLimit, rttLimit := margin, rttJoin
-		if isCurrent(c.id) {
-			lossLimit, rttLimit = 2*margin, rttStay
+		ref, refMargin := best, margin
+		if c.hasData && isCurrent(c.id) && hasBestData && !best.hasData {
+			ref, refMargin = bestData, dataMargin
 		}
-		if c.atBest() <= best.loss+lossLimit && c.rtt <= best.rtt+rttLimit {
+		lossLimit, rttLimit := refMargin, rttJoin
+		if isCurrent(c.id) {
+			lossLimit, rttLimit = 2*refMargin, rttStay
+		}
+		if c.atBest() <= ref.loss+lossLimit && c.rtt <= ref.rtt+rttLimit {
 			out = append(out, c.id)
 		}
 	}
@@ -257,7 +310,7 @@ func (l *Link) OpenPaths(n int) {
 	}
 	l.ps.mu.Lock()
 	for i := 1; i < n; i++ {
-		l.ps.send[i].open = true
+		l.ps.send[i].open.Store(true)
 	}
 	l.ps.mu.Unlock()
 	if n > 1 {
@@ -297,7 +350,7 @@ func (l *Link) pathHeard(path uint8) {
 		return
 	}
 	l.ps.mu.Lock()
-	l.ps.send[path].open = true
+	l.ps.send[path].open.Store(true)
 	l.ps.mu.Unlock()
 	l.ps.heard[path].Store(true)
 	l.ps.multi.Store(true)
@@ -320,9 +373,7 @@ func (l *Link) pathReporting(path uint8, now time.Time) {
 func (l *Link) pathAcked(path uint8, now time.Time) {
 	ps := &l.ps
 	s := &ps.send[path]
-	ps.mu.Lock()
-	s.ackedSent = s.sent.Load()
-	ps.mu.Unlock()
+	s.ackedSent.Store(s.sent.Load())
 	s.unackedSince.Store(0)
 	l.evaluatePaths(now)
 }
@@ -346,12 +397,19 @@ func (l *Link) evaluatePaths(now time.Time) {
 	}
 	ps.lastEval = now
 	current := *ps.active.Load()
+	nowNS := now.UnixNano()
 	var cands []candidate
 	for i := range ps.send {
-		if !ps.send[i].open {
+		if !ps.send[i].open.Load() {
 			continue
 		}
-		c := candidate{id: uint8(i), dead: ps.deadLocked(i, now), rtt: l.paths[i].est.MinRTT()}
+		ld := ps.send[i].lastDataSend.Load()
+		c := candidate{
+			id:      uint8(i),
+			dead:    ps.deadLocked(i, now),
+			rtt:     l.paths[i].est.MinRTT(),
+			hasData: ld != 0 && nowNS-ld < int64(busyFor),
+		}
 		c.loss, c.known = l.paths[i].est.Loss()
 		c.n = l.paths[i].est.LossSamples()
 		c.known = c.known && c.n >= joinSamples
@@ -359,7 +417,7 @@ func (l *Link) evaluatePaths(now time.Time) {
 	}
 	next := choose(cands, current)
 	ps.active.Store(&next)
-	ps.steadyLocked(cands, next)
+	ps.steadyLocked(cands, next, now)
 }
 
 // deadLocked reports whether a path has been sent on and not heard of: enough
@@ -367,15 +425,23 @@ func (l *Link) evaluatePaths(now time.Time) {
 func (ps *pathSet) deadLocked(i int, now time.Time) bool {
 	s := &ps.send[i]
 	since := s.unackedSince.Load()
-	return since != 0 && s.sent.Load()-s.ackedSent >= deadPackets && now.UnixNano()-since > int64(deadAfter)
+	if since == 0 {
+		return false
+	}
+	acked := s.ackedSent.Load()
+	sent := s.sent.Load()
+	return sent >= acked && sent-acked >= deadPackets && now.UnixNano()-since > int64(deadAfter)
 }
 
 // noteSend counts a datagram sent on a path.
-func (ps *pathSet) noteSend(path uint8, now time.Time) {
+func (ps *pathSet) noteSend(path uint8, now time.Time, isData bool) {
 	s := &ps.send[path]
 	s.sent.Add(1)
 	n := now.UnixNano()
 	s.lastSend.Store(n)
+	if isData {
+		s.lastDataSend.Store(n)
+	}
 	if s.unackedSince.Load() == 0 {
 		s.unackedSince.CompareAndSwap(0, n)
 	}
@@ -419,7 +485,7 @@ func (l *Link) PathProbes() [][]byte {
 	ps.mu.Lock()
 	for i := range ps.send {
 		s := &ps.send[i]
-		if !s.open {
+		if !s.open.Load() {
 			continue
 		}
 		every := probeIdle
@@ -462,7 +528,7 @@ func (l *Link) Paths() []PathStat {
 	var out []PathStat
 	ps.mu.Lock()
 	for i := range ps.send {
-		if !ps.send[i].open {
+		if !ps.send[i].open.Load() {
 			continue
 		}
 		st := PathStat{ID: uint8(i), Dead: ps.deadLocked(i, now), MinRTT: l.paths[i].est.MinRTT(), Sent: ps.send[i].sent.Load()}

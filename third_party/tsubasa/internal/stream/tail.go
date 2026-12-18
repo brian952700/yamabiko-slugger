@@ -150,6 +150,16 @@ func (c *Conn) tailOnFate(lost bool) {
 	t.lossEWMA += (x - t.lossEWMA) / float64(t.lossSeen)
 }
 
+// tailOnSpurious rolls back a false loss previously recorded by tailOnFate(true)
+// when a reordered packet is acknowledged after all.
+func (c *Conn) tailOnSpurious() {
+	t := &c.tail
+	if t.lossSeen <= 0 {
+		return
+	}
+	t.lossEWMA = max(0, t.lossEWMA-1.0/float64(t.lossSeen))
+}
+
 // tailRemembered starts the share of packets lost from what an earlier
 // connection over the path saw, as much as lossHint packets of this one's
 // would say: its first response is then protected as the path calls for, and
@@ -461,7 +471,9 @@ func (c *Conn) tailDecode(set *tailSet, now time.Time) {
 		}
 		c.tailRebuilt++
 		c.rebuiltReport(pns[i])
+		c.inTailDecode = true
 		c.onPacket(append(append([]byte(nil), h[0]...), h[1]...), now)
+		c.inTailDecode = false
 	}
 }
 

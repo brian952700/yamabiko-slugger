@@ -97,7 +97,11 @@ func (c *Conn) crCheck(now time.Time) {
 			cr.state, cr.outcome = crDone, "not used: the round trip differs"
 			return
 		}
-		c.cc.jump(cr.hint, c.minRTT)
+		if initRate := float64(c.cc.initCwnd) / c.minRTT.Seconds(); crRetreatShare*cr.hint.Bandwidth <= initRate {
+			cr.state, cr.outcome = crDone, "not used: remembered rate below initial window"
+			return
+		}
+		c.cc.jump(cr.hint, c.minRTT, now)
 		cr.state, cr.until, cr.jumpedAt, cr.outcome = crUnvalidated, now.Add(c.minRTT), now, "jumped"
 	case crUnvalidated:
 		if !now.Before(cr.until) {
@@ -137,7 +141,10 @@ func (c *Conn) crFate(p *sentPacket, lost bool) {
 		c.cc.retreat(crRetreatShare * cr.fate.delivered / max(cr.until.Sub(cr.jumpedAt), c.minRTT).Seconds())
 		cr.outcome = "retreated"
 	} else {
-		c.cc.resumeStartup(cr.hint.Bandwidth)
+		// Use pathmemory strictly as a safe fast-start boost; do not impose a
+		// hard Startup ceiling so a halved/quartered CGNAT memory can never
+		// truncate Startup below the link's true bottleneck bandwidth.
+		c.cc.resumeStartup(0)
 		cr.outcome = "validated"
 	}
 	cr.state = crDone
@@ -152,10 +159,12 @@ func (c *Conn) crRTT(rtt time.Duration) {
 
 // jump starts the controller at half the remembered rate, its random loss
 // made up for, pacing at that rate (gain 1) for the unvalidated round trip.
-func (b *bbr) jump(r Resume, rtt time.Duration) {
+func (b *bbr) jump(r Resume, rtt time.Duration, now time.Time) {
 	b.bw.update(b.round, crRetreatShare*r.Bandwidth)
 	if b.minRTT == 0 || rtt < b.minRTT {
-		b.minRTT = rtt
+		b.minRTT, b.minAt = rtt, now
+	} else if b.minAt.IsZero() {
+		b.minAt = now
 	}
 	if r.Loss > 0 && b.fateRuns == 0 {
 		b.lossDown, b.fateRuns = min(r.Loss, maxRandomLoss), 1

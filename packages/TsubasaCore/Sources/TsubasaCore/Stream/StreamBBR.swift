@@ -72,8 +72,8 @@ final class StreamBBR {
     private let initCwnd: Int
 
     private(set) var mode: Mode = .startup
-    private var pacingGain: Double = highGain
-    private var cwndGain: Double = highGain
+    private(set) var pacingGain: Double = highGain
+    private(set) var cwndGain: Double = highGain
 
     private var bw = MaxFilter()
     private(set) var minRTT: Double = 0
@@ -100,10 +100,11 @@ final class StreamBBR {
     private var lossUp: Double = 0
     private(set) var fateRuns: Int = 0
     private var cruiseRuns: Int = 0
-    private var congested: Bool = false
+    private(set) var congested: Bool = false
 
     // Startup policer-overrun detection (mirrors `tsubasa/internal/stream/bbr.go` rc.2.5)
     private var roundFate = PhaseFate()
+    private var prevRoundLost: Double = 0
     private var roundAt: ContinuousClock.Instant?
     private var lastRoundRate: Double = 0
     private var prevRoundRate: Double = 0
@@ -148,6 +149,7 @@ final class StreamBBR {
             } else {
                 lossRounds = 0
             }
+            prevRoundLost = f.lost
             roundFate = PhaseFate()
             roundAt = now
             checkOverrun()
@@ -246,6 +248,28 @@ final class StreamBBR {
         foldFate()
     }
 
+    /// Reverts a packet previously counted as lost once a late ACK proves it was only reordered,
+    /// preventing jitter from falsely inflating `lossUp` and tripping `congested = true`.
+    func rollbackSpuriousLoss(phase: UInt8, bytes: Int) {
+        let b = Double(bytes)
+        if roundFate.lost >= b {
+            roundFate.lost -= b
+        } else {
+            roundFate.lost = 0
+        }
+        roundFate.delivered += b
+        guard phase <= 2 else { return }
+        let idx = Int(phase)
+        if fate[idx].lost >= b {
+            fate[idx].lost -= b
+            fate[idx].delivered += b
+        } else if idx == 1 && cruiseRuns > 0 {
+            // Spurious losses already folded into `lossUp`: gently relax the EWMA back toward `lossDown`.
+            lossUp = max(lossDown, lossUp * 0.75)
+        }
+        foldFate()
+    }
+
     /// Ends Startup early when a token-bucket policer (no queue) causes sustained >50% loss
     /// with flat delivery across consecutive rounds, resetting the inflated burst bandwidth estimate.
     private func checkOverrun() {
@@ -323,16 +347,14 @@ final class StreamBBR {
             if !elapsed || inflight < bdp(gain: pacingGain) { return }
             let queueOK = minRTT <= 0 || roundMinRTT <= 0
                 || roundMinRTT <= minRTT * Self.startupQueueRTT + 0.002
-            if !congested && queueOK && probeStartBw > 0 && bw.maxValue >= probeStartBw * 1.15 && probeStreak < 6 {
+            let lossFree = roundFate.lost == 0 && prevRoundLost == 0
+            // Bounded ProbeBW continuation: keep pacingGain at 1.25x and cwndGain at 2.0x
+            // (never 1.5x/2.5x overshoot) for at most 3 streak rounds when queue and loss stay clean.
+            if !congested && queueOK && lossFree && probeStartBw > 0 && bw.maxValue >= probeStartBw * 1.15 && probeStreak < 3 {
                 probeStreak += 1
                 probeStartBw = bw.maxValue
-                if probeStreak >= 2 {
-                    pacingGain = 1.5
-                    cwndGain = 2.5
-                } else {
-                    pacingGain = 1.25
-                    cwndGain = 2.25
-                }
+                pacingGain = 1.25
+                cwndGain = 2.0
                 cycleAt = now
                 return
             }

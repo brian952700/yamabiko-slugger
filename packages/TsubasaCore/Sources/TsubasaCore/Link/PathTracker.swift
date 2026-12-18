@@ -52,13 +52,21 @@ final class PathSet: @unchecked Sendable {
     static let joinDoubt = 1.5
     static let busyForSeconds = 2.0
     static let evalEverySeconds = 0.250
+    static let steadyCooldownSeconds = 10.0
+    static let minDataPacketsForEviction: UInt64 = 16
+    static let initialProbeWindowSeconds = 2.5
+    static let initialProbeRetrySeconds = 0.45
+    static let initialProbeMaxAttempts = 3
 
     struct PathSend {
         var open = false
         var probeNotBefore: ContinuousClock.Instant?
         var lastProbe: ContinuousClock.Instant?
+        var initialProbesSent: Int = 0
+        var everAcked: Bool = false
         var ackedSent: UInt64 = 0
         var sent: UInt64 = 0
+        var dataSent: UInt64 = 0
         var lastSend: ContinuousClock.Instant?
         var unackedSince: ContinuousClock.Instant?
     }
@@ -67,6 +75,8 @@ final class PathSet: @unchecked Sendable {
         var send: [PathSend]
         var active: [UInt8] = [0]
         var steady: UInt8 = 0
+        var lastSteadySwitch: ContinuousClock.Instant?
+        var openedAt: ContinuousClock.Instant?
         var turn: UInt32 = 0
         var multi: Bool = false
         var heard: [Bool]
@@ -87,6 +97,7 @@ final class PathSet: @unchecked Sendable {
         let n = min(count, TsubasaCrypto.maxPaths)
         lock.withLock { st in
             if n > 1 {
+                st.openedAt = now
                 for i in 1..<n {
                     st.send[i].open = true
                     // Stagger initial standby path probes so multi-path sockets don't slam
@@ -131,6 +142,18 @@ final class PathSet: @unchecked Sendable {
         lock.withLock { $0.steady }
     }
 
+    /// Resolves a pinned path for a stream shard: uses `preferred` when it is valid,
+    /// open, and not dead; otherwise falls back to `steady`.
+    func resolveStreamPath(_ preferred: UInt8, now: ContinuousClock.Instant = .now) -> UInt8 {
+        lock.withLock { st in
+            let idx = Int(preferred)
+            if idx >= 0 && idx < st.send.count && st.send[idx].open && !deadLocked(st.send[idx], now: now) {
+                return preferred
+            }
+            return st.steady
+        }
+    }
+
     func activeIDs() -> [UInt8] {
         lock.withLock { $0.active }
     }
@@ -148,10 +171,13 @@ final class PathSet: @unchecked Sendable {
         }
     }
 
-    func noteSend(path: UInt8, now: ContinuousClock.Instant = .now) {
+    func noteSend(path: UInt8, isData: Bool = false, now: ContinuousClock.Instant = .now) {
         let idx = Int(path)
         lock.withLock { st in
             st.send[idx].sent &+= 1
+            if isData {
+                st.send[idx].dataSent &+= 1
+            }
             st.send[idx].lastSend = now
             if st.send[idx].unackedSince == nil {
                 st.send[idx].unackedSince = now
@@ -165,6 +191,7 @@ final class PathSet: @unchecked Sendable {
             if st.heard[Int(path)] { return false }
             st.heard[Int(path)] = true
             st.send[Int(path)].open = true
+            st.send[Int(path)].everAcked = true
             st.multi = true
             return true
         }
@@ -179,6 +206,7 @@ final class PathSet: @unchecked Sendable {
     func pathAcked(path: UInt8, estimators: [PathEstimator], now: ContinuousClock.Instant = .now) {
         lock.withLock { st in
             let idx = Int(path)
+            st.send[idx].everAcked = true
             st.send[idx].ackedSent = st.send[idx].sent
             st.send[idx].unackedSince = nil
             evaluateLocked(&st, estimators: estimators, now: now)
@@ -196,6 +224,13 @@ final class PathSet: @unchecked Sendable {
                 busy = false
             }
 
+            let inBootstrapWindow: Bool
+            if let oa = st.openedAt {
+                inBootstrapWindow = durationSeconds(now - oa) <= Self.initialProbeWindowSeconds
+            } else {
+                inBootstrapWindow = false
+            }
+
             var due: [UInt8] = []
             for i in 0..<st.send.count {
                 guard st.send[i].open else { continue }
@@ -205,14 +240,20 @@ final class PathSet: @unchecked Sendable {
                 let id = UInt8(i)
                 let on = st.active.contains(id)
                 let isInitialProbe = st.send[i].lastProbe == nil
-                // Power-saving idle quiescence: once a standby path has sent its initial
-                // registration probe, stop emitting unsolicited idle or dead-path probes
-                // when there is no active application traffic so cellular radios drop to RRC_IDLE.
-                if !busy && !isInitialProbe {
+                // Allow up to 3 initial registration probes within 2.5s of openPaths() for unacked
+                // standby paths (prevents 1-shot probe loss on 20-35% lossy cellular links), then
+                // return strictly to 0 Hz when idle so cellular radios drop to RRC_IDLE.
+                let needBootstrapRetry = i > 0
+                    && inBootstrapWindow
+                    && !st.send[i].everAcked
+                    && st.send[i].initialProbesSent < Self.initialProbeMaxAttempts
+                if !busy && !isInitialProbe && !needBootstrapRetry {
                     continue
                 }
                 let every: Double
-                if deadLocked(st.send[i], now: now) {
+                if !busy && needBootstrapRetry && !isInitialProbe {
+                    every = Self.initialProbeRetrySeconds
+                } else if deadLocked(st.send[i], now: now) {
                     every = Self.probeDeadSeconds
                 } else if busy && !on && estimators[i].lossSamples() < Self.joinSamples {
                     every = Self.probeNewSeconds
@@ -230,6 +271,9 @@ final class PathSet: @unchecked Sendable {
                 }
                 if last == nil || durationSeconds(now - last!) >= every {
                     st.send[i].lastProbe = now
+                    if i > 0 && !st.send[i].everAcked {
+                        st.send[i].initialProbesSent += 1
+                    }
                     due.append(id)
                 }
             }
@@ -300,25 +344,54 @@ final class PathSet: @unchecked Sendable {
             ))
         }
         st.active = choose(cands: cands, current: st.active)
-        steadyLocked(&st, cands: cands)
+        steadyLocked(&st, cands: cands, now: now)
     }
 
-    private func steadyLocked(_ st: inout State, cands: [Candidate]) {
-        if st.active.contains(st.steady) {
+    private func steadyLocked(_ st: inout State, cands: [Candidate], now: ContinuousClock.Instant) {
+        let curIdx = Int(st.steady)
+        let curOpen = curIdx < st.send.count && st.send[curIdx].open
+        let curDead = !curOpen || deadLocked(st.send[curIdx], now: now)
+
+        if !curDead && st.active.contains(st.steady) {
             return
         }
-        var best = st.active[0]
-        var found = false
+
+        // Hysteresis cooldown: never thrash a living steady path faster than once per 10s.
+        if !curDead, let lastSwitch = st.lastSteadySwitch,
+           durationSeconds(now - lastSwitch) < Self.steadyCooldownSeconds {
+            return
+        }
+
+        let curCarriesData = curOpen && st.send[curIdx].dataSent >= Self.minDataPacketsForEviction
+
+        var best: UInt8?
         var bestCand: Candidate?
         for c in cands {
-            if !st.active.contains(c.id) || !c.known { continue }
-            if !found || c.loss < bestCand!.loss || (c.loss == bestCand!.loss && c.rtt < bestCand!.rtt) {
+            if !st.active.contains(c.id) || !c.known || c.dead { continue }
+            // Never let a keepalive-only idle standby path (0% loss on 46B probes) evict
+            // a living steady path that is actively carrying bulk data packets.
+            if !curDead && curCarriesData && st.send[Int(c.id)].dataSent < Self.minDataPacketsForEviction {
+                continue
+            }
+            if best == nil || c.loss < bestCand!.loss || (c.loss == bestCand!.loss && c.rtt < bestCand!.rtt) {
                 best = c.id
                 bestCand = c
-                found = true
             }
         }
-        st.steady = best
+
+        if let next = best {
+            if next != st.steady {
+                st.steady = next
+                st.lastSteadySwitch = now
+            }
+        } else if curDead {
+            // Current steady path is dead: immediately fail over to any alive active path.
+            let fallback = st.active.first { !deadLocked(st.send[Int($0)], now: now) } ?? st.active[0]
+            if fallback != st.steady {
+                st.steady = fallback
+                st.lastSteadySwitch = now
+            }
+        }
     }
 
     private func choose(cands: [Candidate], current: [UInt8]) -> [UInt8] {

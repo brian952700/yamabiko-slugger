@@ -90,6 +90,8 @@ class TsubasaStream internal constructor(
     private val cond = lock.newCondition()
     private val sendBufferLimit: Int = conn.cfg.sendBuffer
     private val refillWindow: Long = conn.cfg.streamWindow
+    internal val oooCap: Int = maxOf(StreamConfig.PROTOCOL_INITIAL_STREAM_WINDOW, conn.cfg.streamWindow)
+        .coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
 
     // Sending state (guarded by `lock`)
     private val sendQ = StreamByteQueue()
@@ -440,10 +442,6 @@ class TsubasaStream internal constructor(
     }
 
     private fun keepSegmentLocked(off: Long, data: ByteArray) {
-        if (segBytes + data.size > StreamConfig.PROTOCOL_INITIAL_STREAM_WINDOW.toInt()) {
-            return
-        }
-        val seg = OutOfOrderSegment(off, data)
         var lo = 0
         var hi = segs.size
         while (lo < hi) {
@@ -454,6 +452,17 @@ class TsubasaStream internal constructor(
                 hi = mid
             }
         }
+        val end = off + data.size.toLong()
+        if (lo < segs.size && segs[lo].off == off && segs[lo].data.size >= data.size) {
+            return
+        }
+        if (lo > 0 && uGE(segs[lo - 1].off + segs[lo - 1].data.size.toLong(), end)) {
+            return
+        }
+        if (segBytes + data.size > oooCap) {
+            return
+        }
+        val seg = OutOfOrderSegment(off, data)
         segs.add(lo, seg)
         segBytes += data.size
     }
@@ -647,7 +656,7 @@ class StreamConn(val cfg: StreamConfig) {
     private var deliveredAtNanos: Long = initNow
     private var firstSentAtNanos: Long = initNow
     private var appLimitedUntil: Long = 0L
-    private val cc = StreamBBR(cfg.initialMSS, initNow)
+    internal val cc = StreamBBR(cfg.initialMSS, initNow)
     private var nextSendNanos: Long = initNow
 
     private val recvd = StreamRangeSet()
@@ -655,6 +664,7 @@ class StreamConn(val cfg: StreamConfig) {
     private var largestAtNanos: Long? = null
     private var elicitedNoAck: Int = 0
     private var gapAckAt: Long = 0L
+    private var lastGapAckNanos: Long? = null
     private var ackThresh: Int = ACK_EVERY
     private var ackDelay: Double = cfg.maxAckDelaySeconds
     private var peerAfSeq: Long = 0L
@@ -662,7 +672,7 @@ class StreamConn(val cfg: StreamConfig) {
     private var afThresh: Int = 0
     private var afDelay: Double = 0.0
     private var ackDueNanos: Long? = null
-    private var ackNow: Boolean = false
+    internal var ackNow: Boolean = false
 
     private var connPeerMax: Long = StreamConfig.PROTOCOL_INITIAL_CONN_WINDOW
     private var connSent: Long = 0L
@@ -832,7 +842,7 @@ class StreamConn(val cfg: StreamConfig) {
 
     // MARK: - Inbound Packet Handling
 
-    private fun onPacket(packet: ByteArray, nowNanos: Long) {
+    internal fun onPacket(packet: ByteArray, nowNanos: Long) {
         val parsed = StreamWireCodec.parsePacket(packet) ?: return
         val rxPN = parsed.pn
         val frames = parsed.frames
@@ -855,21 +865,29 @@ class StreamConn(val cfg: StreamConfig) {
                 eliciting = true
             }
         }
+        val gapCooldownNanos = secondsToNanos(minOf(maxOf(0.002, srtt / 16.0), cfg.maxAckDelaySeconds))
+        fun maybeGapAck() {
+            val last = lastGapAckNanos
+            if (last == null || (nowNanos - last) >= gapCooldownNanos) {
+                ackNow = true
+                lastGapAckNanos = nowNanos
+            }
+        }
         if (largestAtNanos == null || uGT(rxPN, largestRecv)) {
             if (largestAtNanos != null && rxPN != largestRecv + 1L) {
-                ackNow = true
+                maybeGapAck()
                 val missing = largestRecv + 1L
                 if (uLT(rxPN, missing + PACKET_THRESH)) {
                     gapAckAt = missing + PACKET_THRESH
                 }
             } else if (gapAckAt != 0L && uGE(rxPN, gapAckAt)) {
-                ackNow = true
+                maybeGapAck()
                 gapAckAt = 0L
             }
             largestRecv = rxPN
             largestAtNanos = nowNanos
         } else if (eliciting) {
-            ackNow = true
+            maybeGapAck()
         }
         if (eliciting) {
             elicitedNoAck += 1
@@ -985,7 +1003,15 @@ class StreamConn(val cfg: StreamConfig) {
         if (f.ranges.isEmpty()) return
         val largest = f.ranges[0].hi
         val lowest = f.ranges[f.ranges.size - 1].lo
-        reo.acked(f.ranges, nowNanos)
+        reo.acked(f.ranges, nowNanos) { phase, size, copied ->
+            cc.undoLost(phase, size)
+            if (!copied) {
+                tailUndoLost()
+            }
+            if (lostCount > 0L) {
+                lostCount -= 1L
+            }
+        }
 
         var newestAcked: SentPacket? = null
         var ackedAny = false
@@ -1006,7 +1032,7 @@ class StreamConn(val cfg: StreamConfig) {
             ackedAny = true
             cc.fateOf(p.phase, p.size, lost = false)
             if (!p.copied) {
-                tailOnFate(lost = p.gapSeen || p.rebuilt)
+                tailOnFate(lost = (p.gapSeen && p.repairedAt != 0L) || p.rebuilt)
             }
             inflight -= p.size
             delivered += p.size.toLong()
@@ -1133,7 +1159,7 @@ class StreamConn(val cfg: StreamConfig) {
                     tailOnFate(lost = true)
                 }
                 lostCount += 1L
-                reo.declared(p.pn, repairable = p.repairedAt != 0L)
+                reo.declared(p.pn, repairable = p.repairedAt != 0L, phase = p.phase, size = p.size, copied = p.copied)
                 onLost(p)
                 continue
             }
@@ -1477,6 +1503,7 @@ class StreamConn(val cfg: StreamConfig) {
             ackNow = false
             ackDueNanos = null
             elicitedNoAck = 0
+            lastGapAckNanos = nowNanos
             rebuiltSent()
             if (rebuiltReports.isNotEmpty()) {
                 ackDueNanos = nowNanos + secondsToNanos(copyGapSeconds())
@@ -1857,6 +1884,12 @@ class StreamConn(val cfg: StreamConfig) {
             tailLossSeen += 1
         }
         tailLossEWMA += (x - tailLossEWMA) / tailLossSeen.toDouble()
+    }
+
+    internal fun tailUndoLost() {
+        if (tailLossSeen > 0) {
+            tailLossEWMA = maxOf(0.0, tailLossEWMA - 1.0 / tailLossSeen.toDouble())
+        }
     }
 
     private fun tailOnIdle(nowNanos: Long) {
