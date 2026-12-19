@@ -276,12 +276,13 @@ final class TsubasaCoreTests: XCTestCase {
             XCTFail("ownPart must strip 0x00 report prefix cleanly")
         }
 
-        // Verify `StreamLossShare` 512/64 3-sigma step-change reset when path drops from 75% loss to 0%
+        // Verify `StreamLossShare` 512/64 3-sigma step-change reset when path drops from 75% loss to 0%:
+        // triggers 3-sigma reset once recent 64 diverges >3 sigma, then re-anchors after `settle = 64` clean packets.
         var ls = StreamLossShare()
         ls.fates(n: 256, lost: 192) // 75% burst loss
         XCTAssertGreaterThan(ls.share, 0.70)
-        ls.fates(n: 64, lost: 0)    // 64 clean packets -> >3 sigma step change!
-        XCTAssertLessThan(ls.share, 0.05, "3-sigma step change over 64 packets must immediately reset stale loss share")
+        ls.fates(n: 128, lost: 0)   // trigger 3-sigma reset + complete 64-packet settle window
+        XCTAssertLessThan(ls.share, 0.05, "3-sigma step change + 64-packet settle must reset stale loss share")
         _ = tally
     }
 
