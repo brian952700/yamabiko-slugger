@@ -1,20 +1,16 @@
 package com.theslugger.tsubasa.stream
 
-import com.theslugger.tsubasa.fec.FECConstants
-import com.theslugger.tsubasa.fec.FECDecoder
-import com.theslugger.tsubasa.fec.FECEncoder
-import com.theslugger.tsubasa.fec.RepairMeta
+import com.theslugger.tsubasa.fec.FECBlock
+import com.theslugger.tsubasa.fec.FECRepair
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 import kotlin.math.abs
-import kotlin.math.exp
-import kotlin.math.ln
-import kotlin.math.ln1p
 
 // MARK: - Public Exceptions, Config & Stats
 
@@ -23,6 +19,7 @@ sealed class StreamException(message: String) : Exception(message) {
     class Reset(val code: Int) : StreamException("stream: reset (code=$code)")
     class Timeout : StreamException("stream: read deadline exceeded")
     class AddressTooLong : StreamException("stream: address exceeds 255 bytes")
+    class DatagramTooLarge : StreamException("stream: datagram too large for a packet")
     class Unavailable : StreamException("stream: server does not support streams")
 }
 
@@ -37,29 +34,44 @@ data class StreamStats(
     val tailRebuilt: Long = 0L,
     val lost: Long = 0L,
     val ptos: Long = 0L,
-    val lossRate: Double = -1.0
+    val lossRate: Double = -1.0,
+    val packetLoss: Double = 0.0,
+    val spurious: Long = 0L,
+    val stripes: Long = 0L,
+    val stripePackets: Long = 0L,
+    val repairedStripes: Long = 0L,
+    val repairsIn: Long = 0L,
+    val repairsLate: Long = 0L,
+    val repairsOver: Long = 0L,
+    val kneeBps: Double = 0.0,
+    val mode: String = "startup",
+    val filled: Boolean = false
 )
 
 class StreamConfig(
     val send: (ByteArray) -> Boolean,
     val maxPacket: () -> Int,
-    /** Mobile refill window (6 MiB -> 3 MiB refill headroom); protocol assumes initial 8 MiB. */
+    val sendBatch: ((List<ByteArray>) -> Boolean)? = null,
+    val arrived: (() -> Pair<Long, Long>)? = null,
+    /** Android per-stream receive window (6 MiB; advertised on first packet via `fWindows`). */
     val streamWindow: Long = 6L shl 20,
-    /** Mobile connection refill window (16 MiB); protocol assumes initial 32 MiB. */
+    /** Android per-connection receive window (16 MiB; advertised on first packet via `fWindows`). */
     val connWindow: Long = 16L shl 20,
-    /** Mobile per-stream send buffer cap (2 MiB). */
+    /** Android per-stream send buffer cap (2 MiB). */
     val sendBuffer: Int = 2 shl 20,
     val maxAckDelaySeconds: Double = 0.005,
+    val maxStreams: Int = 1024,
     initialRTTSeconds: Double = 0.250,
     initialMSS: Int = 1200,
     val tailRepair: Boolean = true,
     val idleTimeoutSeconds: Double = 110.0,
     val keepaliveSeconds: Double = 25.0,
     val log: ((String) -> Unit)? = null,
-    internal val onAccept: ((TsubasaStream) -> Unit)? = null
+    internal val onAccept: ((TsubasaStream) -> Unit)? = null,
+    val client: Boolean = (onAccept == null)
 ) {
     companion object {
-        /** Protocol-assumed initial receive windows (must match Go `internal/stream/conn.go` defaults). */
+        /** Protocol-assumed default windows unless overridden via `fWindows` (`conn.go:154-156`). */
         const val PROTOCOL_INITIAL_STREAM_WINDOW: Long = 8L shl 20
         const val PROTOCOL_INITIAL_CONN_WINDOW: Long = 32L shl 20
     }
@@ -68,15 +80,17 @@ class StreamConfig(
     val initialMSS: Int = maxOf(1200, initialMSS)
 }
 
-// MARK: - TsubasaStream (Reliable Ordered Bidirectional Stream)
+// MARK: - TsubasaStream (Reliable Ordered Bidirectional Stream + RFC 9221 Datagrams)
 
 class TsubasaStream internal constructor(
     private val conn: StreamConn,
     val id: Long,
     @Volatile var addr: String,
-    internal val local: Boolean
+    internal val local: Boolean,
+    initialPeerMax: Long
 ) {
     internal var accepted: Boolean = false
+
     sealed class NonBlockingReadResult {
         class Data(val bytes: ByteArray) : NonBlockingReadResult()
         object WouldBlock : NonBlockingReadResult()
@@ -84,42 +98,53 @@ class TsubasaStream internal constructor(
         class Error(val error: StreamException) : NonBlockingReadResult()
     }
 
-    private class OutOfOrderSegment(val off: Long, val data: ByteArray)
+    data class ReadSnapshot(
+        val result: NonBlockingReadResult,
+        val remainingReadBytes: Int,
+        val availableWriteCapacity: Int
+    )
+
+    private class OutOfOrderSegment(val off: Long, var data: ByteArray)
 
     private val lock = ReentrantLock()
     private val cond = lock.newCondition()
+    private var waiterCount: Int = 0
     private val sendBufferLimit: Int = conn.cfg.sendBuffer
-    private val refillWindow: Long = conn.cfg.streamWindow
     internal val oooCap: Int = maxOf(StreamConfig.PROTOCOL_INITIAL_STREAM_WINDOW, conn.cfg.streamWindow)
         .coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
 
-    // Sending state (guarded by `lock`)
+    // Sending state (`stream.go:30-42`): bytes leave `sendQ` once into a stripe member packet!
     private val sendQ = StreamByteQueue()
-    internal var sendBase: Long = 0L
     internal var sendNext: Long = 0L
+    internal var unacked: Long = 0L
     internal var writeClosed: Boolean = false
     internal var finSent: Boolean = false
     internal var finAcked: Boolean = false
-    internal val retx = StreamRangeSet()
-    internal val retxTries = HashMap<Long, Int>()
-    internal val acked = StreamRangeSet()
-    internal var peerMax: Long = StreamConfig.PROTOCOL_INITIAL_STREAM_WINDOW
+    internal var fed: Boolean = false
+    internal var peerMax: Long = initialPeerMax
+    internal var peerTold: Boolean = false
     internal var openSent: Boolean = false
     internal var openAcked: Boolean = false
 
-    // Receiving state (guarded by `lock`)
+    // Receiving state (`stream.go:46-60`)
     private val readQ = StreamByteQueue()
     internal var readClosed: Boolean = false
     internal var consumed: Long = 0L
     internal var recvNext: Long = 0L
     internal var recvHigh: Long = 0L
-    internal var recvMax: Long = StreamConfig.PROTOCOL_INITIAL_STREAM_WINDOW
+    internal var recvMax: Long = conn.cfg.streamWindow
+    private var pace: Long = conn.cfg.streamWindow
+    private var took: Long = 0L
+    private var tookAtNanos: Long? = null
     private val segs = ArrayList<OutOfOrderSegment>()
     private var segBytes: Int = 0
     internal var finRecv: Boolean = false
     internal var recvFinOff: Long = 0L
 
-    // Terminal state (guarded by `lock`)
+    // Datagram receive queue (`datagram.go:32, 69`)
+    private val dgIn = ArrayDeque<ByteArray>()
+
+    // Terminal state
     internal var resetSent: Boolean = false
     internal var resetRecv: Boolean = false
     internal var resetAcked: Boolean = false
@@ -130,10 +155,6 @@ class TsubasaStream internal constructor(
     // Optional non-blocking event observer (for LocalTCPBridge)
     private var observer: (() -> Unit)? = null
 
-    /**
-     * Registers an observer invoked (outside locks) whenever new inbound bytes, EOF,
-     * reset/error, or outbound send-buffer space becomes available.
-     */
     fun setEventObserver(handler: (() -> Unit)?) {
         val shouldFire = lock.withLock {
             observer = handler
@@ -144,21 +165,30 @@ class TsubasaStream internal constructor(
         }
     }
 
-    // MARK: - Blocking API (for Proxy / CLI / Tests)
+    private fun signalWaitersLocked() {
+        if (waiterCount > 0) {
+            cond.signalAll()
+        }
+    }
+
+    // MARK: - Blocking API
 
     fun write(data: ByteArray) {
         if (data.isEmpty()) return
         var offset = 0
         val total = data.size
         while (offset < total) {
-            var pushed = false
+            var shouldSignal = false
             lock.withLock {
                 while (streamErr == null && !writeClosed && sendQ.count >= sendBufferLimit) {
+                    waiterCount += 1
                     try {
                         cond.await()
                     } catch (_: InterruptedException) {
                         Thread.currentThread().interrupt()
                         throw StreamException.Closed()
+                    } finally {
+                        waiterCount -= 1
                     }
                 }
                 streamErr?.let { throw it }
@@ -166,22 +196,21 @@ class TsubasaStream internal constructor(
                 val room = maxOf(0, sendBufferLimit - sendQ.count)
                 val take = minOf(room, total - offset)
                 if (take > 0) {
+                    val had = sendQ.count
                     val chunk = if (offset == 0 && take == total) data.copyOf() else data.copyOfRange(offset, offset + take)
                     sendQ.push(chunk)
                     offset += take
-                    pushed = true
+                    if (had == 0) {
+                        shouldSignal = true
+                    }
                 }
             }
-            if (pushed) {
+            if (shouldSignal) {
                 conn.signal()
             }
         }
     }
 
-    /**
-     * Reads up to `maxBytes` in order. Returns empty `ByteArray` on clean EOF.
-     * When `timeoutSeconds` is provided, throws `StreamException.Timeout` if no data arrives in time.
-     */
     fun read(maxBytes: Int = 65536, timeoutSeconds: Double? = null): ByteArray {
         val deadlineNanos: Long? = timeoutSeconds?.let { System.nanoTime() + (maxOf(0.0, it) * 1e9).toLong() }
         var needSignal = false
@@ -190,7 +219,7 @@ class TsubasaStream internal constructor(
                 if (readQ.count > 0) {
                     val bytes = readQ.read(maxBytes)
                     consumed += bytes.size.toLong()
-                    if (uLT(recvMax - consumed, refillWindow ushr 1)) {
+                    if (uGE(recvLimitLocked(), recvMax + windowLocked() / StreamConn.WINDOW_STEP)) {
                         needSignal = true
                     }
                     return@withLock bytes
@@ -206,18 +235,24 @@ class TsubasaStream internal constructor(
                     if (rem <= 0L) {
                         throw StreamException.Timeout()
                     }
+                    waiterCount += 1
                     try {
                         cond.awaitNanos(rem)
                     } catch (_: InterruptedException) {
                         Thread.currentThread().interrupt()
                         throw StreamException.Closed()
+                    } finally {
+                        waiterCount -= 1
                     }
                 } else {
+                    waiterCount += 1
                     try {
                         cond.await()
                     } catch (_: InterruptedException) {
                         Thread.currentThread().interrupt()
                         throw StreamException.Closed()
+                    } finally {
+                        waiterCount -= 1
                     }
                 }
             }
@@ -228,6 +263,60 @@ class TsubasaStream internal constructor(
             conn.signal()
         }
         return out
+    }
+
+    // MARK: - Datagram API (`datagram.go`)
+
+    fun sendDatagram(payload: ByteArray) {
+        if (payload.size > conn.maxDatagram()) {
+            throw StreamException.DatagramTooLarge()
+        }
+        lock.withLock {
+            streamErr?.let { throw it }
+            if (resetSent || resetRecv || writeClosed) {
+                throw StreamException.Closed()
+            }
+        }
+        conn.enqueueDatagram(this, payload.copyOf())
+    }
+
+    fun readDatagram(timeoutSeconds: Double? = null): ByteArray {
+        val deadlineNanos: Long? = timeoutSeconds?.let { System.nanoTime() + (maxOf(0.0, it) * 1e9).toLong() }
+        return lock.withLock {
+            while (true) {
+                if (dgIn.isNotEmpty()) {
+                    return@withLock dgIn.removeFirst()
+                }
+                if (finRecv) return@withLock EMPTY_BYTES
+                streamErr?.let { throw it }
+                if (readClosed) throw StreamException.Closed()
+                if (deadlineNanos != null) {
+                    val rem = deadlineNanos - System.nanoTime()
+                    if (rem <= 0L) throw StreamException.Timeout()
+                    waiterCount += 1
+                    try {
+                        cond.awaitNanos(rem)
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        throw StreamException.Closed()
+                    } finally {
+                        waiterCount -= 1
+                    }
+                } else {
+                    waiterCount += 1
+                    try {
+                        cond.await()
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        throw StreamException.Closed()
+                    } finally {
+                        waiterCount -= 1
+                    }
+                }
+            }
+            @Suppress("UNREACHABLE_CODE")
+            EMPTY_BYTES
+        }
     }
 
     // MARK: - Non-Blocking API (for Event-Driven LocalTCPBridge)
@@ -241,32 +330,39 @@ class TsubasaStream internal constructor(
     val bufferedReadBytes: Int
         get() = lock.withLock { readQ.count }
 
-    /** Queues as many bytes as fit into the send buffer without blocking. Returns bytes accepted, or -1 on error/closed. */
     fun writeNonBlocking(data: ByteArray): Int {
         if (data.isEmpty()) return 0
+        var shouldSignal = false
         val take = lock.withLock {
             if (streamErr != null || writeClosed) return@withLock -1
             val room = maxOf(0, sendBufferLimit - sendQ.count)
             val n = minOf(room, data.size)
             if (n > 0) {
+                val had = sendQ.count
                 sendQ.push(if (n == data.size) data.copyOf() else data.copyOfRange(0, n))
+                if (had == 0) shouldSignal = true
             }
             n
         }
-        if (take > 0) {
+        if (shouldSignal) {
             conn.signal()
         }
         return take
     }
 
-    fun readNonBlocking(maxBytes: Int = 32768): NonBlockingReadResult {
+    fun readNonBlocking(maxBytes: Int = 32768): NonBlockingReadResult =
+        readChunkAndState(maxBytes).result
+
+    /** Single-lock non-blocking read + state snapshot for `LocalTCPBridge` hot path. */
+    fun readChunkAndState(maxBytes: Int = 32768): ReadSnapshot {
         var needSignal = false
-        val result = lock.withLock {
-            when {
+        val snap = lock.withLock {
+            val writeCap = if (streamErr != null || writeClosed) 0 else maxOf(0, sendBufferLimit - sendQ.count)
+            val res = when {
                 readQ.count > 0 -> {
                     val out = readQ.read(maxBytes)
                     consumed += out.size.toLong()
-                    if (uLT(recvMax - consumed, refillWindow ushr 1)) {
+                    if (uGE(recvLimitLocked(), recvMax + windowLocked() / StreamConn.WINDOW_STEP)) {
                         needSignal = true
                     }
                     NonBlockingReadResult.Data(out)
@@ -276,17 +372,18 @@ class TsubasaStream internal constructor(
                 readClosed -> NonBlockingReadResult.Error(StreamException.Closed())
                 else -> NonBlockingReadResult.WouldBlock
             }
+            ReadSnapshot(res, readQ.count, writeCap)
         }
         if (needSignal) {
             conn.signal()
         }
-        return result
+        return snap
     }
 
     fun closeWrite() {
         lock.withLock {
             writeClosed = true
-            cond.signalAll()
+            signalWaitersLocked()
         }
         conn.signal()
     }
@@ -299,8 +396,9 @@ class TsubasaStream internal constructor(
             readQ.reset()
             segs.clear()
             segBytes = 0
+            dgIn.clear()
             observer = null
-            cond.signalAll()
+            signalWaitersLocked()
         }
         conn.signal()
     }
@@ -315,7 +413,7 @@ class TsubasaStream internal constructor(
                 streamErr = StreamException.Reset(code and 0xFF)
             }
             val o = observer
-            cond.signalAll()
+            signalWaitersLocked()
             o
         }
         conn.signal()
@@ -330,70 +428,116 @@ class TsubasaStream internal constructor(
                 streamErr = err
             }
             val o = observer
-            cond.signalAll()
+            signalWaitersLocked()
             o
         }
         obs?.invoke()
     }
 
-    internal inline fun <T> withLock(body: () -> T): T = lock.withLock(body)
+    internal inline fun <T> withLock(body: TsubasaStream.() -> T): T = lock.withLock { this.body() }
 
-    internal fun finOffLocked(): Long = sendBase + sendQ.count.toLong()
+    internal fun finOffLocked(): Long = sendNext + sendQ.count.toLong()
 
     internal fun hasSendableLocked(connCredit: Boolean): Boolean {
         if (resetSent || resetRecv) return false
         if (local && !openSent) return true
-        if (!retx.isEmpty) return true
         val fo = finOffLocked()
         if (uLT(sendNext, fo) && uLT(sendNext, peerMax) && connCredit) return true
         return writeClosed && !finSent && sendNext == fo
     }
 
-    internal fun hasLocked(off: Long, length: Long): Boolean =
-        uGE(off, sendBase) && uLE(off + length, finOffLocked())
-
-    internal fun appendBytesLocked(into: StreamByteBuf, off: Long, length: Long) {
-        sendQ.appendAt(into, (off - sendBase).toInt(), length.toInt())
+    internal fun takeBytesLocked(into: StreamByteBuf, n: Long, fedList: MutableList<TsubasaStream>) {
+        if (n > 0L) {
+            val len = n.toInt()
+            sendQ.appendAt(into, 0, len)
+            sendQ.discard(len)
+            sendNext += n
+            unacked += n
+        }
+        if (!fed) {
+            fed = true
+            fedList.add(this)
+        }
     }
 
-    /** Releases acknowledged prefix from `sendQ`. Returns observer if buffer freed space. */
-    internal fun releaseAckedLocked(): (() -> Unit)? {
-        val pref = acked.prefixEnd(sendBase)
-        val fo = finOffLocked()
-        val end = if (uLT(pref, fo)) pref else fo
-        if (!uGT(end, sendBase)) return null
-        val wasFull = sendQ.count >= sendBufferLimit
-        sendQ.discard((end - sendBase).toInt())
-        sendBase = end
-        acked.trimBelow(sendBase)
-        cond.signalAll()
-        return if (wasFull || sendQ.count < sendBufferLimit / 2) observer else null
+    internal fun wakeWriterLocked(): (() -> Unit)? {
+        fed = false
+        signalWaitersLocked()
+        return if (sendQ.count < sendBufferLimit) observer else null
     }
 
-    internal fun consumedTotalLocked(): Long = if (readClosed) recvHigh else consumed
+    internal fun consumedTotalLocked(): Long = consumed
+
+    internal fun recvLimitLocked(): Long =
+        consumed + windowLocked() + (recvHigh - recvNext)
+
+    internal fun windowLocked(): Long {
+        if (tookAtNanos == null) {
+            return conn.cfg.streamWindow
+        }
+        var w = 4L * pace
+        w += w / (StreamConn.WINDOW_STEP - 1L)
+        val minFlight = (StreamBBR.INIT_CWND_PACKETS * maxOf(StreamConn.MIN_PACKET_BYTES, conn.cfg.maxPacket())).toLong()
+        return minOf(maxOf(w, minFlight), conn.cfg.streamWindow)
+    }
+
+    internal fun readerPaceLocked(nowNanos: Long, rttNanos: Long) {
+        if (rttNanos <= 0L) return
+        val prevAt = tookAtNanos
+        if (prevAt == null) {
+            pace = conn.cfg.streamWindow
+            took = consumed
+            tookAtNanos = nowNanos
+            return
+        }
+        val elapsed = nowNanos - prevAt
+        if (elapsed < rttNanos) return
+        val trips = elapsed / rttNanos
+        val decayed = if (trips >= 63L) 0L else (pace ushr trips.toInt())
+        pace = maxOf((consumed - took) / trips, decayed)
+        took = consumed
+        tookAtNanos = nowNanos
+    }
 
     internal fun finishedLocked(): Boolean {
-        if (resetRecv) return true
-        if (resetSent) return resetAcked
-        val sendDone = writeClosed && finAcked && sendQ.count == 0
-        val recvDone = (finRecv && uGE(recvNext, recvFinOff) && readQ.count == 0) || (readClosed && finRecv)
+        if (resetRecv || (resetSent && resetAcked)) return true
+        val sendDone = writeClosed && finAcked && sendQ.count == 0 && unacked == 0L
+        val recvDone = finRecv && uGE(recvNext, recvFinOff) && (readClosed || readQ.count == 0)
         return sendDone && recvDone
+    }
+
+    internal fun pushDatagram(payload: ByteArray): Boolean {
+        var overrun = false
+        val obs = lock.withLock {
+            if (!resetRecv && !resetSent && !readClosed) {
+                if (dgIn.size >= StreamConn.MAX_DATAGRAMS_IN) {
+                    dgIn.removeFirst()
+                    overrun = true
+                }
+                dgIn.addLast(payload)
+                signalWaitersLocked()
+                observer
+            } else null
+        }
+        obs?.invoke()
+        return overrun
     }
 
     internal data class IngestResult(val deltaHigh: Long, val resetCode: Int?, val notify: (() -> Unit)?)
 
-    /** Ingests received STREAM frame bytes. */
+    /** Ingests received STREAM frame bytes (`conn.go:876`). */
     internal fun ingestData(off: Long, data: ByteArray, fin: Boolean): IngestResult {
         val end = off + data.size.toLong()
         return lock.withLock {
             if (resetRecv || resetSent) {
                 return@withLock IngestResult(0L, null, null)
             }
-            if (uGT(end, recvMax)) {
+            val grace = maxOf(StreamConfig.PROTOCOL_INITIAL_STREAM_WINDOW, conn.cfg.streamWindow) - conn.cfg.streamWindow
+            if (uGT(end, recvMax + grace)) {
                 return@withLock IngestResult(0L, 2, null) // Peer violated flow control
             }
             if (readClosed && uGT(end, recvNext) && data.isNotEmpty()) {
-                return@withLock IngestResult(0L, 4, null) // resetStopped
+                return@withLock IngestResult(0L, StreamConn.RESET_STOPPED, null)
             }
             if (fin) {
                 finRecv = true
@@ -426,7 +570,7 @@ class TsubasaStream internal constructor(
                 }
             }
             val notify = if (delivered || fin) observer else null
-            cond.signalAll()
+            signalWaitersLocked()
             IngestResult(deltaHigh, null, notify)
         }
     }
@@ -452,104 +596,78 @@ class TsubasaStream internal constructor(
                 hi = mid
             }
         }
-        val end = off + data.size.toLong()
-        if (lo < segs.size && segs[lo].off == off && segs[lo].data.size >= data.size) {
+        if (lo < segs.size && segs[lo].off == off) {
+            if (segs[lo].data.size < data.size) {
+                val grow = data.size - segs[lo].data.size
+                if (segBytes + grow <= oooCap) {
+                    segBytes += grow
+                    segs[lo].data = data.copyOf()
+                }
+            }
             return
         }
+        val end = off + data.size.toLong()
         if (lo > 0 && uGE(segs[lo - 1].off + segs[lo - 1].data.size.toLong(), end)) {
             return
         }
         if (segBytes + data.size > oooCap) {
             return
         }
-        val seg = OutOfOrderSegment(off, data)
-        segs.add(lo, seg)
+        segs.add(lo, OutOfOrderSegment(off, data.copyOf()))
         segBytes += data.size
     }
 }
 
-// MARK: - StreamConn (BBR + RFC 9002 + SACK + Tail-FEC + 0 Hz Idle Timer)
+// MARK: - StreamConn (`rc.3` Stripes + TALLY/SEEN + BBR + 1ms PacingQuantum + 0 Hz Idle)
 
 class StreamConn(val cfg: StreamConfig) {
     companion object {
-        private const val ACK_EVERY = 8
-        private const val MAX_ACK_RANGES = 32
-        private const val MAX_RECV_RANGES = 64
-        private const val PACKET_THRESH = 3L
-        private const val MAX_PTO_PROBES = 2
+        internal const val ACK_EVERY = 8
+        internal const val MAX_PTO_PROBES = 2
+        internal const val RESET_STOPPED = 4
         private const val MAX_SHORT_BURST = 256 shl 10
-        private const val PACING_QUANTUM_SEC = 0.001
-        private const val MIN_PACKET_BYTES = 256
+        private const val MAX_BATCH = 64
+        internal const val PACING_QUANTUM_NANOS = 1_000_000L // 1ms
+        internal const val MIN_PACKET_BYTES = 256
         private const val NO_PACKET_POLL_NANOS = 20_000_000L
-        private const val MAX_COPIES = 3
-        private const val COPY_SHARE = 8
-        private const val COPY_CREDIT_MAX = 64 shl 10
+        internal const val WINDOW_STEP = 8L
 
-        // Tail-FEC constants (matching `internal/stream/tail.go`)
-        private const val TAIL_MAX = 64
-        private const val TAIL_SPAN = 64L
-        internal const val TAIL_RING_SIZE = 128
-        private const val RECV_RING_SIZE = 256
-        private const val TAIL_MIN_LOSS = 0.003
-        private const val TAIL_FAIL = 0.03
-        private const val TAIL_BUDGET_SHARE = 0.50
-        private const val TAIL_START_PACKETS = 16.0
-        private const val TAIL_TAU_MIN_SEC = 0.001
-        private const val TAIL_TAU_START_SEC = 0.002
-        private const val MAX_TAIL_SETS = 16
-        private const val SMALL_PACKET_BYTES = 512
-        private const val SMALL_PER_SEC = 50.0
-        private const val LOSS_SPAN = 512
-        private const val REBUILT_REPEAT = 3
-        private const val MAX_REBUILT_REPS = 8
+        internal const val MAX_DATAGRAMS_OUT = 64
+        internal const val MAX_DATAGRAMS_IN = 64
+        private const val DATAGRAM_MAX_AGE_NANOS = 50_000_000L // 50ms
+        private const val PUBLISH_INTERVAL_NANOS = 50_000_000L // 50ms
+
+        private val threadCounter = AtomicInteger(0)
 
         private fun secondsToNanos(sec: Double): Long = (maxOf(0.0, sec) * 1e9).toLong()
 
-        private fun tailRepairsFor(p: Double, k: Int): Int {
-            if (k <= 1 || p >= 1.0) return maxOf(0, k)
-            if (p <= 0.0) return 1
-            val lostOfK = binomRow(k, p)
-            var lo = 1
-            var hi = k
+        private fun firstIndexAtOrAbove(list: List<SentPacket>, targetPN: Long): Int {
+            var lo = 0
+            var hi = list.size
             while (lo < hi) {
-                val r = (lo + hi) / 2
-                if (roundFailsOf(lostOfK, p, r) <= TAIL_FAIL) {
-                    hi = r
+                val mid = (lo + hi) ushr 1
+                if (uGE(list[mid].pn, targetPN)) {
+                    hi = mid
                 } else {
-                    lo = r + 1
+                    lo = mid + 1
                 }
             }
             return lo
         }
 
-        private fun roundFailsOf(lostOfK: DoubleArray, p: Double, r: Int): Double {
-            val row = binomRow(2 * r, p)
-            val more = DoubleArray(2 * r + 1)
-            var sum = 0.0
-            for (m in (2 * r) downTo 0) {
-                more[m] = sum
-                sum += row[m]
+        private fun memberFlags(frames: List<SentFrame>): Pair<Boolean, Boolean> {
+            var isMember = false
+            var must = false
+            for (i in frames.indices) {
+                val t = frames[i].type
+                if (t != StreamFrameType.PING) {
+                    isMember = true
+                    if (t != StreamFrameType.DATAGRAM) {
+                        must = true
+                    }
+                }
             }
-            var fail = 0.0
-            for (d in 1 until lostOfK.size) {
-                val pd = lostOfK[d]
-                if (pd < 1e-12) continue
-                val m = 2 * r - 2 * d
-                fail += if (m < 0) pd else pd * more[m]
-            }
-            return fail
-        }
-
-        private fun binomRow(n: Int, p: Double): DoubleArray {
-            val row = DoubleArray(n + 1)
-            val step = ln(p) - ln1p(-p)
-            var lg = n.toDouble() * ln1p(-p)
-            row[0] = exp(lg)
-            for (i in 0 until n) {
-                lg += ln((n - i).toDouble() / (i + 1).toDouble()) + step
-                row[i + 1] = exp(lg)
-            }
-            return row
+            return isMember to must
         }
     }
 
@@ -568,8 +686,7 @@ class StreamConn(val cfg: StreamConfig) {
         val len: Long = 0L,
         val fin: Boolean = false,
         val max: Long = 0L,
-        val code: Int = 0,
-        val tries: Int = 0
+        val code: Int = 0
     )
 
     internal class SentPacket(
@@ -582,51 +699,39 @@ class StreamConn(val cfg: StreamConfig) {
         val firstSentAtNanos: Long = atNanos,
         val appLimited: Boolean = false,
         val phase: Int = StreamBBR.PHASE_UNCOUNTED,
-        val copied: Boolean = false,
-        val lastCopyAtNanos: Long? = null
+        val cycle: Int = 0,
+        val mark: Long = 0L
     ) {
-        var gapSeen: Boolean = false
-        var rebuilt: Boolean = false
-        var repairedAt: Long = 0L
+        var stripe: SendStripe? = null
+        var repair: Boolean = false
+        var bytes: ByteArray? = null
+        var must: Boolean = false
+        var ackedIn: Boolean = false
     }
 
-    private class SentRecord(
-        var pn: Long = 0L,
-        var bytes: ByteArray? = null,
-        var sent: SentPacket? = null
+    private class OutDatagram(
+        val stream: TsubasaStream,
+        val payload: ByteArray,
+        val atNanos: Long
     )
 
-    private class TailRepair(val seed: Long, val coded: ByteArray)
-
-    private class TailSet(val first: Long, val bitmap: Long, val e: Int) {
-        val repairs = ArrayList<TailRepair>()
-
-        fun covered(): LongArray {
-            val count = bitmap.countOneBits()
-            val out = LongArray(count)
-            var pos = 0
-            for (i in 0 until TAIL_SPAN.toInt()) {
-                if ((bitmap and (1L shl i)) != 0L) {
-                    out[pos++] = first + i.toLong()
-                }
-            }
-            return out
-        }
-    }
-
-    private class RebuiltReport(val first: Long, var bitmap: Long, var left: Int)
-    private class LaterCopy(val atNanos: Long, val bytes: ByteArray)
+    private class TunnelCount(var got: Long = 0L, var of: Long = 0L)
 
     private val sharedLock = ReentrantLock()
     private val streams = LinkedHashMap<Long, TsubasaStream>()
-    private var nextID: Long = 1L // client uses odd stream IDs 1, 3, 5...
+    private var nextID: Long = if (cfg.client) 1L else 2L
+    private var peerWindow: Long = StreamConfig.PROTOCOL_INITIAL_STREAM_WINDOW
     private var closed: Boolean = false
+    private val dgOut = ArrayDeque<OutDatagram>()
+    private var dgSent: Long = 0L
+    private var dgDropped: Long = 0L
     private var publishedStats = StreamStats()
     private var wakePending: Boolean = false
     private var pingPending: Boolean = false
+    private val lossPermille = AtomicInteger(0)
 
     private val connExec: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { r ->
-        Thread(r, "yamabiko-stream-conn").apply {
+        Thread(r, "yamabiko-stream-conn-${threadCounter.incrementAndGet()}").apply {
             isDaemon = true
             priority = Thread.MAX_PRIORITY - 1
         }
@@ -636,18 +741,17 @@ class StreamConn(val cfg: StreamConfig) {
     private var deadlineFuture: ScheduledFuture<*>? = null
     private var timerGen: Long = 0L
 
-    private var pn: Long = 0L
-    internal val unacked = ArrayList<SentPacket?>()
+    internal var pn: Long = 0L
+    internal val unacked = ArrayList<SentPacket>()
     internal var unackedHead: Int = 0
+    internal var listed: Int = 0
+    internal var settledBytes: Long = 0L
     internal var inflight: Int = 0
 
-    internal var largestAcked: Long = 0L
-    internal var haveAcked: Boolean = false
     internal var srtt: Double = 0.0
     private var rttvar: Double = 0.0
     private var latestRTT: Double = 0.0
     internal var minRTT: Double = 0.0
-    private var lossTimeNanos: Long? = null
     private var ptoCount: Int = 0
     private var lastElicitingNanos: Long? = null
     internal var probesDue: Int = 0
@@ -659,69 +763,98 @@ class StreamConn(val cfg: StreamConfig) {
     internal val cc = StreamBBR(cfg.initialMSS, initNow)
     private var nextSendNanos: Long = initNow
 
-    private val recvd = StreamRangeSet()
-    private var largestRecv: Long = 0L
-    private var largestAtNanos: Long? = null
     private var elicitedNoAck: Int = 0
-    private var gapAckAt: Long = 0L
-    private var lastGapAckNanos: Long? = null
     private var ackThresh: Int = ACK_EVERY
-    private var ackDelay: Double = cfg.maxAckDelaySeconds
+    private var ackDelayNanos: Long = secondsToNanos(cfg.maxAckDelaySeconds)
     private var peerAfSeq: Long = 0L
     private var afSeq: Long = 0L
     private var afThresh: Int = 0
-    private var afDelay: Double = 0.0
+    private var afDelayNanos: Long = 0L
     private var ackDueNanos: Long? = null
     internal var ackNow: Boolean = false
 
-    private var connPeerMax: Long = StreamConfig.PROTOCOL_INITIAL_CONN_WINDOW
+    internal var connPeerMax: Long = StreamConfig.PROTOCOL_INITIAL_CONN_WINDOW
+    private var connTold: Boolean = false
+    internal var windowsDue: Boolean =
+        cfg.streamWindow != StreamConfig.PROTOCOL_INITIAL_STREAM_WINDOW ||
+            cfg.connWindow != StreamConfig.PROTOCOL_INITIAL_CONN_WINDOW
     private var connSent: Long = 0L
-    private var connRecvMax: Long = StreamConfig.PROTOCOL_INITIAL_CONN_WINDOW
+    private var connRecvMax: Long = cfg.connWindow
     private var connRecvd: Long = 0L
     private var connConsumed: Long = 0L
     private var connConsumedBase: Long = 0L
     private val ctrl = ArrayDeque<CtrlFrame>()
+    private val closedPeer = HashMap<Long, Long>()
 
     private var lastRecvNanos: Long = initNow
     private var lastSendAtNanos: Long = initNow
     private var pingDue: Boolean = false
+    private val outq = ArrayList<ByteArray>(MAX_BATCH)
+    private val fedStreams = ArrayList<TsubasaStream>(8)
+    private var headLen: Int = 0
 
-    // Tail-FEC sender & receiver state
-    private val tailRing = Array(TAIL_RING_SIZE) { SentRecord() }
-    private val tailPNs = ArrayDeque<Long>()
-    private var tailDueNanos: Long? = null
-    private var tailTau: Double = TAIL_TAU_START_SEC
-    private var tailSentAtNanos: Long? = null
-    private var tailBudget: Double = TAIL_START_PACKETS * cfg.initialMSS.toDouble()
-    internal var tailLossEWMA: Double = 0.0
-    internal var tailLossSeen: Int = 0
-    private var tailRepairsSent: Long = 0L
-    private var tailSmall: Double = 0.0
-    private var tailSmallAtNanos: Long = initNow
-
-    private val tailSets = ArrayList<TailSet>()
-    private val recvRing = Array(RECV_RING_SIZE) { SentRecord() }
-    private var tailRebuilt: Long = 0L
-    private val rebuiltReports = ArrayList<RebuiltReport>()
-
-    internal val reo = StreamReorderTracker(initNow)
-    private val laterCopies = ArrayList<LaterCopy>()
-    internal var copyCredit: Int = 0
+    // Loss & SEEN accounting (`stripe.go:248-295`, `conn.go:232-238`)
+    internal val loss = LossShare()
+    private var seenSaid: Int = 0
+    private var seenOnce: Boolean = false
+    internal var told = LossShare()
+    private val tunnel = arrayOf(TunnelCount(), TunnelCount())
+    private var standIn = LossShare()
+    private var spurious: Long = 0L
+    private var dgRecv: Long = 0L
+    private var dgOverrun: Long = 0L
     private var newData: Boolean = false
     private var backlog: Long = 0L
     private var burstLeft: Int = 0
     private var burstRate: Double = 0.0
     private var lostCount: Long = 0L
+    private var lostBytes: Long = 0L
     private var ptoTotal: Long = 0L
+    private var sentBytesTotal: Long = 0L
+    private var sentPacketsTotal: Long = 0L
+
+    // Stripes — Sender (`conn.go:255-268`)
+    internal val stripes = ArrayList<SendStripe?>()
+    internal var liveStripes: Int = 0
+    internal var openStripe: SendStripe? = null
+    private val touchedStripes = ArrayList<SendStripe>()
+    internal val supply = ArrayList<SendStripe>()
+    internal var quietDueNanos: Long? = null
+    private var quietHeld: Boolean = false
+    private var quietDone: Boolean = false
+    internal var lastMember: Long = 0L
+    internal var peerMark: Long = 0L
+    internal var markDueNanos: Long? = null
+    private var repairsSent: Long = 0L
+    private var repairedCount: Long = 0L
+    private var stripesClosed: Long = 0L
+    private var stripePackets: Long = 0L
+
+    // Stripes — Receiver (`conn.go:273-280`)
+    internal val store = RecvStore()
+    internal val sets = ArrayList<RecvSet>()
+    internal val arr = StreamArrivals()
+    internal val far = FarState()
+    private var tellWhole: Int = 0
+    private var rebuiltCount: Long = 0L
+    private var repairsIn: Long = 0L
+    private var repairsLate: Long = 0L
+    private var repairsOver: Long = 0L
+    private var lastPublishNanos: Long = 0L
 
     val isClosed: Boolean get() = sharedLock.withLock { closed }
     val openStreamCount: Int get() = sharedLock.withLock { streams.size }
-    val stats: StreamStats get() = sharedLock.withLock { publishedStats }
+    val stats: StreamStats
+        get() = sharedLock.withLock {
+            publishedStats.copy(streams = streams.size)
+        }
 
-    /**
-     * Opens a new client stream to `addr` (`"host:port"`). Returns immediately (1-RTT: `OPEN`
-     * rides in the very first packet alongside initial application data).
-     */
+    fun packetLoss(): Double = lossPermille.get().toDouble() / 1000.0
+
+    fun maxDatagram(): Int = maxOf(0, cfg.maxPacket() - StreamWireConstants.DATAGRAM_OVERHEAD)
+
+    internal val peerStreamWindow: Long get() = sharedLock.withLock { peerWindow }
+
     fun open(addr: String): TsubasaStream {
         if (addr.toByteArray(Charsets.UTF_8).size > 255) {
             throw StreamException.AddressTooLong()
@@ -730,7 +863,7 @@ class StreamConn(val cfg: StreamConfig) {
             if (closed) throw StreamException.Closed()
             val id = nextID
             nextID += 2L
-            val stream = TsubasaStream(this, id, addr, local = true)
+            val stream = TsubasaStream(this, id, addr, local = true, initialPeerMax = peerWindow)
             streams[id] = stream
             stream
         }
@@ -738,7 +871,19 @@ class StreamConn(val cfg: StreamConfig) {
         return s
     }
 
-    /** Hands a batch of inbound stream-layer packets to this connection. */
+    internal fun enqueueDatagram(stream: TsubasaStream, payload: ByteArray) {
+        val now = System.nanoTime()
+        sharedLock.withLock {
+            if (closed) throw StreamException.Closed()
+            if (dgOut.size >= MAX_DATAGRAMS_OUT) {
+                dgOut.removeFirst()
+                dgDropped += 1L
+            }
+            dgOut.addLast(OutDatagram(stream, payload, now))
+        }
+        signal()
+    }
+
     fun receiveBatch(packets: List<ByteArray>) {
         if (packets.isEmpty() || isClosed) return
         try {
@@ -746,7 +891,6 @@ class StreamConn(val cfg: StreamConfig) {
         } catch (_: RejectedExecutionException) {}
     }
 
-    /** Hands a single inbound stream-layer packet to this connection. */
     fun receive(packet: ByteArray) {
         if (isClosed) return
         try {
@@ -754,7 +898,6 @@ class StreamConn(val cfg: StreamConfig) {
         } catch (_: RejectedExecutionException) {}
     }
 
-    /** Sends a PING so the server rebinds this `StreamConn` token to a newly-rehandshaked UDP session. */
     fun ping() {
         val shouldDispatch = sharedLock.withLock {
             if (closed) return@withLock false
@@ -786,12 +929,13 @@ class StreamConn(val cfg: StreamConfig) {
 
     fun close() {
         val toFail = sharedLock.withLock {
-            if (closed) return@withLock emptyList<TsubasaStream>()
+            if (closed) return@withLock null
             closed = true
+            dgOut.clear()
             val list = ArrayList(streams.values)
             streams.clear()
             list
-        }
+        } ?: return
         for (s in toFail) {
             s.fail(StreamException.Closed())
         }
@@ -803,6 +947,9 @@ class StreamConn(val cfg: StreamConfig) {
         } catch (_: RejectedExecutionException) {}
         connExec.shutdownNow()
     }
+
+    internal fun <T> runOnLoopForTest(block: () -> T): T =
+        connExec.submit(java.util.concurrent.Callable { block() }).get()
 
     // MARK: - Event Loop Turn (Runs exclusively on `connExec`)
 
@@ -827,96 +974,186 @@ class StreamConn(val cfg: StreamConfig) {
         if (gotPing) {
             pingDue = true
         }
-        val now = System.nanoTime()
-        for (i in inbound.indices) {
-            onPacket(inbound[i], now)
+        if (inbound.isNotEmpty()) {
+            val rxNow = System.nanoTime()
+            for (i in inbound.indices) {
+                onPacket(inbound[i], rxNow)
+                if (isClosed) return
+            }
         }
         val turnNow = System.nanoTime()
         onTimers(turnNow)
         if (isClosed) return
         sendAll(turnNow)
-        reap()
-        publish()
+        if (isClosed) return
+        reap(turnNow)
+        publish(turnNow)
         rescheduleTimer(System.nanoTime())
     }
 
-    // MARK: - Inbound Packet Handling
+    // MARK: - Receiving (`conn.go:647-930`)
 
     internal fun onPacket(packet: ByteArray, nowNanos: Long) {
         val parsed = StreamWireCodec.parsePacket(packet) ?: return
         val rxPN = parsed.pn
-        val frames = parsed.frames
+        val below = parsed.below
+        if (uGT(below, rxPN)) return
         lastRecvNanos = nowNanos
 
-        val dup = recvd.contains(rxPN)
-        if (!dup) {
-            val r = recvRing[(rxPN and (RECV_RING_SIZE - 1).toLong()).toInt()]
-            r.pn = rxPN
-            r.bytes = packet
-            r.sent = null
+        val allFrames = parsed.frames
+        var nr = 0
+        while (nr < allFrames.size && allFrames[nr].type.isReport) {
+            nr += 1
         }
-        recvd.add(rxPN, rxPN + 1L)
-        recvd.keepNewest(MAX_RECV_RANGES)
+        val notifyList = ArrayList<() -> Unit>()
+        if (nr > 0) {
+            onFrames(allFrames, 0, nr, nowNanos, notifyList)
+            if (isClosed) return
+        }
+        if (rxPN == 0L) {
+            fireNotifications(notifyList)
+            return
+        }
+
+        recvAdvance(rxPN - below)
 
         var eliciting = false
-        for (i in frames.indices) {
-            val t = frames[i].type
-            if (t != StreamFrameType.ACK && t != StreamFrameType.REPAIR && t != StreamFrameType.REBUILT) {
-                eliciting = true
+        var repairFrame: StreamWireFrame? = null
+        var memberFirst = 0L
+        var memberIndex = 0
+        for (i in nr until allFrames.size) {
+            val f = allFrames[i]
+            if (f.type == StreamFrameType.MEMBER && uLT(f.off, rxPN) && uLT(f.id, StreamStripeConstants.STRIPE_MAX.toLong())) {
+                memberFirst = rxPN - f.off
+                memberIndex = f.id.toInt()
             }
-        }
-        val gapCooldownNanos = secondsToNanos(minOf(maxOf(0.002, srtt / 16.0), cfg.maxAckDelaySeconds))
-        fun maybeGapAck() {
-            val last = lastGapAckNanos
-            if (last == null || (nowNanos - last) >= gapCooldownNanos) {
-                ackNow = true
-                lastGapAckNanos = nowNanos
-            }
-        }
-        if (largestAtNanos == null || uGT(rxPN, largestRecv)) {
-            if (largestAtNanos != null && rxPN != largestRecv + 1L) {
-                maybeGapAck()
-                val missing = largestRecv + 1L
-                if (uLT(rxPN, missing + PACKET_THRESH)) {
-                    gapAckAt = missing + PACKET_THRESH
+            when (f.type) {
+                StreamFrameType.TALLY, StreamFrameType.MEMBER, StreamFrameType.SEEN, StreamFrameType.GONE -> {}
+                StreamFrameType.REPAIR -> {
+                    eliciting = true
+                    repairFrame = f
                 }
-            } else if (gapAckAt != 0L && uGE(rxPN, gapAckAt)) {
-                maybeGapAck()
-                gapAckAt = 0L
+                else -> {
+                    eliciting = true
+                }
             }
-            largestRecv = rxPN
-            largestAtNanos = nowNanos
-        } else if (eliciting) {
-            maybeGapAck()
+        }
+        val isMember = memberFirst != 0L
+        val dup = store.got(rxPN)
+        if (!dup) {
+            if ((isMember && (store.held > recvCap() || !setFits(memberFirst))) ||
+                (repairFrame != null && !setFits(repairFrame.off))
+            ) {
+                fireNotifications(notifyList)
+                return
+            }
+            val keep = if (isMember) StreamWireCodec.ownPart(packet) ?: return else null
+            if (!store.put(rxPN, keep, memberFirst, memberIndex)) {
+                fireNotifications(notifyList)
+                return
+            }
+            if (isMember) {
+                setOf(memberFirst).got += 1
+            }
+        }
+
+        val prevTop = arr.top
+        val prevSettled = arr.settled
+        arr.add(rxPN, packet.size, nowNanos, !dup)
+        seenSaid += 1
+        if (uGT(rxPN, prevTop)) {
+            if (arr.settle(nowNanos)) {
+                ackNow = true
+            }
+        } else if (eliciting && uLT(rxPN, prevSettled)) {
+            ackNow = true
         }
         if (eliciting) {
             elicitedNoAck += 1
             if (elicitedNoAck >= ackThresh) {
                 ackNow = true
             } else if (ackDueNanos == null) {
-                ackDueNanos = nowNanos + secondsToNanos(ackDelay)
+                ackDueNanos = nowNanos + ackDelayNanos
             }
         }
-        if (dup) return
+        if (dup) {
+            fireNotifications(notifyList)
+            return
+        }
 
-        val notifyList = ArrayList<() -> Unit>()
-        for (i in frames.indices) {
+        onFrames(allFrames, nr, allFrames.size, nowNanos, notifyList)
+        if (!isClosed && isMember && sets.isNotEmpty()) {
+            setsOnData(memberFirst, nowNanos, notifyList)
+        }
+        fireNotifications(notifyList)
+    }
+
+    private fun fireNotifications(notifyList: List<() -> Unit>) {
+        for (i in notifyList.indices) {
+            notifyList[i]()
+        }
+    }
+
+    private fun onRebuilt(ownBytes: ByteArray, nowNanos: Long, notifyList: MutableList<() -> Unit>) {
+        val parsed = StreamWireCodec.parsePacket(ownBytes) ?: return
+        val rebuiltPN = parsed.pn
+        if (rebuiltPN == 0L || store.got(rebuiltPN) || !store.put(rebuiltPN, null, 0L, 0)) {
+            return
+        }
+        rebuiltCount += 1L
+        onFrames(parsed.frames, 0, parsed.frames.size, nowNanos, notifyList)
+    }
+
+    private fun onFrames(
+        frames: List<StreamWireFrame>,
+        fromIdx: Int,
+        toIdx: Int,
+        nowNanos: Long,
+        notifyList: MutableList<() -> Unit>
+    ) {
+        for (i in fromIdx until toIdx) {
             val f = frames[i]
             when (f.type) {
-                StreamFrameType.ACK -> onAck(f, nowNanos, notifyList)
-
-                StreamFrameType.REPAIR -> {
-                    if (elicitedNoAck > 0) ackNow = true
-                    tailOnRepair(f, nowNanos)
+                StreamFrameType.TALLY -> {
+                    val t = f.tally
+                    if (t != null) {
+                        onTally(t, nowNanos, notifyList)
+                        if (isClosed) return
+                    }
                 }
 
-                StreamFrameType.REBUILT -> onRebuilt(f.off, f.max)
+                StreamFrameType.GONE -> {
+                    cfg.log?.invoke("stream: far end reported GONE -> closing")
+                    close()
+                    return
+                }
+
+                StreamFrameType.SEEN -> {
+                    if (f.max > 0L) {
+                        told = LossShare(
+                            share = f.off.toDouble() / f.max.toDouble(),
+                            seen = minOf(f.max, StreamStripeConstants.LOSS_SPAN.toLong()).toInt()
+                        )
+                    }
+                }
+
+                StreamFrameType.REPAIR -> onRepair(f, nowNanos, notifyList)
+
+                StreamFrameType.DATAGRAM -> {
+                    val s = peerStream(f.id)
+                    if (s != null) {
+                        if (s.pushDatagram(f.data)) {
+                            dgOverrun += 1L
+                        }
+                        dgRecv += 1L
+                    }
+                }
 
                 StreamFrameType.ACK_FREQ -> {
                     if (uGT(f.id, peerAfSeq)) {
                         peerAfSeq = f.id
                         ackThresh = minOf(maxOf(f.max, 1L), ACK_EVERY.toLong()).toInt()
-                        ackDelay = minOf(f.off.toDouble() / 1_000_000.0, cfg.maxAckDelaySeconds)
+                        ackDelayNanos = minOf(f.off * 1000L, secondsToNanos(cfg.maxAckDelaySeconds))
                     }
                 }
 
@@ -934,13 +1171,51 @@ class StreamConn(val cfg: StreamConfig) {
                     }
                 }
 
+                StreamFrameType.OPEN -> {
+                    val acceptor = cfg.onAccept
+                    if (acceptor != null) {
+                        val st = peerStream(f.id)
+                        if (st != null) {
+                            val announce = st.withLock {
+                                val first = st.addr.isEmpty() && !st.accepted
+                                st.addr = f.addr
+                                st.accepted = st.accepted || first
+                                first
+                            }
+                            if (announce) {
+                                notifyList.add { acceptor(st) }
+                            }
+                        }
+                    }
+                }
+
+                StreamFrameType.WINDOWS -> {
+                    if (!connTold) {
+                        connPeerMax = f.max
+                    }
+                    val snap = sharedLock.withLock {
+                        peerWindow = f.id
+                        ArrayList(streams.values)
+                    }
+                    for (s in snap) {
+                        s.withLock {
+                            if (!s.peerTold) {
+                                s.peerMax = f.id
+                            }
+                        }
+                    }
+                }
+
                 StreamFrameType.MAX_DATA -> {
                     if (f.id == 0L) {
+                        connTold = true
                         if (uGT(f.max, connPeerMax)) connPeerMax = f.max
                     } else {
-                        val s = streamFor(f.id)
-                        s?.withLock {
-                            if (uGT(f.max, s.peerMax)) s.peerMax = f.max
+                        streamFor(f.id)?.withLock {
+                            if (uGT(f.max, this.peerMax) || !this.peerTold) {
+                                this.peerMax = f.max
+                            }
+                            this.peerTold = true
                         }
                     }
                 }
@@ -953,129 +1228,258 @@ class StreamConn(val cfg: StreamConfig) {
                     }
                 }
 
-                StreamFrameType.OPEN -> {
-                    val acceptor = cfg.onAccept
-                    if (acceptor != null) {
-                        val st = peerStream(f.id)
-                        if (st != null) {
-                            val announce = st.withLock {
-                                val first = !st.accepted
-                                st.addr = f.addr
-                                st.accepted = true
-                                first
-                            }
-                            if (announce) {
-                                notifyList.add { acceptor(st) }
-                            }
-                        }
-                    }
-                }
-
-                StreamFrameType.PING, StreamFrameType.DATAGRAM -> {}
+                StreamFrameType.PING, StreamFrameType.MEMBER -> {}
             }
         }
+    }
 
-        if (tailSets.isNotEmpty()) {
-            tailOnData(rxPN, nowNanos)
-        }
-        for (i in notifyList.indices) {
-            notifyList[i]()
-        }
+    private fun TsubasaStream.withLock(block: TsubasaStream.() -> Unit) {
+        this.withLock<Unit> { this.block() }
     }
 
     private fun streamFor(id: Long): TsubasaStream? = sharedLock.withLock { streams[id] }
 
-    private fun peerStream(id: Long): TsubasaStream? = sharedLock.withLock {
-        streams[id]?.let { return@withLock it }
-        if (cfg.onAccept == null || closed || id == 0L || (id and 1L) != 1L) {
-            return@withLock null
+    private fun peerStream(id: Long): TsubasaStream? {
+        if (closedPeer.containsKey(id)) return null
+        return sharedLock.withLock {
+            streams[id]?.let { return@withLock it }
+            val peerOdd = !cfg.client
+            if (closed || id == 0L || ((id and 1L) == 1L) != peerOdd) {
+                return@withLock null
+            }
+            if (cfg.onAccept == null) return@withLock null
+            var peerCount = 0
+            for (sid in streams.keys) {
+                if (((sid and 1L) == 1L) == peerOdd) peerCount += 1
+            }
+            if (peerCount >= cfg.maxStreams) return@withLock null
+            val st = TsubasaStream(this, id, "", local = false, initialPeerMax = peerWindow)
+            streams[id] = st
+            st
         }
-        val st = TsubasaStream(this, id, "", local = false)
-        streams[id] = st
-        st
     }
 
     private fun allStreamsSnapshot(): List<TsubasaStream> = sharedLock.withLock { ArrayList(streams.values) }
 
-    // MARK: - ACK, RTT & RFC 9002 Loss Detection
+    // MARK: - TALLY Processing (`tally.go:320-513`)
 
-    private fun onAck(f: StreamWireFrame, nowNanos: Long, notifyList: MutableList<() -> Unit>) {
-        if (f.ranges.isEmpty()) return
-        val largest = f.ranges[0].hi
-        val lowest = f.ranges[f.ranges.size - 1].lo
-        reo.acked(f.ranges, nowNanos) { phase, size, copied ->
-            cc.undoLost(phase, size)
-            if (!copied) {
-                tailUndoLost()
-            }
-            if (lostCount > 0L) {
-                lostCount -= 1L
-            }
+    private fun sentPacketAt(targetPN: Long): SentPacket? {
+        if (unackedHead >= unacked.size) return null
+        val firstPN = unacked[unackedHead].pn
+        if (uLT(targetPN, firstPN)) return null
+        val off = targetPN - firstPN
+        val activeLen = (unacked.size - unackedHead).toLong()
+        if (uGE(off, activeLen)) return null
+        return unacked[unackedHead + off.toInt()]
+    }
+
+    private fun gone() {
+        cfg.log?.invoke("stream: far end reported packets never sent by this connection -> sending GONE & closing")
+        val rep = StreamByteBuf(4)
+        StreamWireCodec.appendGone(rep)
+        val pkt = StreamByteBuf(8)
+        StreamWireCodec.appendReportPart(pkt, rep.toByteArray())
+        val raw = pkt.toByteArray()
+        if (cfg.sendBatch != null) {
+            cfg.sendBatch.invoke(listOf(raw))
+        } else {
+            cfg.send(raw)
         }
+        close()
+    }
 
-        var newestAcked: SentPacket? = null
-        var ackedAny = false
+    private fun onTally(t: StreamTally, nowNanos: Long, notifyList: MutableList<() -> Unit>) {
+        if (uGT(t.largest, pn)) {
+            gone()
+            return
+        }
+        val wasLargest = far.largest
+        val wasSettled = far.settled
+        val wasNext = far.next
+        val wasBytes = far.bytes
+        val wasAhead = far.ahead
+        val wasMissing = far.missing
+        if (uLT(t.bytes, wasBytes) || uLT(t.settled, wasSettled) || uLT(t.next, wasNext) || uLT(t.largest, wasLargest)) {
+            return
+        }
+        far.largest = t.largest
+        far.settled = t.settled
+        far.next = t.next
+        far.bytes = t.bytes
+        far.ahead = t.ahead
+        far.missing = t.missing
 
-        var idx = unackedHead
-        while (idx < unacked.size) {
-            val p = unacked[idx]
-            idx += 1
-            if (p == null) continue
-            if (uGT(p.pn, largest)) break
-            if (!StreamWireCodec.inRanges(f.ranges, p.pn)) {
-                if (uGE(p.pn, lowest)) {
-                    p.gapSeen = true
-                }
-                continue
-            }
-            unacked[idx - 1] = null
-            ackedAny = true
-            cc.fateOf(p.phase, p.size, lost = false)
-            if (!p.copied) {
-                tailOnFate(lost = (p.gapSeen && p.repairedAt != 0L) || p.rebuilt)
-            }
-            inflight -= p.size
-            delivered += p.size.toLong()
+        if (uGT(t.bytes, wasBytes)) {
+            delivered = t.bytes
             deliveredAtNanos = nowNanos
-            if (newestAcked == null || uGT(p.pn, newestAcked.pn)) {
-                newestAcked = p
-            }
-            onFramesAcked(p, notifyList)
-        }
-        if (!ackedAny) return
-
-        if (!haveAcked || uGT(largest, largestAcked)) {
-            largestAcked = largest
-            haveAcked = true
+            ptoCount = 0
         }
 
         val rs = StreamBBR.RateSample()
-        if (newestAcked != null) {
-            if (newestAcked.pn == largest) {
-                val rawSample = (nowNanos - newestAcked.atNanos) * 1e-9
-                val sample = if (rawSample > 0.0) rawSample else 0.000_001
-                updateRTT(sample, f.ackDelay.toDouble() / 1_000_000.0)
-                rs.rtt = latestRTT
-            }
-            firstSentAtNanos = newestAcked.atNanos
-            val sendInt = (newestAcked.atNanos - newestAcked.firstSentAtNanos) * 1e-9
-            val ackInt = (nowNanos - newestAcked.deliveredAtNanos) * 1e-9
+        val p = sentPacketAt(t.largest)
+        if (p != null && uGT(t.largest, wasLargest)) {
+            markHeard(p.mark)
+            val rawSample = (nowNanos - p.atNanos) * 1e-9
+            val sample = if (rawSample > 0.0) rawSample else 0.000_001
+            updateRTT(sample, t.delay.toDouble() / 1_000_000.0)
+            rs.rtt = latestRTT
+            firstSentAtNanos = p.atNanos
+            val sendInt = (p.atNanos - p.firstSentAtNanos) * 1e-9
+            val ackInt = (nowNanos - p.deliveredAtNanos) * 1e-9
             val interval = maxOf(sendInt, ackInt)
             val floor = if (minRTT > 0.0) minRTT else 0.001
-            if (interval >= floor / 2.0 && interval > 0.0) {
-                rs.rate = (delivered - newestAcked.delivered).toDouble() / interval
+            if (interval >= floor / 2.0 && interval > 0.0 && uGT(delivered, p.delivered)) {
+                rs.rate = (delivered - p.delivered).toDouble() / interval
             }
-            rs.priorDelivered = newestAcked.delivered
-            rs.appLimited = newestAcked.appLimited
+            rs.priorDelivered = p.delivered
+            rs.appLimited = p.appLimited
         }
 
         if (appLimitedUntil > 0L && uGT(delivered, appLimitedUntil)) {
             appLimitedUntil = 0L
         }
-        ptoCount = 0
-        detectLost(nowNanos)
-        cc.onAck(nowNanos, delivered, rs, inflight)
+
+        settleUnacked(t, wasBytes, wasAhead, wasMissing)
+        inflight = maxOf(listed - t.ahead.toInt(), 0)
+        stripesHeld(t, nowNanos, notifyList)
+        if (uGT(t.bytes, wasBytes) || uGT(t.settled, wasSettled)) {
+            cc.onAck(nowNanos, delivered, rs, inflight)
+        }
+    }
+
+    private fun settleUnacked(t: StreamTally, wasBytes: Long, wasAhead: Long, wasMissing: Long) {
+        var n = 0
+        var sent = 0
+        while (unackedHead + n < unacked.size && uLT(unacked[unackedHead + n].pn, t.settled)) {
+            sent += unacked[unackedHead + n].size
+            n += 1
+        }
+        var missingDelta = t.missing - wasMissing
+        if (missingDelta < 0L) {
+            spurious += (-missingDelta)
+            missingDelta = 0L
+        }
+        lostCount = t.missing
+        if (n == 0) return
+
+        val arrived = (t.bytes - t.ahead).toDouble() - (wasBytes - wasAhead).toDouble()
+        val share = if (sent > 0) (arrived / sent.toDouble()).coerceIn(0.0, 1.0) else 1.0
+        for (i in 0 until n) {
+            val pkt = unacked[unackedHead + i]
+            val got = pkt.size.toDouble() * share
+            val lost = pkt.size.toDouble() - got
+            cc.fateOf(pkt.phase, got, lost)
+            cc.cycleFateOf(pkt.cycle, pkt.phase, got, lost)
+        }
+        loss.fates(n, minOf(missingDelta, n.toLong()).toInt())
+        unackedHead += n
+        listed -= sent
+        settledBytes += sent.toLong()
+        val arrivedSettled = t.bytes - t.ahead
+        lostBytes = settledBytes - uMin(settledBytes, arrivedSettled)
         compactUnacked()
+    }
+
+    private fun compactUnacked() {
+        if (unackedHead >= unacked.size) {
+            unacked.clear()
+            unackedHead = 0
+        } else if (unackedHead >= 256 && unackedHead >= unacked.size - unackedHead) {
+            unacked.subList(0, unackedHead).clear()
+            unackedHead = 0
+        }
+    }
+
+    private fun stripesHeld(t: StreamTally, nowNanos: Long, notifyList: MutableList<() -> Unit>) {
+        val named = t.stripes
+        var namedIdx = 0
+        val last = if (named.isNotEmpty()) named[named.size - 1].first else 0L
+        val maxBound = uMax(t.settled, t.next)
+
+        for (i in stripes.indices) {
+            val s = stripes[i] ?: continue
+            if (uGE(s.first, maxBound) && uGT(s.first, last)) {
+                break
+            }
+            if (s.done) continue
+            while (namedIdx < named.size && uLT(named[namedIdx].first, s.first)) {
+                namedIdx += 1
+            }
+            while (s.heard < s.members.size && uLT(s.members[s.heard].pn, t.next)) {
+                memberIn(s.members[s.heard], notifyList)
+                s.heard += 1
+            }
+            when {
+                s.closed && uLT(s.first + s.span, t.next) -> {
+                    stripeWhole(s, notifyList)
+                }
+                namedIdx < named.size && named[namedIdx].first == s.first -> {
+                    val hs = named[namedIdx]
+                    if (hs.whole) {
+                        if (s.closed) {
+                            stripeWhole(s, notifyList)
+                        }
+                    } else {
+                        stripeCount(s, hs.packets, hs.repairs, t.settled)
+                    }
+                }
+                uLT(s.first, t.settled) && (!t.more || uLT(s.first, last)) -> {
+                    val below = firstIndexAtOrAbove(s.members, t.next)
+                    stripeCount(s, below, 0, t.settled)
+                }
+            }
+        }
+        if (t.more && t.stripes.isNotEmpty()) {
+            stripesReview(nowNanos)
+            if (uLT(t.stripes[0].first, watermark(pn + 1L))) {
+                pingDue = true
+            }
+        }
+    }
+
+    private fun stripeCount(s: SendStripe, packets: Int, repairs: Int, settled: Long) {
+        s.got = minOf(packets, s.k)
+        s.repGot = repairs
+        s.fly = s.members.size - firstIndexAtOrAbove(s.members, settled)
+        s.repFly = s.reps.size - firstIndexAtOrAbove(s.reps, settled)
+        touchStripe(s)
+    }
+
+    private fun stripeWhole(s: SendStripe, notifyList: MutableList<() -> Unit>) {
+        for (i in s.members.indices) {
+            memberIn(s.members[i], notifyList)
+        }
+        s.got = s.k
+        s.fly = 0
+        touchStripe(s)
+    }
+
+    private fun memberIn(p: SentPacket, notifyList: MutableList<() -> Unit>) {
+        if (!p.ackedIn) {
+            p.ackedIn = true
+            onFramesAcked(p, notifyList)
+        }
+    }
+
+    private fun onFramesAcked(p: SentPacket, notifyList: MutableList<() -> Unit>) {
+        for (i in p.frames.indices) {
+            val f = p.frames[i]
+            when (f.type) {
+                StreamFrameType.STREAM -> {
+                    streamFor(f.id)?.withLock {
+                        this.unacked = maxOf(0L, this.unacked - f.len)
+                        if (f.fin) this.finAcked = true
+                    }
+                }
+                StreamFrameType.OPEN -> {
+                    streamFor(f.id)?.withLock { this.openAcked = true }
+                }
+                StreamFrameType.RESET -> {
+                    streamFor(f.id)?.withLock { this.resetAcked = true }
+                }
+                else -> {}
+            }
+        }
     }
 
     private fun updateRTT(sample: Double, rawDelay: Double) {
@@ -1096,147 +1500,569 @@ class StreamConn(val cfg: StreamConfig) {
         srtt = (7.0 * srtt + adj) / 8.0
     }
 
-    private fun onFramesAcked(p: SentPacket, notifyList: MutableList<() -> Unit>) {
-        for (i in p.frames.indices) {
-            val f = p.frames[i]
-            when (f.type) {
-                StreamFrameType.STREAM -> {
-                    val s = streamFor(f.id)
-                    if (s != null) {
-                        val obs = s.withLock {
-                            s.acked.add(f.off, f.off + f.len)
-                            s.retx.remove(f.off, f.off + f.len)
-                            if (f.fin) s.finAcked = true
-                            s.releaseAckedLocked()
-                        }
-                        if (obs != null) notifyList.add(obs)
-                    }
+    // MARK: - Stripes Sender & Receiver Logic (`stripe.go`)
+
+    private fun sizing(): LossShare {
+        if (told.seen > loss.seen) {
+            return told
+        }
+        val arrivedFn = cfg.arrived
+        if (loss.seen == 0 && arrivedFn != null) {
+            val (got, n) = arrivedFn()
+            if (uGE(n, StreamStripeConstants.LOSS_RECENT.toLong()) && uLT(got, n)) {
+                standIn = LossShare(
+                    share = (n - got).toDouble() / n.toDouble(),
+                    seen = StreamStripeConstants.LOSS_HINT
+                )
+                return standIn
+            }
+        }
+        return loss
+    }
+
+    private fun appendSeenReport(into: StreamByteBuf) {
+        val arrivedFn = cfg.arrived ?: return
+        val (got, n) = arrivedFn()
+        if (uLT(n, tunnel[1].of) || uLT(got, tunnel[1].got)) {
+            tunnel[0].got = 0L; tunnel[0].of = 0L
+            tunnel[1].got = 0L; tunnel[1].of = 0L
+        } else if (uGE(n - tunnel[1].of, StreamStripeConstants.LOSS_SPAN.toLong())) {
+            tunnel[0].got = tunnel[1].got
+            tunnel[0].of = tunnel[1].of
+            tunnel[1].got = got
+            tunnel[1].of = n
+        }
+        val dn = n - tunnel[0].of
+        val dg = got - tunnel[0].got
+        if (dn == 0L || uGT(dg, dn)) return
+        val m = uMin(dn, StreamStripeConstants.LOSS_SPAN.toLong())
+        val lostScaled = ((dn - dg).toDouble() / dn.toDouble() * m.toDouble() + 0.5).toLong()
+        StreamWireCodec.appendSeen(into, lostScaled, m)
+    }
+
+    private fun appendTallyReport(into: StreamByteBuf, nowNanos: Long) {
+        arr.settle(nowNanos)
+        val next = recvNext()
+        val topAt = arr.topAtNanos ?: nowNanos
+        val delayUs = maxOf(0L, (nowNanos - topAt) / 1000L)
+        setsBelow(next)
+        val n = minOf(sets.size, StreamArrivals.MAX_STRIPES_NAMED)
+        val named = if (n == 0) emptyList() else ArrayList<HeldStripe>(n).apply {
+            for (i in 0 until n) {
+                val set = sets[i]
+                add(HeldStripe(set.first, set.whole, set.got, set.repairs.size))
+            }
+        }
+        val t = StreamTally(
+            largest = arr.top,
+            delay = delayUs,
+            settled = arr.settled,
+            next = uMin(next, arr.top + 1L),
+            missing = arr.missing,
+            bytes = arr.bytes,
+            ahead = arr.ahead,
+            stripes = named,
+            more = n < sets.size
+        )
+        StreamWireCodec.appendTally(into, t)
+    }
+
+    internal fun recvNext(): Long {
+        if (uLT(arr.next, store.base)) {
+            arr.next = store.base
+        }
+        if (arr.next == 0L) {
+            arr.next = 1L
+        }
+        while (uLE(arr.next, arr.top) && store.got(arr.next)) {
+            arr.next += 1L
+        }
+        return arr.next
+    }
+
+    internal fun watermark(buildingPN: Long): Long {
+        var drop = 0
+        while (drop < stripes.size && stripes[drop]?.done == true) {
+            stripes[drop] = null
+            drop += 1
+        }
+        if (drop > 0) {
+            stripes.subList(0, drop).clear()
+        }
+        return stripes.firstOrNull()?.first ?: buildingPN
+    }
+
+    private fun markHeard(w: Long) {
+        peerMark = uMax(peerMark, w)
+    }
+
+    private fun markTimer(nowNanos: Long) {
+        val due = markDueNanos ?: return
+        if ((nowNanos - due) < 0L) return
+        markDueNanos = null // Strictly one-shot: disarms completely after firing!
+        if (liveStripes == 0 && uLE(peerMark, lastMember)) {
+            pingDue = true
+        }
+    }
+
+    private fun stripeSize(): Int =
+        (cc.bdp() / cc.mss).coerceIn(StreamStripeConstants.STRIPE_MIN, StreamStripeConstants.STRIPE_MAX)
+
+    private fun aheadConf(): Double =
+        if (appLimitedUntil > 0L) StreamStripeConstants.SURE else StreamStripeConstants.BULK
+
+    private fun stripeFor(curPN: Long, nowNanos: Long): Pair<SendStripe?, Int> {
+        var s = openStripe
+        if (s != null && (uGE(curPN - s.first, StreamStripeConstants.MAX_STRIPE_SPAN.toLong()) || s.members.size >= StreamStripeConstants.STRIPE_MAX)) {
+            stripeClose(s, nowNanos, aheadConf())
+            s = null
+        }
+        return if (s == null) (null to 0) else (s to s.members.size)
+    }
+
+    private fun stripeFull(nowNanos: Long) {
+        val s = openStripe ?: return
+        if (s.members.size >= stripeSize() || uGE(pn + 1L - s.first, StreamStripeConstants.MAX_STRIPE_SPAN.toLong())) {
+            stripeClose(s, nowNanos, aheadConf())
+        }
+    }
+
+    private fun stripeAdd(existing: SendStripe?, p: SentPacket, ownBytes: ByteArray, must: Boolean) {
+        val s = existing ?: SendStripe(p.pn).also {
+            stripes.add(it)
+            openStripe = it
+            liveStripes += 1
+        }
+        lastMember = p.pn
+        p.stripe = s
+        p.bytes = ownBytes
+        p.must = must
+        s.members.add(p)
+        s.k = s.members.size
+        s.span = p.pn - s.first
+        s.size += ownBytes.size
+        s.fly += 1
+        if (must) s.must += 1
+        if (burstLeft > 0) {
+            s.burstRate = burstRate
+        }
+        quietDueNanos = null
+        quietDone = false
+    }
+
+    private fun stripeClose(s: SendStripe, @Suppress("UNUSED_PARAMETER") nowNanos: Long, conf: Double) {
+        if (s.closed) return
+        s.closed = true
+        stripesClosed += 1L
+        stripePackets += s.members.size.toLong()
+        if (openStripe === s) {
+            openStripe = null
+        }
+        if (conf > 0.0) {
+            stripeAhead(s, conf)
+        }
+        touchStripe(s)
+    }
+
+    private fun stripeAhead(s: SendStripe, conf: Double) {
+        if (!cfg.tailRepair || s.done || s.got == s.k) return
+        stripeAim(s, conf, ahead = true)
+    }
+
+    private fun stripeAim(s: SendStripe, conf: Double, ahead: Boolean) {
+        if (conf > s.aim) {
+            s.aim = conf
+            s.ahead = s.ahead || ahead
+        } else if (!ahead || s.ahead) {
+            return
+        } else {
+            s.ahead = true
+        }
+        stripeQueue(s)
+    }
+
+    private fun stripeQueue(s: SendStripe) {
+        if (s.queued || s.done) return
+        s.queued = true
+        var lo = 0
+        var hi = supply.size
+        while (lo < hi) {
+            val mid = (lo + hi) ushr 1
+            if (uGT(supply[mid].first, s.first)) {
+                hi = mid
+            } else {
+                lo = mid + 1
+            }
+        }
+        supply.add(lo, s)
+    }
+
+    private fun stripeWants(s: SendStripe): Boolean {
+        if (s.done) return false
+        if (s.poke > 0) return true
+        if (s.aim > 0.0 && s.repFly < 4 * s.members.size + 8) {
+            val srcs = if (s.ahead) s.fly else 0
+            var p = sizing().sized(s.tail || s.size <= StreamStripeConstants.SMALL)
+            if (s.aim < StreamStripeConstants.SURE && cc.fateRuns > 0) {
+                p = minOf(p, cc.lossDown)
+            }
+            if (StripeMath.covered(p, s.need(), srcs, s.repFly) < s.aim) {
+                return true
+            }
+        }
+        s.aim = 0.0
+        s.ahead = false
+        return false
+    }
+
+    private fun touchStripe(s: SendStripe) {
+        if (!s.touched && !s.done) {
+            s.touched = true
+            touchedStripes.add(s)
+        }
+    }
+
+    private fun stripesReview(nowNanos: Long) {
+        var i = 0
+        while (i < touchedStripes.size) {
+            val s = touchedStripes[i]
+            s.touched = false
+            stripeReview(s, nowNanos)
+            i += 1
+        }
+        touchedStripes.clear()
+    }
+
+    private fun stripeReview(s: SendStripe, nowNanos: Long) {
+        if (s.done) return
+        if (s.settled()) {
+            stripeDone(s)
+            if (liveStripes == 0 && uLE(peerMark, lastMember)) {
+                markDueNanos = nowNanos + StreamStripeConstants.MARK_DELAY_NANOS
+            }
+            return
+        }
+        if (s.must == 0 || s.missing() == 0) return
+        if (!s.closed) {
+            stripeClose(s, nowNanos, 0.0)
+        }
+        val need = s.need()
+        if (need <= 0) {
+            if (s.repFly == 0 && s.fly == 0 && s.aim == 0.0 && s.poke == 0) {
+                s.poke = 1
+                stripeQueue(s)
+            }
+            return
+        }
+        val conf = s.sure()
+        if (s.aim < conf && StripeMath.covered(sizing().sized(false), need, 0, s.repFly) < 1.0 - conf) {
+            stripeAim(s, conf, ahead = false)
+        }
+    }
+
+    private fun stripeDone(s: SendStripe) {
+        s.done = true
+        liveStripes -= 1
+        s.aim = 0.0
+        s.poke = 0
+        for (i in s.members.indices) {
+            s.members[i].bytes = null
+        }
+        s.members.clear()
+        s.reps.clear()
+        s.block = null
+    }
+
+    private fun stripeOwing(): SendStripe? {
+        while (supply.isNotEmpty()) {
+            val s = supply[0]
+            if (stripeWants(s)) {
+                return s
+            }
+            s.queued = false
+            supply.removeAt(0)
+            touchStripe(s)
+        }
+        return null
+    }
+
+    private fun stripeProbe(nowNanos: Long): SendStripe? {
+        for (i in stripes.indices) {
+            val s = stripes[i] ?: continue
+            if (s.done || s.must == 0 || s.got == s.k) continue
+            if (!s.closed) {
+                stripeClose(s, nowNanos, 0.0)
+            }
+            if (s.poke == 0) {
+                s.poke = 4
+                val p = sizing().sized(true)
+                val target = s.sure()
+                while (s.poke < 16 && StripeMath.covered(p, 2, 0, s.poke) < target) {
+                    s.poke += 1
                 }
-                StreamFrameType.OPEN -> {
-                    streamFor(f.id)?.let { s -> s.withLock { s.openAcked = true } }
-                }
-                StreamFrameType.RESET -> {
-                    streamFor(f.id)?.let { s -> s.withLock { s.resetAcked = true } }
-                }
-                else -> {}
+            }
+            stripeQueue(s)
+            return s
+        }
+        return null
+    }
+
+    private fun stripeRepair(s: SendStripe): FECRepair {
+        var blk = s.block
+        if (blk == null) {
+            val src = ArrayList<ByteArray>(2 * s.members.size)
+            for (i in s.members.indices) {
+                val b = s.members[i].bytes ?: EMPTY_BYTES
+                val h = (b.size + 1) / 2
+                src.add(b.copyOfRange(0, h))
+                src.add(b.copyOfRange(h, b.size))
+            }
+            blk = FECBlock(src)
+            s.block = blk
+            for (i in s.members.indices) {
+                s.members[i].bytes = null
+            }
+            repairedCount += 1L
+        }
+        val rep = blk.repair(s.nextR)
+        s.nextR += 1
+        return rep
+    }
+
+    private fun quiet(nowNanos: Long, held: Boolean) {
+        if (quietDone || stripes.isEmpty()) return
+        if (quietDueNanos == null) {
+            quietDueNanos = nowNanos + StreamStripeConstants.STRIPE_QUIET_NANOS
+            quietHeld = held
+        } else if (!held) {
+            quietHeld = false
+        }
+    }
+
+    private fun quietTimer(nowNanos: Long) {
+        val due = quietDueNanos ?: return
+        if ((nowNanos - due) < 0L) return
+        quietDueNanos = null
+        quietDone = true
+        val open = openStripe
+        if (open != null) {
+            stripeClose(open, nowNanos, 0.0)
+        }
+        if (quietHeld) {
+            if (open != null) {
+                stripeAhead(open, aheadConf())
+                open.tail = true
+            }
+            return
+        }
+        for (i in stripes.indices) {
+            val s = stripes[i] ?: continue
+            if (!s.done && s.closed) {
+                stripeAhead(s, s.sure())
+                s.tail = true
+                touchStripe(s)
             }
         }
     }
 
-    internal fun detectLost(nowNanos: Long) {
-        lossTimeNanos = null
-        if (!haveAcked) return
-        val rtt = maxOf(latestRTT, srtt)
-        val delaySec = maxOf(0.001, rtt * 9.0 / 8.0 + reo.extraSeconds(minRTT))
-        val delayNanos = secondsToNanos(delaySec)
-        reo.decay(nowNanos, srtt)
-
-        var idx = unackedHead
-        while (idx < unacked.size) {
-            val p = unacked[idx]
-            idx += 1
-            if (p == null) continue
-            if (uGT(p.pn, largestAcked)) break
-
-            var ref = p.atNanos
-            var countOK = reo.countRule
-            val repAt = p.repairedAt
-            if (repAt != 0L) {
-                ref = repAt + secondsToNanos(REBUILT_REPEAT.toDouble() * copyGapSeconds())
-                countOK = false
-            }
-            val lca = p.lastCopyAtNanos
-            if (lca != null && (lca - ref) > 0L) {
-                ref = lca
-                countOK = false
-            }
-            val ageSec = (nowNanos - ref) * 1e-9
-            if ((countOK && uGE(largestAcked, p.pn + PACKET_THRESH)) || ageSec >= delaySec) {
-                unacked[idx - 1] = null
-                inflight -= p.size
-                cc.fateOf(p.phase, p.size, lost = true)
-                if (!p.copied) {
-                    tailOnFate(lost = true)
-                }
-                lostCount += 1L
-                reo.declared(p.pn, repairable = p.repairedAt != 0L, phase = p.phase, size = p.size, copied = p.copied)
-                onLost(p)
-                continue
-            }
-            val due = ref + delayNanos
-            val curLT = lossTimeNanos
-            if (curLT == null || (due - curLT) < 0L) {
-                lossTimeNanos = due
-            }
-            if (ref == p.atNanos) {
-                break
-            }
+    // Receiver stripe helpers (`stripe.go:916-1119`)
+    private fun recvAdvance(w: Long) {
+        if (uLE(w, store.base)) return
+        store.advance(w)
+        var drop = 0
+        while (drop < sets.size && uLT(sets[drop].first, w)) {
+            drop += 1
+        }
+        if (drop > 0) {
+            sets.subList(0, drop).clear()
         }
     }
 
-    private fun onLost(p: SentPacket) {
-        for (i in p.frames.indices) {
-            val f = p.frames[i]
-            when (f.type) {
-                StreamFrameType.STREAM -> {
-                    val s = streamFor(f.id)
-                    s?.withLock {
-                        if (s.resetSent || s.resetRecv) return@withLock
-                        s.retx.add(f.off, f.off + f.len)
-                        s.retxTries[f.off] = minOf(f.tries + 1, MAX_COPIES)
-                        s.retx.trimBelow(s.sendBase)
-                        for (a in s.acked.overlapping(f.off, f.off + f.len)) {
-                            s.retx.remove(a.start, a.end)
-                        }
-                        if (f.fin && !s.finAcked) {
-                            s.finSent = false
-                        }
-                    }
-                }
-                StreamFrameType.OPEN -> {
-                    streamFor(f.id)?.let { s ->
-                        s.withLock {
-                            if (!s.openAcked) s.openSent = false
-                        }
-                    }
-                }
-                StreamFrameType.MAX_DATA, StreamFrameType.RESET -> {
-                    ctrl.addLast(CtrlFrame(type = f.type, id = f.id, max = f.max, code = f.code))
-                }
-                StreamFrameType.ACK_FREQ -> {
-                    if (f.id == afSeq) {
-                        ctrl.addLast(CtrlFrame(type = StreamFrameType.ACK_FREQ, id = f.id, max = f.max, off = f.off))
-                    }
-                }
-                else -> {}
+    private fun setsBelow(next: Long) {
+        var drop = 0
+        while (sets.size - drop > 1 && uLE(sets[drop + 1].first, next)) {
+            drop += 1
+        }
+        if (drop > 0) {
+            sets.subList(0, drop).clear()
+        }
+    }
+
+    private fun findSet(first: Long): Pair<Int, Boolean> {
+        var lo = 0
+        var hi = sets.size
+        while (lo < hi) {
+            val mid = (lo + hi) ushr 1
+            if (uGE(sets[mid].first, first)) {
+                hi = mid
+            } else {
+                lo = mid + 1
             }
         }
+        return lo to (lo < sets.size && sets[lo].first == first)
     }
 
-    private fun compactUnacked() {
-        while (unackedHead < unacked.size && unacked[unackedHead] == null) {
-            unackedHead += 1
+    private fun setFits(first: Long): Boolean {
+        val (_, ok) = findSet(first)
+        return ok || sets.size < StreamStripeConstants.MAX_RECV_SETS
+    }
+
+    private fun setOf(first: Long): RecvSet {
+        val (idx, ok) = findSet(first)
+        if (!ok) {
+            val ns = RecvSet(first)
+            sets.add(idx, ns)
+            return ns
         }
-        if (unackedHead > 0 && unackedHead >= unacked.size - unackedHead) {
-            unacked.subList(0, unackedHead).clear()
-            unackedHead = 0
+        return sets[idx]
+    }
+
+    private fun recvCap(): Int =
+        ((2L * cfg.connWindow) + (4L shl 20)).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+
+    private fun onRepair(f: StreamWireFrame, nowNanos: Long, notifyList: MutableList<() -> Unit>) {
+        val first = f.off
+        val span = f.max
+        val k = f.id.toInt()
+        repairsIn += 1L
+        if (first != 0L && uLT(first, store.base)) {
+            repairsLate += 1L
+        }
+        if (f.id <= 0L || uGT(f.id, StreamStripeConstants.STRIPE_MAX.toLong()) ||
+            uGE(span, StreamStripeConstants.MAX_STRIPE_SPAN.toLong()) ||
+            uGT(f.id, span + 1L) || f.data.isEmpty() ||
+            uLT(first, store.base) || first == 0L
+        ) {
+            return
+        }
+        val (pos, found) = findSet(first)
+        if ((!found && uLT(first, recvNext())) || (found && sets[pos].whole)) {
+            repairsLate += 1L
+            reportWhole()
+            return
+        }
+        val set = setOf(first)
+        if (set.k == 0) {
+            set.span = span
+            set.k = k
+            set.e = f.data.size
+        }
+        if (set.span != span || set.k != k || f.data.size != set.e || set.repairs.size >= 2 * k + 8) {
+            return
+        }
+        set.repairs.add(FECRepair(f.seed, f.data.copyOf()))
+        setTry(set, nowNanos, notifyList)
+    }
+
+    private fun setsOnData(first: Long, nowNanos: Long, notifyList: MutableList<() -> Unit>) {
+        val (pos, found) = findSet(first)
+        if (found) {
+            setTry(sets[pos], nowNanos, notifyList)
         }
     }
 
-    // MARK: - Timers & Zero-Hz Sleep Scheduling
-
-    private fun ptoFromNanos(): Long? {
-        val le = lastElicitingNanos ?: return null
-        val ts = tailSentAtNanos
-        return if (ts != null && (ts - le) > 0L) ts else le
+    private fun gather(set: RecvSet): Pair<Array<ByteArray?>?, Int> {
+        val have = arrayOfNulls<ByteArray>(set.k)
+        var missing = set.k
+        var cur = set.first
+        val end = set.first + set.span
+        while (true) {
+            val sl = store.slot(cur)
+            if (sl != null && sl.got && sl.first == set.first && sl.index in 0 until set.k && have[sl.index] == null) {
+                val b = sl.bytes ?: return (null to -1)
+                have[sl.index] = b
+                missing -= 1
+            }
+            if (cur == end) break
+            cur += 1L
+        }
+        return have to missing
     }
 
-    private fun ptoSeconds(): Double {
+    private fun setTry(set: RecvSet, nowNanos: Long, notifyList: MutableList<() -> Unit>) {
+        if (set.k == 0 || set.whole) return
+        val (have, missing) = gather(set)
+        if (missing < 0 || have == null) return
+        if (missing == 0) {
+            repairsOver += set.repairs.size.toLong()
+            setWhole(set)
+            return
+        }
+        if (set.repairs.size < 2 * missing) return
+
+        val halves = arrayOfNulls<ByteArray>(2 * set.k)
+        for (i in have.indices) {
+            val b = have[i] ?: continue
+            val h = (b.size + 1) / 2
+            halves[2 * i] = b.copyOfRange(0, h)
+            halves[2 * i + 1] = b.copyOfRange(h, b.size)
+        }
+        val got = FECBlock.rebuild(halves, set.repairs, set.e) ?: return
+        val rebuiltList = ArrayList<ByteArray>(missing)
+        for (i in have.indices) {
+            if (have[i] == null) {
+                val h0 = got[2 * i] ?: return
+                val h1 = got[2 * i + 1] ?: return
+                val full = ByteArray(h0.size + h1.size)
+                if (h0.isNotEmpty()) System.arraycopy(h0, 0, full, 0, h0.size)
+                if (h1.isNotEmpty()) System.arraycopy(h1, 0, full, h0.size, h1.size)
+                rebuiltList.add(full)
+            }
+        }
+        repairsOver += (set.repairs.size - 2 * missing).toLong()
+        setWhole(set)
+        for (i in rebuiltList.indices) {
+            onRebuilt(rebuiltList[i], nowNanos, notifyList)
+            if (isClosed) return
+        }
+    }
+
+    private fun setWhole(set: RecvSet) {
+        var cur = set.first
+        val end = set.first + set.span
+        while (true) {
+            val sl = store.slot(cur)
+            if (sl != null && sl.first == set.first) {
+                val b = sl.bytes
+                if (b != null) {
+                    store.held -= b.size
+                    sl.bytes = null
+                }
+            }
+            if (cur == end) break
+            cur += 1L
+        }
+        set.whole = true
+        set.repairs.clear()
+        reportWhole()
+    }
+
+    private fun reportWhole() {
+        tellWhole = StreamStripeConstants.REPORT_REPEAT
+        ackNow = true
+    }
+
+    private fun reportsSent(nowNanos: Long) {
+        if (tellWhole == 0) return
+        tellWhole -= 1
+        if (tellWhole > 0 && ackDueNanos == null) {
+            ackDueNanos = nowNanos + reportGapNanos()
+        }
+    }
+
+    private fun reportGapNanos(): Long {
+        val rtt = if (srtt > 0.0) srtt else cfg.initialRTTSeconds
+        return secondsToNanos((rtt / 16.0).coerceIn(0.002, 0.020))
+    }
+
+    // MARK: - Timers & Strictly 0 Hz Sleep Scheduling (`conn.go:1023-1119`)
+
+    private fun ptoNanos(): Long {
         val s = if (srtt > 0.0) srtt else cfg.initialRTTSeconds
         var v = if (srtt > 0.0) rttvar else cfg.initialRTTSeconds / 2.0
         if (4.0 * v < 0.001) v = 0.00025
         val scale = (1 shl minOf(ptoCount, 10)).toDouble()
-        return (s + 4.0 * v + cfg.maxAckDelaySeconds) * scale
+        return secondsToNanos((s + 4.0 * v + cfg.maxAckDelaySeconds) * scale)
     }
 
     internal fun keepsAlive(): Boolean =
@@ -1251,14 +2077,9 @@ class StreamConn(val cfg: StreamConfig) {
         if (keepsAlive() && !pingDue && (nowNanos - lastSendAtNanos) * 1e-9 >= cfg.keepaliveSeconds) {
             pingDue = true
         }
-        val lt = lossTimeNanos
-        if (lt != null && (nowNanos - lt) >= 0L) {
-            detectLost(nowNanos)
-            compactUnacked()
-        }
         if (inflight > 0) {
-            val from = ptoFromNanos()
-            if (from != null && (nowNanos - from) * 1e-9 >= ptoSeconds()) {
+            val le = lastElicitingNanos
+            if (le != null && (nowNanos - le) >= ptoNanos()) {
                 ptoCount = minOf(ptoCount + 1, 10)
                 ptoTotal += 1L
                 probesDue = MAX_PTO_PROBES
@@ -1269,10 +2090,12 @@ class StreamConn(val cfg: StreamConfig) {
         if (ad != null && (nowNanos - ad) >= 0L) {
             ackNow = true
         }
-        val mp = cfg.maxPacket()
-        if (mp >= MIN_PACKET_BYTES) {
-            tailOnTimer(nowNanos, mp)
+        val sd = arr.settleDueNanos()
+        if (sd != null && (nowNanos - sd) >= 0L && arr.settle(nowNanos)) {
+            ackNow = true
         }
+        quietTimer(nowNanos)
+        markTimer(nowNanos)
     }
 
     internal fun nextDeadline(nowNanos: Long): Long? {
@@ -1286,26 +2109,24 @@ class StreamConn(val cfg: StreamConfig) {
         }
 
         consider(ackDueNanos)
-        consider(lossTimeNanos)
+        consider(arr.settleDueNanos())
         if (cfg.idleTimeoutSeconds > 0.0) {
-            consider(lastRecvNanos + secondsToNanos(cfg.idleTimeoutSeconds + 0.005))
+            consider(lastRecvNanos + secondsToNanos(cfg.idleTimeoutSeconds + 0.001))
         }
         if (keepsAlive()) {
             consider(lastSendAtNanos + secondsToNanos(cfg.keepaliveSeconds))
         }
-        consider(tailDueNanos)
-        if (laterCopies.isNotEmpty()) {
-            consider(laterCopies[0].atNanos)
-        }
+        consider(quietDueNanos)
+        consider(markDueNanos)
         if (inflight > 0) {
-            val from = ptoFromNanos()
-            if (from != null) {
-                consider(from + secondsToNanos(ptoSeconds()))
+            val le = lastElicitingNanos
+            if (le != null) {
+                consider(le + ptoNanos())
             }
         }
         val mp = cfg.maxPacket()
-        if (wantSend() && inflight + mp <= cc.cwnd()) {
-            consider(nextSendNanos - secondsToNanos(PACING_QUANTUM_SEC))
+        if (wantSend() && windowOpen(mp)) {
+            consider(paceWakeNanos())
         }
 
         val target = nextNanos ?: return null // Truly 0 Hz when no deadline armed
@@ -1335,23 +2156,44 @@ class StreamConn(val cfg: StreamConfig) {
         }
     }
 
-    // MARK: - Sending, Pacing & Dynamic ACKFREQ / MAXDATA
+    // MARK: - Sending, 1ms PacingQuantum Batching & Window Refills (`conn.go:1120-1662`)
+
+    private fun windowOpen(size: Int): Boolean {
+        var w = cc.cwnd()
+        if (supply.isNotEmpty() && supply[0].tail && cc.mode != StreamBBR.Mode.PROBE_RTT) {
+            w *= 2
+        }
+        return inflight + size <= w
+    }
+
+    private fun paceMaySend(nowNanos: Long): Boolean =
+        (nextSendNanos - nowNanos) <= 2L * PACING_QUANTUM_NANOS
+
+    private fun paceWakeNanos(): Long =
+        nextSendNanos - PACING_QUANTUM_NANOS
 
     private fun hasUnsent(): Boolean {
-        for (s in allStreamsSnapshot()) {
-            val u = s.withLock {
-                !s.resetSent && !s.resetRecv && (uLT(s.sendNext, s.finOffLocked()) || !s.retx.isEmpty)
-            }
+        if (supply.isNotEmpty()) return true
+        val (hasDg, snap) = sharedLock.withLock {
+            dgOut.isNotEmpty() to ArrayList(streams.values)
+        }
+        if (hasDg) return true
+        for (s in snap) {
+            val u = s.withLock<Boolean> { !s.resetSent && !s.resetRecv && uLT(s.sendNext, s.finOffLocked()) }
             if (u) return true
         }
         return false
     }
 
     private fun wantSend(): Boolean {
-        if (ctrl.isNotEmpty() || probesDue > 0 || pingDue) return true
+        if (ctrl.isNotEmpty() || probesDue > 0 || pingDue || supply.isNotEmpty()) return true
         val connCredit = uGT(connPeerMax, connSent)
-        for (s in allStreamsSnapshot()) {
-            if (s.withLock { s.hasSendableLocked(connCredit) }) return true
+        val (hasDg, snap) = sharedLock.withLock {
+            dgOut.isNotEmpty() to ArrayList(streams.values)
+        }
+        if (hasDg) return true
+        for (s in snap) {
+            if (s.withLock<Boolean> { s.hasSendableLocked(connCredit) }) return true
         }
         return false
     }
@@ -1359,43 +2201,52 @@ class StreamConn(val cfg: StreamConfig) {
     private fun queueAckFrequency() {
         if (srtt <= 0.0) return
         val mp = maxOf(MIN_PACKET_BYTES, cfg.maxPacket())
-        val every = minOf(maxOf(cc.cwnd() / (4 * mp), 1), ACK_EVERY)
-        val delay = minOf(maxOf(srtt / 4.0, 0.001), cfg.maxAckDelaySeconds)
-        if (every == afThresh && delay > afDelay * 0.75 && delay < afDelay * 1.25) return
+        val every = (cc.cwnd() / (4 * mp)).coerceIn(1, ACK_EVERY)
+        val delayNanos = secondsToNanos(srtt / 4.0).coerceIn(1_000_000L, secondsToNanos(cfg.maxAckDelaySeconds))
+        if (every == afThresh && delayNanos > (afDelayNanos * 3L) / 4L && delayNanos < (afDelayNanos * 5L) / 4L) {
+            return
+        }
         afSeq += 1L
         afThresh = every
-        afDelay = delay
-        ctrl.addLast(CtrlFrame(StreamFrameType.ACK_FREQ, id = afSeq, max = every.toLong(), off = (delay * 1_000_000.0).toLong()))
+        afDelayNanos = delayNanos
+        ctrl.addLast(CtrlFrame(StreamFrameType.ACK_FREQ, id = afSeq, max = every.toLong(), off = delayNanos / 1000L))
     }
 
-    private fun queueWindowUpdates() {
+    private fun queueWindowUpdates(nowNanos: Long) {
         backlog = 0L
+        val rttNanos = secondsToNanos(if (srtt > 0.0) srtt else cfg.initialRTTSeconds)
         val ss = allStreamsSnapshot()
         var consumedSum = 0L
         val resets = ArrayList<Pair<TsubasaStream, Int>>()
         for (s in ss) {
             s.withLock {
-                if (s.wantReset && !s.resetSent) {
-                    resets.add(s to s.resetCode)
+                if (this.wantReset && !this.resetSent) {
+                    resets.add(this to this.resetCode)
                 }
-                consumedSum += s.consumedTotalLocked()
-                if (!s.resetSent && !s.resetRecv) {
-                    backlog += (s.finOffLocked() - s.sendNext) + s.retx.totalSize
+                consumedSum += this.consumedTotalLocked()
+                if (!this.resetSent && !this.resetRecv) {
+                    backlog += (this.finOffLocked() - this.sendNext)
                 }
-                if (!s.finRecv && !s.resetRecv && !s.resetSent) {
-                    val c = s.consumedTotalLocked()
-                    if (uLT(s.recvMax - c, cfg.streamWindow ushr 1)) {
-                        s.recvMax = c + cfg.streamWindow
-                        ctrl.addLast(CtrlFrame(StreamFrameType.MAX_DATA, id = s.id, max = s.recvMax))
-                    }
+                this.readerPaceLocked(nowNanos, rttNanos)
+                val limit = this.recvLimitLocked()
+                if (!this.finRecv && !this.resetRecv && !this.resetSent &&
+                    uGE(limit, this.recvMax + this.windowLocked() / WINDOW_STEP)
+                ) {
+                    this.recvMax = limit
+                    ctrl.addLast(CtrlFrame(StreamFrameType.MAX_DATA, id = this.id, max = this.recvMax))
                 }
             }
         }
         for ((s, code) in resets) {
             resetStream(s, code)
         }
+        sharedLock.withLock {
+            for (d in dgOut) {
+                backlog += d.payload.size.toLong()
+            }
+        }
         connConsumed = connConsumedBase + consumedSum
-        if (uLT(connRecvMax - connConsumed, cfg.connWindow ushr 1)) {
+        if (uGE(connConsumed + cfg.connWindow, connRecvMax + cfg.connWindow / WINDOW_STEP)) {
             connRecvMax = connConsumed + cfg.connWindow
             ctrl.addLast(CtrlFrame(StreamFrameType.MAX_DATA, id = 0L, max = connRecvMax))
         }
@@ -1403,94 +2254,161 @@ class StreamConn(val cfg: StreamConfig) {
 
     private fun sendAll(initialNow: Long) {
         var now = initialNow
-        sendCopies(now)
-        queueWindowUpdates()
+        queueWindowUpdates(now)
         queueAckFrequency()
+        try {
+            stripesReview(now)
+            if (backlog == 0L && inflight > 0) {
+                quiet(now, held = false)
+            }
+            if (inflight == 0 && backlog > 0L && uLE(backlog, MAX_SHORT_BURST.toLong()) && burstLeft <= 0) {
+                val rtt = if (srtt > 0.0) srtt else cfg.initialRTTSeconds
+                burstLeft = backlog.toInt()
+                burstRate = backlog.toDouble() / maxOf(0.001, rtt / 4.0)
+            }
+            val mp0 = maxOf(0, cfg.maxPacket())
+            val waiting = backlog + supply.size.toLong() * mp0.toLong()
+            val bdp = cc.bdp()
+            if ((cc.bandwidth > 0.0 && uLT(inflight.toLong() + waiting, bdp.toLong())) ||
+                (cc.bandwidth == 0.0 && uLT(waiting, mp0.toLong()) && inflight < cc.cwnd())
+            ) {
+                val cand = delivered + inflight.toLong() + waiting + 1L
+                appLimitedUntil = uMax(appLimitedUntil, cand)
+            }
 
-        if (backlog == 0L && inflight > 0) {
-            tailOnIdle(now)
-        }
-        if (inflight == 0 && backlog > 0L && uLE(backlog, MAX_SHORT_BURST.toLong()) && burstLeft <= 0) {
-            val rtt = if (srtt > 0.0) srtt else cfg.initialRTTSeconds
-            burstLeft = backlog.toInt()
-            burstRate = backlog.toDouble() / maxOf(0.001, rtt / 4.0)
-        }
-        val bdp = cc.bdp()
-        if ((cc.bandwidth > 0.0 && uLT(inflight.toLong() + backlog, bdp.toLong())) ||
-            (cc.bandwidth == 0.0 && uLT(backlog, cfg.maxPacket().toLong()) && inflight < cc.cwnd())
-        ) {
-            val candidate = delivered + inflight.toLong() + backlog + 1L
-            if (uGT(candidate, appLimitedUntil)) appLimitedUntil = candidate
-        }
-
-        for (iter in 0 until 1024) {
-            val mp = cfg.maxPacket()
-            if (mp < MIN_PACKET_BYTES) return
-            val probe = probesDue > 0
-            val cwndOK = inflight + mp <= cc.cwnd()
-            val paceOK = (nextSendNanos - now) * 1e-9 <= PACING_QUANTUM_SEC
-            if (!probe && !(cwndOK && paceOK)) {
-                if (ackNow) {
-                    sendPacket(now, mp, withData = false)
+            for (iter in 0 until 1024) {
+                val mp = cfg.maxPacket()
+                if (mp < MIN_PACKET_BYTES) return
+                val probe = probesDue > 0
+                val cwndOK = windowOpen(mp)
+                if (!probe && !(cwndOK && paceMaySend(now))) {
+                    if (ackNow) {
+                        sendPacket(now, mp, withData = false)
+                    }
+                    if (!wantSend()) {
+                        quiet(now, held = false)
+                    } else if (!cwndOK) {
+                        quiet(now, held = true)
+                    }
+                    return
                 }
-                if (!wantSend()) {
-                    tailOnIdle(now)
+                val (sent, eliciting) = sendPacket(now, mp, withData = true)
+                if (!sent) {
+                    if (cwndOK && !hasUnsent()) {
+                        appLimitedUntil = delivered + inflight.toLong() + 1L
+                        quiet(now, held = false)
+                    }
+                    return
                 }
-                return
-            }
-            val (sent, eliciting) = sendPacket(now, mp, withData = true)
-            if (!sent) {
-                if (cwndOK && !hasUnsent()) {
-                    appLimitedUntil = delivered + inflight.toLong() + 1L
-                    tailOnIdle(now)
+                if (probe && eliciting) {
+                    probesDue -= 1
                 }
-                return
+                if (!eliciting) {
+                    return
+                }
+                now = System.nanoTime()
             }
-            if (probe && eliciting) {
-                probesDue -= 1
-            }
-            if (!eliciting) return
-            now = System.nanoTime()
+        } finally {
+            flushOutq()
+            wakeWriters()
         }
     }
 
     internal fun sendPacket(nowNanos: Long, maxPacket: Int, withData: Boolean): Pair<Boolean, Boolean> {
+        var allowData = withData
+        stripeFull(nowNanos)
         pn += 1L
         val curPN = pn
         newData = false
+        val mark = watermark(curPN)
+        headLen = StreamWireCodec.uvLen(curPN) + StreamWireCodec.uvLen(curPN - mark)
 
-        val b = StreamByteBuf(maxPacket)
-        StreamWireCodec.appendUvarint(b, curPN)
+        var rep: SendStripe? = null
+        var repPair: FECRepair? = null
+        if (allowData) {
+            rep = stripeOwing()
+            if (rep == null && probesDue > 0) {
+                rep = stripeProbe(nowNanos)
+            }
+            if (rep != null) {
+                repPair = stripeRepair(rep)
+            }
+        }
 
+        val need = if (allowData && rep == null) datagramHead() else 0
+        fun before(reportBytes: Int): Int =
+            1 + StreamWireCodec.uvLen(reportBytes.toLong()) + reportBytes + headLen
+
+        var reports: ByteArray = EMPTY_BYTES
         var hasAck = false
         val ackRides = !ackNow
-        if (ackNow || (ackDueNanos != null && withData)) {
-            val ranges = recvd.ackRanges(MAX_ACK_RANGES)
-            if (ranges.isNotEmpty()) {
-                // Rebuilt reports MUST precede ACK so peer marks packets rebuilt before processing ACK
-                for (i in rebuiltReports.indices) {
-                    val r = rebuiltReports[i]
-                    StreamWireCodec.appendRebuilt(b, r.first, r.bitmap)
+        if ((ackNow || (ackDueNanos != null && allowData)) && arr.hasArrivals) {
+            val ackBuf = StreamByteBuf(128)
+            appendTallyReport(ackBuf, nowNanos)
+            appendSeenReport(ackBuf)
+            val ackBytes = ackBuf.toByteArray()
+            val n = before(ackBytes.size)
+            val symLen = repPair?.coded?.size ?: 0
+            if ((rep != null && n + StreamWireConstants.REPAIR_HEADER + symLen > maxPacket) ||
+                (need > 0 && n + need > maxPacket - StreamWireConstants.MEMBER_ROOM)
+            ) {
+                if (ackNow) {
+                    rep = null
+                    repPair = null
+                    allowData = false
+                    reports = ackBytes
+                    hasAck = true
                 }
-                val la = largestAtNanos
-                val delayUs = if (la != null) maxOf(0L, (nowNanos - la) / 1000L) else 0L
-                StreamWireCodec.appendAck(b, ranges, delayUs)
+            } else {
+                reports = ackBytes
                 hasAck = true
             }
         }
 
-        val frames = ArrayList<SentFrame>(4)
-        if (withData) {
-            fill(b, maxPacket, frames)
-            if (frames.isEmpty() && pingDue && probesDue == 0) {
-                b.appendByte(StreamFrameType.PING.code.toInt())
-                frames.add(SentFrame(StreamFrameType.PING))
+        var saw = hasAck
+        val nSeen = before(StreamWireConstants.SEEN_ROOM)
+        val symLen = repPair?.coded?.size ?: 0
+        if (!hasAck &&
+            (seenSaid >= StreamWireConstants.SEEN_EVERY || !seenOnce) &&
+            (rep == null || nSeen + StreamWireConstants.REPAIR_HEADER + symLen <= maxPacket) &&
+            (need == 0 || nSeen + need <= maxPacket - StreamWireConstants.MEMBER_ROOM)
+        ) {
+            val seenBuf = StreamByteBuf(16)
+            appendSeenReport(seenBuf)
+            if (seenBuf.size > 0) {
+                reports = seenBuf.toByteArray()
+                saw = true
             }
-            if (frames.isEmpty() && probesDue > 0) {
-                if (!probeData(b, maxPacket, frames)) {
-                    b.appendByte(StreamFrameType.PING.code.toInt())
-                    frames.add(SentFrame(StreamFrameType.PING))
-                }
+        }
+
+        val b = StreamByteBuf(maxPacket)
+        StreamWireCodec.appendReportPart(b, reports)
+        val ownOffset = b.size
+        StreamWireCodec.appendUvarint(b, curPN)
+        StreamWireCodec.appendUvarint(b, curPN - mark)
+
+        val frames = ArrayList<SentFrame>(4)
+        var ofStripe: SendStripe? = null
+        var isMember = false
+        var must = false
+
+        if (rep != null && repPair != null) {
+            StreamWireCodec.appendRepair(b, rep.first, rep.span, rep.k, repPair.seed, repPair.coded)
+            frames.add(SentFrame(type = StreamFrameType.REPAIR))
+        } else if (allowData) {
+            fill(b, maxPacket - StreamWireConstants.MEMBER_ROOM, frames)
+            if (frames.isEmpty() && (pingDue || probesDue > 0)) {
+                b.appendByte(StreamFrameType.PING.code.toInt())
+                frames.add(SentFrame(type = StreamFrameType.PING))
+            }
+            val mf = memberFlags(frames)
+            isMember = mf.first
+            must = mf.second
+            if (isMember) {
+                val (st, index) = stripeFor(curPN, nowNanos)
+                ofStripe = st
+                val first = st?.first ?: curPN
+                StreamWireCodec.appendMember(b, index, curPN - first)
             }
         }
 
@@ -1498,49 +2416,28 @@ class StreamConn(val cfg: StreamConfig) {
             pn -= 1L
             return false to false
         }
-
         if (hasAck) {
             ackNow = false
             ackDueNanos = null
             elicitedNoAck = 0
-            lastGapAckNanos = nowNanos
-            rebuiltSent()
-            if (rebuiltReports.isNotEmpty()) {
-                ackDueNanos = nowNanos + secondsToNanos(copyGapSeconds())
-            }
+            reportsSent(nowNanos)
         }
-
-        var carriesData = false
-        for (i in frames.indices) {
-            val t = frames[i].type
-            if (t == StreamFrameType.STREAM || t == StreamFrameType.DATAGRAM) {
-                carriesData = true
-                break
-            }
+        if (saw) {
+            seenSaid = 0
+            seenOnce = true
         }
-        val pktData = b.toByteArray()
-        cfg.send(pktData)
-
-        val copies = copiesFor(frames, pktData.size)
-        if (copies > 0) {
-            val gapNanos = secondsToNanos(copyGapSeconds())
-            for (i in 1..copies) {
-                val at = nowNanos + i.toLong() * gapNanos
-                val lc = LaterCopy(at, pktData)
-                var pos = laterCopies.size
-                for (j in laterCopies.indices) {
-                    if ((laterCopies[j].atNanos - at) > 0L) {
-                        pos = j
-                        break
-                    }
-                }
-                laterCopies.add(pos, lc)
-            }
-        }
-
         if (frames.isEmpty()) {
+            // Reports alone: unnumbered, rollback `pn`!
+            pn -= 1L
+            emit(b.sliceUntil(ownOffset))
             return true to false
         }
+
+        val pktData = b.toByteArray()
+        val ownBytes = if (isMember) {
+            if (ownOffset == 0) pktData else b.sliceFrom(ownOffset)
+        } else EMPTY_BYTES
+        emit(pktData)
 
         pingDue = false
         lastSendAtNanos = nowNanos
@@ -1548,9 +2445,18 @@ class StreamConn(val cfg: StreamConfig) {
             firstSentAtNanos = nowNanos
             deliveredAtNanos = nowNanos
         }
-        val limited = appLimitedUntil > 0L || !carriesData || cc.mode == StreamBBR.Mode.PROBE_RTT
-        val phase = if (copies > 0) StreamBBR.PHASE_UNCOUNTED else cc.phase(limited)
-        val lastCopyAt = if (copies > 0) nowNanos + secondsToNanos(copies.toDouble() * copyGapSeconds()) else null
+
+        var carries = rep != null
+        if (!carries) {
+            for (i in frames.indices) {
+                val t = frames[i].type
+                if (t == StreamFrameType.STREAM || t == StreamFrameType.DATAGRAM) {
+                    carries = true
+                    break
+                }
+            }
+        }
+        val limited = appLimitedUntil > 0L || !carries || cc.mode == StreamBBR.Mode.PROBE_RTT
         val sp = SentPacket(
             pn = curPN,
             atNanos = nowNanos,
@@ -1560,22 +2466,33 @@ class StreamConn(val cfg: StreamConfig) {
             deliveredAtNanos = deliveredAtNanos,
             firstSentAtNanos = firstSentAtNanos,
             appLimited = limited,
-            phase = phase,
-            copied = copies > 0,
-            lastCopyAtNanos = lastCopyAt
+            phase = cc.phase(limited),
+            cycle = cc.cycleID(limited),
+            mark = mark
         )
+        if (rep != null) {
+            sp.stripe = rep
+            sp.repair = true
+            rep.reps.add(sp)
+            rep.poke = maxOf(rep.poke - 1, 0)
+            rep.repFly += 1
+            repairsSent += 1L
+        } else if (isMember) {
+            stripeAdd(ofStripe, sp, ownBytes, must)
+        }
+
         unacked.add(sp)
+        listed += pktData.size
         inflight += pktData.size
         lastElicitingNanos = nowNanos
-        if (carriesData) {
-            tailOnSent(sp, pktData, newData, nowNanos)
-        }
 
         val rtt = if (srtt > 0.0) srtt else cfg.initialRTTSeconds
         var rate = cc.pacingRate(rtt)
         if (burstLeft > 0) {
             rate = maxOf(rate, burstRate)
             burstLeft -= pktData.size
+        } else if (rep != null) {
+            rate = maxOf(rate, rep.burstRate)
         }
         if (rate > 0.0) {
             val gapNanos = secondsToNanos(pktData.size.toDouble() / rate)
@@ -1588,7 +2505,94 @@ class StreamConn(val cfg: StreamConfig) {
         return true to true
     }
 
+    private fun emit(pkt: ByteArray) {
+        sentBytesTotal += pkt.size.toLong()
+        sentPacketsTotal += 1L
+        if (cfg.sendBatch != null) {
+            outq.add(pkt)
+            if (outq.size >= MAX_BATCH) {
+                flushOutq()
+            }
+        } else {
+            cfg.send(pkt)
+        }
+    }
+
+    private fun flushOutq() {
+        if (outq.isEmpty()) return
+        val batcher = cfg.sendBatch
+        if (batcher != null) {
+            batcher(ArrayList(outq))
+        } else {
+            for (i in outq.indices) {
+                cfg.send(outq[i])
+            }
+        }
+        outq.clear()
+    }
+
+    private fun wakeWriters() {
+        if (fedStreams.isEmpty()) return
+        val observers = ArrayList<() -> Unit>(fedStreams.size)
+        for (i in fedStreams.indices) {
+            val s = fedStreams[i]
+            val obs = s.withLock<(() -> Unit)?> { s.wakeWriterLocked() }
+            if (obs != null) observers.add(obs)
+        }
+        fedStreams.clear()
+        for (i in observers.indices) {
+            observers[i]()
+        }
+    }
+
+    private fun datagramHead(): Int = sharedLock.withLock {
+        val d = dgOut.firstOrNull() ?: return@withLock 0
+        1 + StreamWireCodec.uvLen(d.stream.id) + StreamWireCodec.uvLen(d.payload.size.toLong()) + d.payload.size
+    }
+
+    private fun fillDatagrams(b: StreamByteBuf, maxPacket: Int, frames: MutableList<SentFrame>) {
+        sharedLock.withLock {
+            if (dgOut.isEmpty()) return@withLock
+            val now = System.nanoTime()
+            while (dgOut.isNotEmpty()) {
+                val d = dgOut.first()
+                if ((now - d.atNanos) > DATAGRAM_MAX_AGE_NANOS) {
+                    dgOut.removeFirst()
+                    dgDropped += 1L
+                    continue
+                }
+                val startSize = b.size
+                StreamWireCodec.appendDatagram(b, d.stream.id, d.payload)
+                if (b.size > maxPacket) {
+                    val itemLen = b.size - startSize
+                    b.truncate(startSize)
+                    if (headLen + itemLen > maxPacket) {
+                        dgOut.removeFirst()
+                        dgDropped += 1L
+                        continue
+                    }
+                    break
+                }
+                frames.add(SentFrame(type = StreamFrameType.DATAGRAM, id = d.stream.id))
+                dgOut.removeFirst()
+                dgSent += 1L
+                newData = true
+            }
+        }
+    }
+
     private fun fill(b: StreamByteBuf, maxPacket: Int, frames: MutableList<SentFrame>) {
+        if (windowsDue) {
+            val startSize = b.size
+            StreamWireCodec.appendWindows(b, cfg.streamWindow, cfg.connWindow)
+            if (b.size <= maxPacket) {
+                frames.add(SentFrame(type = StreamFrameType.WINDOWS))
+                windowsDue = false
+            } else {
+                b.truncate(startSize)
+            }
+        }
+
         while (ctrl.isNotEmpty()) {
             val f = ctrl.first()
             val startSize = b.size
@@ -1606,18 +2610,17 @@ class StreamConn(val cfg: StreamConfig) {
             ctrl.removeFirst()
         }
 
+        fillDatagrams(b, maxPacket, frames)
+
         val ss = allStreamsSnapshot()
         if (ss.isEmpty()) return
         val n = ss.size
-        for (pass in 0 until 2) {
-            val retxPass = (pass == 0)
-            for (k in 0 until n) {
-                val s = ss[Math.floorMod(pn + k.toLong(), n.toLong()).toInt()]
-                if (maxPacket - b.size - StreamWireConstants.STREAM_FRAME_OVERHEAD <= 0) {
-                    return
-                }
-                fillStream(s, b, maxPacket, frames, retxPass)
+        for (k in 0 until n) {
+            val s = ss[Math.floorMod(pn + k.toLong(), n.toLong()).toInt()]
+            if (maxPacket - b.size - StreamWireConstants.STREAM_FRAME_OVERHEAD <= 0) {
+                return
             }
+            fillStream(s, b, maxPacket, frames)
         }
     }
 
@@ -1625,17 +2628,16 @@ class StreamConn(val cfg: StreamConfig) {
         s: TsubasaStream,
         b: StreamByteBuf,
         maxPacket: Int,
-        frames: MutableList<SentFrame>,
-        retx: Boolean
+        frames: MutableList<SentFrame>
     ) {
         s.withLock {
-            if (s.resetSent || s.resetRecv) return@withLock
-            if (s.local && !s.openSent) {
+            if (this.resetSent || this.resetRecv) return@withLock
+            if (this.local && !this.openSent) {
                 val startLen = b.size
-                StreamWireCodec.appendOpen(b, s.id, s.addr)
+                StreamWireCodec.appendOpen(b, this.id, this.addr)
                 if (b.size + StreamWireConstants.STREAM_FRAME_OVERHEAD < maxPacket) {
-                    frames.add(SentFrame(type = StreamFrameType.OPEN, id = s.id))
-                    s.openSent = true
+                    frames.add(SentFrame(type = StreamFrameType.OPEN, id = this.id))
+                    this.openSent = true
                 } else {
                     b.truncate(startLen)
                     return@withLock
@@ -1645,119 +2647,52 @@ class StreamConn(val cfg: StreamConfig) {
                 val room = maxPacket - b.size - StreamWireConstants.STREAM_FRAME_OVERHEAD
                 if (room <= 0) return@withLock
 
-                var off: Long
-                var n: Long
-                var tries = 0
-                var fin = false
-                val fo = s.finOffLocked()
+                val fo = this.finOffLocked()
+                var end = fo
+                var limit = this.peerMax
+                if (uGT(connPeerMax, connSent)) {
+                    val cl = this.sendNext + (connPeerMax - connSent)
+                    if (uLT(cl, limit)) limit = cl
+                } else {
+                    limit = this.sendNext
+                }
+                if (uGT(end, limit)) end = limit
 
-                if (retx) {
-                    val r = s.retx.first
-                    if (r != null) {
-                        off = r.start
-                        n = r.end - r.start
-                        tries = s.retxTries.remove(off) ?: 0
-                        if (uGT(n, room.toLong())) {
-                            n = room.toLong()
-                            if (tries > 0) {
-                                s.retxTries[off + n] = tries
-                            }
-                        }
-                        s.retx.remove(off, off + n)
-                    } else if (s.writeClosed && !s.finSent && s.sendNext == fo && s.acked.covers(s.sendBase, fo)) {
-                        off = fo
+                val off: Long
+                val n: Long
+                var fin = false
+                if (uGE(this.sendNext, end)) {
+                    if (this.writeClosed && !this.finSent && this.sendNext == fo) {
+                        off = this.sendNext
                         n = 0L
                         fin = true
                     } else {
                         return@withLock
                     }
                 } else {
-                    var end = fo
-                    var limit = s.peerMax
-                    if (uGT(connPeerMax, connSent)) {
-                        val cl = s.sendNext + (connPeerMax - connSent)
-                        if (uLT(cl, limit)) limit = cl
-                    } else {
-                        limit = s.sendNext
-                    }
-                    if (uGT(end, limit)) end = limit
-                    if (uGE(s.sendNext, end)) {
-                        if (s.writeClosed && !s.finSent && s.sendNext == fo) {
-                            off = s.sendNext
-                            n = 0L
-                            fin = true
-                        } else {
-                            return@withLock
-                        }
-                    } else {
-                        off = s.sendNext
-                        val avail = end - s.sendNext
-                        n = if (uLT(avail, room.toLong())) avail else room.toLong()
-                        s.sendNext += n
-                        connSent += n
-                        newData = true
-                    }
+                    off = this.sendNext
+                    val avail = end - this.sendNext
+                    n = if (uLT(avail, room.toLong())) avail else room.toLong()
+                    connSent += n
+                    newData = true
                 }
 
-                if (s.writeClosed && off + n == fo && !s.finAcked) {
+                if (this.writeClosed && off + n == fo) {
                     fin = true
                 }
-                if (!s.hasLocked(off, n)) {
-                    continue
-                }
-                StreamWireCodec.appendStreamHeader(b, s.id, off, n, fin)
-                if (n > 0L) {
-                    s.appendBytesLocked(b, off, n)
-                }
-                frames.add(SentFrame(type = StreamFrameType.STREAM, id = s.id, off = off, len = n, fin = fin, tries = tries))
+                StreamWireCodec.appendStreamHeader(b, this.id, off, n, fin)
+                this.takeBytesLocked(b, n, fedStreams)
+                frames.add(SentFrame(type = StreamFrameType.STREAM, id = this.id, off = off, len = n, fin = fin))
                 if (fin) {
-                    s.finSent = true
+                    this.finSent = true
                 }
                 if (n == 0L) return@withLock
             }
         }
     }
 
-    private fun probeData(b: StreamByteBuf, maxPacket: Int, frames: MutableList<SentFrame>): Boolean {
-        var idx = unackedHead
-        while (idx < unacked.size) {
-            val p = unacked[idx]
-            idx += 1
-            if (p == null) continue
-            var added = false
-            for (i in p.frames.indices) {
-                val f = p.frames[i]
-                if (f.type != StreamFrameType.STREAM) continue
-                val s = streamFor(f.id) ?: continue
-                s.withLock {
-                    var probeOff = f.off
-                    var probeLen = f.len
-                    var ok = s.hasLocked(probeOff, probeLen) && !s.acked.covers(probeOff, probeOff + probeLen)
-                    if (!ok && f.fin && !s.finAcked) {
-                        probeOff = f.off + f.len
-                        probeLen = 0L
-                        ok = true
-                    }
-                    if (ok &&
-                        !s.resetSent && !s.resetRecv &&
-                        b.size + StreamWireConstants.STREAM_FRAME_OVERHEAD + probeLen.toInt() <= maxPacket
-                    ) {
-                        StreamWireCodec.appendStreamHeader(b, f.id, probeOff, probeLen, f.fin)
-                        if (probeLen > 0L) {
-                            s.appendBytesLocked(b, probeOff, probeLen)
-                        }
-                        frames.add(f.copy(off = probeOff, len = probeLen, tries = minOf(f.tries + 1, MAX_COPIES)))
-                        added = true
-                    }
-                }
-            }
-            if (added) return true
-        }
-        return false
-    }
-
     private fun resetStream(s: TsubasaStream, code: Int) {
-        val already = s.withLock {
+        val already = s.withLock<Boolean> {
             val prev = s.resetSent
             s.resetSent = true
             prev
@@ -1768,31 +2703,53 @@ class StreamConn(val cfg: StreamConfig) {
         s.fail(StreamException.Reset(code and 0xFF))
     }
 
-    private fun reap() {
+    private fun reap(nowNanos: Long) {
         val snap = sharedLock.withLock {
-            if (streams.isEmpty()) return
-            streams.entries.map { it.key to it.value }
+            if (streams.isEmpty()) emptyList()
+            else streams.entries.map { it.key to it.value }
         }
-        val toRemove = ArrayList<Pair<Long, Long>>()
-        for ((id, s) in snap) {
-            val (done, c) = s.withLock { s.finishedLocked() to s.consumedTotalLocked() }
-            if (done) {
-                toRemove.add(id to c)
+        if (snap.isNotEmpty()) {
+            val toRemove = ArrayList<Triple<Long, Long, Boolean>>()
+            for ((id, s) in snap) {
+                val (done, c) = s.withLock<Pair<Boolean, Long>> {
+                    s.finishedLocked() to s.consumedTotalLocked()
+                }
+                if (done) {
+                    toRemove.add(Triple(id, c, s.local))
+                }
+            }
+            if (toRemove.isNotEmpty()) {
+                var reapedConsumed = 0L
+                sharedLock.withLock {
+                    for ((id, c, isLocal) in toRemove) {
+                        if (streams.remove(id) != null) {
+                            reapedConsumed += c
+                            if (!isLocal) {
+                                closedPeer[id] = nowNanos
+                            }
+                        }
+                    }
+                }
+                connConsumedBase += reapedConsumed
             }
         }
-        if (toRemove.isEmpty()) return
-        var reapedConsumed = 0L
-        sharedLock.withLock {
-            for ((id, c) in toRemove) {
-                if (streams.remove(id) != null) {
-                    reapedConsumed += c
+        if (closedPeer.size > 1024) {
+            val cutoff = nowNanos - 60_000_000_000L
+            val it = closedPeer.entries.iterator()
+            while (it.hasNext()) {
+                if ((it.next().value - cutoff) < 0L) {
+                    it.remove()
                 }
             }
         }
-        connConsumedBase += reapedConsumed
     }
 
-    private fun publish() {
+    private fun publish(nowNanos: Long) {
+        lossPermille.set((loss.share * 1000.0).toInt())
+        if (inflight > 0 && lastPublishNanos != 0L && (nowNanos - lastPublishNanos) < PUBLISH_INTERVAL_NANOS) {
+            return
+        }
+        lastPublishNanos = nowNanos
         val base = StreamStats(
             srttMs = srtt * 1000.0,
             minRttMs = minRTT * 1000.0,
@@ -1800,326 +2757,25 @@ class StreamConn(val cfg: StreamConfig) {
             cwnd = cc.cwnd(),
             inflight = inflight,
             streams = 0,
-            tailRepairs = tailRepairsSent,
-            tailRebuilt = tailRebuilt,
+            tailRepairs = repairsSent,
+            tailRebuilt = rebuiltCount,
             lost = lostCount,
             ptos = ptoTotal,
-            lossRate = if (cc.fateRuns > 0) cc.lossDown else -1.0
+            lossRate = if (cc.fateRuns > 0) cc.lossDown else -1.0,
+            packetLoss = loss.share,
+            spurious = spurious,
+            stripes = stripesClosed,
+            stripePackets = stripePackets,
+            repairedStripes = repairedCount,
+            repairsIn = repairsIn,
+            repairsLate = repairsLate,
+            repairsOver = repairsOver,
+            kneeBps = cc.knee,
+            mode = cc.mode.wireName,
+            filled = cc.filled
         )
         sharedLock.withLock {
             publishedStats = base.copy(streams = streams.size)
-        }
-    }
-
-    // MARK: - Multi-Copy Retransmit Helpers
-
-    private fun copyGapSeconds(): Double {
-        val rtt = if (srtt > 0.0) srtt else cfg.initialRTTSeconds
-        return minOf(maxOf(rtt / 16.0, 0.002), 0.020)
-    }
-
-    private fun sendCopies(nowNanos: Long) {
-        var n = 0
-        for (i in laterCopies.indices) {
-            val lc = laterCopies[i]
-            if ((lc.atNanos - nowNanos) > 0L) break
-            cfg.send(lc.bytes)
-            n += 1
-        }
-        if (n > 0) {
-            laterCopies.subList(0, n).clear()
-        }
-    }
-
-    internal fun copiesFor(frames: List<SentFrame>, size: Int): Int {
-        copyCredit = minOf(copyCredit + size / COPY_SHARE, COPY_CREDIT_MAX)
-        val want = packetCopies(frames)
-        var got = 0
-        while (got < want && copyCredit >= size) {
-            copyCredit -= size
-            got += 1
-        }
-        return got
-    }
-
-    private fun packetCopies(frames: List<SentFrame>): Int {
-        var most = 0
-        for (i in frames.indices) {
-            val f = frames[i]
-            if (f.type == StreamFrameType.STREAM && f.tries > most) {
-                most = f.tries
-            }
-        }
-        return maxOf(most - 1, 0)
-    }
-
-    // MARK: - Tail-FEC (bit-exact with `internal/stream/tail.go`)
-
-    internal fun tailOnSent(p: SentPacket, bytes: ByteArray, fresh: Boolean, nowNanos: Long) {
-        val pktPN = p.pn
-        val r = tailRing[(pktPN and (TAIL_RING_SIZE - 1).toLong()).toInt()]
-        r.pn = pktPN
-        r.bytes = bytes
-        r.sent = p
-        tailPNs.addLast(pktPN)
-        while (tailPNs.size > TAIL_MAX || uGE(pktPN - tailPNs.first(), TAIL_SPAN)) {
-            tailPNs.removeFirst()
-        }
-        tailBudget = minOf(tailBudget + TAIL_BUDGET_SHARE * bytes.size.toDouble(), 64.0 * bytes.size.toDouble())
-        if (!fresh) return
-        tailDueNanos = null
-        val sentAt = tailSentAtNanos
-        if (sentAt != null) {
-            val quarter = maxOf(srtt / 4.0, 0.002)
-            if ((nowNanos - sentAt) * 1e-9 < quarter) {
-                tailTau = minOf(2.0 * tailTau, quarter)
-            }
-            tailSentAtNanos = null
-        }
-    }
-
-    internal fun tailOnFate(lost: Boolean) {
-        val x = if (lost) 1.0 else 0.0
-        if (tailLossSeen < LOSS_SPAN) {
-            tailLossSeen += 1
-        }
-        tailLossEWMA += (x - tailLossEWMA) / tailLossSeen.toDouble()
-    }
-
-    internal fun tailUndoLost() {
-        if (tailLossSeen > 0) {
-            tailLossEWMA = maxOf(0.0, tailLossEWMA - 1.0 / tailLossSeen.toDouble())
-        }
-    }
-
-    private fun tailOnIdle(nowNanos: Long) {
-        if (cfg.tailRepair && tailPNs.isNotEmpty() && tailDueNanos == null) {
-            tailDueNanos = nowNanos + secondsToNanos(tailTau)
-        }
-    }
-
-    private fun tailOnTimer(nowNanos: Long, maxPacket: Int) {
-        val due = tailDueNanos ?: return
-        if ((nowNanos - due) < 0L) return
-        tailDueNanos = null
-        if (tailSentAtNanos != null) {
-            tailTau = maxOf(tailTau / 2.0, TAIL_TAU_MIN_SEC)
-        }
-        if (tailPNs.isEmpty()) return
-        var pns = LongArray(tailPNs.size) { tailPNs[it] }
-        tailPNs.clear()
-        if (tailLossEWMA < TAIL_MIN_LOSS) return
-
-        val p = tailLossEWMA
-        var e = 0
-        for (num in pns) {
-            val r = tailRing[(num and (TAIL_RING_SIZE - 1).toLong()).toInt()]
-            val b = r.bytes
-            if (r.pn != num || b == null) return
-            e = maxOf(e, (b.size + 1) / 2 + FECConstants.SYM_OVERHEAD)
-        }
-
-        tailSmall = minOf(tailSmall + (nowNanos - tailSmallAtNanos) * 1e-9 * SMALL_PER_SEC, SMALL_PER_SEC)
-        tailSmallAtNanos = nowNanos
-
-        var k = pns.size
-        var n = tailRepairsFor(p, k)
-        if (k == 1 && 2 * e <= SMALL_PACKET_BYTES && tailSmall >= 1.0) {
-            tailSmall -= 1.0
-        } else {
-            val afford = (tailBudget / (2.0 * (e + StreamWireConstants.REPAIR_HEADER).toDouble())).toInt()
-            if (n > afford) {
-                var lo = 0
-                var hi = k - 1
-                while (lo < hi) {
-                    val mid = (lo + hi + 1) / 2
-                    if (tailRepairsFor(p, mid) <= afford) {
-                        lo = mid
-                    } else {
-                        hi = mid - 1
-                    }
-                }
-                k = lo
-            }
-            if (k <= 0) return
-            if (k < pns.size) {
-                pns = pns.copyOfRange(pns.size - k, pns.size)
-            }
-            n = tailRepairsFor(p, k)
-        }
-
-        val first = pns[0]
-        var bitmap = 0L
-        val enc = FECEncoder()
-        enc.mixed = true
-        for (num in pns) {
-            val r = tailRing[(num and (TAIL_RING_SIZE - 1).toLong()).toInt()]
-            r.sent?.repairedAt = nowNanos
-            reo.covered(num)
-            val b = r.bytes ?: return
-            bitmap = bitmap or (1L shl (num - first).toInt())
-            val h = (b.size + 1) / 2
-            enc.addSource(b.copyOfRange(0, h))
-            enc.addSource(b.copyOfRange(h, b.size))
-        }
-        val sealed = enc.seal(2 * n)
-        for (i in sealed.metas.indices) {
-            pn += 1L
-            val buf = StreamByteBuf(maxPacket)
-            StreamWireCodec.appendUvarint(buf, pn)
-            StreamWireCodec.appendRepair(buf, first, bitmap, sealed.metas[i].seed, sealed.coded[i])
-            if (buf.size > maxPacket) continue
-            tailBudget -= buf.size.toDouble()
-            tailRepairsSent += 1L
-            cfg.send(buf.toByteArray())
-        }
-        tailSentAtNanos = nowNanos
-    }
-
-    internal fun <T> runOnLoopForTest(block: () -> T): T =
-        connExec.submit(java.util.concurrent.Callable { block() }).get()
-
-    private fun tailOnRepair(f: StreamWireFrame, nowNanos: Long) {
-        val k = f.max.countOneBits()
-        if (k <= 0 || k > TAIL_MAX || f.data.isEmpty() || (f.max and 1L) == 0L) return
-        var activeSet: TailSet? = null
-        for (i in tailSets.indices) {
-            val ts = tailSets[i]
-            if (ts.first == f.off && ts.bitmap == f.max) {
-                activeSet = ts
-                break
-            }
-        }
-        if (activeSet == null) {
-            if (tailSets.size >= MAX_TAIL_SETS) {
-                tailSets.removeAt(0)
-            }
-            activeSet = TailSet(f.off, f.max, f.data.size)
-            tailSets.add(activeSet)
-        }
-        if (f.data.size != activeSet.e || activeSet.repairs.size >= 2 * k) return
-        activeSet.repairs.add(TailRepair(f.seed, f.data))
-        tailDecode(activeSet, nowNanos)
-    }
-
-    private fun tailOnData(pn: Long, nowNanos: Long) {
-        val snapshot = tailSets.toList()
-        for (s in snapshot) {
-            if (s.repairs.isNotEmpty() && uGE(pn, s.first) && uLT(pn, s.first + TAIL_SPAN) &&
-                (s.bitmap and (1L shl (pn - s.first).toInt())) != 0L
-            ) {
-                tailDecode(s, nowNanos)
-            }
-        }
-    }
-
-    private fun tailDecode(set: TailSet, nowNanos: Long) {
-        val pns = set.covered()
-        var missing = 0
-        for (num in pns) {
-            if (!recvd.contains(num)) {
-                missing += 1
-            } else {
-                val r = recvRing[(num and (RECV_RING_SIZE - 1).toLong()).toInt()]
-                if (r.pn != num || r.bytes == null) {
-                    dropTailSet(set)
-                    return
-                }
-            }
-        }
-        if (missing == 0) {
-            dropTailSet(set)
-            return
-        }
-        if (set.repairs.size < 2 * missing) return
-
-        val dec = FECDecoder(maxGensInit = 1, maxBytesInit = 0)
-        for (i in pns.indices) {
-            val num = pns[i]
-            if (!recvd.contains(num)) continue
-            val b = recvRing[(num and (RECV_RING_SIZE - 1).toLong()).toInt()].bytes ?: continue
-            val h = (b.size + 1) / 2
-            dec.addSource(0L, 2 * i, b.copyOfRange(0, h))
-            dec.addSource(0L, 2 * i + 1, b.copyOfRange(h, b.size))
-        }
-
-        val halves = HashMap<Int, Array<ByteArray?>>()
-        for (r in set.repairs) {
-            val meta = RepairMeta(0L, 2 * pns.size, set.e, r.seed, mixed = true)
-            for (got in dec.addRepair(meta, r.coded)) {
-                if (!got.reconstructed) continue
-                val pair = halves.getOrPut(got.idx / 2) { arrayOfNulls(2) }
-                pair[got.idx % 2] = got.payload
-            }
-        }
-
-        var rebuiltCount = 0
-        for (h in halves.values) {
-            if (h[0] != null && h[1] != null) rebuiltCount += 1
-        }
-        if (rebuiltCount == missing) {
-            dropTailSet(set)
-        }
-        for ((i, h) in halves) {
-            val h0 = h[0] ?: continue
-            val h1 = h[1] ?: continue
-            tailRebuilt += 1L
-            addRebuiltReport(pns[i])
-            val full = ByteArray(h0.size + h1.size)
-            System.arraycopy(h0, 0, full, 0, h0.size)
-            System.arraycopy(h1, 0, full, h0.size, h1.size)
-            onPacket(full, nowNanos)
-        }
-    }
-
-    private fun dropTailSet(set: TailSet) {
-        for (i in tailSets.indices) {
-            if (tailSets[i] === set) {
-                tailSets.removeAt(i)
-                return
-            }
-        }
-    }
-
-    private fun addRebuiltReport(pn: Long) {
-        for (i in rebuiltReports.indices) {
-            val r = rebuiltReports[i]
-            if (uGE(pn, r.first) && uLT(pn, r.first + 64L)) {
-                r.bitmap = r.bitmap or (1L shl (pn - r.first).toInt())
-                r.left = REBUILT_REPEAT
-                return
-            }
-        }
-        if (rebuiltReports.size >= MAX_REBUILT_REPS) {
-            rebuiltReports.removeAt(0)
-        }
-        rebuiltReports.add(RebuiltReport(pn, 1L, REBUILT_REPEAT))
-    }
-
-    private fun rebuiltSent() {
-        var i = 0
-        while (i < rebuiltReports.size) {
-            val r = rebuiltReports[i]
-            r.left -= 1
-            if (r.left <= 0) {
-                rebuiltReports.removeAt(i)
-            } else {
-                i += 1
-            }
-        }
-    }
-
-    private fun onRebuilt(first: Long, bitmap: Long) {
-        var idx = unackedHead
-        while (idx < unacked.size) {
-            val p = unacked[idx]
-            idx += 1
-            if (p == null) continue
-            if (uLT(p.pn, first)) continue
-            if (uGE(p.pn, first + 64L)) break
-            if ((bitmap and (1L shl (p.pn - first).toInt())) != 0L) {
-                p.rebuilt = true
-            }
         }
     }
 }

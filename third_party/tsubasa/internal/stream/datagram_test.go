@@ -131,13 +131,13 @@ func TestLostDatagramsAreNotSentAgain(t *testing.T) {
 		up.mu.Unlock()
 		st := cl.Stats()
 		t.Logf("repair %v: %d of 300 datagrams arrived; %d packets sent, %d found lost, %d rebuilt at the far end",
-			repair, len(got), sent, st.Lost, sv.Stats().TailRebuilt)
+			repair, len(got), sent, st.Lost, sv.Stats().Rebuilt)
 		if !repair && (len(got) < 200 || len(got) > 270) {
 			t.Fatalf("%d of 300 arrived on a path losing a fifth, nothing sent again", len(got))
 		}
 		// The loss estimate is still rising this early, and the repairs are
 		// sized by it: some are rebuilt, not all.
-		if rebuilt := sv.Stats().TailRebuilt; repair && rebuilt == 0 {
+		if rebuilt := sv.Stats().Rebuilt; repair && rebuilt == 0 {
 			t.Fatalf("with tail repairs, nothing rebuilt (%d of 300 arrived)", len(got))
 		}
 	}
@@ -173,5 +173,49 @@ func TestDatagramTooLarge(t *testing.T) {
 	}
 	if err := s.SendDatagram(make([]byte, cl.MaxDatagram())); err != nil {
 		t.Fatalf("the largest datagram allowed: %v", err)
+	}
+}
+
+// A datagram of the largest size fills a packet. An acknowledgement that is
+// due goes first, by itself, and the datagram in the next packet; one that
+// was only riding along waits. Neither costs the datagram its place.
+func TestADatagramThatFillsAPacketIsNotHeldBackByAnAcknowledgement(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		now     bool // the acknowledgement is due now, not riding
+		packets int
+		acked   bool // and it went
+	}{
+		{"an acknowledgement due now", true, 2, true},
+		{"an acknowledgement riding along", false, 1, false},
+	} {
+		var sent [][]byte
+		c := newConn(Config{Client: true, MaxPacket: func() int { return 1300 },
+			Send: func(p []byte) error { sent = append(sent, append([]byte(nil), p...)); return nil }})
+		s, err := c.Open("udp:x:1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.openSent, s.openAcked = true, true
+		now := time.Now()
+		for i := 0; i < 32; i++ { // thirty-two stripes to speak of: a report that does not fit beside the datagram
+			c.setOf(uint64(1 + 2*i)).got = 1
+			c.arr.add(uint64(1+2*i), 100, now, true)
+		}
+		if err := s.SendDatagram(make([]byte, c.MaxDatagram())); err != nil {
+			t.Fatal(err)
+		}
+		c.ackNow = tc.now
+		if !tc.now {
+			c.ackDue = now.Add(10 * time.Millisecond)
+		}
+		c.sendAll(now)
+		c.sendAll(now) // the loop's next turn, which comes at once while there is something to send
+		c.publish()
+		st := c.Stats()
+		if len(sent) != tc.packets || st.DatagramsSent != 1 || st.DatagramsDropped != 0 || c.ackDue.IsZero() == !tc.acked {
+			t.Errorf("%s and a datagram of the largest size: %d packets (want %d), %d datagrams sent, %d dropped, acknowledgement still due %v",
+				tc.name, len(sent), tc.packets, st.DatagramsSent, st.DatagramsDropped, !c.ackDue.IsZero())
+		}
 	}
 }

@@ -5,6 +5,7 @@ package calib
 import (
 	"context"
 	"math/rand"
+	mrand "math/rand/v2"
 	"os"
 	"strconv"
 	"testing"
@@ -39,6 +40,7 @@ func countingCalibrator(pass func(int) bool, loss float64, seed int64, requests,
 		return nil
 	}
 	c = New(s, sendReq, func(sizing.Window, int) {})
+	c.rng = mrand.New(mrand.NewPCG(uint64(seed), 0x63616c6962))
 	return c
 }
 

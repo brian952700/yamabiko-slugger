@@ -22,8 +22,8 @@ func establish(t *testing.T, psk []byte) (cli, srv *Session) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(hello) < HSPadTo || len(hello) > HSMaxPad {
-		t.Fatalf("hello len %d, want [%d, %d]", len(hello), HSPadTo, HSMaxPad)
+	if len(hello) < HSPadTo || len(hello) > HSMax {
+		t.Fatalf("hello len %d, want %d to %d", len(hello), HSPadTo, HSMax)
 	}
 	if !IsInit(hello) {
 		t.Fatal("hello not recognised as init")
@@ -32,8 +32,8 @@ func establish(t *testing.T, psk []byte) (cli, srv *Session) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(resp) < HSPadTo || len(resp) > HSMaxPad {
-		t.Fatalf("resp len %d, want [%d, %d]", len(resp), HSPadTo, HSMaxPad)
+	if len(resp) < HSPadTo || len(resp) > HSMax {
+		t.Fatalf("resp len %d, want %d to %d", len(resp), HSPadTo, HSMax)
 	}
 	cli, err = i.Finish(resp)
 	if err != nil {
@@ -173,5 +173,44 @@ func TestReplayWindow(t *testing.T) {
 		if got := w.check(s); got != want[i] {
 			t.Fatalf("check(%d) #%d = %v, want %v", s, i, got, want[i])
 		}
+	}
+}
+
+// TestHandshakeLengthsVary: a session must not open with two datagrams of one
+// fixed length, which a classifier could match on. Every length drawn stays in
+// [HSPadTo, HSMax], so below the drop window the handshake was sized for, and
+// the responder (whose parsing this change leaves as it was, and so as older
+// builds have it) completes a handshake at each of them.
+func TestHandshakeLengthsVary(t *testing.T) {
+	psk := DerivePSK("handshake length test password")
+	r := NewResponder(psk)
+	inits, resps := map[int]bool{}, map[int]bool{}
+	for n := 0; n < 300; n++ {
+		i, err := NewInitiator(psk)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hello, err := i.Hello()
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, _, err := r.Accept(hello)
+		if err != nil {
+			t.Fatalf("init of %d bytes: %v", len(hello), err)
+		}
+		if _, err := i.Finish(resp); err != nil {
+			t.Fatalf("response of %d bytes: %v", len(resp), err)
+		}
+		for _, l := range []int{len(hello), len(resp)} {
+			if l < HSPadTo || l > HSMax {
+				t.Fatalf("a handshake datagram of %d bytes; want %d to %d", l, HSPadTo, HSMax)
+			}
+		}
+		inits[len(hello)], resps[len(resp)] = true, true
+	}
+	// 300 draws from 153 lengths leave far more than 50 distinct ones; one fixed
+	// length, or a handful, is what this guards against.
+	if len(inits) < 50 || len(resps) < 50 {
+		t.Fatalf("%d distinct init lengths and %d response lengths in 300 handshakes", len(inits), len(resps))
 	}
 }

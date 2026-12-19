@@ -26,3 +26,28 @@ func TestObfsWarning(t *testing.T) {
 		}
 	}
 }
+
+// A client is warned when its fake-TCP flows would open with bytes that look
+// random, and only then.
+func TestFakeTCPWarningIsForFlowsThatOpenRandom(t *testing.T) {
+	for _, c := range []struct {
+		transport string
+		obfs      bool
+		prefix    string
+		look      string
+		addr      string
+		warn      bool
+	}{
+		{"faketcp", true, "none", "", "192.0.2.1:443", true},
+		{"auto", true, "", "", "192.0.2.1:443", true},
+		{"faketcp", true, "tls", "", "192.0.2.1:443", false},
+		{"faketcp", true, "none", "quic", "192.0.2.1:443", false},
+		{"faketcp", false, "none", "", "192.0.2.1:443", false}, // the obfuscation's warning is the one
+		{"udp", true, "none", "", "192.0.2.1:443", false},
+		{"faketcp", true, "none", "", "127.0.0.1:443", false},
+	} {
+		if w := FakeTCPWarning(c.transport, c.obfs, c.prefix, c.look, c.addr); (w != "") != c.warn {
+			t.Errorf("%+v: warned %q", c, w)
+		}
+	}
+}

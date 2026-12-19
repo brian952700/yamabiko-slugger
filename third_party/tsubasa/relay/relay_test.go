@@ -892,9 +892,15 @@ func TestClientCancellationClosesOwnedWire(t *testing.T) {
 	c := &Client{tun: w}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	c.closeWireOnDone(ctx)
+	done := make(chan struct{})
+	c.closeWireOnDone(ctx, done)
 	if !w.closed.Load() {
 		t.Fatal("client wire remained open after cancellation")
+	}
+	select {
+	case <-done:
+	default:
+		t.Fatal("the wire was closed and not said to be")
 	}
 }
 

@@ -3,11 +3,13 @@
   <metadata>
     <id>tsubasa</id>
     <version>{{VERSION_CHOCO}}</version>
-    <title>tsubasa</title>
+    <title>Tsubasa</title>
     <authors>AFK-in-RL</authors>
     <owners>AFK-in-RL</owners>
     <projectUrl>https://github.com/AFK-in-RL/tsubasa</projectUrl>
-    <projectSourceUrl>https://github.com/AFK-in-RL/tsubasa</projectSourceUrl>
+    <projectSourceUrl>https://github.com/AFK-in-RL/tsubasa/tree/v{{VERSION}}</projectSourceUrl>
+    <docsUrl>https://github.com/AFK-in-RL/tsubasa/blob/v{{VERSION}}/README.md</docsUrl>
+    <iconUrl>https://cdn.jsdelivr.net/gh/AFK-in-RL/tsubasa@v{{VERSION}}/docs/logo.png</iconUrl>
     <packageSourceUrl>https://github.com/AFK-in-RL/tsubasa/tree/main/packaging/tsubasa/chocolatey</packageSourceUrl>
     <bugTrackerUrl>https://github.com/AFK-in-RL/tsubasa/issues</bugTrackerUrl>
     <licenseUrl>https://github.com/AFK-in-RL/tsubasa/blob/v{{VERSION}}/LICENSE</licenseUrl>

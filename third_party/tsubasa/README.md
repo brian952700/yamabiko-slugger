@@ -19,6 +19,10 @@ Looking for a VPN client for your computer rather than these building blocks?
 **[yamabiko](https://github.com/AFK-in-RL/yamabiko)** is built on tsubasa and adds a network
 adapter, split routing and a desktop panel.
 
+Source-available under the [PolyForm Noncommercial License](LICENSE): free for
+any noncommercial use. It is a release candidate, and its handshake has had no
+review from outside (see *Limits*).
+
 ## Why
 
 On a long international path, losing 5 to 20 % of packets is common, and it
@@ -46,6 +50,54 @@ three quarters of an hour later, to the same server, one route lost 7.2 % and
 four lost 3.4 %. How each number was measured is in
 [How it works](docs/how-it-works.md).
 
+## Against WireGuard, on a path you can build
+
+`tools/lossbench/lossbench.sh` makes a lossy long path on one Linux machine
+(three network namespaces and netem: 100 Mbit/s, 120 ms round trip, random
+loss each way) and runs the same downloads and the same UDP stream over it
+through WireGuard and through tsubasa. A download cut off after 15 s, in
+Mbit/s, and the bytes the sender put on the wire for each byte delivered:
+
+| loss each way | no tunnel | WireGuard, TCP cubic | WireGuard, TCP BBR | `tsubasa-tun`, TCP BBR | tsubasa, TCP as streams |
+|---|---|---|---|---|---|
+| 0 % | 89.7 ×1.02 | 85.9 ×1.11 | 83.1 ×1.10 | 81.9 ×1.13 | 89.5 ×1.05 |
+| 1 % | 1.5 ×1.04 | 1.5 ×1.11 | 63.6 ×1.12 | 67.3 ×1.32 | 88.2 ×1.08 |
+| 5 % | 1.1 ×1.07 | 0.5 ×1.15 | 43.4 ×1.18 | 61.6 ×1.53 | 86.5 ×1.15 |
+| 10 % | 0.4 ×1.14 | 0.2 ×1.28 | 22.1 ×1.25 | 56.7 ×1.73 | 86.6 ×1.22 |
+| 20 % | 0.2 ×1.27 | 0.1 ×1.44 | 0.8 ×1.40 | 53.3 ×2.12 | 84.8 ×1.42 |
+| 30 % | 0.1 ×1.42 | 0.0 | 0.4 ×1.60 | 51.2 ×2.37 | 83.0 ×1.65 |
+| 40 % | 0.0 | 0.0 | 0.1 ×2.24 | 33.6 ×2.54 | 81.7 ×1.96 |
+
+On a path that loses nothing the tunnels are within a few percent of each
+other: error correction there is one repair to a hundred packets of a full
+stream, which is what keeps the odd lost packet from the TCP inside, and none
+of a thin one. Where the path loses, WireGuard with BBR is the fair comparison
+for a bulk transfer (it varies from run to run: at 20 % loss it has read from
+0.8 to 15). With cubic inside it, `tsubasa-tun` gave 83.1, 63.6, 16.2, 7.5,
+17.0, 4.1 and 1.8: a TCP inside the tunnel still slows at what loss is left
+and at packets that come late, which is what streams are for. What is not a bulk
+transfer differs more:
+
+- **A 64 kB response** took 127 to 134 ms as a stream at every loss, and from
+  480 ms to the 30 s it was given over TCP, with WireGuard or with no tunnel.
+- **A UDP stream** of 200 packets a second lost 0.7, 5.2, 9.5, 18.2, 30.1 and
+  40.5 % through WireGuard at 1 to 40 % loss, and none through `tsubasa-tun`
+  at any of them. On the clean path that costs what WireGuard does, 1.2 bytes
+  on the wire for each byte carried. On a path that loses it has a price: 1.7
+  at 1 % loss, 2.3 at 5 %, 3.4 at 20 % and 4.9 at 40 %. A thin stream pays
+  more for its repairs than a full one, because a group of packets is closed
+  early so that its repairs come in time.
+
+These are one run of 1.0.0-rc.3, on a machine of two processors that ran
+both ends. 1.0.0-rc.2.5 on the same path, in two runs, did about as well
+through `tsubasa-tun` and less well as streams where the loss is heavy: 73.3
+and 78.8 at 10 %, 60.3 and 65.0 at 20 %, 32.6 and 43.4 at 30 %, 17.6 and
+39.6 at 40 %. Run it on yours:
+
+```sh
+sudo tools/lossbench/lossbench.sh ./tsubasa-tun ./yamabiko
+```
+
 ## What it does
 
 - **Rebuilds lost packets instead of waiting for them.** Packets go out in
@@ -57,6 +109,14 @@ four lost 3.4 %. How each number was measured is in
   different links, and those links lose differently. With `-paths N` the
   client opens N sockets in one session; each end measures every route and
   sends on those that lose least.
+- **Finds the routes that lose least, each way.** A route is drawn by both
+  ports of a flow, and drawn again for the way back. A server that listens
+  on a range of ports (`-listen :15300-15307`) lets its clients draw: each
+  keeps one more flow than it uses, on trial, and each end moves its traffic
+  to a flow that proves clearly better for its own direction. Nothing is set
+  on the client. A port that stops answering -- blocked for some minutes
+  after a flow to it was judged, or for good -- costs at most one handshake:
+  the next session is made on another. Fake-TCP takes a range too.
 - **Keeps packets out of a size range the path drops.** Some middleboxes
   silently drop UDP packets whose length falls in a fixed range and pass all
   other sizes. tsubasa finds that range by itself, to the byte, and pads or
@@ -68,27 +128,35 @@ four lost 3.4 %. How each number was measured is in
   TCP headers, and switch to that by itself when UDP stops getting through;
   the VPN server also accepts a TLS stream over TCP.
 - **Is a full VPN.** `tsubasa-tun` carries all IP traffic on Linux, Windows
-  and FreeBSD, can make the server an internet gateway, and serves up to 64
-  clients, each with a password and addresses of its own.
+  and FreeBSD, and as a client on macOS; it can make the server an internet
+  gateway, and serves up to 64 clients, each with a password and addresses
+  of its own.
 - **Carries TCP as streams instead of packets** (`-streams` on the VPN
   server). TCP inside a tunnel puts one retransmitting layer on top of
   another. With streams, a connection ends at the client, crosses the tunnel
   as a reliable stream paced by the rate the path was measured to carry, and
   is opened again by the server. In a controlled test at 7.5 % loss each way,
   with error correction on in both cases, that took a download through
-  yamabiko from about 10 to about 32 Mbit/s.
+  yamabiko from about 10 to about 32 Mbit/s. Told the speed the host's port
+  is sold at (`-max-rate 100M`), it never sends above it.
 - **Relays through other hosts.** `tsubasa-middle` passes a session on to the
   next hop. Each hop repairs its own loss, and the client sees how every hop
-  is doing.
+  is doing. A VPN client can keep its session with the server through the
+  relays (`-via`): they then carry bytes they cannot read, the server knows
+  the client by its own password, and streams go end to end.
 - **Encrypts everything.** X25519 with the password mixed in through Argon2id,
   AES-256-GCM, and then ML-KEM-768, a key exchange designed to resist quantum
   computers. All of it from the Go standard library and golang.org/x/crypto.
-- **Can leave no fixed bytes** in any packet (`-obfs`).
+- **Can leave no fixed bytes** in any packet (`-obfs`), or **look like a
+  browser's HTTP/3 connection** to a site you name (`-look quic`): to a
+  prober, the server is that site.
 - **Can pace itself on delay** (`-cc`): experimental, and off by default.
 
 ## Quick start
 
-Build with Go 1.27.3 or later:
+Take the archive for your system from the
+[releases](https://github.com/AFK-in-RL/tsubasa/releases), or build with Go
+1.27.3 or later:
 
 ```sh
 go build ./cmd/...
@@ -124,6 +192,20 @@ TSUBASA_PASSWORD='…' tsubasa-tun -mode client -tun-addr 10.9.0.2/24 \
 
 The routes, NAT and forwarding it sets up are removed when it exits. The
 password is read from `TSUBASA_PASSWORD` so that it does not show in `ps`.
+
+**Or be the far end of [yamabiko](https://github.com/AFK-in-RL/yamabiko),** the client for a
+computer: it decides what goes through the tunnel and what stays, and at the
+far end it needs this and nothing else (Linux, as root):
+
+```sh
+TSUBASA_PASSWORD='a long random secret' \
+  tsubasa-tun -mode server -tun-addr 10.9.0.1/24 -gateway -fec -obfs -streams
+```
+
+[`deploy/exit.toml.example`](deploy/exit.toml.example) is the same as a
+config file (`tsubasa-tun -config FILE`), each line explained, with the
+client's `yamabiko.toml` that goes with it; `deploy/systemd/` has a unit to
+keep it running.
 
 ## The programs
 
@@ -163,9 +245,15 @@ builds release archives.
   that took the median round trip from 80 to 120 ms; with `-fec` it was 83 ms.
   For real-time UDP on one route without `-fec`, turn it off with
   `-reorder=false`.
-- **Obfuscation removes fixed bytes; it does not imitate any protocol.**
-- **`tsubasa-tun` routes IPv4 only**, on Linux, Windows and FreeBSD. Sending
+- **Obfuscation removes fixed bytes; it does not imitate any protocol.** The
+  QUIC look imitates how a browser's connection opens and the form of its
+  packets, not how a browser behaves afterwards.
+- **`tsubasa-tun` routes IPv4 only**, on Linux, Windows, FreeBSD and macOS. Sending
   under TCP headers needs Linux and root. Pacing (`-cc`) is experimental.
+- **The adapter on macOS is new.** Its device and its routes are tested on a
+  Mac as root, and yamabiko's adapter mode has run there end to end;
+  `tsubasa-tun` itself has not been run on a Mac. A Mac is a client: there
+  is no `-gateway` there.
 - **Streams are used by yamabiko**, not by `tsubasa-tun` as a client, and
   carry TCP only: UDP stays in packets, where error correction protects it.
 
@@ -178,6 +266,11 @@ your transit service) that lose, reorder or drop legitimate UDP. It moves
 traffic between two endpoints you operate; it does not spoof source addresses
 or involve third parties. Don't point it across infrastructure you don't own
 or have permission to use.
+
+## Community
+
+- A group, for questions and talk: <https://t.me/tsubasahub>
+- A channel, for releases and notices: <https://t.me/tsubasafly>
 
 ## License
 

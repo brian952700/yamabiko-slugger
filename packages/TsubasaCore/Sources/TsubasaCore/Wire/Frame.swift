@@ -16,6 +16,7 @@ public enum FrameType: UInt8, Sendable {
     case nack = 0x0D
     case kem = 0x0E
     case stream = 0x0F
+    case ports = 0x10
 }
 
 public enum FrameError: Error, LocalizedError {
@@ -108,8 +109,11 @@ public struct ParsedFrame: Sendable {
     public var lossQ16: UInt16 = 0
     public var btlBwKbps: UInt32 = 0
 
-    // STREAM
+    // STREAM / KEEPALIVE / PORTS
     public var token: UInt32 = 0
+    public var keep: UInt8 = 0
+    public var ports: [UInt16] = []
+    public var carry: UInt8 = 0
 }
 
 public enum FrameCodec {
@@ -132,6 +136,13 @@ public enum FrameCodec {
     public static let streamHdr = 7
 
     public static let fecCfgHARQ: UInt8 = 1 << 0
+    public static let fecCfgRest: UInt8 = 1 << 1
+    public static let fecCfgKeep: UInt8 = 1 << 2
+    public static let fecCfgWide: UInt8 = 1 << 3
+
+    public static let keepMoved: UInt8 = 1
+    public static let keepInPlace: UInt8 = 2
+    public static let maxPorts = 64
 
     public static func buildData(_ data: Data, seq: UInt32, padTo: Int = 0) throws -> Data {
         guard data.count <= 0xFFFF else { throw FrameError.outOfBounds }
@@ -410,7 +421,18 @@ public enum FrameCodec {
             return f
 
         case .keepalive:
-            return ParsedFrame(type: .keepalive)
+            var f = ParsedFrame(type: .keepalive)
+            if count >= 6 && plain[base + 1] == keepMoved {
+                f.keep = keepMoved
+                f.token = readBE32(plain, base + 2)
+            } else if count >= 4 && plain[base + 1] == keepInPlace {
+                let n = Int(readBE16(plain, base + 2))
+                if 4 + n <= count {
+                    f.keep = keepInPlace
+                    f.data = Data(plain[(base + 4)..<(base + 4 + n)])
+                }
+            }
+            return f
 
         case .probeReq:
             guard count >= probeReqHdr else { throw FrameError.truncated }
@@ -546,6 +568,23 @@ public enum FrameCodec {
             var f = ParsedFrame(type: .stream)
             f.token = readBE32(plain, base + 3)
             f.data = Data(plain[(base + streamHdr)..<(base + streamHdr + n)])
+            return f
+
+        case .ports:
+            guard count >= 3 else { throw FrameError.truncated }
+            let n = Int(plain[base + 1])
+            var f = ParsedFrame(type: .ports)
+            if n == 0 {
+                f.carry = plain[base + 2]
+                return f
+            }
+            guard n <= maxPorts, 2 + 2 * n <= count else { throw FrameError.outOfBounds }
+            var list: [UInt16] = []
+            list.reserveCapacity(n)
+            for i in 0..<n {
+                list.append(readBE16(plain, base + 2 + 2 * i))
+            }
+            f.ports = list
             return f
         }
     }

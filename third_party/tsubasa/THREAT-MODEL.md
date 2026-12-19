@@ -37,6 +37,7 @@ that they matter.
 | Replay/stale handshake | responder tracks seen ephemeral keys + a ±120 s timestamp window (`ErrReplay`/`ErrStale`) | ✓ + test |
 | Active probing | server returns **zero bytes** to any garbage / bad-auth / replayed / stale packet (`relay_probe_test.go`) | ✓ + test |
 | Passive classification (entropy, fixed bytes) | obfs layer: constant-overhead XOR keystream, so no two datagrams share fixed bytes; `ModePlain` is uniformly random, `ModeTLS` begins each datagram like a TLS application-data record (`\x17\x03\x03` + length) for paths that treat traffic without a recognisable header differently | ✓ implemented |
+| Being recognised as a tunnel by protocol, or by what the server answers a prober | the QUIC look (`-look quic`): a session opens with a captured browser ClientHello in QUIC Initial packets that carries the handshake, data packets have the form of QUIC short-header packets, and a flight that is not a handshake under one of the server's passwords is carried to a real HTTP/3 site, whose certificate the prober is shown. Over fake-TCP the flow opens as a browser's TLS handshake, the server answers only SYNs whose sequence number is a token under one of its passwords, and a stranger's connection is answered by a userspace TCP stack, with a Linux server's marks on its packets, and carried to the site's TCP port | ✓ + tests; fetched through with an HTTP/3 client on a real path; the fake-TCP site between network namespaces |
 | Length/timing "drop window" | self-calibrated pad-up/split keeps wire datagrams out of a path's known drop range | ✓ implemented |
 | Untrusted-input parsing | the de-obfs, handshake, frame, IP, NAT, stream-framing and subscription parsers are fuzzed (no panic/OOB) | ✓ `*_fuzz_test.go` |
 | UDP blocked/throttled | TCP/TLS(:443) fallback to the same exit, plus optional fake-TCP header rewrite for UDP-scrubbing paths | TCP/TLS: implemented + live-tested; fake-TCP: implemented + live-tested on a real international path (see below) |
@@ -86,13 +87,41 @@ that they matter.
   so it neither leaks nor works while the tunnel is up; `route.ipv6 = "direct"`
   lets it bypass the tunnel instead. On-link IPv6 is untouched. `tsubasa-tun`
   installs only the IPv4 routes it is given, so IPv6 bypasses it.
-- **Probe resistance requires obfs ON.** The plaintext handshake init is a
-  fixed 128-byte, 4-zero-prefixed datagram — fingerprintable on the wire if obfs
-  is off. **Run a public server with obfs enabled.**
+- **Probe resistance requires obfs ON.** The plaintext handshake init begins
+  with four zero bytes and every data packet with its session id and counter —
+  fingerprintable on the wire if obfs is off. **Run a public server with obfs
+  enabled**; an end that runs without it warns at start.
+- **The QUIC look is a look.** It imitates how a browser's connection opens
+  and the form of its packets. After the first flight a browser sends
+  Handshake packets and a site sends its certificate in several; under the
+  look the client sends none and the server one, which an observer that
+  follows QUIC handshakes packet by packet can count. What follows has the
+  tunnel's sizes and timing, not a page load's, and one connection that stays
+  up for hours carrying megabytes is not what a browser does either. The
+  ClientHello is a capture of one browser version and must be renewed as
+  browsers change. The server name in it is readable on the path, as a
+  browser's is: if that name is blocked there, so is the session.
+- **The look's relay is bounded, not harmless.** A server with the look
+  forwards strangers' QUIC flights to the site it was given, from its own
+  address. Until a sender has shown that it receives at its address (by
+  sending to a connection ID the site chose) it is sent at most three times
+  what it sent, which is the limit a QUIC server keeps and bounds reflection
+  to that factor; it does not prevent it. The check rests on the site's
+  connection IDs being unpredictable. The relay holds at most 1024 flows, each
+  for 30 s of silence, and refuses new senders beyond that. The site sees the
+  server's address as the client of whatever a stranger sends through it.
+- **Holders of the password can read a little of a handshake under the
+  look.** The server's sealed reply and the header protection of the packet
+  that carries it are keyed from the password and the public keys alone, so
+  someone with the password who watched a handshake learns its session id and
+  version. The session's keys need an ephemeral X25519 private key and the
+  ML-KEM secret, and are not exposed by this.
 - **A session's start has a shape.** After the two handshake datagrams come
-  the post-quantum exchange's: 28 from the client and 26 from the server, all
-  of the handshake's size. Obfuscation hides what they are, not how many they
-  are or how long. A session with several paths adds sockets from one client
+  the post-quantum exchange's: 28 or a few more from the client and 26 or a few
+  more from the server, the count drawn. Each of these datagrams is of a length
+  drawn from 128 to 280 bytes, so no one length marks them, but obfuscation
+  hides what they are, not that some fifty short datagrams cross within a round
+  trip of the first. A session with several paths adds sockets from one client
   to one server port, which is also visible.
 - **The handshake and the exchange after it have not been reviewed outside the
   project.** They are specified in `PROTOCOL.md` so that they can be.
@@ -102,10 +131,17 @@ that they matter.
 ## Operational guidance
 
 - Public servers: enable obfs (`obfs.enabled = true`); prefer `ModeTLS` on
-  paths that treat high-entropy traffic differently.
+  paths that treat high-entropy traffic differently. Or give the server the
+  QUIC look and a real HTTP/3 site (`-look quic -look-site HOST:443`) on UDP
+  port 443, where that is what a path expects to see; choose a site whose
+  name a client could plausibly ask the server's address for.
 - TCP fallback on `:443`: front it with a valid certificate.
 - fake-TCP requires Linux raw sockets and a temporary tagged iptables OUTPUT
-  RST-drop rule; run it only where you control the host firewall.
+  RST-drop rule; run it only where you control the host firewall. A Windows
+  client sends it through WinDivert, a third-party kernel driver loaded as
+  administrator. It is given only the inbound segments of the one flow, but a
+  driver has the kernel's privileges: take it from the official release and
+  check its signature.
 - Treat subscription URLs as trusted input (they carry per-node credentials).
 - Keep the PSK out of share-links you post publicly.
 
@@ -113,5 +149,8 @@ that they matter.
 
 - `crypto` — handshake replay/stale/auth rejection, `FuzzAccept`.
 - `relay` — `TestServerSilentToProbes` (active-probe resistance).
+- `internal/mimic` — QUIC Initial protection against the vectors of RFC 9001
+  Appendix A; a real browser's flight read back; the relay's limit and when it
+  ends; fuzz harnesses over every parser a stranger's datagram reaches.
 - `internal/obfs`, `frame`, `approute`, `nat`, `streamconn`, `subscribe` — fuzz
   harnesses over the untrusted-input parsers.

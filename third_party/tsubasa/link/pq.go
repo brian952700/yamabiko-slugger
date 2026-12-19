@@ -4,9 +4,8 @@ package link
 
 import (
 	"crypto/mlkem"
-	"crypto/rand"
-	"encoding/binary"
 	"errors"
+	mrand "math/rand/v2"
 	"sync"
 	"sync/atomic"
 
@@ -21,7 +20,9 @@ import (
 // pass a path that drops datagrams by size before anything is known about it. An
 // ML-KEM-768 encapsulation key is 1184 bytes and its ciphertext 1088, so they
 // cannot ride there. They cross inside the session the handshake made instead,
-// cut into symbols that each fill a datagram of exactly the handshake's size:
+// cut into symbols that each fill a datagram of a handshake's size: from
+// crypto.HSPadTo to crypto.HSMax, drawn for each, so that the exchange is not a
+// run of datagrams of one length:
 //
 //	initiator -> responder   the encapsulation key, as n sources and n repairs
 //	responder -> initiator   the ciphertext, the same way
@@ -38,27 +39,15 @@ import (
 // ends announced the capability, and no application datagram is sealed before
 // the second keys exist.
 const (
-	pqFrame    = crypto.HSPadTo - crypto.Overhead  // 100: minimum KEM frame size
-	pqMaxFrame = crypto.HSMaxPad - crypto.Overhead // 248: upper bound (293B on wire with obfs, < 312B drop window)
-	pqSymbol   = pqFrame - frame.KEMHdr - 2        // 89 source bytes; a repair carries 2 more
+	pqFrame    = crypto.HSPadTo - crypto.Overhead // 100: so that the datagram is a handshake's size
+	pqFrameMax = crypto.HSMax - crypto.Overhead   // 252: the largest a handshake datagram is
+	pqSymbol   = pqFrame - frame.KEMHdr - 2       // 89 source bytes; a repair carries 2 more
 
 	pqExtra = 8 // repairs past n, the most a decoder takes
 
 	pqKeySymbols    = (mlkem.EncapsulationKeySize768 + pqSymbol - 1) / pqSymbol // 14
 	pqCipherSymbols = (mlkem.CiphertextSize768 + pqSymbol - 1) / pqSymbol       // 13
 )
-
-func randPQFrame() int {
-	span := pqMaxFrame - pqFrame + 1
-	if span <= 1 {
-		return pqFrame
-	}
-	var b [2]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return pqFrame
-	}
-	return pqFrame + int(binary.BigEndian.Uint16(b[:]))%span
-}
 
 var (
 	// ErrNotReady is application data offered to a link whose post-quantum
@@ -87,7 +76,7 @@ func newPQSender(blob []byte, source, repair uint8) *pqSender {
 	for i := 0; i < n; i++ {
 		src := padded[i*pqSymbol : (i+1)*pqSymbol]
 		enc.AddSource(src)
-		f, err := frame.BuildKEM(source, uint8(n), uint8(i), 0, src, randPQFrame())
+		f, err := frame.BuildKEM(source, uint8(n), uint8(i), 0, src, pqPad())
 		if err != nil {
 			panic(err) // unreachable: a symbol is far below the frame's limit
 		}
@@ -95,7 +84,7 @@ func newPQSender(blob []byte, source, repair uint8) *pqSender {
 	}
 	metas, coded := enc.Seal(n + pqExtra)
 	for i, m := range metas {
-		f, err := frame.BuildKEM(repair, uint8(n), 0, m.Seed, coded[i], randPQFrame())
+		f, err := frame.BuildKEM(repair, uint8(n), 0, m.Seed, coded[i], pqPad())
 		if err != nil {
 			panic(err)
 		}
@@ -199,12 +188,20 @@ type pqState struct {
 	lossless bool
 }
 
-// flight is how many symbols the first sending of a key or a ciphertext is.
+// pqPad draws the length one frame of the exchange is padded to. The padding is
+// inside the encryption and a receiver ignores it, so this asks nothing of the
+// other end.
+func pqPad() int { return pqFrame + mrand.IntN(pqFrameMax-pqFrame+1) }
+
+// flight is how many symbols the first sending of a key or a ciphertext is: the
+// sources, as many repairs, and up to pqExtra/2 repairs more, drawn, so that the
+// flight is not of one length either. Any n symbols rebuild what was cut, so the
+// receiver is told nothing about the count.
 func (p *pqState) flight() int {
 	if p.lossless {
 		return p.out.n
 	}
-	return 2 * p.out.n
+	return 2*p.out.n + mrand.IntN(pqExtra/2+1)
 }
 
 // SetLossless says that the wire under the link is a stream, which loses
@@ -274,7 +271,7 @@ func (l *Link) PQTick() [][]byte {
 		frames = p.out.take((p.out.n + 1) / 2)
 	}
 	p.try++
-	have, err := frame.BuildKEM(frame.KEMHave, uint8(held), p.try, 0, nil, randPQFrame())
+	have, err := frame.BuildKEM(frame.KEMHave, uint8(held), p.try, 0, nil, pqPad())
 	if err != nil {
 		panic(err)
 	}

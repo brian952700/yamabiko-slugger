@@ -31,7 +31,7 @@ const (
 	maxDatagramsOut  = 64                    // queued to go, all streams together
 	maxDatagramsIn   = 64                    // arrived and unread, each stream
 	datagramMaxAge   = 50 * time.Millisecond // queued longer than this, a datagram is dropped
-	datagramOverhead = 64                    // packet number, frame header and an ACK beside it, at most
+	datagramOverhead = 64                    // packet number, frame header and a short report beside it, at most
 )
 
 type outDatagram struct {
@@ -121,12 +121,36 @@ func (s *Stream) pushDatagram(p []byte) (overrun bool) {
 	return overrun
 }
 
+// datagramHead is the room the oldest queued datagram takes in a packet, 0
+// with none queued. The caller does not hold c.mu.
+func (c *Conn) datagramHead() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.dgOut) == 0 {
+		return 0
+	}
+	d := c.dgOut[0]
+	return 1 + uvLen(d.s.id) + uvLen(uint64(len(d.b))) + len(d.b)
+}
+
+// uvLen is how many bytes putUv writes for v.
+func uvLen(v uint64) int {
+	n := 1
+	for ; v >= 0x80; v >>= 7 {
+		n++
+	}
+	return n
+}
+
 // fillDatagrams puts queued datagrams in the packet being built, oldest first,
 // dropping those too old to be of use and any no packet can hold. The caller
 // does not hold c.mu.
 func (c *Conn) fillDatagrams(b []byte, maxPacket int, frames []sentFrame) ([]byte, []sentFrame) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if len(c.dgOut) == 0 {
+		return b, frames // every packet built comes by here: no clock read for none
+	}
 	now := time.Now()
 	for len(c.dgOut) > 0 {
 		d := c.dgOut[0]
@@ -138,7 +162,7 @@ func (c *Conn) fillDatagrams(b []byte, maxPacket int, frames []sentFrame) ([]byt
 		}
 		nb := appendDatagram(b, d.s.id, d.b)
 		if len(nb) > maxPacket {
-			if len(frames) == 0 && len(b) <= datagramOverhead {
+			if c.headLen+len(nb)-len(b) > maxPacket {
 				// A packet with nothing else in it cannot hold it either.
 				c.dgOut[0] = outDatagram{}
 				c.dgOut = c.dgOut[1:]

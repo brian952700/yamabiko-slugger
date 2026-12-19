@@ -1,17 +1,25 @@
 package com.theslugger.tsubasa.stream
 
+import kotlin.math.hypot
+import kotlin.math.sqrt
 import kotlin.random.Random
 
 /**
- * BBR congestion controller with HyStart++ queue exit and random-loss compensation,
- * matching `tsubasa/internal/stream/bbr.go` and Swift `StreamBBR` bit-for-bit.
+ * `rc.3` BBR congestion controller with:
+ * - Uncapped random-loss compensation (`1 / (1 - lossDown)`)
+ * - Cycle-matched `knee` policer/limiter detection & exponential probing (`judgeCycle`)
+ * - `probeRTTMin` + `stale && appLimited` standing-queue immunity
+ * - Startup policer `overrun()` reset
+ * - Yamabiko 5G cellular slow-start anti-jitter guard (`!rs.appLimited && roundDelivered >= 4 * mss`)
+ *
+ * Bit-for-bit aligned with `tsubasa/internal/stream/bbr.go` (`rc.3`) + Yamabiko 5G guard.
  */
 internal class StreamBBR(mssRaw: Int, nowNanos: Long = System.nanoTime()) {
-    enum class Mode {
-        STARTUP,
-        DRAIN,
-        PROBE_BW,
-        PROBE_RTT
+    enum class Mode(val wireName: String) {
+        STARTUP("startup"),
+        DRAIN("drain"),
+        PROBE_BW("probe-bw"),
+        PROBE_RTT("probe-rtt")
     }
 
     data class RateSample(
@@ -21,9 +29,30 @@ internal class StreamBBR(mssRaw: Int, nowNanos: Long = System.nanoTime()) {
         var rtt: Double = 0.0           // seconds
     )
 
-    private class PhaseFate {
+    internal class PhaseFate {
         var delivered: Double = 0.0
         var lost: Double = 0.0
+
+        fun reset() {
+            delivered = 0.0
+            lost = 0.0
+        }
+    }
+
+    internal class CycleFate {
+        var n: Long = 0L
+        var id: Int = 0
+        var full: Boolean = false
+        var cruiseSec: Double = 0.0
+        val fate = Array(3) { PhaseFate() }
+
+        fun reset(n: Long, id: Int, full: Boolean) {
+            this.n = n
+            this.id = id
+            this.full = full
+            this.cruiseSec = 0.0
+            for (f in fate) f.reset()
+        }
     }
 
     private class MaxFilter {
@@ -33,12 +62,12 @@ internal class StreamBBR(mssRaw: Int, nowNanos: Long = System.nanoTime()) {
             var set: Boolean = false
         }
 
-        private val slots = Array(10) { Slot() }
+        private val slots = Array(BW_ROUNDS) { Slot() }
         var maxValue: Double = 0.0
             private set
 
         fun update(round: Long, value: Double) {
-            val idx = Math.floorMod(round, 10L).toInt()
+            val idx = Math.floorMod(round, BW_ROUNDS.toLong()).toInt()
             val slot = slots[idx]
             if (!slot.set || slot.round != round) {
                 slot.round = round
@@ -49,7 +78,7 @@ internal class StreamBBR(mssRaw: Int, nowNanos: Long = System.nanoTime()) {
             }
             var m = 0.0
             for (s in slots) {
-                if (s.set && uLT(round - s.round, 10L) && s.value > m) {
+                if (s.set && uLT(round - s.round, BW_ROUNDS.toLong()) && s.value > m) {
                     m = s.value
                 }
             }
@@ -63,7 +92,9 @@ internal class StreamBBR(mssRaw: Int, nowNanos: Long = System.nanoTime()) {
                 s.set = false
             }
             maxValue = 0.0
-            update(round, value)
+            if (value > 0.0) {
+                update(round, value)
+            }
         }
     }
 
@@ -71,22 +102,24 @@ internal class StreamBBR(mssRaw: Int, nowNanos: Long = System.nanoTime()) {
         const val PHASE_UNCOUNTED = 3
 
         private const val HIGH_GAIN = 2.885
-        private const val MAX_RANDOM_LOSS = 0.40
         private const val LOSS_ROUND_PACKETS = 32
         private const val LOSS_ROUNDS_OVER = 2
         private const val ALIKE_SHARE = 0.6
         private const val STARTUP_QUEUE_RTT = 1.25
         private const val CSS_GAIN = 1.0 + (2.885 - 1.0) / 4.0
         private const val STARTUP_QUEUE_ROUNDS = 3
+        private const val BW_ROUNDS = 10
         private const val MIN_RTT_WINDOW_SECONDS = 10.0
         private const val PROBE_RTT_NANOS = 200_000_000L
-        private const val MIN_CWND_PACKETS = 4
-        private const val INIT_CWND_PACKETS = 32
+        const val MIN_CWND_PACKETS = 4
+        const val INIT_CWND_PACKETS = 32
+        private const val KNEE_PACKETS = 30.0
+        private const val FATE_MIN_BYTES = (64 shl 10).toDouble()
         private val PROBE_BW_GAINS = doubleArrayOf(1.25, 0.75, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0)
     }
 
-    private val mss = maxOf(256, mssRaw)
-    private val initCwnd = INIT_CWND_PACKETS * mss
+    val mss: Int = maxOf(256, mssRaw)
+    val initCwnd: Int = INIT_CWND_PACKETS * mss
 
     var mode: Mode = Mode.STARTUP
         private set
@@ -108,27 +141,42 @@ internal class StreamBBR(mssRaw: Int, nowNanos: Long = System.nanoTime()) {
     private var pathSampled: Boolean = false
     private var cycleIdx: Int = 2
     private var cycleAtNanos = nowNanos
-    private var probeStartBw: Double = 0.0
-    private var probeStreak: Int = 0
-    private var probeLost: Double = 0.0
     private var probeRTTUntilNanos: Long? = null
     private var probeRTTFrom: Long = 0L
+    private var probeRTTMin: Double = 0.0
 
     private var roundMinRTT: Double = 0.0
-    private var lastRoundMinRTT: Double = 0.0
     private var inflatedRound: Int = 0
     internal var hold: Boolean = false
+    internal var ceiling: Double = 0.0
 
+    // Random vs congestive loss accounting
     private val fate = Array(3) { PhaseFate() }
     var lossDown: Double = 0.0
         private set
-    private var lossUp: Double = 0.0
+    var lossUp: Double = 0.0
+        private set
     var fateRuns: Int = 0
         private set
     private var cruiseRuns: Int = 0
     private var congested: Boolean = false
 
-    // Startup policer overrun detection (mirroring `bbr.go` `overrun()`)
+    // Cycle-matched `knee` limiter detection (`bbr.go:59-70, 341-497`)
+    var knee: Double = 0.0
+        private set
+    private var kneeStep: Double = 0.0
+    private var raised: Boolean = false
+    private var kneeWait: Int = 0
+    private var kneeClean: Int = 0
+    private var fruitless: Int = 0
+    private var cycles: Long = 0L
+    private var since: Long = 0L
+    private var skip: Boolean = false
+    private val cyc = Array(4) { CycleFate() }
+    private val sum = Array(3) { PhaseFate() }
+    private var sumCruise: Double = 0.0
+
+    // Startup policer overrun detection (`bbr.go:76-80, 513-525`)
     private val roundFate = PhaseFate()
     private var roundAtNanos: Long? = null
     private var lastRound: Double = 0.0
@@ -159,7 +207,6 @@ internal class StreamBBR(mssRaw: Int, nowNanos: Long = System.nanoTime()) {
             nextRoundAt = delivered
             checkFullPipe(rs)
             checkStartupQueue(rs, roundFate.delivered)
-            lastRoundMinRTT = roundMinRTT
             roundMinRTT = 0.0
             val fDelivered = roundFate.delivered
             val fLost = roundFate.lost
@@ -177,23 +224,31 @@ internal class StreamBBR(mssRaw: Int, nowNanos: Long = System.nanoTime()) {
             } else {
                 lossRounds = 0
             }
-            roundFate.delivered = 0.0
-            roundFate.lost = 0.0
+            roundFate.reset()
             roundAtNanos = nowNanos
             overrun()
         }
+
         if (rs.rate > 0.0 && (!rs.appLimited || rs.rate > bw.maxValue)) {
-            bw.update(round, rs.rate)
+            var rate = rs.rate
+            if (knee > 0.0 && rate > knee) {
+                rate = knee
+            }
+            bw.update(round, rate)
             pathSampled = pathSampled || !rs.appLimited
         }
-        val prevMinRTT = minRTT
-        val minRTTExpired = minRTT > 0.0 && (nowNanos - minAtNanos) * 1e-9 > MIN_RTT_WINDOW_SECONDS
-        if (rs.rtt > 0.0 && (minRTT == 0.0 || rs.rtt <= minRTT || minRTTExpired)) {
-            minRTT = rs.rtt
-            minAtNanos = nowNanos
+
+        val stale = minRTT > 0.0 && (nowNanos - minAtNanos) * 1e-9 > MIN_RTT_WINDOW_SECONDS
+        if (rs.rtt > 0.0) {
+            if (minRTT == 0.0 || rs.rtt <= minRTT || (stale && rs.appLimited && mode != Mode.PROBE_RTT)) {
+                minRTT = rs.rtt
+                minAtNanos = nowNanos
+            }
+            if (mode == Mode.PROBE_RTT && probeRTTUntilNanos != null && (probeRTTMin == 0.0 || rs.rtt < probeRTTMin)) {
+                probeRTTMin = rs.rtt
+            }
         }
 
-        val wasProbeRTT = (mode == Mode.PROBE_RTT)
         when (mode) {
             Mode.STARTUP -> {
                 if (filled) {
@@ -215,21 +270,30 @@ internal class StreamBBR(mssRaw: Int, nowNanos: Long = System.nanoTime()) {
                 if (until == null && inflight <= cwnd()) {
                     probeRTTUntilNanos = nowNanos + PROBE_RTT_NANOS
                     probeRTTFrom = round
-                } else if (until != null && uGT(round, probeRTTFrom) && (nowNanos - until) >= 0L) {
+                } else if (until != null && uGT(round, probeRTTFrom) && (nowNanos - until) > 0L) {
+                    if (probeRTTMin > 0.0) {
+                        minRTT = probeRTTMin
+                    }
                     minAtNanos = nowNanos
                     if (filled) enterProbeBW(nowNanos) else enterStartup()
                 }
             }
         }
 
-        if (!wasProbeRTT && mode != Mode.PROBE_RTT && minRTTExpired && (rs.rtt == 0.0 || rs.rtt > prevMinRTT)) {
+        if (mode != Mode.PROBE_RTT && minRTT > 0.0 && (nowNanos - minAtNanos) * 1e-9 > MIN_RTT_WINDOW_SECONDS) {
             mode = Mode.PROBE_RTT
             pacingGain = 1.0
             cwndGain = 1.0
             probeRTTUntilNanos = null
+            probeRTTMin = 0.0
         }
     }
 
+    /**
+     * HyStart++ conservative slow-start queue check with Yamabiko's 5G cellular anti-jitter guard:
+     * ignores app-limited or tiny (`< 4 * mss`) rounds so radio scheduling jitter on sparse packets
+     * never prematurely aborts Startup.
+     */
     private fun checkStartupQueue(rs: RateSample, roundDelivered: Double) {
         if (mode != Mode.STARTUP || filled || hold || minRTT <= 0.0 || roundMinRTT <= 0.0) return
         if (rs.appLimited || roundDelivered < (MIN_CWND_PACKETS * mss).toDouble()) {
@@ -261,33 +325,49 @@ internal class StreamBBR(mssRaw: Int, nowNanos: Long = System.nanoTime()) {
         return 1
     }
 
-    fun fateOf(phase: Int, bytes: Int, lost: Boolean) {
-        if (lost) {
-            roundFate.lost += bytes.toDouble()
-            probeLost += bytes.toDouble()
-        } else {
-            roundFate.delivered += bytes.toDouble()
+    fun cycleID(appLimited: Boolean): Int {
+        if (mode != Mode.PROBE_BW) return 0
+        val c = cyc[Math.floorMod(cycles, 4L).toInt()]
+        if (appLimited) {
+            c.full = false
+            return 0
         }
+        return c.id
+    }
+
+    /** Records settled byte fate `(delivered, lost)` under `phase` (`bbr.go:294`). */
+    fun fateOf(phase: Int, delivered: Double, lost: Double) {
+        roundFate.lost += lost
+        roundFate.delivered += delivered
         if (phase !in 0..2) return
-        if (lost) {
-            fate[phase].lost += bytes.toDouble()
-        } else {
-            fate[phase].delivered += bytes.toDouble()
-        }
+        fate[phase].lost += lost
+        fate[phase].delivered += delivered
         foldFate()
     }
 
-    /**
-     * Rolls back a spurious loss declaration once a delayed packet arrives out-of-order,
-     * preventing jitter-induced false losses from locking `congested = true` or aborting probes.
-     */
+    /** Packet-granular convenience overload for unit tests. */
+    fun fateOf(phase: Int, bytes: Int, lost: Boolean) {
+        val b = bytes.toDouble()
+        if (lost) fateOf(phase, 0.0, b) else fateOf(phase, b, 0.0)
+    }
+
+    fun cycleFateOf(id: Int, phase: Int, delivered: Double, lost: Double) {
+        if (id == 0 || phase !in 0..2) return
+        for (c in cyc) {
+            if (c.id == id) {
+                c.fate[phase].lost += lost
+                c.fate[phase].delivered += delivered
+                return
+            }
+        }
+    }
+
     fun undoLost(phase: Int, bytes: Int) {
         if (bytes <= 0) return
         val b = bytes.toDouble()
         val roundUndo = minOf(roundFate.lost, b)
         roundFate.lost -= roundUndo
         roundFate.delivered += roundUndo
-        probeLost = maxOf(0.0, probeLost - b)
         if (phase !in 0..2) return
         val bucket = fate[phase]
         val bucketUndo = minOf(bucket.lost, b)
@@ -295,39 +375,124 @@ internal class StreamBBR(mssRaw: Int, nowNanos: Long = System.nanoTime()) {
         bucket.delivered += bucketUndo
         val rem = b - bucketUndo
         if (rem > 0.0) {
-            val minBytes = minOf(maxOf(65536, bdp() / 2), 512 * 1024).toDouble()
             if (phase == 0 && fateRuns > 0) {
                 val scale = if (fateRuns == 1) 1.0 else 0.25
-                lossDown = maxOf(0.0, lossDown - (rem / minBytes) * scale)
+                lossDown = maxOf(0.0, lossDown - (rem / FATE_MIN_BYTES) * scale)
             } else if (phase == 1 && cruiseRuns > 0) {
                 val scale = if (cruiseRuns == 1) 1.0 else 0.25
-                lossUp = maxOf(0.0, lossUp - (rem / minBytes) * scale)
+                lossUp = maxOf(0.0, lossUp - (rem / FATE_MIN_BYTES) * scale)
             }
         }
         congested = cruiseRuns > 0 && fateRuns > 0 && lossUp > lossDown + maxOf(0.02, lossDown / 2.0)
     }
 
     private fun foldFate() {
-        val minBytes = minOf(maxOf(65536, bdp() / 2), 512 * 1024).toDouble()
         val d = fate[0]
-        if (d.delivered + d.lost >= minBytes) {
+        if (d.delivered + d.lost >= FATE_MIN_BYTES) {
             val ld = d.lost / (d.delivered + d.lost)
             lossDown = if (fateRuns == 0) ld else lossDown + (ld - lossDown) / 4.0
             fateRuns += 1
-            d.delivered = 0.0
-            d.lost = 0.0
+            d.reset()
         }
         val u = fate[1]
-        if (u.delivered + u.lost >= minBytes) {
+        if (u.delivered + u.lost >= FATE_MIN_BYTES) {
             val lu = u.lost / (u.delivered + u.lost)
             lossUp = if (cruiseRuns == 0) lu else lossUp + (lu - lossUp) / 4.0
             cruiseRuns += 1
-            u.delivered = 0.0
-            u.lost = 0.0
+            u.reset()
         }
-        fate[2].delivered = 0.0
-        fate[2].lost = 0.0
+        fate[2].reset()
         congested = cruiseRuns > 0 && fateRuns > 0 && lossUp > lossDown + maxOf(0.02, lossDown / 2.0)
+    }
+
+    private fun beginCycle(full: Boolean) {
+        cycles += 1L
+        val mask = (1L shl minOf(fruitless, 3)) - 1L
+        skip = !full || (fruitless > 0 && (cycles and mask) != 0L)
+        val slot = cyc[Math.floorMod(cycles, 4L).toInt()]
+        slot.reset(
+            n = cycles,
+            id = (1L + Math.floorMod(cycles, 255L)).toInt(),
+            full = !skip
+        )
+    }
+
+    /** Detects a policer/limiter knee within gain cycles and probes upward cleanly (`bbr.go:428`). */
+    private fun judgeCycle(c: CycleFate) {
+        if (!c.full || c.n < since || mode != Mode.PROBE_BW) return
+        sumCruise = sumCruise * 0.75 + c.cruiseSec
+        val l = DoubleArray(3)
+        val sd = DoubleArray(3)
+        for (k in 0..2) {
+            sum[k].delivered = sum[k].delivered * 0.75 + c.fate[k].delivered
+            sum[k].lost = sum[k].lost * 0.75 + c.fate[k].lost
+        }
+        for (k in 0..2) {
+            val total = sum[k].delivered + sum[k].lost
+            val n = total / mss.toDouble()
+            if (n < KNEE_PACKETS || sumCruise <= 0.0) return
+            l[k] = sum[k].lost / total
+            sd[k] = sqrt(l[k] * (1.0 - l[k]) / n)
+        }
+        val gain = PROBE_BW_GAINS[0]
+        val over = l[1] - l[0] > maxOf(0.02, 2.0 * hypot(sd[1], sd[0]))
+        val extra = (gain * (1.0 - l[2]) - (1.0 - l[1])) / (gain - 1.0)
+        val doubt = 2.0 * hypot(gain * sd[2], sd[1]) / (gain - 1.0)
+        val halfPass = (1.0 - l[0]) / 2.0
+        val room = extra - doubt > halfPass
+        val none = extra + doubt < halfPass
+        val deliveredRate = sum[1].delivered / sumCruise
+
+        fun again() {
+            for (f in sum) f.reset()
+            sumCruise = 0.0
+            since = cycles + 1L
+        }
+
+        when {
+            over && (none || raised) -> {
+                knee = deliveredRate
+                bw.reset(round, knee)
+                if (raised) {
+                    kneeWait = minOf(2 * maxOf(kneeWait, 1), 64)
+                }
+                raised = false
+                kneeStep = 1.0 / 32.0
+                kneeClean = 0
+                fruitless = 0
+                again()
+            }
+            over -> {
+                // Inconclusive probe extra: wait for further cycle evidence.
+            }
+            knee > 0.0 && (room || raised) -> {
+                fruitless = 0
+                if (raised) {
+                    raised = false
+                    kneeWait = 1
+                    if (kneeStep >= gain - 1.0) {
+                        knee = 0.0
+                        return
+                    }
+                }
+                if (!room) return
+                kneeClean += 1
+                if (kneeClean < kneeWait) return
+                knee *= (1.0 + kneeStep)
+                kneeStep = minOf(2.0 * kneeStep, gain - 1.0)
+                bw.reset(round, knee)
+                raised = true
+                kneeClean = 0
+                again()
+            }
+            none -> {
+                fruitless += 1
+                kneeClean = 0
+            }
+            room -> {
+                fruitless = 0
+            }
+        }
     }
 
     private fun overrun() {
@@ -341,14 +506,18 @@ internal class StreamBBR(mssRaw: Int, nowNanos: Long = System.nanoTime()) {
         filled = true
     }
 
+    /** Uncapped random-loss compensation (`bbr.go:542`). */
     fun lossFactor(): Double {
-        if (fateRuns < 1 || congested) return 1.0
-        val p = minOf(lossDown, MAX_RANDOM_LOSS)
-        return 1.0 / (1.0 - p)
+        if (fateRuns < 1 || congested || lossDown >= 1.0) return 1.0
+        return 1.0 / (1.0 - lossDown)
     }
 
     private fun checkFullPipe(rs: RateSample) {
         if (filled || hold || rs.appLimited) return
+        if (ceiling > 0.0 && bw.maxValue >= 0.9 * ceiling) {
+            filled = true
+            return
+        }
         val cur = bw.maxValue
         if (cur >= fullBw * 1.25) {
             fullBw = cur
@@ -364,49 +533,30 @@ internal class StreamBBR(mssRaw: Int, nowNanos: Long = System.nanoTime()) {
     private fun enterProbeBW(nowNanos: Long) {
         mode = Mode.PROBE_BW
         cwndGain = 2.0
-        cycleIdx = Random.nextInt(5, PROBE_BW_GAINS.size)
+        cycleIdx = 2 + Random.nextInt(6)
+        beginCycle(false)
         pacingGain = PROBE_BW_GAINS[cycleIdx]
-        probeStartBw = 0.0
-        probeStreak = 0
-        probeLost = 0.0
         cycleAtNanos = nowNanos
     }
 
     private fun advanceCycle(nowNanos: Long, inflight: Int) {
         val elapsed = (nowNanos - cycleAtNanos) * 1e-9 > minRTT
         when {
-            pacingGain > 1.0 -> {
-                if (!elapsed || inflight < bdp(pacingGain)) return
-                val effRoundMinRTT = if (roundMinRTT > 0.0) roundMinRTT else lastRoundMinRTT
-                val queueOK = minRTT <= 0.0 || effRoundMinRTT <= 0.0 ||
-                    effRoundMinRTT <= minRTT * STARTUP_QUEUE_RTT + 0.002
-                val lossOK = probeLost <= 0.0 && roundFate.lost <= 0.0
-                if (!congested && queueOK && lossOK && probeStartBw > 0.0 &&
-                    bw.maxValue >= probeStartBw * 1.15 && probeStreak < 3
-                ) {
-                    probeStreak += 1
-                    probeStartBw = bw.maxValue
-                    probeLost = 0.0
-                    pacingGain = 1.25
-                    cwndGain = 2.0
-                    cycleAtNanos = nowNanos
-                    return
-                }
-                probeStreak = 0
-                probeStartBw = 0.0
-                probeLost = 0.0
-                cwndGain = 2.0
-            }
+            pacingGain > 1.0 -> if (!elapsed || inflight < bdp(1.25)) return
             pacingGain < 1.0 -> if (!elapsed && inflight > bdp()) return
             else -> if (!elapsed) return
         }
+        if (pacingGain == 1.0) {
+            cyc[Math.floorMod(cycles, 4L).toInt()].cruiseSec += maxOf(0.0, (nowNanos - cycleAtNanos) * 1e-9)
+        }
         cycleIdx = (cycleIdx + 1) % PROBE_BW_GAINS.size
+        when (cycleIdx) {
+            0 -> beginCycle(true)
+            2 -> judgeCycle(cyc[Math.floorMod(cycles - 1L, 4L).toInt()])
+        }
         pacingGain = PROBE_BW_GAINS[cycleIdx]
-        cwndGain = 2.0
-        if (cycleIdx == 0) {
-            probeStartBw = bw.maxValue
-            probeStreak = 0
-            probeLost = 0.0
+        if (skip && cycleIdx < 2) {
+            pacingGain = 1.0
         }
         cycleAtNanos = nowNanos
     }

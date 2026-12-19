@@ -5,10 +5,12 @@ package relay
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"net"
 	"time"
 
+	"github.com/AFK-in-RL/tsubasa/internal/mimic"
 	"github.com/AFK-in-RL/tsubasa/internal/obfs"
 	"github.com/AFK-in-RL/tsubasa/streamconn"
 )
@@ -55,7 +57,29 @@ func Probe(ctx context.Context, addr string, cfg Config, transport string, tlsCo
 	if err := raw.SetDeadline(deadline); err != nil {
 		return 0, err
 	}
+	if transport != "tcp" && cfg.lookQUIC() {
+		// A node under the QUIC look takes sessions from that handshake alone. The
+		// time is from the first flight to the session, a flight sent again and
+		// its wait included: how long a dial to the node takes, as it is now.
+		_, took, err := handshakeQUIC(raw, cfg)
+		return took, err
+	}
 
+	if transport == "tcp" && cfg.lookTLS() {
+		// A node under the look takes sessions from the look's handshake alone.
+		tmpl, err := mimic.ChromeTLS()
+		if err != nil {
+			return 0, err
+		}
+		if cfg.LookName == "" {
+			return 0, errors.New("relay: the look needs the server name to ask for (LookName)")
+		}
+		start := time.Now()
+		if _, _, err := mimic.TLSClientHandshake(raw, tmpl, cfg.PSK, cfg.LookName); err != nil {
+			return 0, err
+		}
+		return time.Since(start), nil
+	}
 	if transport == "tcp" {
 		var c net.Conn = raw
 		if tlsConf != nil {

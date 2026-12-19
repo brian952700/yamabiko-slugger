@@ -8,7 +8,7 @@ struct SettingsView: View {
     @State private var themeHaptic = 0
 
     private var appVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.0.0"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.0.0"
     }
 
     var body: some View {

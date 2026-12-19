@@ -22,6 +22,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -48,7 +49,7 @@ import (
 func main() {
 	cfgPath := flag.String("config", "", "load settings from a TOML/INI file (keys = flag names; CLI flags override)")
 	mode := flag.String("mode", "", "client | server (required)")
-	listen := flag.String("listen", ":15300", "server: UDP address to listen on")
+	listen := flag.String("listen", ":15300", "server: address to listen on. HOST:FIRST-LAST listens on a range of ports (64 at most) as one: a client of this build then tries flows to any of them over UDP and keeps, for each way, the ones that lose least, and makes a new session on one that answers when its port stops answering (fake-TCP too)")
 	server := flag.String("server", "", "client: tsubasa-tun server address(es), comma-separated for failover")
 	ifname := flag.String("tun", "tsub0", "TUN interface name")
 	tunAddr := flag.String("tun-addr", "", "TUN interface address in CIDR, e.g. 10.9.0.2/24 (required)")
@@ -58,31 +59,40 @@ func main() {
 	pmtu := flag.Bool("pmtu", true, "client: discover the path MTU during calibration")
 	fecOn := flag.Bool("fec", false, "forward error correction (set on both ends)")
 	fecGen := flag.Int("fec-gen", 16, "FEC sources per generation")
-	fecMin := flag.Int("fec-min", 1, "FEC baseline repairs per generation. It governs the redundancy the PEER adds to its egress: each side measures its own inbound loss and tells the sender what to use, so raise this here to get better protection on what you receive")
+	fecMin := flag.Int("fec-min", 0, "FEC: the least repairs per generation asked of the peer. It governs the redundancy the PEER adds to its egress: each side measures its own inbound loss and tells the sender what to use, so raise this here to get better protection on what you receive. 0: one, and once the path has lost nothing of some thousands of packets (3 over -fec-target) a repair only where it costs little, until a packet goes missing again: a full stream keeps one to a wider generation, a thin one sends none; 1 or more: never fewer")
 	fecTarget := flag.Float64("fec-target", 0.001, "FEC residual-loss budget: the fraction of datagrams the redundancy asked of the peer may still leave unrecovered (0.001 = 99.9% delivered). Repairs are sized for the tail of the measured loss, not its mean; like -fec-min, this governs what you receive")
 	harq := flag.Bool("harq", true, "FEC HARQ: ask the peer for fresh repairs for generations still undecodable, and answer its requests (with -fec; takes effect only when both ends run it; -harq=false turns it off)")
 	ccOn := flag.Bool("cc", false, "EXPERIMENTAL: pace egress with the Copa controller, on the queueing delay towards the peer (see docs/how-it-works.md; set on both ends)")
-	autotune := flag.Duration("autotune", 0, "client: auto-tune CC/FEC params by scorecard, re-tuning this often (0=off; needs -cc and/or -fec)")
-	report := flag.Duration("report", 0, "client: emit a path scorecard every interval (0 disables)")
+	autotune := flag.Duration("autotune", 0, "auto-tune CC/FEC params by scorecard, re-tuning this often (0=off; needs -cc and/or -fec). The client tunes; on a server this only turns on the reports the client measures by")
+	report := flag.Duration("report", 0, "emit a path scorecard every interval (0 disables). The client emits it; on a server this only turns on the reports the client measures by")
 	mtu := flag.Int("mtu", 1452, "max UDP payload to put on the wire")
 	policy := flag.String("policy", "auto", "reshaping policy: auto|padup|split")
 	obfsOn := flag.Bool("obfs", false, "wrap the wire in PSK-keyed obfuscation (set on both ends)")
+	look := flag.String("look", "", "how the wire looks to someone watching it (set on both ends): empty, as -obfs says; quic, a session opens as a browser's QUIC handshake and every packet after is a QUIC short-header packet, in the obfuscation's place. UDP transport only; the handshake's datagrams are 1250 bytes, so the path must carry those")
+	lookName := flag.String("look-name", "", "client: "+"with -look quic: the server name the handshake asks for, the name of the site the server's -look-site is")
+	lookSite := flag.String("look-site", "", "server: "+"with -look quic: the real site, host:port (UDP, as for HTTP/3), that flights which are not handshakes of this build are carried to, so that whoever probes the port talks to that site; it is sent at most three times what it sent. Over fake-TCP the same host:port over TCP, where a stranger's connection, its SYN not a client's, is carried. Empty: such flights get no answer, and a stranger's SYN none")
 	obfsPrefix := flag.String("obfs-prefix", "none", "obfs prefix for this node's egress: none|tls|quic|dtls (the peer decodes any, so it need NOT match)")
 	portHop := flag.String("port-hop", "", "client (UDP): optional destination port-hopping range LO-HI (e.g. 15000-15999)")
 	portHopInterval := flag.Duration("port-hop-interval", 120*time.Second, "client (UDP): average interval between port hops")
 	paths := flag.Int("paths", 1, "client: sockets to open to the server, each a path of the one session with a source port of its own. Routers send different source ports over different links, which lose differently: each end measures every path and sends on those that lose least. 1 = one path. UDP transport only")
-	reorder := flag.Bool("reorder", true, "client: resequence the received inner stream so path reordering doesn't make the inner TCP false-retransmit (receiver-local; in-order traffic is unaffected)")
+	reorder := flag.Bool("reorder", true, "resequence the received inner stream so path reordering doesn't make the inner TCP false-retransmit (each end, for what it receives; in-order traffic is unaffected)")
 	reorderHold := flag.Duration("reorder-hold", 0, "how long the receiver holds the datagrams behind a missing one before giving the gap up (0 = the default, 40ms)")
-	transport := flag.String("transport", "udp", "wire transport: udp | faketcp | auto. faketcp carries the wire under TCP headers, for paths that discard UDP (Linux, root). auto (client) starts on UDP and switches to faketcp when UDP looks scrubbed — the server should then be listening faketcp too. faketcp is incompatible with -tcp-listen.")
+	transport := flag.String("transport", "udp", "wire transport: udp | faketcp | auto. faketcp carries the wire under TCP headers, for paths that discard UDP (Linux as root, or Windows as administrator with WinDivert.dll and WinDivert64.sys beside the executable). auto (client) starts on UDP and switches to faketcp when UDP looks scrubbed — the server should then be listening faketcp too. faketcp is incompatible with -tcp-listen.")
 	keepalive := flag.Duration("keepalive", 15*time.Second, "client: keepalive interval (0 disables)")
+	hop := flag.Duration("hop", 0, "client: after about this long (give or take a third) a session that has carried something is left for a new one, from fresh source ports and with a handshake of its own; the new one serves before the old is let go, and streams go on across it. A session is then a flow of minutes to one port, not of days (0: never)")
 	metricsAddr := flag.String("metrics", "", "client: serve metrics at this address (JSON at /, Prometheus at /metrics)")
 	idle := flag.Duration("idle", 2*time.Minute, "server: drop sessions idle longer than this")
-	tailRepair := flag.Bool("tail-repair", true, "server, with -streams: protect the ends of what streams send with a few repair packets, so that loss there is rebuilt on arrival instead of sent again a round trip later")
+	tailRepair := flag.Bool("tail-repair", true, "server, with -streams: send repair packets behind what streams send, ahead of its loss, so that what is lost is rebuilt on arrival; without it repairs go once a loss is found, a round trip later")
+	maxRate := flag.String("max-rate", "", "server: the most the streams sent to clients take on the wire, in bits a second with IP and UDP headers counted, as 100M (k, M, G): the machine's port speed, which the stream rate control then never goes above. Shared by the clients: what one does not use, the others may. What goes as packets is not held to it")
 	streams := flag.Bool("streams", false, "server: take TCP connections from clients as reliable streams and open them here, resolving names here too (yamabiko's SOCKS mode uses them when this is on); off, TCP is carried inside the tunnel")
 	gateway := flag.Bool("gateway", false, "server: act as an internet gateway (enable ip_forward + NAT the tunnel subnet; auto-reverted on exit)")
 	multi := flag.Bool("multi", false, "server: serve many clients over one TUN, demuxed by inner address (each client needs a distinct tun-addr)")
 	peersPath := flag.String("peers", "", "server: file giving each client a password of its own and the inner addresses it may use (one [name] section each: password, ips); implies -multi. Without it every client shares the one password, and any of them can take over another's inner address. With it, the shared password may be left out, and then only the listed clients are served")
 	tcpListen := flag.String("tcp-listen", "", "server: also accept the TCP/TLS stream transport here (e.g. :443) — the UDP-blocked fallback, sharing one TUN (implies multi)")
+	carryListen := flag.String("carry-listen", "", "server: also take clients that come through a chain of relays which carries their sessions (a client's -via). The chain's last hop comes here as to a tsubasa-server, under -carry-password, and a client that came through it is a client like the others, under its own password (implies -multi). HOST:FIRST-LAST listens on a range of ports")
+	carryPassword := flag.String("carry-password", "", "server: the password of the chain's last hop (prefer TSUBASA_CARRY_PASSWORD). The chain's, and none of the server's own: a relay that held one of those could answer the server's clients in its place")
+	via := flag.String("via", "", "client: reach the server through a chain of relays that carries the session: the address(es) of the chain's first relay, comma-separated for failover, in place of -server. The session is with the server at the chain's end (its -carry-listen), under -password, and no relay reads it or passes for the client. What is set for the wire (-fec, -obfs, -look, -transport, -paths, -window, -cc) is then for the hop to the first relay, under -via-password")
+	viaPassword := flag.String("via-password", "", "client: the password of the chain's first relay (prefer TSUBASA_VIA_PASSWORD)")
 	tcpCert := flag.String("tcp-cert", "", "server: PEM certificate for the TCP listener (with -tcp-key enables TLS; omit for plain TCP)")
 	tcpKey := flag.String("tcp-key", "", "server: PEM private key for the TCP listener")
 	tcpMasquerade := flag.String("tcp-masquerade", "", "server: reverse-proxy non-tsubasa TCP/TLS probes to this URL (e.g. https://news.ycombinator.com/)")
@@ -116,6 +126,9 @@ func main() {
 	if err := validateTCPFlags(*tcpListen, *tcpCert, *tcpKey); err != nil {
 		log.Fatal("tsubasa-tun: " + err.Error())
 	}
+	if err := validateLookFlags(*look, *tcpCert); err != nil {
+		log.Fatal("tsubasa-tun: " + err.Error())
+	}
 	if *tunAddr == "" {
 		log.Fatal("tsubasa-tun: -tun-addr is required (e.g. 10.9.0.1/24)")
 	}
@@ -142,11 +155,11 @@ func main() {
 	if err != nil {
 		log.Fatalf("tsubasa-tun: %v", err)
 	}
-
 	hopLo, hopHi, err := relay.ParsePortRange(*portHop)
 	if err != nil {
 		log.Fatalf("tsubasa-tun: %v", err)
 	}
+
 	var psk []byte
 	if pw != "" {
 		psk = crypto.DerivePSK(pw)
@@ -155,16 +168,22 @@ func main() {
 		PSK: psk, Peers: peers, Win: win, MaxWire: *mtu, Policy: pol,
 		FEC: relay.FECConfig{Enabled: *fecOn, MaxGen: *fecGen, MinRedundancy: *fecMin, ResidualTarget: *fecTarget, HARQ: *harq},
 		CC:  *ccOn, Measure: *report > 0 || *ccOn || *autotune > 0, Report: *report,
-		Autotune: *autotune, Obfs: *obfsOn, ObfsPrefix: *obfsPrefix,
+		Autotune: *autotune, Obfs: *obfsOn, ObfsPrefix: *obfsPrefix, Look: *look,
 		PortHopLo: hopLo, PortHopHi: hopHi, PortHopInterval: *portHopInterval,
 		TCPMasquerade: *tcpMasquerade,
 		Reorder: *reorder, ReorderHold: *reorderHold, Transport: *transport, Idle: *idle,
 	}
 	if *mode != "server" {
 		cfg.Paths = *paths
+		cfg.Hop = *hop
+		cfg.LookName = *lookName
 	} else {
 		cfg.Streams = *streams
 		cfg.NoTailRepair = !*tailRepair
+		cfg.LookTarget = *lookSite
+		if cfg.MaxRate, err = relay.ParseRate(*maxRate); err != nil {
+			log.Fatalf("tsubasa-tun: -max-rate: %v", err)
+		}
 	}
 	if *verbose {
 		cfg.Logger = log.New(os.Stderr, "tsubasa-tun ", log.LstdFlags|log.Lmsgprefix)
@@ -172,6 +191,54 @@ func main() {
 	}
 	if err := cfg.Validate(); err != nil {
 		log.Fatalf("tsubasa-tun: %v", err)
+	}
+	// A chain that carries sessions: its last hop, at a server; its first, at
+	// a client.
+	var relays []*net.UDPAddr
+	var chainKey []byte
+	switch {
+	case *carryListen != "":
+		if chainKey = chainPSK(*carryPassword, "TSUBASA_CARRY_PASSWORD"); chainKey == nil {
+			log.Fatal("tsubasa-tun: -carry-listen needs the password of the chain's last hop: -carry-password or TSUBASA_CARRY_PASSWORD")
+		}
+		for _, own := range append([]relay.Peer{{PSK: psk}}, peers...) {
+			if bytes.Equal(own.PSK, chainKey) {
+				log.Fatal("tsubasa-tun: -carry-password is one of the server's own passwords: a relay that holds it could answer the server's clients in its place. Give the chain another")
+			}
+		}
+		*multi = true
+	case *via != "":
+		if *server != "" {
+			log.Fatal("tsubasa-tun: -via and -server: the session goes through the chain to the server at its end, or straight to -server")
+		}
+		if chainKey = chainPSK(*viaPassword, "TSUBASA_VIA_PASSWORD"); chainKey == nil {
+			log.Fatal("tsubasa-tun: -via needs the password of the chain's first relay: -via-password or TSUBASA_VIA_PASSWORD")
+		}
+		for _, a := range strings.Split(*via, ",") {
+			if a = strings.TrimSpace(a); a == "" {
+				continue
+			}
+			addr, err := net.ResolveUDPAddr("udp", a)
+			if err != nil {
+				log.Fatalf("tsubasa-tun: resolve the relay %q: %v", a, err)
+			}
+			if w := relay.ObfsWarning(*obfsOn || *look != "", a); w != "" {
+				log.Printf("tsubasa-tun: %s", w)
+			}
+			if w := relay.FakeTCPWarning(*transport, *obfsOn, *obfsPrefix, *look, a); w != "" {
+				log.Printf("tsubasa-tun: %s", w)
+			}
+			relays = append(relays, addr)
+		}
+		if len(relays) == 0 {
+			log.Fatal("tsubasa-tun: -via names no relay")
+		}
+		// Unless set, the TUN's MTU is what a carried session takes, less than over one hop.
+		mtuSet := false
+		flag.Visit(func(f *flag.Flag) { mtuSet = mtuSet || f.Name == "tun-mtu" })
+		if !mtuSet {
+			_, *tunMTU = relay.CarriedSizes(*mtu)
+		}
 	}
 
 	dev, err := tun.Open(*ifname)
@@ -193,8 +260,17 @@ func main() {
 	defer stop()
 
 	if *mode == "server" {
-		if w := relay.ObfsWarning(*obfsOn, *listen); w != "" {
+		if w := relay.ObfsWarning(*obfsOn || *look != "", *listen); w != "" {
 			log.Printf("tsubasa-tun: %s", w)
+		}
+		if *carryListen != "" {
+			last, err := relay.ListenPorts(*carryListen, false)
+			if err != nil {
+				log.Fatalf("tsubasa-tun: -carry-listen: %v", err)
+			}
+			defer last.Close()
+			cfg.Carried = &relay.Carried{Conn: last, PSK: chainKey}
+			log.Printf("tsubasa-tun server: the last hop of chains that carry sessions comes to %s", last.LocalAddr())
 		}
 		err := runTunServer(ctx, dev, cfg, tunServerOptions{
 			listen: *listen, transport: *transport, idle: *idle, gateway: *gateway,
@@ -208,8 +284,8 @@ func main() {
 	}
 
 	// client
-	if *server == "" {
-		log.Fatal("tsubasa-tun: -server is required in client mode")
+	if *server == "" && relays == nil {
+		log.Fatal("tsubasa-tun: -server is required in client mode (or -via, through a chain of relays)")
 	}
 	cfg.Calibrate = *calibrate
 	cfg.Calib.DiscoverMTU = *pmtu
@@ -225,12 +301,26 @@ func main() {
 		if err != nil {
 			log.Fatalf("tsubasa-tun: resolve server %q: %v", s, err)
 		}
-		if w := relay.ObfsWarning(*obfsOn, s); w != "" {
+		if w := relay.ObfsWarning(*obfsOn || *look != "", s); w != "" {
+			log.Printf("tsubasa-tun: %s", w)
+		}
+		if w := relay.FakeTCPWarning(*transport, *obfsOn, *obfsPrefix, *look, s); w != "" {
 			log.Printf("tsubasa-tun: %s", w)
 		}
 		servers = append(servers, a)
 	}
-	conn := relay.NewTunClient(dev, servers, cfg, *keepalive)
+	var conn *relay.Client
+	if relays != nil {
+		// The wire's settings are for the hop to the first relay.
+		hop, inner := cfg, cfg
+		hop.PSK = chainKey
+		inner.MaxWire, _ = relay.CarriedSizes(cfg.MaxWire)
+		conn = relay.NewTunClientVia(dev, relays, hop, inner, *keepalive)
+		servers = relays // the routes keep what goes to the relay outside the tunnel
+		log.Printf("tsubasa-tun client: through the chain at %v, the session its own", relays)
+	} else {
+		conn = relay.NewTunClient(dev, servers, cfg, *keepalive)
+	}
 	log.Printf("tsubasa-tun client: %s <-> %v", dev.Name(), servers)
 	if err := conn.Start(ctx); err != nil {
 		log.Fatalf("tsubasa-tun: %v", err)
@@ -277,7 +367,7 @@ func runTunServer(ctx context.Context, dev *tun.Device, cfg relay.Config, opts t
 		defer revert() // runs before main reports any later listener/runtime error
 	}
 	if opts.tcpListen != "" {
-		udpConn, err := relay.ListenUDP(opts.listen, false)
+		udpConn, err := relay.ListenPorts(opts.listen, false)
 		if err != nil {
 			return fmt.Errorf("UDP listen: %w", err)
 		}
@@ -297,11 +387,11 @@ func runTunServer(ctx context.Context, dev *tun.Device, cfg relay.Config, opts t
 		}
 		defer tcpLn.Close()
 		log.Printf("tsubasa-tun dual server: UDP %s + TCP %s (tls=%v masquerade=%q) | %s -> kernel | gateway=%v",
-			udpConn.LocalAddr(), opts.tcpListen, opts.tcpCert != "", cfg.TCPMasquerade, dev.Name(), opts.gateway)
+			opts.listen, opts.tcpListen, opts.tcpCert != "", cfg.TCPMasquerade, dev.Name(), opts.gateway)
 		return relay.RunDualTunServer(ctx, udpConn, tcpLn, dev, cfg)
 	}
 	if opts.transport == "auto" {
-		udpConn, err := relay.ListenUDP(opts.listen, false)
+		udpConn, err := relay.ListenPorts(opts.listen, false)
 		if err != nil {
 			return fmt.Errorf("UDP listen: %w", err)
 		}
@@ -342,6 +432,15 @@ func validateTransportFlags(mode, transport, tcpListen string) error {
 	return nil
 }
 
+// validateLookFlags: under a look the TCP listener answers as the look's site
+// does, so a certificate of this server's own has no place there.
+func validateLookFlags(look, cert string) error {
+	if look != "" && cert != "" {
+		return fmt.Errorf("-tcp-cert/-tcp-key cannot be combined with -look: under a look the TCP listener opens as the look's site does, with that site's certificate for anyone who is not a client")
+	}
+	return nil
+}
+
 func validateTCPFlags(tcpListen, cert, key string) error {
 	if (cert == "") != (key == "") {
 		return fmt.Errorf("-tcp-cert and -tcp-key must be provided together")
@@ -350,4 +449,17 @@ func validateTCPFlags(tcpListen, cert, key string) error {
 		return fmt.Errorf("-tcp-cert/-tcp-key require -tcp-listen")
 	}
 	return nil
+}
+
+// chainPSK is the key of a chain's hop from its password: the flag's, or the
+// environment's; nil when neither is set.
+func chainPSK(flagValue, env string) []byte {
+	pw := flagValue
+	if pw == "" {
+		pw = os.Getenv(env)
+	}
+	if pw == "" {
+		return nil
+	}
+	return crypto.DerivePSK(pw)
 }

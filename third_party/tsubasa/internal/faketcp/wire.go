@@ -9,7 +9,7 @@ import (
 )
 
 // ErrUnsupported is returned by Dial/Listen where raw-socket fake-TCP is not
-// available (any non-Linux build for now).
+// available: off Linux and Windows, and by Listen on Windows (it only dials).
 var ErrUnsupported = errors.New("faketcp: unsupported on this platform")
 
 // WireConn is the client side of a fake-TCP wire: a connected datagram channel
@@ -29,4 +29,9 @@ type WirePacketConn interface {
 	WriteTo(b []byte, peer netip.AddrPort) (int, error)
 	SetReadDeadline(t time.Time) error
 	Close() error
+}
+
+// Listen opens a fake-TCP listener on port: ListenPorts on one port.
+func Listen(port uint16, baseISN uint32) (WirePacketConn, error) {
+	return ListenPorts(port, port, baseISN)
 }

@@ -12,7 +12,14 @@ import os
 /// - Apple NE lifecycle hooks: `handleNetworkPathChange()`, `handleSleep()`, `handleWake()`
 /// - Fixed-cap 120-line circular ring logger + `os.Logger`, split telemetry vs logs IPC
 public final class TsubasaEngine: @unchecked Sendable {
-    public static let engineVersion = "2.2.8-swift"
+    public static let engineVersion = "3.0.0-swift"
+
+    /// Maximum idle lifetime of a 0-stream `StreamConn` shard before lazily rotating its token on the next `openStream`
+    /// (stays safely below Go server's `streamIdle = 120s` while keeping background timers at 0 Hz `.distantFuture`).
+    private static let streamShardMaxIdleSeconds: Double = 110.0
+
+    /// Random spread (±30%) applied to each NAT keepalive beat to prevent periodic wire timing signatures.
+    private static let keepaliveJitterSpread: Double = 0.30
 
     /// Seconds of data silence before shifting the 25ms fast timer to 0 Hz (`.distantFuture`)
     /// and pausing background port-hopping so iOS/macOS CPUs and 5G radios can deep-sleep.
@@ -96,6 +103,7 @@ public final class TsubasaEngine: @unchecked Sendable {
         var udpCanaryVerified: Bool = false
         var lastUDPProbeAt: ContinuousClock.Instant = .now
         var udpRecoveryProbing: Bool = false
+        var lastKeepaliveProbeAt: ContinuousClock.Instant? = nil
 
         // Adaptive 2-timer scheduler (all driven on `controlQueue`):
         // - `fastTimer`: 25ms when actively carrying traffic, disarmed (`.distantFuture`, 0 Hz) when idle.
@@ -152,13 +160,10 @@ public final class TsubasaEngine: @unchecked Sendable {
         let hopRange = try ConfigParsers.parsePortRange(cfg.portHop)
         let hopInterval = ConfigParsers.parseDurationSeconds(cfg.portHopInterval, defaultSeconds: 120.0)
         let rawKeepaliveSec = ConfigParsers.parseDurationSeconds(cfg.keepalive, defaultSeconds: 15.0)
-        #if os(iOS)
-        // Mobile battery optimization: relax default 15s keepalive to 25s so 5G/LTE baseband
-        // gets uninterrupted RRC_IDLE sleep windows while staying well below NAT & server 120s reaper.
+        // Floor default keepalive to >=25s on both iOS and macOS so even with -30% jitter
+        // (25 * 0.70 = 17.5s), post-burst 8s idle windows stay 100% silent (tx=0, rx=0) while
+        // keeping cellular/Wi-Fi NAT pinholes alive well below the server's 120s reaper.
         let keepaliveSec = rawKeepaliveSec > 0 ? max(25.0, rawKeepaliveSec) : 0
-        #else
-        let keepaliveSec = rawKeepaliveSec > 0 ? max(20.0, rawKeepaliveSec) : 0
-        #endif
         let obf: Obfuscator? = cfg.obfsEnabled
             ? Obfuscator(psk: psk, mode: ObfsMode(fromWireName: cfg.obfsPrefix))
             : nil
@@ -183,6 +188,7 @@ public final class TsubasaEngine: @unchecked Sendable {
             st.udpCanaryVerified = false
             st.lastUDPProbeAt = .now
             st.udpRecoveryProbing = false
+            st.lastKeepaliveProbeAt = nil
             st.streamRRNext = 0
             st.streamOpeningCount = 0
             st.startedAt = Date()
@@ -405,8 +411,26 @@ public final class TsubasaEngine: @unchecked Sendable {
             agg.streams += s.streams
             agg.tailRepairs &+= s.tailRepairs
             agg.tailRebuilt &+= s.tailRebuilt
+            agg.repairs &+= s.repairs
+            agg.repairedStripes &+= s.repairedStripes
+            agg.rebuilt &+= s.rebuilt
+            agg.stripes &+= s.stripes
+            agg.stripePackets &+= s.stripePackets
+            agg.repairsIn &+= s.repairsIn
+            agg.repairsLate &+= s.repairsLate
+            agg.repairsOver &+= s.repairsOver
             agg.lost &+= s.lost
             agg.ptos &+= s.ptos
+            agg.spurious &+= s.spurious
+            agg.sentBytes &+= s.sentBytes
+            agg.sentPackets &+= s.sentPackets
+            agg.lostBytes &+= s.lostBytes
+            agg.deliveredBytes &+= s.deliveredBytes
+            agg.packetTurns &+= s.packetTurns
+            agg.timerTurns &+= s.timerTurns
+            agg.signalTurns &+= s.signalTurns
+            agg.flushes &+= s.flushes
+            agg.pacingRateBps += s.pacingRateBps
             if s.minRttMs > 0 && (agg.minRttMs == 0 || s.minRttMs < agg.minRttMs) {
                 agg.minRttMs = s.minRttMs
             }
@@ -456,7 +480,9 @@ public final class TsubasaEngine: @unchecked Sendable {
         }
         guard fast.running, let link = fast.link, let server = fast.server else { return nil }
         if let cur = fast.cur, !cur.conn.isClosed {
-            return cur.conn
+            if !(cur.conn.openStreamCount == 0 && cur.conn.idleDurationSeconds > Self.streamShardMaxIdleSeconds) {
+                return cur.conn
+            }
         }
 
         // Compute link sizing parameters outside stateLock to avoid nested lock acquisition.
@@ -467,13 +493,19 @@ public final class TsubasaEngine: @unchecked Sendable {
             send: { [weak self] pkt in
                 self?.sendStreamPacket(path: path, token: token, pkt: pkt) ?? false
             },
+            sendBatch: { [weak self] pkts in
+                self?.sendStreamBatch(path: path, token: token, pkts: pkts) ?? false
+            },
             maxPacket: { [weak self] in
                 self?.maxStreamPacket() ?? 0
+            },
+            arrived: { [weak link] in
+                link?.arrived() ?? (0, 0)
             },
             initialRTTSeconds: initRTT > 0 ? initRTT : 0.250,
             initialMSS: initMSS > 0 ? initMSS : 1200,
             tailRepair: true,
-            idleTimeoutSeconds: 110.0,
+            idleTimeoutSeconds: 0.0,
             log: { [weak self] msg in
                 self?.logger.log(msg)
             }
@@ -536,6 +568,32 @@ public final class TsubasaEngine: @unchecked Sendable {
         guard let link, case .udp(let wire) = transport else { return false }
         guard let sealed = try? link.encodeStreamOn(path: path, token: token, packet: pkt) else { return false }
         return wire.send(sealed)
+    }
+
+    private func sendStreamBatch(path: UInt8, token: UInt32, pkts: [Data]) -> Bool {
+        guard !pkts.isEmpty else { return true }
+        var totalPayloadBytes: UInt64 = 0
+        for p in pkts {
+            totalPayloadBytes &+= UInt64(p.count)
+        }
+        let payloadBytes = totalPayloadBytes
+        let now: ContinuousClock.Instant = .now
+        let (link, transport, wireToWake) = stateLock.withLock { st -> (TsubasaLink?, ActiveTransport, UDPMultiPath?) in
+            guard st.running, case .udp = st.transport, let l = st.link else { return (nil, .none, nil) }
+            if st.txUnansweredSince == nil || (st.lastTX != nil && durationSeconds(now - st.lastTX!) >= 5.0) {
+                st.txUnansweredSince = now
+            }
+            st.lastTX = now
+            st.lastDataActivity = now
+            st.bytesUp &+= payloadBytes
+            let wakeWire = Self.wakeFastTimerLocked(&st, resumePortHop: true)
+            return (l, st.transport, wakeWire)
+        }
+        wireToWake?.setIdle(false)
+        guard let link, case .udp(let wire) = transport else { return false }
+        let sealed = link.encodeStreamBatchOn(path: path, token: token, packets: pkts)
+        guard !sealed.isEmpty else { return false }
+        return wire.sendBatch(sealed)
     }
 
     /// Feeds a burst of IPv4 packets read from `NEPacketTunnelFlow.readPackets`.
@@ -849,6 +907,7 @@ public final class TsubasaEngine: @unchecked Sendable {
             st.udpCanaryTargetNum = isAuto ? 4 : 0
             st.udpCanaryVerified = !isAuto
             st.udpRecoveryProbing = false
+            st.lastKeepaliveProbeAt = nil
             _ = Self.wakeFastTimerLocked(&st, resumePortHop: false)
 
             if hasStreams && st.tcpBridge == nil {
@@ -909,16 +968,23 @@ public final class TsubasaEngine: @unchecked Sendable {
 
         // Make-before-break: drain old UDP sockets for 2s before closing.
         retireOldTransport(oldTransport)
-        logger.log("UDP connected session=\(link.id) rtt=\(rttMs)ms paths=\(wire.pathCount) obfs=\(cfg.obfsPrefix) maxWire=\(savedMaxWire) streams=\(hasStreams ? "on" : "off")")
+        logger.log("UDP connected session=\(link.id) rtt=\(rttMs)ms paths=\(wire.pathCount) obfs=\(cfg.obfsPrefix) maxWire=\(savedMaxWire) streams=\(hasStreams ? "rc.3-stripes" : "off")")
+        if !hasStreams {
+            if link.peerAnnounced(TsubasaCrypto.capOldStream) {
+                logger.log("server announces legacy rc.2 streams (CapOldStream) without rc.3 CapStream -> gracefully falling back to direct multi-path IP-over-UDP packet mode")
+            } else {
+                logger.log("server does not announce rc.3 CapStream -> gracefully running in direct multi-path IP-over-UDP packet mode")
+            }
+        }
 
         // CRITICAL for 4G/5G cellular MTU: immediately push SHAPECFG(win, maxWire=1360) so the
         // server lowers its egress ceiling from default 1452B (1480B IP) to 1360B (1388B IP) on RTT #1!
         wire.send(link.encodeShapeCfg(win: savedWin, maxWire: savedMaxWire))
 
-        // Immediately announce HARQ capability if enabled.
+        // Immediately announce HARQ capability if enabled (`FecCfgKeep` before inbound symbols arrive).
         var path0SentCount = 2 // 1 (handshake) + 1 (SHAPECFG)
         if cfg.fecEnabled && cfg.fecHARQ {
-            wire.send(link.encodeFecCfg(redundancy: cfg.fecMin, lossPPM: 0))
+            wire.send(link.encodeFecKeep(least: cfg.fecMin, wide: false))
             stateLock.withLock { $0.announcedHARQLinkID = link.id }
             path0SentCount += 1
         }
@@ -1084,6 +1150,7 @@ public final class TsubasaEngine: @unchecked Sendable {
             st.udpCanaryVerified = true
             st.lastUDPProbeAt = now
             st.udpRecoveryProbing = false
+            st.lastKeepaliveProbeAt = nil
             st.lastHS = now
             st.lastRX = now
             st.lastProgressRX = now
@@ -1137,6 +1204,7 @@ public final class TsubasaEngine: @unchecked Sendable {
         var sawRealProgress = false
         var sawData = false
         var sawStreamKA = false
+        var sawUDPKeepalive = false
         var sawStreamFrame = false
         var sawProbe = false
         var sawOtherPathAck = false
@@ -1233,9 +1301,14 @@ public final class TsubasaEngine: @unchecked Sendable {
                     }
 
                 case .keepalive:
-                    // Server emits 1/s dead-path keepalive probes forever even when uplink is blackholed;
-                    // intentionally does NOT refresh `lastProgressRX`.
-                    if isStream { sawStreamKA = true }
+                    // Unsolicited 1/s server dead-path keepalives do NOT count as uplink progress,
+                    // whereas an rc.3 keepalive echo arriving right after our own keepalive probe
+                    // (post-canary verification) confirms bidirectional liveness.
+                    if isStream {
+                        sawStreamKA = true
+                    } else {
+                        sawUDPKeepalive = true
+                    }
 
                 case .probe(let gen, let size):
                     sawRealProgress = true
@@ -1248,6 +1321,7 @@ public final class TsubasaEngine: @unchecked Sendable {
         guard anyDecoded else { return }
         let progress = sawRealProgress
         let gotData = sawData
+        let gotUDPKeepalive = sawUDPKeepalive
         let gotStreamFrame = sawStreamFrame
         let gotProbe = sawProbe
         let gotOtherPathAck = sawOtherPathAck
@@ -1271,7 +1345,16 @@ public final class TsubasaEngine: @unchecked Sendable {
                     st.consecutiveDeadUDPs = 0
                 }
             }
-            if progress {
+            var echoProgress = false
+            if gotUDPKeepalive,
+               st.udpCanaryVerified,
+               let probeAt = st.lastKeepaliveProbeAt,
+               durationSeconds(now - probeAt) <= 2.5
+            {
+                st.lastKeepaliveProbeAt = nil
+                echoProgress = true
+            }
+            if progress || echoProgress {
                 st.lastProgressRX = now
                 st.txUnansweredSince = nil
                 st.allDeadSince = nil
@@ -1388,6 +1471,11 @@ public final class TsubasaEngine: @unchecked Sendable {
         }
     }
 
+    private static func nextJitteredKeepaliveMs(baseSeconds: Double) -> Int {
+        let factor = Double.random(in: (1.0 - keepaliveJitterSpread)...(1.0 + keepaliveJitterSpread))
+        return max(1000, Int((baseSeconds * factor * 1000.0).rounded()))
+    }
+
     private func installTimers() {
         let (cfg, keepaliveSec) = stateLock.withLock { ($0.config, $0.keepaliveSec) }
         guard cfg != nil else { return }
@@ -1401,11 +1489,11 @@ public final class TsubasaEngine: @unchecked Sendable {
             self?.onConsolidatedFastTick()
         }
 
-        // 2. Coarse keepalive timer (the ONLY timer firing while idle, with generous 2s coalescing leeway).
+        // 2. Coarse jittered keepalive timer (±30% random spread per beat, 2s coalescing leeway).
         let ka: DispatchSourceTimer? = keepaliveSec > 0 ? {
             let t = DispatchSource.makeTimerSource(queue: controlQueue)
-            let ms = max(1000, Int(keepaliveSec * 1000))
-            t.schedule(deadline: .now() + .milliseconds(ms), repeating: .milliseconds(ms), leeway: .seconds(2))
+            let ms = Self.nextJitteredKeepaliveMs(baseSeconds: keepaliveSec)
+            t.schedule(deadline: .now() + .milliseconds(ms), leeway: .seconds(2))
             t.setEventHandler { [weak self] in
                 self?.onKeepaliveTick()
             }
@@ -1456,7 +1544,7 @@ public final class TsubasaEngine: @unchecked Sendable {
                 wire.send(w)
             }
             if cfg.fecHARQ && announcedID != link.id {
-                wire.send(link.encodeFecCfg(redundancy: cfg.fecMin, lossPPM: 0))
+                wire.send(link.encodeFecKeep(least: cfg.fecMin, wide: false))
                 stateLock.withLock { $0.announcedHARQLinkID = link.id }
             }
             for w in link.nackScan() {
@@ -1583,7 +1671,11 @@ public final class TsubasaEngine: @unchecked Sendable {
         }
         guard shouldSend else { return }
 
-        wire.send(link.encodeFecCfg(redundancy: r, lossPPM: Int(loss * 1_000_000.0)))
+        if symbols >= 64 && loss == 0 {
+            wire.send(link.encodeFecRest(redundancy: cfg.fecMin))
+        } else {
+            wire.send(link.encodeFecCfg(redundancy: r, lossPPM: Int(loss * 1_000_000.0)))
+        }
 
         // Log when requested redundancy changes or every 10th round (~20s)
         let logLine: String? = stateLock.withLock { st in
@@ -1627,13 +1719,30 @@ public final class TsubasaEngine: @unchecked Sendable {
 
         let action: KeepaliveAction = stateLock.withLock { st in
             guard st.running && !st.sleeping else { return .none }
+            if st.keepaliveSec > 0, let kaTimer = st.keepaliveTimer {
+                let targetSec = st.keepaliveSec * Double.random(
+                    in: (1.0 - Self.keepaliveJitterSpread)...(1.0 + Self.keepaliveJitterSpread)
+                )
+                let quietAge = durationSeconds(now - st.lastDataActivity)
+                let minQuiet = st.keepaliveSec * (1.0 - Self.keepaliveJitterSpread)
+                if quietAge < minQuiet {
+                    // Traffic ran recently: defer next beat until a full jittered interval after `lastDataActivity`
+                    // so post-burst 8s idle windows never emit premature keepalives.
+                    let remMs = max(1000, Int(((targetSec - quietAge) * 1000.0).rounded()))
+                    kaTimer.schedule(deadline: .now() + .milliseconds(remMs), leeway: .seconds(2))
+                } else {
+                    let nextMs = max(1000, Int((targetSec * 1000.0).rounded()))
+                    kaTimer.schedule(deadline: .now() + .milliseconds(nextMs), leeway: .seconds(2))
+                }
+            }
             switch st.transport {
             case .udp(let wire):
                 guard let link = st.link else { return .none }
                 // Active data traffic already keeps NAT mappings & server session alive; skip redundant keepalive.
-                if st.keepaliveSec > 0 && durationSeconds(now - st.lastDataActivity) < st.keepaliveSec * 0.6 {
+                if st.keepaliveSec > 0 && durationSeconds(now - st.lastDataActivity) < st.keepaliveSec * (1.0 - Self.keepaliveJitterSpread) {
                     return .none
                 }
+                st.lastKeepaliveProbeAt = now
                 return .sendUDPKeepalive(link, wire)
 
             case .stream:
@@ -1705,30 +1814,34 @@ public final class TsubasaEngine: @unchecked Sendable {
 
     private func onFailoverTick() {
         let now: ContinuousClock.Instant = .now
-        let action: (reason: String, escalateStream: Bool)? = stateLock.withLock { st in
-            guard st.running && !st.sleeping && !st.reconnecting else { return nil }
-            guard case .udp = st.transport, let link = st.link, let cfg = st.config else { return nil }
-            guard let tx = st.lastTX else { return nil }
+        let (action, halfTimeoutKeepalive): ((reason: String, escalateStream: Bool)?, (TsubasaLink, UDPMultiPath)?) = stateLock.withLock { st in
+            guard st.running && !st.sleeping && !st.reconnecting else { return (nil, nil) }
+            guard case .udp(let wire) = st.transport, let link = st.link, let cfg = st.config else { return (nil, nil) }
+            guard let tx = st.lastTX else { return (nil, nil) }
 
             let txAge = durationSeconds(now - tx)
             guard txAge < 5.0 else {
                 st.allDeadSince = nil
                 st.txUnansweredSince = nil
-                return nil
+                return (nil, nil)
             }
 
-            // Condition 1: no real bidirectional progress (data/ACK/probe/NACK) while actively sending.
+            // Condition 1: no real bidirectional progress (data/ACK/probe/NACK/keepalive-echo) while actively sending.
             // Measure strictly from `txUnansweredSince` (not wall-clock `lastProgressRX`) so waking from
             // idle >5.5s never misclassifies idle silence as a dead uplink before the first RTT returns.
-            // Bare server keepalives (46B) and periodic FECCFG (51B) do NOT clear `txUnansweredSince`.
             let hsAge = durationSeconds(now - st.lastHS)
             let isStartupWindow = hsAge < 25.0 && st.udpSessionBytesDown < 16384
             let silentLimit = isStartupWindow ? 6.0 : 8.0
             let deadLimit = isStartupWindow ? 3.5 : 4.0
 
             var triggerReason: String?
+            var probeToSend: (TsubasaLink, UDPMultiPath)? = nil
             if let unansweredSince = st.txUnansweredSince {
                 let unansweredSec = durationSeconds(now - unansweredSince)
+                if unansweredSec >= silentLimit * 0.45 && st.udpCanaryVerified && st.lastKeepaliveProbeAt == nil {
+                    st.lastKeepaliveProbeAt = now
+                    probeToSend = (link, wire)
+                }
                 if unansweredSec > silentLimit {
                     triggerReason = String(format: "UDP uplink silent %.1fs (ignoring keepalives)", unansweredSec)
                 }
@@ -1746,7 +1859,7 @@ public final class TsubasaEngine: @unchecked Sendable {
                 st.allDeadSince = nil
             }
 
-            guard let reason = triggerReason else { return nil }
+            guard let reason = triggerReason else { return (nil, probeToSend) }
 
             if hsAge > 30.0 {
                 st.consecutiveDeadUDPs = 1
@@ -1758,9 +1871,12 @@ public final class TsubasaEngine: @unchecked Sendable {
 
             let isAuto = cfg.transport.lowercased() == "auto"
             let escalate = isAuto && st.consecutiveDeadUDPs >= 2
-            return (reason, escalate)
+            return ((reason, escalate), nil)
         }
 
+        if let (link, wire) = halfTimeoutKeepalive, action == nil {
+            wire.send(link.keepalive())
+        }
         if let action {
             if action.escalateStream {
                 logger.log("\(action.reason) (repeat in auto mode) -> escalating to TCP/TLS")

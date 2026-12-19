@@ -7,32 +7,46 @@ import (
 	"errors"
 )
 
-// A packet of the stream layer is what one STREAM frame of the tunnel carries:
+// A packet of the stream layer is what one STREAM frame of the tunnel carries.
+// It has two parts, either of which may be missing:
 //
-//	packet  = pn uv | frame...
+//	packet  = [ 0x00 | n uv | report[n] ] [ pn uv | below uv | frame... ]
+//	report  = TALLY | SEEN, either
+//
+// What an end says of what arrived there -- the reports -- is not itself
+// something that must arrive: the next report says it again. So it has no
+// number, asks for no acknowledgement and is no part of a stripe. The rest,
+// the packet's own content, has a number (from 1, so its first byte is never
+// 0), asks to be acknowledged, and is what a stripe is made of.
+//
 //	STREAM  = 0x01 | flags u8 (1 FIN) | id uv | off uv | len uv | data[len]
-//	ACK     = 0x02 | largest uv | delay_us uv | n uv | first uv | n×(gap uv, len uv)
 //	MAXDATA = 0x03 | id uv (0: the whole connection) | max uv
 //	RESET   = 0x04 | id uv | code u8
 //	OPEN    = 0x05 | id uv | alen u8 | addr[alen]
 //	PING    = 0x06
-//	REPAIR  = 0x07 | first uv | covered u64 | seed u32 | len uv | coded[len]
-//	REBUILT = 0x08 | n uv  (packets rebuilt from repairs since the last report)
+//	REPAIR  = 0x07 | first uv | span uv | k uv | seed u32 | len uv | coded[len]
+//	MEMBER  = 0x0B | index uv | off uv
+//	SEEN    = 0x0C | lost uv | of uv
+//	TALLY   = 0x0D | ... (tally.go)
+//	WINDOWS = 0x0E | stream uv | conn uv
+//	GONE    = 0x0F
 //
-// (uv: an unsigned varint.) An ACK lists the packet numbers received as ranges
-// from the highest down: first is how many end at largest, then each gap counts
-// the numbers missing below the last range and each len the numbers of the next.
+// (uv: an unsigned varint.) below is how far under pn the sender's watermark
+// is: the first packet of the oldest stripe it still keeps (stripe.go).
 const (
 	fStream   = 0x01
-	fAck      = 0x02
 	fMaxData  = 0x03
 	fReset    = 0x04
 	fOpen     = 0x05
 	fPing     = 0x06
-	fRepair   = 0x07 // a repair symbol over packets first+i for each bit i of covered, each coded as two halves (tail.go)
-	fRebuilt  = 0x08 // packets the sender of it rebuilt, first+i for each bit i: lost on the way, though their acknowledgements cannot say so
+	fRepair   = 0x07 // a repair symbol of the stripe that begins at packet first, spans span packet numbers beyond it and has k packets, each coded as two halves (stripe.go)
 	fAckFreq  = 0x09 // how often the sender of it wants its packets acknowledged: sequence, every so many packets, at most so many microseconds late
 	fDatagram = 0x0A // a datagram on a stream, sent once (datagram.go): stream, length, data
+	fMember   = 0x0B // the packet is of a stripe: its index there, and how far below its number the stripe's first packet is; the last frame of the packet
+	fSeen     = 0x0C // of the last so many packet numbers the sender of this has judged, how many never arrived (stripe.go, inbound)
+	fTally    = 0x0D // the state of the account of what has arrived at the sender of this, and what it holds of each stripe (tally.go)
+	fWindows  = 0x0E // how far ahead of its reader the sender of this lets a stream be sent, and all streams together: said once
+	fGone     = 0x0F // the receiver has been talking to another connection: its report named a packet the sender never sent
 
 	flagFIN = 0x01
 )
@@ -79,22 +93,18 @@ func (r *reader) bytes(n int) []byte {
 	return v
 }
 
-// ackRange is one run of received packet numbers [lo, hi].
-type ackRange struct{ lo, hi uint64 }
-
 // frame is one parsed frame. data and addr alias the packet.
 type frame struct {
-	typ      byte
-	id       uint64
-	off      uint64
-	fin      bool
-	data     []byte
-	max      uint64
-	code     byte
-	addr     string
-	ranges   []ackRange // ACK, highest first
-	ackDelay uint64     // ACK, microseconds
-	seed     uint32     // REPAIR: the coefficients' seed (first in off, covered in max, the symbol in data)
+	typ   byte
+	id    uint64
+	off   uint64
+	fin   bool
+	data  []byte
+	max   uint64
+	code  byte
+	addr  string
+	seed  uint32 // REPAIR: the coefficients' seed (first in off, span in max, k in id, the symbol in data)
+	tally *tally // TALLY
 }
 
 // streamFrameOverhead is the most a STREAM frame's header can take besides its data.
@@ -116,17 +126,26 @@ func appendStreamHeader(b []byte, id, off, n uint64, fin bool) []byte {
 	return putUv(b, n)
 }
 
-func appendRepair(b []byte, first, covered uint64, seed uint32, coded []byte) []byte {
+func appendRepair(b []byte, first, span uint64, k int, seed uint32, coded []byte) []byte {
 	b = append(b, fRepair)
 	b = putUv(b, first)
-	b = binary.BigEndian.AppendUint64(b, covered)
+	b = putUv(b, span)
+	b = putUv(b, uint64(k))
 	b = binary.BigEndian.AppendUint32(b, seed)
 	b = putUv(b, uint64(len(coded)))
 	return append(b, coded...)
 }
 
-func appendRebuilt(b []byte, first, bitmap uint64) []byte {
-	return putUv(putUv(append(b, fRebuilt), first), bitmap)
+func appendSeen(b []byte, lost, of uint64) []byte {
+	return putUv(putUv(append(b, fSeen), lost), of)
+}
+
+// memberRoom is the most a MEMBER frame takes: a packet that may be of a
+// stripe is filled that much short of the packet size.
+const memberRoom = 1 + 2 + 3
+
+func appendMember(b []byte, index int, off uint64) []byte {
+	return putUv(putUv(append(b, fMember), uint64(index)), off)
 }
 
 func appendDatagram(b []byte, id uint64, p []byte) []byte {
@@ -139,6 +158,10 @@ func appendOpen(b []byte, id uint64, addr string) []byte {
 	b = putUv(b, id)
 	b = append(b, byte(len(addr)))
 	return append(b, addr...)
+}
+
+func appendWindows(b []byte, stream, conn uint64) []byte {
+	return putUv(putUv(append(b, fWindows), stream), conn)
 }
 
 func appendMaxData(b []byte, id, max uint64) []byte {
@@ -157,32 +180,69 @@ func appendReset(b []byte, id uint64, code byte) []byte {
 	return append(b, code)
 }
 
-// appendAck writes ranges (highest first, disjoint, not adjacent) as an ACK.
-func appendAck(b []byte, ranges []ackRange, delayUs uint64) []byte {
-	b = append(b, fAck)
-	b = putUv(b, ranges[0].hi)
-	b = putUv(b, delayUs)
-	b = putUv(b, uint64(len(ranges)-1))
-	b = putUv(b, ranges[0].hi-ranges[0].lo)
-	prevLo := ranges[0].lo
-	for _, r := range ranges[1:] {
-		b = putUv(b, prevLo-r.hi-2) // numbers missing between the two runs, less one
-		b = putUv(b, r.hi-r.lo)
-		prevLo = r.lo
+// parsePacket splits a packet into its number, how far below that the
+// sender's watermark is, and its frames.
+func parsePacket(p []byte) (pn, below uint64, frames []frame, err error) {
+	r := &reader{b: p}
+	var out []frame
+	if len(p) > 0 && p[0] == 0 {
+		r.byte()
+		n := r.uv()
+		if r.err != nil || n > uint64(len(r.b)) {
+			return 0, 0, nil, errShort
+		}
+		if out, err = parseFrames(&reader{b: r.b[:n]}, out, true); err != nil {
+			return 0, 0, nil, err
+		}
+		if r.b = r.b[n:]; len(r.b) == 0 {
+			return 0, 0, out, nil // reports alone
+		}
 	}
-	return b
+	pn = r.uv()
+	below = r.uv()
+	if r.err != nil || pn == 0 {
+		return 0, 0, nil, errShort
+	}
+	if out, err = parseFrames(r, out, false); err != nil {
+		return 0, 0, nil, err
+	}
+	return pn, below, out, nil
 }
 
-// parsePacket splits a packet into its number and frames.
-func parsePacket(p []byte) (uint64, []frame, error) {
-	r := &reader{b: p}
-	pn := r.uv()
-	if r.err != nil {
-		return 0, nil, r.err
+// reportPart puts reports ahead of a packet's own content, which follows in
+// b: nothing, for none.
+func reportPart(b, reports []byte) []byte {
+	if len(reports) == 0 {
+		return b
 	}
-	var out []frame
+	return append(putUv(append(b, 0), uint64(len(reports))), reports...)
+}
+
+// ownPart is a packet without its reports: its own content, which is what a
+// stripe holds of it. Empty for a packet of reports alone.
+func ownPart(p []byte) []byte {
+	if len(p) == 0 || p[0] != 0 {
+		return p
+	}
+	r := &reader{b: p[1:]}
+	n := r.uv()
+	if r.err != nil || n > uint64(len(r.b)) {
+		return nil
+	}
+	return r.b[n:]
+}
+
+// isReport says that a frame is of what arrived at its sender.
+func isReport(typ byte) bool { return typ == fTally || typ == fSeen || typ == fGone }
+
+// parseFrames reads frames to the end of r, onto out: reports and nothing
+// else in a packet's reports, and none of them in the rest.
+func parseFrames(r *reader, out []frame, reports bool) ([]frame, error) {
 	for len(r.b) > 0 && r.err == nil {
 		f := frame{typ: r.byte()}
+		if isReport(f.typ) != reports {
+			return nil, errors.New("stream: a frame in the wrong part of its packet")
+		}
 		switch f.typ {
 		case fStream:
 			flags := r.byte()
@@ -191,29 +251,10 @@ func parsePacket(p []byte) (uint64, []frame, error) {
 			f.off = r.uv()
 			n := r.uv()
 			if n > uint64(len(r.b)) {
-				return 0, nil, errShort
+				return nil, errShort
 			}
 			f.data = r.bytes(int(n))
-		case fAck:
-			largest := r.uv()
-			f.ackDelay = r.uv()
-			n := r.uv()
-			first := r.uv()
-			if r.err != nil || first > largest || n > 256 {
-				return 0, nil, errShort
-			}
-			lo := largest - first
-			f.ranges = append(f.ranges, ackRange{lo, largest})
-			for i := uint64(0); i < n; i++ {
-				gap, ln := r.uv(), r.uv()
-				if r.err != nil || lo < gap+2 || lo-gap-2 < ln {
-					return 0, nil, errShort
-				}
-				hi := lo - gap - 2
-				lo = hi - ln
-				f.ranges = append(f.ranges, ackRange{lo, hi})
-			}
-		case fMaxData:
+		case fMaxData, fWindows:
 			f.id = r.uv()
 			f.max = r.uv()
 		case fReset:
@@ -223,10 +264,17 @@ func parsePacket(p []byte) (uint64, []frame, error) {
 			f.id = r.uv()
 			n := int(r.byte())
 			f.addr = string(r.bytes(n))
-		case fPing:
-		case fRebuilt:
+		case fPing, fGone:
+		case fTally:
+			if f.tally = readTally(r); f.tally == nil {
+				return nil, errShort
+			}
+		case fSeen:
 			f.off = r.uv()
 			f.max = r.uv()
+			if f.off > f.max {
+				return nil, errShort
+			}
 		case fAckFreq:
 			f.id = r.uv()
 			f.max = r.uv()
@@ -239,22 +287,24 @@ func parsePacket(p []byte) (uint64, []frame, error) {
 				break
 			}
 			f.data = r.bytes(int(n))
+		case fMember:
+			f.id = r.uv()
+			f.off = r.uv()
 		case fRepair:
 			f.off = r.uv()
-			if cb := r.bytes(8); cb != nil {
-				f.max = binary.BigEndian.Uint64(cb)
-			}
+			f.max = r.uv()
+			f.id = r.uv()
 			if sb := r.bytes(4); sb != nil {
 				f.seed = binary.BigEndian.Uint32(sb)
 			}
 			f.data = r.bytes(int(min(r.uv(), 1<<16)))
 		default:
-			return 0, nil, errors.New("stream: unknown frame type")
+			return nil, errors.New("stream: unknown frame type")
 		}
 		if r.err != nil {
-			return 0, nil, r.err
+			return nil, r.err
 		}
 		out = append(out, f)
 	}
-	return pn, out, r.err
+	return out, r.err
 }

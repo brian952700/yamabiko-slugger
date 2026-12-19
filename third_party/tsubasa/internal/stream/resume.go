@@ -79,7 +79,7 @@ func (c *Conn) crStart(r *Resume) {
 		return
 	}
 	c.cr = careful{state: crRecon, hint: *r, outcome: "waiting"}
-	c.tailRemembered(max(r.Seen, r.Loss))
+	c.loss.remember(max(r.Seen, r.Loss))
 }
 
 // crCheck moves Careful Resume along; the loop calls it at the start of each
@@ -119,19 +119,24 @@ func (c *Conn) crPhaseNow(limited bool) uint8 {
 	return c.cc.phase(limited)
 }
 
-// crFate records what became of a packet sent unvalidated, and, once all of
-// them are accounted for, judges the jump.
-func (c *Conn) crFate(p *sentPacket, lost bool) {
+// crFate records what became of a packet sent unvalidated -- so much of it
+// delivered, so much lost, as its share of what a report settled -- and,
+// once all of them are accounted for, judges the jump.
+func (c *Conn) crFate(p *sentPacket, delivered, lost float64) {
 	cr := &c.cr
 	if p.phase != crPhase {
 		return
 	}
-	if lost {
-		cr.fate.lost += float64(p.size)
-	} else {
-		cr.fate.delivered += float64(p.size)
-	}
-	if cr.state != crValidating || cr.fate.lost+cr.fate.delivered < cr.sent {
+	cr.fate.lost += lost
+	cr.fate.delivered += delivered
+	c.crJudge()
+}
+
+// crJudge judges the jump once every packet sent unvalidated is accounted
+// for.
+func (c *Conn) crJudge() {
+	cr := &c.cr
+	if cr.state != crValidating || cr.fate.lost+cr.fate.delivered < cr.sent-0.5 || cr.fate.lost+cr.fate.delivered == 0 {
 		return
 	}
 	loss := cr.fate.lost / (cr.fate.lost + cr.fate.delivered)
@@ -141,10 +146,11 @@ func (c *Conn) crFate(p *sentPacket, lost bool) {
 		c.cc.retreat(crRetreatShare * cr.fate.delivered / max(cr.until.Sub(cr.jumpedAt), c.minRTT).Seconds())
 		cr.outcome = "retreated"
 	} else {
-		// Use pathmemory strictly as a safe fast-start boost; do not impose a
-		// hard Startup ceiling so a halved/quartered CGNAT memory can never
-		// truncate Startup below the link's true bottleneck bandwidth.
-		c.cc.resumeStartup(0)
+		// Soft-gain Startup convergence: pass the remembered bandwidth so BBR
+		// tapers Startup to cssGain/cwndGain=2 near crCeiling*hint without
+		// hard-setting filled=true (allowing halved/quartered CGNAT memories
+		// to continue exponential probing up to the true bottleneck).
+		c.cc.resumeStartup(cr.hint.Bandwidth)
 		cr.outcome = "validated"
 	}
 	cr.state = crDone
@@ -167,7 +173,7 @@ func (b *bbr) jump(r Resume, rtt time.Duration, now time.Time) {
 		b.minAt = now
 	}
 	if r.Loss > 0 && b.fateRuns == 0 {
-		b.lossDown, b.fateRuns = min(r.Loss, maxRandomLoss), 1
+		b.lossDown, b.fateRuns = r.Loss, 1
 	}
 	b.mode, b.pacingGain, b.cwndGain = bbrStartup, 1, 2
 	b.hold = true

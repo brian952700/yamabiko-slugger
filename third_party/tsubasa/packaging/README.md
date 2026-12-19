@@ -1,14 +1,14 @@
 # Packaging
 
 The files each package manager takes, one folder per program, filled in for a
-release by `render.py`:
+release by `render`:
 
 ```sh
 deploy/build-release.sh 1.0.0                      # dist/: archives and SHA256SUMS-1.0.0
-python -u packaging/render.py 1.0.0 dist dist/packaging
+go run ./packaging/render 1.0.0 dist dist/packaging
 ```
 
-`render.py` writes the version, the release download URLs and their SHA-256,
+`render` writes the version, the release download URLs and their SHA-256,
 and lists what is still a `{{...}}` placeholder: values that exist only once
 the tag is public, or that are the maintainer's to give. Nothing with a
 placeholder left should be submitted.

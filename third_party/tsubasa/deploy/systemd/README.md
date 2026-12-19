@@ -26,7 +26,8 @@ Same pattern for `tsubasa-middle` (uses `middle.env`) and `tsubasa-tun` (`tun.en
 ### Config file instead of a flag string
 
 `tsubasa-server`/`middle`/`tun` also accept `-config <file>` (TOML/INI; keys are
-the flag names — see `deploy/server.toml.example`). CLI flags override the file.
+the flag names — see `deploy/server.toml.example`, and `deploy/exit.toml.example`
+for a `tsubasa-tun` that serves yamabiko clients). CLI flags override the file.
 To use it, set `TSUBASA_FLAGS=-config /etc/tsubasa/server.toml` in the env file
 (keep `TSUBASA_PASSWORD` in the env file, or put `password =` in the TOML).
 `yamabiko` is config-first (`-config`, default `/etc/tsubasa/yamabiko.toml`).

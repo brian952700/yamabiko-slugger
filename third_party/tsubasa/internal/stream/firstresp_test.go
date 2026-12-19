@@ -5,6 +5,7 @@ package stream
 import (
 	"fmt"
 	"io"
+	mrand "math/rand"
 	"testing"
 	"time"
 )
@@ -85,21 +86,26 @@ func TestResponsesAreProtectedFromTheSecondOn(t *testing.T) {
 		}
 		return ""
 	})
+	// A first response takes two trips whatever is remembered: what the
+	// initial window lets go, then the rest, with its repairs behind it at
+	// the pace of the rest -- 1.7 round trips from when it began. Unprotected,
+	// what was lost of it waits a third.
+	slowFirst := func(d time.Duration) bool { return d > rtt*22/10 }
 	timed(t, 2, func() string {
 		firsts := 0
 		const tries = 6
 		for i := 0; i < tries; i++ {
 			took := responses(t, spec, 1, &Resume{Bandwidth: 5e6, MinRTT: rtt, Seen: 0.10})
-			if slow(took[0]) {
+			if slowFirst(took[0]) {
 				firsts++
 			}
 		}
-		t.Logf("the first response of %d connections told the path loses a tenth: %d took a second trip", tries, firsts)
+		t.Logf("the first response of %d connections told the path loses a tenth: %d took a third trip", tries, firsts)
 		if underRace {
 			return ""
 		}
 		if firsts > 2 {
-			return fmt.Sprintf("%d of %d first responses took a second trip, though told of the path's loss", firsts, tries)
+			return fmt.Sprintf("%d of %d first responses took a third trip, though told of the path's loss", firsts, tries)
 		}
 		return ""
 	})
@@ -111,33 +117,53 @@ func TestResponsesAreProtectedFromTheSecondOn(t *testing.T) {
 func TestTheLossEstimateIsRightEarlyAndFollowsThePath(t *testing.T) {
 	feed := func(c *Conn, n int, everyNth int) {
 		for i := 0; i < n; i++ {
-			c.tailOnFate(everyNth > 0 && i%everyNth == everyNth-1)
+			c.loss.fate(everyNth > 0 && i%everyNth == everyNth-1)
 		}
 	}
 	c := &Conn{}
 	feed(c, 50, 10) // fifty packets, a tenth lost
-	if got := c.tail.lossEWMA; got < 0.09 || got > 0.11 {
+	if got := c.loss.share; got < 0.09 || got > 0.11 {
 		t.Errorf("after fifty packets with a tenth lost the estimate is %.3f, want 0.10", got)
 	}
+	// A path that changes is followed within a hundred packets or so, not
+	// the five hundred the share is taken over: the last 64 say so.
 	c = &Conn{}
 	feed(c, 5000, 0) // a long stretch that loses nothing
-	feed(c, 600, 5)  // then a fifth lost
-	if got := c.tail.lossEWMA; got < 0.12 || got > 0.20 {
-		t.Errorf("600 packets into a fifth lost, after 5000 with none, the estimate is %.3f, want about 0.14", got)
+	feed(c, 130, 5)  // then a fifth lost
+	if got := c.loss.share; got < 0.15 || got > 0.25 {
+		t.Errorf("130 packets into a fifth lost, after 5000 with none, the estimate is %.3f, want about 0.20", got)
+	}
+	feed(c, 130, 0) // and then nothing again
+	if got := c.loss.share; got > 0.05 {
+		t.Errorf("130 packets into no loss, after a stretch that lost a fifth, the estimate is %.3f, want about nothing", got)
+	}
+	// Chance is not a change: of 20000 packets a tenth lost at random, the
+	// estimate stays within a few points of a tenth nearly all the time.
+	c = &Conn{}
+	rng := mrand.New(mrand.NewSource(11))
+	off := 0
+	for i := 0; i < 20000; i++ {
+		c.loss.fate(rng.Float64() < 0.10)
+		if i > 600 && (c.loss.share < 0.06 || c.loss.share > 0.14) {
+			off++
+		}
+	}
+	if off > 600 {
+		t.Errorf("a path losing a tenth at random: the estimate was outside 6 to 14 %% for %d of 20000 packets", off)
 	}
 	// What an earlier connection saw counts for lossHint packets, and only
 	// before this one has seen any.
 	c = &Conn{}
-	c.tailRemembered(0.20)
-	if got := c.tail.lossEWMA; got != 0.20 {
+	c.loss.remember(0.20)
+	if got := c.loss.share; got != 0.20 {
 		t.Errorf("told of a fifth lost, the estimate starts at %.3f", got)
 	}
 	feed(c, lossHint, 0) // as many packets as the memory counts for, none lost
-	if got := c.tail.lossEWMA; got < 0.09 || got > 0.11 {
+	if got := c.loss.share; got < 0.09 || got > 0.11 {
 		t.Errorf("after %d packets with none lost the remembered fifth stands at %.3f, want half of it", lossHint, got)
 	}
-	c.tailRemembered(0.50)
-	if got := c.tail.lossEWMA; got > 0.11 {
+	c.loss.remember(0.50)
+	if got := c.loss.share; got > 0.11 {
 		t.Errorf("a memory given after packets were seen moved the estimate to %.3f", got)
 	}
 }

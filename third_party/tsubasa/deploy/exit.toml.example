@@ -1,0 +1,54 @@
+# exit.toml — tsubasa-tun as the far end for yamabiko clients: what yamabiko's
+# configuration calls an exit, the machine their traffic leaves from.
+#
+#   sudo TSUBASA_PASSWORD='a long random secret' tsubasa-tun -config /etc/tsubasa/exit.toml
+#
+# Linux, as root. The keys are the flag names (tsubasa-tun -h), and a flag
+# given on the command line overrides the file. The same as one command:
+#
+#   tsubasa-tun -mode server -tun-addr 10.9.0.1/24 -gateway -fec -obfs -streams
+#
+# What the client must have the same as this file: the password, obfs (on at
+# both ends or at neither) and fec; and in its `exits`, this machine's address
+# with the port below. The yamabiko.toml that goes with this file is at its end.
+
+mode     = "server"
+listen   = ":15300"        # the UDP port the clients connect to: open it in the firewall
+#                            ":15300-15307", a range, lets each client look for the flows that lose least each way
+tun-addr = "10.9.0.1/24"   # the tunnel's own network: this end is .1, the clients .2, .3, ...
+gateway  = true            # send the clients' traffic on to the internet (forwarding and NAT, undone on exit)
+streams  = true            # open the clients' TCP connections here: yamabiko sends TCP as streams where the exit takes them
+fec      = true            # error correction: the client has [fec] enabled = true
+obfs     = true            # obfuscation: the client has [obfs] enabled = true
+
+# More than one client. Each takes a tun-addr of its own: 10.9.0.2, 10.9.0.3, ...
+# multi = true
+
+# The speed this machine's port is sold at, if its provider states one: what
+# the streams sent to the clients take on the wire never goes above it, and
+# what one client does not use the others may.
+# max-rate = "100M"
+
+# A password for each client, and the addresses it may use (peers.toml.example).
+# peers = "/etc/tsubasa/peers.toml"
+
+# The password is read from TSUBASA_PASSWORD in the environment, so that it is
+# neither in `ps` nor in this file. It may be given here instead, with the file
+# readable by root alone (chmod 600):
+# password = "a long random secret"
+
+# To keep it running: deploy/systemd/tsubasa-tun.service, with
+#   TSUBASA_FLAGS=-config /etc/tsubasa/exit.toml
+# in /etc/tsubasa/tun.env beside the password.
+
+# ---- The client's yamabiko.toml for this exit --------------------------------
+#
+#   password = "a long random secret"
+#   exits    = ["home=exit.example.net:15300"]
+#   tun-addr = "10.9.0.2/24"   # with no administrator rights: socks-listen = "127.0.0.1:1080" in its place
+#
+#   [fec]
+#   enabled = true
+#
+#   [obfs]
+#   enabled = true

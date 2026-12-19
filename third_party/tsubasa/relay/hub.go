@@ -161,11 +161,18 @@ func (u *hubUpstream) Close() error              { return nil }
 // clobbered when this one is reaped. The deliver closure encodes one reply over
 // the session's link to its current peer.
 func (s *Server) registerHub(ss *serverSession, clientPkt []byte) {
-	src, _, ok := innerIPs(clientPkt)
-	if !ok || !ss.addInner(src) {
+	if src, _, ok := innerIPs(clientPkt); ok {
+		s.route(ss, src)
+	}
+}
+
+// route has the hub send what is for inner address ip to ss, if ss does not
+// hold the address yet.
+func (s *Server) route(ss *serverSession, ip netip.Addr) {
+	if !ss.addInner(ip) {
 		return
 	}
-	s.hub.register(src, ss, func(reply []byte) {
+	s.hub.register(ip, ss, func(reply []byte) {
 		peer, _ := ss.snapshot()
 		if peer == nil {
 			return

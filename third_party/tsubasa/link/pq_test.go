@@ -4,6 +4,7 @@ package link
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"math/rand"
 	"testing"
@@ -53,11 +54,14 @@ type pqWire struct {
 	client, server *Link
 	// lose is asked about every datagram: up says the direction, i counts the
 	// datagrams of that direction from 0.
-	lose       func(up bool, i int) bool
-	up, down   int   // datagrams offered, by direction
-	sizes      []int // every datagram's size
-	toClient   [][]byte
-	serverErrs []error
+	lose     func(up bool, i int) bool
+	up, down int   // datagrams offered, by direction
+	sizes    []int // every datagram's size
+	// ticks is how many times the initiator's timer has fired so far: a datagram
+	// offered while it is 0 belongs to a first flight, whose length is drawn.
+	ticks, downAtFirstTick int
+	toClient               [][]byte
+	serverErrs             []error
 }
 
 // send delivers the client's datagrams to the server, and whatever each end
@@ -114,6 +118,9 @@ func (w *pqWire) exchange() (ticks int) {
 		if ticks++; ticks > 60 {
 			w.t.Fatalf("the exchange did not finish in %d timer rounds", ticks-1)
 		}
+		if w.ticks = ticks; ticks == 1 {
+			w.downAtFirstTick = w.down
+		}
 		w.send(w.client.PQTick())
 	}
 	return ticks
@@ -149,7 +156,8 @@ func carries(t *testing.T, a, b *Link) {
 }
 
 // With nothing lost the exchange is one flight each way, every datagram of it
-// the size of a handshake datagram, and no timer fires.
+// the size of a handshake datagram (from HSPadTo to HSMax, of many lengths), and
+// no timer fires.
 func TestPQExchangeOnACleanPath(t *testing.T) {
 	c, s := pqLinks(t, crypto.CapPQ)
 	if !c.PQPending() || !s.PQPending() {
@@ -162,14 +170,21 @@ func TestPQExchangeOnACleanPath(t *testing.T) {
 	if c.PQPending() || s.PQPending() {
 		t.Fatal("still waiting after the exchange")
 	}
-	if w.up != 2*pqKeySymbols+1 || w.down != 2*pqCipherSymbols {
-		t.Fatalf("%d datagrams up and %d down, want %d (the key twice over, and one under the new keys) and %d",
-			w.up, w.down, 2*pqKeySymbols+1, 2*pqCipherSymbols)
+	if w.up < 2*pqKeySymbols+1 || w.up > 2*pqKeySymbols+1+pqExtra/2 ||
+		w.down < 2*pqCipherSymbols || w.down > 2*pqCipherSymbols+pqExtra/2 {
+		t.Fatalf("%d datagrams up and %d down, want %d to %d (the key twice over and a few more, and one under the new keys) and %d to %d",
+			w.up, w.down, 2*pqKeySymbols+1, 2*pqKeySymbols+1+pqExtra/2, 2*pqCipherSymbols, 2*pqCipherSymbols+pqExtra/2)
 	}
-	for i, n := range w.sizes[:2*pqKeySymbols+2*pqCipherSymbols] {
-		if n < crypto.HSPadTo || n > crypto.HSMaxPad {
-			t.Fatalf("exchange datagram %d is %d bytes; want [%d, %d]", i, n, crypto.HSPadTo, crypto.HSMaxPad)
+	lengths := map[int]bool{}
+	for i, n := range w.sizes[:len(w.sizes)-1] { // the last is the first packet under the new keys
+		if n < crypto.HSPadTo || n > crypto.HSMax {
+			t.Fatalf("exchange datagram %d is %d bytes; a handshake datagram is %d to %d", i, n, crypto.HSPadTo, crypto.HSMax)
 		}
+		lengths[n] = true
+	}
+	// Over fifty draws from 153 lengths: a fixed length, or a handful, fails this.
+	if len(lengths) < 20 {
+		t.Fatalf("the exchange's %d datagrams came in %d lengths", len(w.sizes)-1, len(lengths))
 	}
 	if len(w.serverErrs) != 0 {
 		t.Fatalf("the server refused datagrams of the exchange: %v", w.serverErrs)
@@ -197,7 +212,8 @@ func TestPQExchangeFromRepairsAlone(t *testing.T) {
 // the responder can rebuild it.
 func TestPQExchangeWhenTheKeyFlightIsLost(t *testing.T) {
 	c, s := pqLinks(t, crypto.CapPQ)
-	w := &pqWire{t: t, client: c, server: s, lose: func(up bool, i int) bool { return up && i < 2*pqKeySymbols }}
+	w := &pqWire{t: t, client: c, server: s}
+	w.lose = func(up bool, i int) bool { return up && w.ticks == 0 }
 	ticks := w.exchange()
 	if ticks == 0 || ticks > 3 {
 		t.Fatalf("finished after %d timer rounds, want 1 to 3", ticks)
@@ -209,7 +225,8 @@ func TestPQExchangeWhenTheKeyFlightIsLost(t *testing.T) {
 // none of it and the responder sends it again.
 func TestPQExchangeWhenTheCiphertextFlightIsLost(t *testing.T) {
 	c, s := pqLinks(t, crypto.CapPQ)
-	w := &pqWire{t: t, client: c, server: s, lose: func(up bool, i int) bool { return !up && i < 2*pqCipherSymbols }}
+	w := &pqWire{t: t, client: c, server: s}
+	w.lose = func(up bool, i int) bool { return !up && w.ticks == 0 }
 	if ticks := w.exchange(); ticks != 1 {
 		t.Fatalf("finished after %d timer rounds, want 1: one count, one answer", ticks)
 	}
@@ -221,13 +238,12 @@ func TestPQExchangeWhenTheCiphertextFlightIsLost(t *testing.T) {
 func TestPQResponderSendsWhatIsMissing(t *testing.T) {
 	c, s := pqLinks(t, crypto.CapPQ)
 	// Of the ciphertext's first flight all but the first n-2 symbols are lost.
-	w := &pqWire{t: t, client: c, server: s, lose: func(up bool, i int) bool {
-		return !up && i >= pqCipherSymbols-2 && i < 2*pqCipherSymbols
-	}}
+	w := &pqWire{t: t, client: c, server: s}
+	w.lose = func(up bool, i int) bool { return !up && w.ticks == 0 && i >= pqCipherSymbols-2 }
 	if ticks := w.exchange(); ticks != 1 {
 		t.Fatalf("finished after %d timer rounds, want 1", ticks)
 	}
-	if again := w.down - 2*pqCipherSymbols; again != 2+2 {
+	if again := w.down - w.downAtFirstTick; again != 2+2 {
 		t.Fatalf("the responder sent %d symbols for a count 2 short, want 4", again)
 	}
 	carries(t, c, s)
@@ -416,4 +432,89 @@ func TestPQExchangeOverALosslessWire(t *testing.T) {
 		t.Fatalf("%d datagrams up and %d down, want %d and %d", w.up, w.down, pqKeySymbols+1, pqCipherSymbols)
 	}
 	carries(t, c, s)
+}
+
+// The first flights are not of one length either: over a few dozen clean
+// exchanges, each direction's flight comes in more than one count.
+func TestPQFlightLengthsVary(t *testing.T) {
+	ups, downs := map[int]bool{}, map[int]bool{}
+	for n := 0; n < 40; n++ {
+		c, s := pqLinks(t, crypto.CapPQ)
+		w := &pqWire{t: t, client: c, server: s}
+		if ticks := w.exchange(); ticks != 0 {
+			t.Fatalf("the timer fired %d times on a clean path", ticks)
+		}
+		ups[w.up], downs[w.down] = true, true
+	}
+	// Five counts each, drawn 40 times: one count throughout is about 5^-39 likely.
+	if len(ups) < 2 || len(downs) < 2 {
+		t.Fatalf("40 exchanges sent %d different counts up and %d down", len(ups), len(downs))
+	}
+}
+
+// A session of the hybrid handshake has its second keys from the start: the
+// link over it waits for no exchange, begins none, carries data at once, and
+// says it is secured.
+func TestLinkOverAHybridSessionNeedsNoExchange(t *testing.T) {
+	psk := bytes.Repeat([]byte{7}, crypto.PSKSize)
+	i, err := crypto.NewHybridInitiator(psk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	init, err := i.Init(176)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply, ss, _, err := crypto.NewResponder(psk).AcceptHybrid(init, -1, 200)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cs, err := i.Finish(reply)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var links []*Link
+	for _, s := range []*crypto.Session{cs, ss} {
+		l, err := New(s, sizing.Window{}, 1452, sizing.Auto)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if l.PQPending() || !l.Secured() {
+			t.Fatalf("a link over a hybrid session: waiting for the exchange %v, secured %v", l.PQPending(), l.Secured())
+		}
+		first, err := l.PQInitiate()
+		if err != nil || first != nil {
+			t.Fatalf("PQInitiate on a hybrid session gave %d datagrams and %v", len(first), err)
+		}
+		if l.PQTick() != nil {
+			t.Fatal("the exchange's timer sent something on a hybrid session")
+		}
+		links = append(links, l)
+	}
+	carries(t, links[0], links[1])
+	// The first application datagram is under the second keys.
+	wires, err := links[0].Encode([]byte("x"))
+	if err != nil || len(wires) == 0 {
+		t.Fatalf("encode: %v", err)
+	}
+	if pk := crypto.ParseCounter(binary.BigEndian.Uint64(wires[0][4:12])); !pk.Upgraded {
+		t.Fatal("a hybrid session's data went out under the first keys")
+	}
+}
+
+// A plain session that announced the exchange still waits for it: the change
+// for hybrid sessions took nothing from the others.
+func TestLinkOverAPlainSessionStillWaitsForTheExchange(t *testing.T) {
+	c, s := pqLinks(t, crypto.CapPQ)
+	if !c.PQPending() || !s.PQPending() || c.Secured() || s.Secured() {
+		t.Fatalf("pending %v and %v, secured %v and %v", c.PQPending(), s.PQPending(), c.Secured(), s.Secured())
+	}
+	if _, err := c.Encode([]byte("too early")); !errors.Is(err, ErrNotReady) {
+		t.Fatalf("data before the exchange: %v", err)
+	}
+	w := &pqWire{t: t, client: c, server: s}
+	w.exchange()
+	if !c.Secured() || !s.Secured() {
+		t.Fatal("not secured after the exchange")
+	}
 }

@@ -25,18 +25,19 @@ type Stream struct {
 	addr     string // where the opener asked to go
 	accepted bool
 
-	// Sending: bytes [sendBase, sendBase+sendQ.len()) are written and not yet
-	// acknowledged in full; sendNext is the first never sent.
+	// Sending: sendQ holds the bytes written and not yet sent, from offset
+	// sendNext on. What has gone is not kept here: no byte is sent twice, and
+	// the packets it went in are kept by their stripes until the far end has
+	// them. unacked counts the bytes gone and not yet known to be there.
 	sendQ       byteQueue
-	sendBase    uint64
 	sendNext    uint64
+	unacked     uint64
 	writeClosed bool
 	finSent     bool
 	finAcked    bool
-	retx        rangeSet
-	retxTries   map[uint64]uint8 // how many times the data to send again at an offset has been lost
-	acked       rangeSet
+	fed         bool // the turn under way took bytes from it (Conn.fed)
 	peerMax     uint64
+	peerTold    bool // the peer has said how far this stream may go (fMaxData), not only where streams begin
 	openSent    bool
 	openAcked   bool
 
@@ -48,6 +49,12 @@ type Stream struct {
 	recvNext   uint64
 	recvHigh   uint64
 	recvMax    uint64
+	// What the reader takes: the most it has read in one round trip, halved
+	// for each round trip since, and what it had read, and when, as the
+	// round trip now being counted began (readerPace).
+	pace       uint64
+	took       uint64
+	tookAt     time.Time
 	segs       []segment // by offset
 	finRecv    bool
 	recvFinOff uint64
@@ -62,9 +69,10 @@ type Stream struct {
 	dgIn [][]byte // datagrams arrived and unread (datagram.go)
 }
 
+// newStream is called with the connection's mu held.
 func newStream(c *Conn, id uint64, addr string, local bool) *Stream {
 	s := &Stream{c: c, id: id, addr: addr, local: local,
-		peerMax: c.cfg.StreamWindow, recvMax: c.cfg.StreamWindow}
+		peerMax: c.peerWindow, recvMax: c.cfg.StreamWindow}
 	s.cond = sync.NewCond(&s.mu)
 	return s
 }
@@ -79,8 +87,8 @@ func (s *Stream) Addr() string {
 // ID is the stream's number within its connection.
 func (s *Stream) ID() uint64 { return s.id }
 
-// Write queues p, blocking while the stream already holds as much as the peer
-// has yet to acknowledge as the send buffer allows.
+// Write queues p, blocking while the stream already holds as much unsent as
+// the send buffer allows.
 func (s *Stream) Write(p []byte) (int, error) {
 	n := 0
 	s.mu.Lock()
@@ -104,10 +112,16 @@ func (s *Stream) Write(p []byte) (int, error) {
 		if take > len(p) {
 			take = len(p)
 		}
+		had := s.sendQ.len()
 		s.sendQ.push(p[:take])
 		p = p[take:]
 		n += take
-		s.c.signal()
+		if had == 0 {
+			// The loop may be asleep for want of anything to send. With bytes
+			// waiting already it knows it has them, and its timer or what
+			// arrives brings it back.
+			s.c.signal()
+		}
 	}
 	return n, nil
 }
@@ -120,7 +134,7 @@ func (s *Stream) Read(p []byte) (int, error) {
 		if s.readQ.len() > 0 {
 			n := s.readQ.read(p)
 			s.consumed += uint64(n)
-			if s.recvMax-s.consumed < s.c.cfg.StreamWindow/2 {
+			if s.recvLimit() >= s.recvMax+s.window()/windowStep {
 				s.c.signal() // time to let the peer send more
 			}
 			return n, nil
@@ -225,7 +239,7 @@ func (s *Stream) RemoteAddr() net.Addr { return streamAddr(s.Addr()) }
 
 func (s *Stream) finQueued() bool { return s.writeClosed }
 
-func (s *Stream) finOff() uint64 { return s.sendBase + uint64(s.sendQ.len()) }
+func (s *Stream) finOff() uint64 { return s.sendNext + uint64(s.sendQ.len()) }
 
 func (s *Stream) hasSendable(connCredit bool) bool {
 	if s.resetSent || s.resetRecv {
@@ -234,46 +248,91 @@ func (s *Stream) hasSendable(connCredit bool) bool {
 	if s.local && !s.openSent {
 		return true
 	}
-	if !s.retx.empty() {
-		return true
-	}
 	if s.sendNext < s.finOff() && s.sendNext < s.peerMax && connCredit {
 		return true
 	}
 	return s.writeClosed && !s.finSent && s.sendNext == s.finOff()
 }
 
-// has says whether bytes [off, off+n) are still in the send buffer (not yet
-// acknowledged and released).
-func (s *Stream) has(off, n uint64) bool { return off >= s.sendBase && off+n <= s.finOff() }
-
-// appendBytes appends bytes [off, off+n) of the stream to b; has(off, n) must hold.
-func (s *Stream) appendBytes(b []byte, off, n uint64) []byte {
-	return s.sendQ.appendAt(b, int(off-s.sendBase), int(n))
-}
-
-// releaseAcked frees the acknowledged front of the send buffer.
-func (s *Stream) releaseAcked() {
-	end := s.acked.prefixEnd(s.sendBase)
-	if end <= s.sendBase {
-		return
+// takeBytes appends the next n bytes to send to b and lets go of them: they
+// are the packet's now. A writer waiting for room is woken when the turn
+// ends (Conn.wakeWriters).
+func (s *Stream) takeBytes(b []byte, n uint64) []byte {
+	b = s.sendQ.appendAt(b, 0, int(n))
+	s.sendQ.discard(int(n))
+	s.sendNext += n
+	s.unacked += n
+	if !s.fed {
+		s.fed = true
+		s.c.fed = append(s.c.fed, s)
 	}
-	if max := s.finOff(); end > max {
-		end = max
-	}
-	s.sendQ.discard(int(end - s.sendBase))
-	s.sendBase = end
-	s.acked.trimBelow(end)
-	s.retx.trimBelow(end)
-	for off := range s.retxTries {
-		if off < end {
-			delete(s.retxTries, off)
-		}
-	}
-	s.cond.Broadcast()
+	return b
 }
 
 func (s *Stream) consumedTotal() uint64 { return s.consumed }
+
+// recvLimit is how far the peer may send: the stream's window beyond what
+// the application has read, and beyond that what has arrived ahead of a
+// hole.
+//
+// The window is there for the application's pace: one that reads slowly
+// holds the sender back. Bytes that arrived behind a hole are not the
+// application's to read yet -- the path lost what goes before them -- and
+// charged to the window they closed it on a reader that kept up: on a path
+// of 100 Mbit/s and 160 ms losing a tenth, some 2 MB wait so at any moment
+// and 6 at times, of a window of 8 that is renewed by halves; the sender
+// stood idle a third of the time. They are bounded by the connection's
+// window, which counts everything.
+func (s *Stream) recvLimit() uint64 {
+	return s.consumed + s.window() + (s.recvHigh - s.recvNext)
+}
+
+// window is how far ahead of its reader the stream lets the peer send.
+//
+// It is the reader's pace that sets it, four times what the reader takes
+// in a round trip: a sender's own window lets twice the path's worth be on
+// its way (bbr), it sends as much again while the news of what was read
+// travels back, and a reader takes what arrives in bursts; and a step more,
+// for the news goes a step at a time. (At twice, which is the least that
+// lets a sender speed up, a download over a real path of 95 Mbit/s ran at
+// 87.6 Mbit/s where it had run at 88.4, five runs of each by turns.) A
+// reader that takes all that arrives has the window grow as fast as a
+// sender can speed up; one that stops is owed no more than that. With the
+// window a constant, every stream nobody read came to hold all of it, and
+// four of them the whole of the connection's: nothing more could be sent
+// on any stream, new ones included, until one of the four was read or
+// closed.
+//
+// It is never less than a first flight, so that a reader that begins again
+// is sent to again, and never more than the stream's window as set. What
+// was let through before the pace was known stands: a stream is begun with
+// the whole window, as a sender that knows the path may fill it at once.
+func (s *Stream) window() uint64 {
+	if s.tookAt.IsZero() {
+		return s.c.cfg.StreamWindow // no round trip of reading counted yet
+	}
+	w := 4 * s.pace
+	w += w / (windowStep - 1)
+	return min(max(w, uint64(initCwndPackets*s.c.cfg.MaxPacket())), s.c.cfg.StreamWindow)
+}
+
+// readerPace counts what the reader took in the round trip just over, if
+// one is over.
+func (s *Stream) readerPace(now time.Time, rtt time.Duration) {
+	if rtt <= 0 {
+		return // no round trip known: the window stays as it is set
+	}
+	if s.tookAt.IsZero() {
+		s.pace, s.took, s.tookAt = s.c.cfg.StreamWindow, s.consumed, now
+		return
+	}
+	trips := uint64(now.Sub(s.tookAt) / rtt)
+	if trips == 0 {
+		return
+	}
+	s.pace = max((s.consumed-s.took)/trips, s.pace>>min(trips, 63))
+	s.took, s.tookAt = s.consumed, now
+}
 
 // segment is bytes that arrived ahead of a gap, kept until the gap fills.
 type segment struct {
@@ -311,7 +370,7 @@ func (s *Stream) finished() bool {
 	if s.resetRecv || (s.resetSent && s.resetAcked) {
 		return true
 	}
-	sendDone := s.writeClosed && s.finAcked && s.sendQ.len() == 0
+	sendDone := s.writeClosed && s.finAcked && s.sendQ.len() == 0 && s.unacked == 0
 	recvDone := s.finRecv && s.recvNext >= s.recvFinOff && (s.readClosed || s.readQ.len() == 0)
 	return sendDone && recvDone
 }

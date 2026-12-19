@@ -5,10 +5,21 @@ use crate::wire::{
     Reassembler, SizingParams, SizingPolicy,
 };
 use parking_lot::Mutex;
+use rand::Rng;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+/// `rc.3` ±30% uniform interval jitter (`relay/jitter.go: jitterSpread = 0.3`).
+pub fn jittered_duration(d: Duration) -> Duration {
+    if d.is_zero() {
+        return d;
+    }
+    let spread = 0.3f64;
+    let f = 1.0 - spread + 2.0 * spread * rand::thread_rng().gen::<f64>();
+    Duration::from_secs_f64(d.as_secs_f64() * f)
+}
 
 // MARK: - ReorderBuffer
 
@@ -411,6 +422,7 @@ struct PathSend {
     last_send: Option<Instant>,
     last_data_send: Option<Instant>,
     unacked_since: Option<Instant>,
+    bootstrap_probes: u8,
 }
 
 struct PathSetState {
@@ -437,7 +449,6 @@ impl PathSet {
     const DEAD_PACKETS: u64 = 30;
     const DEAD_AFTER_S: f64 = 2.0;
     const PROBE_BUSY_S: f64 = 0.100;
-    const PROBE_IDLE_S: f64 = 5.0;
     const PROBE_DEAD_S: f64 = 1.0;
     const PROBE_NEW_S: f64 = 0.050;
     const PROBE_STAGGER_MS: u64 = 50;
@@ -512,6 +523,21 @@ impl PathSet {
         self.state.lock().steady
     }
 
+    fn resolve_stream_path(&self, preferred: u8, now: Instant) -> u8 {
+        let st = self.state.lock();
+        let idx = preferred as usize;
+        if idx < st.send.len() && st.send[idx].open && !Self::dead_locked(&st.send[idx], now) {
+            return preferred;
+        }
+        st.steady
+    }
+
+    fn is_path_usable(&self, path: u8, now: Instant) -> bool {
+        let st = self.state.lock();
+        let idx = path as usize;
+        idx < st.send.len() && st.send[idx].open && !Self::dead_locked(&st.send[idx], now)
+    }
+
     fn active_ids(&self) -> Vec<u8> {
         self.state.lock().active.clone()
     }
@@ -524,12 +550,15 @@ impl PathSet {
     fn note_send(&self, path: u8, now: Instant, is_data: bool) {
         let mut st = self.state.lock();
         let s = &mut st.send[path as usize];
+        let after_idle = s
+            .last_send
+            .is_some_and(|prev| now.saturating_duration_since(prev) >= Duration::from_secs(5));
         s.sent = s.sent.wrapping_add(1);
         s.last_send = Some(now);
         if is_data {
             s.last_data_send = Some(now);
         }
-        if s.unacked_since.is_none() {
+        if s.unacked_since.is_none() || after_idle {
             s.unacked_since = Some(now);
         }
     }
@@ -581,14 +610,22 @@ impl PathSet {
             }
             let id = i as u8;
             let on = st.active.contains(&id);
-            let every = if Self::dead_locked(&st.send[i], now) {
+            let is_dead = Self::dead_locked(&st.send[i], now);
+            if !busy {
+                // Strict 0 Hz idle gear: only allow up to 3 initial bootstrap probes for newly
+                // opened standby paths (1..n) before their first ACK arrives.
+                if i == 0 || st.send[i].acked_sent > 0 || st.send[i].bootstrap_probes >= 3 {
+                    continue;
+                }
+            }
+            let every = if is_dead {
                 Self::PROBE_DEAD_S
             } else if busy && !on && estimators[i].loss_samples() < Self::JOIN_SAMPLES {
                 Self::PROBE_NEW_S
             } else if busy {
                 Self::PROBE_BUSY_S
             } else {
-                Self::PROBE_IDLE_S
+                0.250
             };
 
             let mut last = st.send[i].last_probe;
@@ -601,6 +638,9 @@ impl PathSet {
             }
             if last.is_none_or(|t| now.saturating_duration_since(t).as_secs_f64() >= every) {
                 st.send[i].last_probe = Some(now);
+                if !busy {
+                    st.send[i].bootstrap_probes = st.send[i].bootstrap_probes.saturating_add(1);
+                }
                 due.push(id);
             }
         }
@@ -894,6 +934,7 @@ struct NackState {
 struct PathRecv {
     high: u64,
     high_at: Instant,
+    data_at: Option<Instant>,
     pkts: u64,
     bytes: u64,
     owed: bool,
@@ -924,6 +965,8 @@ struct SendState {
     n_sources_sealed: u64,
     n_repairs_made: u64,
     n_answered: u64,
+    since_flush: usize,
+    per_flush: f64,
 }
 
 struct DecodeState {
@@ -936,9 +979,15 @@ struct DecodeState {
 struct Counters {
     acks_on: bool,
     peer_harq: bool,
+    peer_rest: bool,
+    peer_wide: bool,
     n_delivered: u64,
     n_recovered: u64,
+    n_rebuilt: u64,
     n_nacks: u64,
+    symbols_in: u64,
+    use_got: u64,
+    use_of: u64,
 }
 
 pub struct TsubasaLink {
@@ -963,6 +1012,8 @@ impl TsubasaLink {
     const HARQ_MIN_WAIT: Duration = Duration::from_millis(60);
     const NACK_SCAN_MAX: usize = 64;
     const NACK_PER_FRAME: usize = 32;
+    const WIDE_GEN: usize = 128;
+    const BUSY_AT: f64 = 16.0;
 
     pub fn new(
         session: TsubasaSession,
@@ -1008,6 +1059,8 @@ impl TsubasaLink {
                 n_sources_sealed: 0,
                 n_repairs_made: 0,
                 n_answered: 0,
+                since_flush: 0,
+                per_flush: 0.0,
             }),
             decode: Mutex::new(DecodeState {
                 reassembler: Reassembler::new(512),
@@ -1018,6 +1071,7 @@ impl TsubasaLink {
                 PathRecv {
                     high: 0,
                     high_at: now,
+                    data_at: None,
                     pkts: 0,
                     bytes: 0,
                     owed: false,
@@ -1038,6 +1092,36 @@ impl TsubasaLink {
 
     pub fn has_capability(&self, cap: u64) -> bool {
         self.session.has_capability(cap)
+    }
+
+    pub fn peer_announced(&self, cap: u64) -> bool {
+        self.session.peer_announced(cap)
+    }
+
+    pub fn is_path_usable(&self, path: u8) -> bool {
+        self.path_set.is_path_usable(path, Instant::now())
+    }
+
+    pub fn arrived(&self) -> (u64, u64) {
+        if self.is_multipath() {
+            let ct = self.counters.lock();
+            if ct.use_of > 0 {
+                return (ct.use_got, ct.use_of);
+            }
+        }
+        self.session.arrived()
+    }
+
+    pub fn symbols_arrived(&self) -> u64 {
+        self.counters.lock().symbols_in
+    }
+
+    pub fn rebuilt_count(&self) -> u64 {
+        self.counters.lock().n_rebuilt
+    }
+
+    pub fn resting(&self) -> bool {
+        self.counters.lock().peer_rest
     }
 
     fn stream_params(&self) -> SizingParams {
@@ -1069,6 +1153,26 @@ impl TsubasaLink {
         let plain = FrameCodec::build_stream(token, pkt, chunks[0].pad_to)?;
         self.path_set.note_data_activity(Instant::now());
         Ok(self.seal_on(self.path_set.pick_steady(), &plain))
+    }
+
+    /// Seals a stream-layer packet onto `preferred_path` (4-path per-flow sharding),
+    /// automatically falling back to `pick_steady()` if `preferred_path` is closed or dead.
+    pub fn encode_stream_on(
+        &self,
+        preferred_path: u8,
+        token: u32,
+        pkt: &[u8],
+    ) -> Result<Vec<u8>, FrameError> {
+        let p = self.stream_params();
+        let chunks = p.plan(pkt.len()).map_err(|_| FrameError::OutOfBounds)?;
+        if chunks.len() != 1 || chunks[0].is_frag {
+            return Err(FrameError::OutOfBounds);
+        }
+        let plain = FrameCodec::build_stream(token, pkt, chunks[0].pad_to)?;
+        let now = Instant::now();
+        self.path_set.note_data_activity(now);
+        let chosen = self.path_set.resolve_stream_path(preferred_path, now);
+        Ok(self.seal_on(chosen, &plain))
     }
 
     pub fn all_paths_dead(&self) -> bool {
@@ -1326,8 +1430,31 @@ impl TsubasaLink {
             return Ok(inners.iter().map(|f| self.seal(f)).collect());
         }
 
+        let (peer_rest, peer_wide) = {
+            let ct = self.counters.lock();
+            (ct.peer_rest, ct.peer_wide)
+        };
+
+        let mut use_fec = true;
+        let mut gen_limit = 0usize;
+        {
+            let mut st = self.send.lock();
+            st.since_flush += inners.len();
+            if peer_wide {
+                if st.per_flush >= Self::BUSY_AT {
+                    gen_limit = Self::WIDE_GEN.max(st.max_gen);
+                } else if peer_rest {
+                    use_fec = st.enc.as_ref().is_some_and(|e| e.pending() > 0);
+                }
+            }
+        }
+        if !use_fec {
+            return Ok(inners.iter().map(|f| self.seal(f)).collect());
+        }
+
         let plains = {
             let mut st = self.send.lock();
+            let limit = if gen_limit == 0 { st.max_gen } else { gen_limit };
             let mut out = Vec::with_capacity(inners.len() + 1);
             for f in inners {
                 let Some(enc) = st.enc.as_mut() else {
@@ -1341,7 +1468,7 @@ impl TsubasaLink {
                     out.push(FrameCodec::build_fec_data(gen, idx as u16, &f));
                 }
                 let pending = st.enc.as_ref().map_or(0, |e| e.pending());
-                if pending >= st.max_gen {
+                if pending >= limit {
                     let items = Self::close_gen_locked(&mut st);
                     out.extend(Self::dispatch_repair_plains_locked(&mut st, items, ps));
                 }
@@ -1358,6 +1485,8 @@ impl TsubasaLink {
         }
         let plains = {
             let mut st = self.send.lock();
+            st.per_flush += ((st.since_flush as f64) - st.per_flush) / 4.0;
+            st.since_flush = 0;
             if st.enc.is_none() {
                 return Vec::new();
             }
@@ -1432,6 +1561,40 @@ impl TsubasaLink {
         let red = redundancy.min(0xFFFF) as u16;
         let q16 = Self::loss_ppm_to_q16(loss_ppm);
         self.seal(&FrameCodec::build_fec_cfg(red, q16, flags, 0))
+    }
+
+    pub fn encode_fec_wide(&self, redundancy: usize, loss_ppm: usize) -> Vec<u8> {
+        let harq_on = self.send.lock().harq_on;
+        let mut flags = FrameCodec::FEC_CFG_WIDE;
+        if harq_on {
+            flags |= FrameCodec::FEC_CFG_HARQ;
+        }
+        let red = redundancy.min(0xFFFF) as u16;
+        let q16 = Self::loss_ppm_to_q16(loss_ppm);
+        self.seal(&FrameCodec::build_fec_cfg(red, q16, flags, 0))
+    }
+
+    pub fn encode_fec_rest(&self, redundancy: usize) -> Vec<u8> {
+        let harq_on = self.send.lock().harq_on;
+        let mut flags = FrameCodec::FEC_CFG_REST;
+        if harq_on {
+            flags |= FrameCodec::FEC_CFG_HARQ;
+        }
+        let red = redundancy.min(0xFFFF) as u16;
+        self.seal(&FrameCodec::build_fec_cfg(red, 0, flags, 0))
+    }
+
+    pub fn encode_fec_keep(&self, least: usize, wide: bool) -> Vec<u8> {
+        let harq_on = self.send.lock().harq_on;
+        let mut flags = FrameCodec::FEC_CFG_KEEP;
+        if wide {
+            flags |= FrameCodec::FEC_CFG_WIDE;
+        }
+        if harq_on {
+            flags |= FrameCodec::FEC_CFG_HARQ;
+        }
+        let red = least.min(0xFFFF) as u16;
+        self.seal(&FrameCodec::build_fec_cfg(red, 0, flags, 0))
     }
 
     pub fn encode_probe_req(&self, gen: u32, specs: &[ProbeSpec]) -> Result<Vec<u8>, FrameError> {
@@ -1602,10 +1765,31 @@ impl TsubasaLink {
             ]);
             let now = Instant::now();
             let is_ack = parsed.as_ref().is_some_and(|f| f.frame_type == FrameType::Ack);
+            let is_traffic = parsed.as_ref().is_some_and(|f| {
+                matches!(
+                    f.frame_type,
+                    FrameType::Data
+                        | FrameType::Frag
+                        | FrameType::FecData
+                        | FrameType::FecDataR
+                        | FrameType::FecRepair
+                        | FrameType::Stream
+                )
+            });
+            let multi = self.is_multipath();
+            let mut count_traffic_path = false;
+            let mut ahead = 0u64;
             {
                 let mut paths = self.recv.lock();
                 let p = &mut paths[pk.path as usize];
                 if p.pkts == 0 || ctr > p.high {
+                    ahead = if p.pkts > 0 {
+                        TsubasaPacketHeader::parse(ctr)
+                            .number
+                            .saturating_sub(TsubasaPacketHeader::parse(p.high).number)
+                    } else {
+                        1
+                    };
                     p.high = ctr;
                     p.high_at = now;
                 }
@@ -1614,20 +1798,27 @@ impl TsubasaLink {
                 if !is_ack {
                     p.owed = true;
                 }
+                if multi {
+                    if is_traffic {
+                        p.data_at = Some(now);
+                    }
+                    if p.data_at
+                        .is_some_and(|t| now.saturating_duration_since(t).as_secs_f64() < PathSet::BUSY_FOR_S)
+                    {
+                        count_traffic_path = true;
+                    }
+                }
+            }
+            if count_traffic_path {
+                let mut ct = self.counters.lock();
+                ct.use_got = ct.use_got.wrapping_add(1);
+                ct.use_of = ct.use_of.wrapping_add(ahead);
             }
             if self.path_set.path_heard(pk.path) {
                 self.enable_acks();
             }
-            if let Some(ref f) = parsed {
-                match f.frame_type {
-                    FrameType::Data
-                    | FrameType::Frag
-                    | FrameType::FecData
-                    | FrameType::FecDataR
-                    | FrameType::FecRepair
-                    | FrameType::Stream => self.path_set.note_data_activity(now),
-                    _ => {}
-                }
+            if is_traffic {
+                self.path_set.note_data_activity(now);
             }
         }
 
@@ -1656,7 +1847,21 @@ impl TsubasaLink {
                 max_wire: f.max_wire as usize,
             }],
             FrameType::FecCfg => {
-                self.counters.lock().peer_harq = (f.fec_flags & FrameCodec::FEC_CFG_HARQ) != 0;
+                {
+                    let mut ct = self.counters.lock();
+                    ct.peer_harq = (f.fec_flags & FrameCodec::FEC_CFG_HARQ) != 0;
+                    ct.peer_rest = (f.fec_flags & FrameCodec::FEC_CFG_REST) != 0;
+                    ct.peer_wide =
+                        (f.fec_flags & (FrameCodec::FEC_CFG_REST | FrameCodec::FEC_CFG_WIDE)) != 0;
+                }
+                if (f.fec_flags & FrameCodec::FEC_CFG_KEEP) != 0 {
+                    let mut st = self.send.lock();
+                    let least = (f.redundancy as usize).min(st.max_gen);
+                    if st.redundancy < least {
+                        st.redundancy = least;
+                    }
+                    return Vec::new();
+                }
                 vec![LinkEvent::FecCfg {
                     redundancy: f.redundancy as usize,
                     loss_ppm: Self::loss_q16_to_ppm(f.fec_loss_q16),
@@ -1700,16 +1905,24 @@ impl TsubasaLink {
                 if (f.fec_idx as usize) >= MAX_GEN_K {
                     return Vec::new();
                 }
+                self.counters.lock().symbols_in += 1;
                 let syms = dst
                     .dec
                     .as_mut()
                     .unwrap()
                     .add_source(f.fec_gen, f.fec_idx as usize, &f.data);
                 let mut out = Vec::new();
+                let mut rebuilt_n = 0u64;
                 for r in syms {
+                    if r.reconstructed {
+                        rebuilt_n += 1;
+                    }
                     let evs = Self::route_inner(&r.payload, &mut dst.reassembler);
                     self.tally(&evs, r.reconstructed);
                     out.extend(evs);
+                }
+                if rebuilt_n > 0 {
+                    self.counters.lock().n_rebuilt += rebuilt_n;
                 }
                 out
             }
@@ -1718,6 +1931,7 @@ impl TsubasaLink {
                 if dst.dec.is_none() || (f.fec_k as usize) > MAX_GEN_K {
                     return Vec::new();
                 }
+                self.counters.lock().symbols_in += 1;
                 let meta = RepairMeta {
                     gen: f.fec_gen,
                     k: f.fec_k,
@@ -1727,10 +1941,17 @@ impl TsubasaLink {
                 };
                 let syms = dst.dec.as_mut().unwrap().add_repair(meta, &f.data);
                 let mut out = Vec::new();
+                let mut rebuilt_n = 0u64;
                 for r in syms {
+                    if r.reconstructed {
+                        rebuilt_n += 1;
+                    }
                     let evs = Self::route_inner(&r.payload, &mut dst.reassembler);
                     self.tally(&evs, r.reconstructed);
                     out.extend(evs);
+                }
+                if rebuilt_n > 0 {
+                    self.counters.lock().n_rebuilt += rebuilt_n;
                 }
                 out
             }
@@ -1744,13 +1965,18 @@ impl TsubasaLink {
                 if (f.fec_idx as usize) >= MAX_GEN_K || (f.fec_k as usize) > MAX_GEN_K {
                     return Vec::new();
                 }
+                self.counters.lock().symbols_in += 2;
                 let mut out = Vec::new();
+                let mut rebuilt_n = 0u64;
                 let s1 = dst
                     .dec
                     .as_mut()
                     .unwrap()
                     .add_source(f.fec_gen, f.fec_idx as usize, &f.data);
                 for r in s1 {
+                    if r.reconstructed {
+                        rebuilt_n += 1;
+                    }
                     let evs = Self::route_inner(&r.payload, &mut dst.reassembler);
                     self.tally(&evs, r.reconstructed);
                     out.extend(evs);
@@ -1764,9 +1990,15 @@ impl TsubasaLink {
                 };
                 let s2 = dst.dec.as_mut().unwrap().add_repair(meta, &f.repair);
                 for r in s2 {
+                    if r.reconstructed {
+                        rebuilt_n += 1;
+                    }
                     let evs = Self::route_inner(&r.payload, &mut dst.reassembler);
                     self.tally(&evs, r.reconstructed);
                     out.extend(evs);
+                }
+                if rebuilt_n > 0 {
+                    self.counters.lock().n_rebuilt += rebuilt_n;
                 }
                 out
             }
@@ -1774,7 +2006,7 @@ impl TsubasaLink {
                 token: f.token,
                 data: f.data,
             }],
-            FrameType::Status | FrameType::Kem => Vec::new(),
+            FrameType::Status | FrameType::Kem | FrameType::Ports => Vec::new(),
         }
     }
 
@@ -2012,7 +2244,7 @@ pub struct SizeWindowCalibrator {
 impl SizeWindowCalibrator {
     const REPEAT_COUNT: u8 = 3;
     const ROUND_TIMEOUT: Duration = Duration::from_millis(600);
-    const INITIAL_DELAY: Duration = Duration::from_secs(2);
+    const INITIAL_DELAY: Duration = Duration::from_millis(300);
     const INTERVAL: Duration = Duration::from_secs(300);
     const RETRY_AFTER: Duration = Duration::from_secs(15);
     const ASK_ATTEMPTS: usize = 8;
@@ -2074,7 +2306,7 @@ impl SizeWindowCalibrator {
         log: Arc<dyn Fn(String) + Send + Sync>,
     ) {
         rt.spawn(async move {
-            if !self.sleep_or_stop(Self::INITIAL_DELAY).await {
+            if !self.sleep_or_stop(jittered_duration(Self::INITIAL_DELAY)).await {
                 return;
             }
             let mut retry = Self::RETRY_AFTER;
@@ -2090,7 +2322,7 @@ impl SizeWindowCalibrator {
                     wait = retry.min(wait);
                     retry = (retry * 2).min(Self::INTERVAL);
                 }
-                if !self.sleep_or_stop(wait).await {
+                if !self.sleep_or_stop(jittered_duration(wait)).await {
                     return;
                 }
             }

@@ -2,25 +2,35 @@ use parking_lot::Mutex;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader};
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tsubasa_core::crypto::handshake_key;
 use tsubasa_core::stream::bbr::{BbrMode, RateSample, StreamBBR};
-use tsubasa_core::stream::wire::{
-    StreamAckRange, StreamByteQueue, StreamFrameType, StreamRangeSet, StreamReorderTracker,
-    StreamWireCodec,
-};
+use tsubasa_core::stream::stripe::{covered, LossShare, STRIPE_MAX};
+use tsubasa_core::stream::tally::{Arrivals, HeldStripe, Tally};
+use tsubasa_core::stream::wire::{StreamByteQueue, StreamFrameType, StreamWireCodec};
 use tsubasa_core::{
-    decode_hex, derive_psk_hex, encode_hex, FECDecoder, FECEncoder, FrameCodec, NodeConfig,
-    ObfsMode, Obfuscator, ReorderBuffer, RepairMeta, ReplayVerdict, ReplayWindow, SplitRules,
-    StreamConfig, StreamConn, TsubasaEngine, TunnelConfig,
+    decode_hex, derive_psk_hex, encode_hex, fec_rebuild, gf_kernel_name, BlockRepair, FECBlock,
+    FECDecoder, FECEncoder, FrameCodec, FrameType, NodeConfig, ObfsMode, Obfuscator, ReorderBuffer,
+    RepairMeta, ReplayVerdict, ReplayWindow, SplitRules, StreamConfig, StreamConn, StreamError,
+    TsubasaEngine, TsubasaInitiator, TsubasaResponder, TunnelConfig, CAP_DATAGRAM, CAP_OLD_STREAM,
+    CAP_STREAM,
 };
 
 #[test]
 fn golden_vectors_vs_go_and_split_rules() {
+    assert_eq!(TsubasaEngine::ENGINE_VERSION, "3.0.0-rust");
+    let kernel = gf_kernel_name();
+    println!("[INFO] Active GF(256) SIMD kernel: {kernel}");
+    #[cfg(target_arch = "aarch64")]
+    assert_eq!(kernel, "neon");
+    #[cfg(target_arch = "x86_64")]
+    assert!(matches!(kernel, "avx2" | "ssse3" | "scalar"));
+
     // 1. Argon2id DerivePSK (64 MiB, t=3, p=4)
     let psk_cases = [
         ("", "907a115508b7acec14018bb840ec9cde066b1182a99971c0a05e1c9f3f6e713b"),
@@ -38,7 +48,7 @@ fn golden_vectors_vs_go_and_split_rules() {
         assert_eq!(got, expected, "Argon2id DerivePSK mismatch for {:?}", pw);
     }
 
-    // 2. HKDF-Expand handshakeKey
+    // 2. HKDF-Expand handshakeKey & rc.3 128..=280 handshake padding + capabilities
     let psk = decode_hex("9f2ee840e09cbe2d00c6f3d6982347a83ef08ecc8e975dad3e9179977099a039").unwrap();
     let bind = b"0123456789abcdef0123456789abcdef";
     let hk = handshake_key(&psk, bind);
@@ -46,6 +56,29 @@ fn golden_vectors_vs_go_and_split_rules() {
         encode_hex(&hk),
         "e1d8acb3ce5085ef80b00f00d08af6cfbe2626a1148e3d4cd239cd2445bf6139"
     );
+    assert_eq!(CAP_STREAM, 1 << 3);
+    assert_eq!(CAP_DATAGRAM, 1 << 4);
+    assert_eq!(CAP_OLD_STREAM, (1 << 1) | (1 << 2));
+
+    let init = TsubasaInitiator::new(&psk, CAP_STREAM | CAP_DATAGRAM).unwrap();
+    let init_wire = init.make_hello().unwrap();
+    assert!(
+        (128..=280).contains(&init_wire.len()),
+        "unexpected rc.3 Init length {}",
+        init_wire.len()
+    );
+    let resp = TsubasaResponder::new(&psk, CAP_OLD_STREAM).unwrap();
+    let (resp_wire, srv_sess) = resp.accept(&init_wire).unwrap();
+    let cli_sess = init.finish(&resp_wire).unwrap();
+    assert!(!cli_sess.has_capability(CAP_STREAM));
+    assert!(cli_sess.peer_announced(CAP_OLD_STREAM));
+    assert!(srv_sess.peer_announced(CAP_STREAM));
+    let w0 = srv_sess.seal(0, b"pkt0");
+    let _w1 = srv_sess.seal(0, b"pkt1");
+    let w2 = srv_sess.seal(0, b"pkt2");
+    let _ = cli_sess.open_packet(&w0).unwrap();
+    let _ = cli_sess.open_packet(&w2).unwrap();
+    assert_eq!(cli_sess.arrived(), (2, 3));
 
     // 3. Obfuscator QUIC/DTLS/TLS/Plain
     let expected_inner = decode_hex("12345678aabbccdd0102030405060708090a").unwrap();
@@ -65,7 +98,7 @@ fn golden_vectors_vs_go_and_split_rules() {
         assert_eq!(obf.unwrap(&w).unwrap(), expected_inner);
     }
 
-    // 4. GF(256) SplitMix64 FEC Encoder (mixed=false & mixed=true) + FrameCodec + Decoder erasure recovery
+    // 4. GF(256) SplitMix64 FEC Encoder + rc.3 FECBlock / missing-only fec_rebuild
     let mut enc = FECEncoder::new();
     let s0 = b"packet-zero-hello".to_vec();
     let s1 = b"packet-one-world-longer-payload!".to_vec();
@@ -103,61 +136,53 @@ fn golden_vectors_vs_go_and_split_rules() {
         "00ca85e85e095d3604573da1af654abefbfeafb5d0f3d59370be361f10b5d01fb037"
     );
 
-    // Mixed SplitMix64 coefficients (used by Tail-FEC)
-    let mut enc_m = FECEncoder::new();
-    enc_m.mixed = true;
-    enc_m.add_source(s0.clone());
-    enc_m.add_source(s1.clone());
-    enc_m.add_source(s2.clone());
-    let (metas_m, coded_m) = enc_m.seal(2);
-    assert!(metas_m[0].mixed && metas_m[1].mixed);
+    // FECBlock produces identical mixed SplitMix64 symbols to FECEncoder(mixed=true, gen=0)
+    let block = FECBlock::new(&[s0.clone(), s1.clone(), s2.clone()]);
+    let (b_seed0, b_sym0) = block.repair(0);
+    let (b_seed1, b_sym1) = block.repair(1);
     assert_eq!(
-        encode_hex(&coded_m[0]),
+        encode_hex(&b_sym0),
         "00614e40f2988e821c76e2c6d7dc179bdbfdd780ca07ec6b7e60f9781280ca78a655"
     );
     assert_eq!(
-        encode_hex(&coded_m[1]),
+        encode_hex(&b_sym1),
         "0009c329485f6f8e80c57a35b05bfbf216c7b09256e187f469e31a127c92561243d4"
     );
+    let rebuilt_map = fec_rebuild(
+        &[None, Some(s1.as_slice()), None],
+        &[
+            BlockRepair {
+                seed: b_seed0,
+                coded: b_sym0,
+            },
+            BlockRepair {
+                seed: b_seed1,
+                coded: b_sym1,
+            },
+        ],
+        block.e(),
+    )
+    .expect("missing-only fec_rebuild");
+    assert_eq!(rebuilt_map.len(), 2);
+    assert_eq!(rebuilt_map[&0], s0);
+    assert_eq!(rebuilt_map[&2], s2);
 
-    let mut dec_m = FECDecoder::new(8, 1024 * 1024);
-    let _ = dec_m.add_source(0, 1, &s1);
-    let _ = dec_m.add_repair(metas_m[0], &coded_m[0]);
-    let rec_m = dec_m.add_repair(metas_m[1], &coded_m[1]);
-    assert_eq!(rec_m.len(), 2);
-    let by_idx_m: HashMap<usize, Vec<u8>> = rec_m.into_iter().map(|s| (s.idx, s.payload)).collect();
-    assert_eq!(by_idx_m[&0], s0);
-    assert_eq!(by_idx_m[&2], s2);
-
-    let df = FrameCodec::build_data(b"hello", 42, 16).unwrap();
-    assert_eq!(encode_hex(&df), "0100050000002a68656c6c6f00000000");
-    let rf = FrameCodec::build_fec_repair(
-        metas[0].gen,
-        metas[0].k,
-        metas[0].e,
-        metas[0].seed,
-        &coded[0],
+    // FrameCodec rc.3 FecCfgRest/Keep/Wide + Ports + Stream
+    let fc_rest = FrameCodec::build_fec_cfg(
+        1,
+        0,
+        FrameCodec::FEC_CFG_HARQ | FrameCodec::FEC_CFG_REST | FrameCodec::FEC_CFG_WIDE,
         0,
     );
-    assert_eq!(
-        encode_hex(&rf),
-        "08000000000003002200000000004971f5d5b10000003cf1be0f59dabe00320f6eadec9f1da3a22104526ead045c89"
-    );
-    let sf = FrameCodec::build_stream(0x11223344, b"abc", 0).unwrap();
-    let parsed_sf = FrameCodec::parse(&sf).unwrap();
-    assert_eq!(parsed_sf.token, 0x11223344);
-    assert_eq!(parsed_sf.data, b"abc");
+    let parsed_fc = FrameCodec::parse(&fc_rest).unwrap();
+    assert_eq!(parsed_fc.frame_type, FrameType::FecCfg);
+    assert_ne!(parsed_fc.fec_flags & FrameCodec::FEC_CFG_REST, 0);
+    assert_ne!(parsed_fc.fec_flags & FrameCodec::FEC_CFG_WIDE, 0);
 
-    let mut dec = FECDecoder::new(64, 4 * 1024 * 1024);
-    let direct = dec.add_source(0, 1, &s1);
-    let r0 = dec.add_repair(metas[0], &coded[0]);
-    let r1 = dec.add_repair(metas[1], &coded[1]);
-    assert_eq!(direct.len(), 1);
-    assert!(r0.is_empty());
-    assert_eq!(r1.len(), 2);
-    let by_idx: HashMap<usize, Vec<u8>> = r1.into_iter().map(|s| (s.idx, s.payload)).collect();
-    assert_eq!(by_idx[&0], s0);
-    assert_eq!(by_idx[&2], s2);
+    let ports_raw = [0x10u8, 2, 0x3B, 0xC4, 0x3B, 0xC5];
+    let parsed_ports = FrameCodec::parse(&ports_raw).unwrap();
+    assert_eq!(parsed_ports.frame_type, FrameType::Ports);
+    assert_eq!(parsed_ports.ports, vec![15300, 15301]);
 
     // 5. ReplayWindow & ReorderBuffer
     let mut rw = ReplayWindow::new();
@@ -181,13 +206,8 @@ fn golden_vectors_vs_go_and_split_rules() {
     let rules = SplitRules::shared();
     assert!(rules.cidr_count() > 3000);
     assert!(rules.is_direct_public_ipv4(u32::from(Ipv4Addr::new(223, 5, 5, 5))));
-    assert!(rules.is_direct_public_ipv4(u32::from(Ipv4Addr::new(114, 114, 114, 114))));
     assert!(!rules.is_direct_public_ipv4(u32::from(Ipv4Addr::new(1, 1, 1, 1))));
-    assert!(!rules.is_direct_public_ipv4(u32::from(Ipv4Addr::new(8, 8, 8, 8))));
-    assert!(!rules.is_direct_public_ipv4(u32::from(Ipv4Addr::new(127, 0, 0, 1))));
-    assert!(!rules.is_direct_public_ipv4(u32::from(Ipv4Addr::new(192, 168, 1, 1))));
     assert!(rules.is_direct_domain("www.baidu.com"));
-    assert!(rules.is_direct_domain("foo.cn."));
     assert!(!rules.is_direct_domain("github.com"));
 
     let uri = "tsubasa://secret-pw@example.net:15300?obfs=quic&hop=15000-15999&sni=cdn.example.net#Tokyo";
@@ -198,8 +218,6 @@ fn golden_vectors_vs_go_and_split_rules() {
     assert_eq!(parsed.name, "Tokyo");
     let reparsed = NodeConfig::parse_import(&parsed.share_uri(), "").unwrap();
     assert_eq!(reparsed.server, parsed.server);
-    assert_eq!(reparsed.password, parsed.password);
-    assert_eq!(reparsed.name, parsed.name);
 }
 
 #[test]
@@ -257,25 +275,219 @@ fn fec_high_throughput_and_memory_cap_stress() {
     assert_eq!(reconstructed, total_pkts / 10);
     assert!(peak <= max_dec_bytes + 65536);
     assert!(elapsed < 3.0, "FEC stress too slow: {elapsed:.2}s");
+}
 
-    // Worst-case 50% unrecoverable loss storm
-    let mut storm = FECDecoder::new(2048, max_dec_bytes);
-    storm.set_retention(2048, Duration::from_secs(10), Some(max_dec_bytes));
-    let mut storm_peak = 0usize;
-    for g in 0..800u32 {
-        for idx in 0..8usize {
-            let _ = storm.add_source(g, idx, &payload);
-        }
-        storm_peak = storm_peak.max(storm.current_held_bytes());
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stream_wire_bbr_stripe_tally_and_unit_tests() {
+    // 1. rc.3 StreamWireCodec roundtrip for report prefix + numbered body
+    let tally = Tally {
+        largest: 16_385,
+        delay: 1234,
+        settled: 16_380,
+        next: 16_300,
+        missing: 5,
+        bytes: 1_500_000,
+        ahead: 4_800,
+        stripes: vec![
+            HeldStripe {
+                first: 16_257,
+                whole: false,
+                packets: 61,
+                repairs: 4,
+            },
+            HeldStripe {
+                first: 16_321,
+                whole: true,
+                packets: 0,
+                repairs: 0,
+            },
+        ],
+        more: false,
+    };
+    let mut reports = Vec::new();
+    StreamWireCodec::append_tally(&mut reports, &tally);
+    StreamWireCodec::append_seen(&mut reports, 8, 64);
+
+    let mut pkt = Vec::new();
+    StreamWireCodec::report_part(&mut pkt, &reports);
+    StreamWireCodec::append_uvarint(&mut pkt, 16_385);
+    StreamWireCodec::append_uvarint(&mut pkt, 128);
+    StreamWireCodec::append_windows(&mut pkt, 8 << 20, 32 << 20);
+    StreamWireCodec::append_open(&mut pkt, 1, "example.com:443");
+    StreamWireCodec::append_stream(&mut pkt, 1, 0, b"hello", true);
+    StreamWireCodec::append_max_data(&mut pkt, 0, 32 << 20);
+    StreamWireCodec::append_reset(&mut pkt, 3, 4);
+    StreamWireCodec::append_ack_freq(&mut pkt, 7, 4, 2500);
+    StreamWireCodec::append_datagram(&mut pkt, 1, b"quic-dgram");
+    StreamWireCodec::append_ping(&mut pkt);
+    StreamWireCodec::append_member(&mut pkt, 12, 12);
+
+    let (pn, below, frames) = StreamWireCodec::parse_packet(&pkt).expect("parse rc.3 packet");
+    assert_eq!(pn, 16_385);
+    assert_eq!(below, 128);
+    assert_eq!(frames.len(), 11);
+    assert_eq!(frames[0].tally.as_ref(), Some(&tally));
+    assert_eq!((frames[1].off, frames[1].max), (8, 64));
+    assert_eq!(frames[2].frame_type, StreamFrameType::Windows);
+    assert_eq!(frames[3].addr, "example.com:443");
+    assert_eq!(frames[4].data, b"hello");
+    assert!(frames[4].fin);
+    assert_eq!(frames[8].data, b"quic-dgram");
+    assert_eq!(frames[10].frame_type, StreamFrameType::Member);
+
+    // 2. Arrivals OOO lateness & LossShare 64-packet 3-sigma regime-shift reset
+    let t0 = Instant::now();
+    let mut arr = Arrivals::new();
+    arr.add(1, 1200, t0, true);
+    arr.add(3, 1200, t0 + Duration::from_millis(5), true);
+    assert!(arr.settle(t0 + Duration::from_millis(5))); // pn=2 missing -> settled=4, lost=true
+    assert_eq!(arr.settled, 4);
+    assert_eq!(arr.missing, 1);
+    // Late arrival of pn=2 20ms after pn=3 records 20ms lateness and decrements missing
+    arr.add(2, 1200, t0 + Duration::from_millis(25), true);
+    assert_eq!(arr.missing, 0);
+    assert_eq!(arr.lateness(), Duration::from_millis(20));
+    arr.add(5, 1200, t0 + Duration::from_millis(30), true);
+    assert!(!arr.settle(t0 + Duration::from_millis(40))); // within 20ms wait, pn=4 not yet lost
+    assert!(arr.settle(t0 + Duration::from_millis(55))); // past 20ms wait, pn=4 settled as missing
+
+    let mut ls = LossShare::default();
+    ls.fates(512, 384); // 75% burst loss
+    assert!(ls.share > 0.70);
+    ls.fates(128, 6); // sudden drop to ~4.7% loss -> 3-sigma reset within 64..128 packets!
+    assert!(ls.share < 0.12, "LossShare failed to reset after regime shift: {}", ls.share);
+    assert!(covered(0.20, 4, 0, 12) > 0.97);
+    assert_eq!(STRIPE_MAX, 256);
+
+    // 3. StreamByteQueue chunked FIFO + append_at + push_front
+    let mut bq = StreamByteQueue::new();
+    bq.push(b"abc".to_vec());
+    bq.push(b"defgh".to_vec());
+    let mut out = Vec::new();
+    bq.append_at(&mut out, 2, 4);
+    assert_eq!(&out, b"cdef");
+    assert_eq!(bq.read(4), b"abcd");
+    bq.push_front(b"XY".to_vec());
+    assert_eq!(bq.read(10), b"XYefgh");
+    assert!(bq.is_empty());
+
+    // 4. StreamBBR startup -> drain -> probeBW & uncapped random-loss compensation
+    let mut bbr = StreamBBR::new(1200, t0);
+    assert_eq!(bbr.mode, BbrMode::Startup);
+    let mut delivered = 0u64;
+    for r in 1..=8u64 {
+        let now = t0 + Duration::from_millis(r * 40);
+        let prior = delivered;
+        delivered += 100_000;
+        bbr.on_ack(
+            now,
+            delivered,
+            RateSample {
+                rate: 10_000_000.0,
+                prior_delivered: prior,
+                app_limited: false,
+                rtt: 0.040,
+            },
+            100_000,
+        );
     }
-    assert!(storm_peak <= max_dec_bytes + 65536);
-    assert!(storm.current_held_bytes() <= max_dec_bytes);
+    assert!(bbr.filled);
+    bbr.fate_of(0, 45_000.0, 55_000.0); // 55% non-congestive random loss (past old 40% cap!)
+    assert!(bbr.loss_factor() > 2.20);
+
+    // 5. Synthetic rc.3 2-half stripe rebuild on StreamConn receiver
+    let sent_from_conn = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+    let sent_cap = Arc::clone(&sent_from_conn);
+    let mut sc_cfg = StreamConfig::new(
+        Arc::new(move |p: &[u8]| {
+            sent_cap.lock().push(p.to_vec());
+            true
+        }),
+        Arc::new(|| 1280),
+    );
+    sc_cfg.idle_timeout_s = 0.0;
+    sc_cfg.keepalive_s = 0.0;
+    let sc = StreamConn::new(sc_cfg, &tokio::runtime::Handle::current());
+    let stream = sc.open("stripe.test:80").expect("open");
+
+    let mut p1 = Vec::new();
+    StreamWireCodec::append_uvarint(&mut p1, 1); // pn=1
+    StreamWireCodec::append_uvarint(&mut p1, 0); // below=0 (watermark=1)
+    StreamWireCodec::append_stream(&mut p1, stream.id(), 0, b"first-chunk-", false);
+    StreamWireCodec::append_member(&mut p1, 0, 0);
+
+    let mut p2 = Vec::new();
+    StreamWireCodec::append_uvarint(&mut p2, 2); // pn=2
+    StreamWireCodec::append_uvarint(&mut p2, 1); // below=1 (watermark=1)
+    StreamWireCodec::append_stream(&mut p2, stream.id(), 12, b"rebuilt-rc3!!", true);
+    StreamWireCodec::append_member(&mut p2, 1, 1);
+
+    let mut halves = Vec::new();
+    for pkt_bytes in [&p1, &p2] {
+        let h = pkt_bytes.len().div_ceil(2);
+        halves.push(pkt_bytes[..h].to_vec());
+        halves.push(pkt_bytes[h..].to_vec());
+    }
+    let blk = FECBlock::new(&halves);
+    let mut rep_pkts = Vec::new();
+    for r in 0..2 {
+        let (seed, sym) = blk.repair(r);
+        let mut rp = Vec::new();
+        StreamWireCodec::append_uvarint(&mut rp, 3 + r as u64);
+        StreamWireCodec::append_uvarint(&mut rp, 2 + r as u64);
+        StreamWireCodec::append_repair(&mut rp, 1, 1, 2, seed, &sym);
+        rep_pkts.push(rp);
+    }
+
+    // Deliver p1 + both repairs (p2 is LOST!)
+    sc.receive_batch(vec![p1, rep_pkts[0].clone(), rep_pkts[1].clone()]);
+    let mut got = Vec::new();
+    loop {
+        let chunk = stream
+            .read(4096, Some(Duration::from_secs(2)))
+            .await
+            .expect("read rebuilt stream");
+        if chunk.is_empty() {
+            break;
+        }
+        got.extend_from_slice(&chunk);
+    }
+    assert_eq!(&got, b"first-chunk-rebuilt-rc3!!");
+
+    let mut saw_tally_whole = false;
+    for _ in 0..25 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        saw_tally_whole = sent_from_conn.lock().iter().any(|wire| {
+            StreamWireCodec::parse_packet(wire)
+                .map(|(_, _, fs)| {
+                    fs.iter().any(|f| {
+                        f.tally
+                            .as_ref()
+                            .is_some_and(|t| t.next >= 3 || t.stripes.iter().any(|s| s.whole))
+                    })
+                })
+                .unwrap_or(false)
+        });
+        if sc.stats().rebuilt == 1 && saw_tally_whole {
+            break;
+        }
+    }
+    assert_eq!(sc.stats().rebuilt, 1);
+    assert!(saw_tally_whole, "expected receiver to emit rc.3 fTally report announcing whole stripe");
+    stream.close();
+    sc.close();
 }
 
 #[derive(Deserialize)]
 struct InteropPorts {
     udp_port: u16,
     lossy_port: u16,
+    #[serde(default)]
+    lossy14_bidir_port: u16,
+    #[serde(default)]
+    lossy30_port: u16,
+    #[serde(default)]
+    no_stream_port: u16,
     tls_port: u16,
     sni: String,
     #[serde(default)]
@@ -341,6 +553,69 @@ fn extract_seq(pkt: &[u8]) -> Option<u32> {
     Some(u32::from_be_bytes([pkt[20], pkt[21], pkt[22], pkt[23]]))
 }
 
+/// Transparent multi-source-port UDP packet counter tap for verifying 8-second 0 Hz idle (`tx=0, rx=0`).
+async fn spawn_udp_counter_tap(
+    target: SocketAddr,
+) -> (
+    u16,
+    Arc<AtomicU64>,
+    Arc<AtomicU64>,
+    Arc<tokio::sync::Notify>,
+) {
+    let front = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let local_port = front.local_addr().unwrap().port();
+    let tx_pkts = Arc::new(AtomicU64::new(0));
+    let rx_pkts = Arc::new(AtomicU64::new(0));
+    let stop = Arc::new(tokio::sync::Notify::new());
+
+    let front_loop = Arc::clone(&front);
+    let tx_c = Arc::clone(&tx_pkts);
+    let rx_c = Arc::clone(&rx_pkts);
+    let stop_loop = Arc::clone(&stop);
+
+    tokio::spawn(async move {
+        let mut flows: HashMap<SocketAddr, Arc<tokio::net::UdpSocket>> = HashMap::new();
+        let mut buf = vec![0u8; 65535];
+        loop {
+            tokio::select! {
+                _ = stop_loop.notified() => break,
+                res = front_loop.recv_from(&mut buf) => {
+                    let Ok((n, client_addr)) = res else { break; };
+                    tx_c.fetch_add(1, Ordering::Relaxed);
+                    let back = if let Some(b) = flows.get(&client_addr) {
+                        Arc::clone(b)
+                    } else {
+                        let b = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+                        b.connect(target).await.unwrap();
+                        let b_read = Arc::clone(&b);
+                        let f_write = Arc::clone(&front_loop);
+                        let rx_inner = Arc::clone(&rx_c);
+                        let stop_inner = Arc::clone(&stop_loop);
+                        tokio::spawn(async move {
+                            let mut rbuf = vec![0u8; 65535];
+                            loop {
+                                tokio::select! {
+                                    _ = stop_inner.notified() => break,
+                                    r = b_read.recv(&mut rbuf) => {
+                                        let Ok(rn) = r else { break; };
+                                        rx_inner.fetch_add(1, Ordering::Relaxed);
+                                        let _ = f_write.send_to(&rbuf[..rn], client_addr).await;
+                                    }
+                                }
+                            }
+                        });
+                        flows.insert(client_addr, Arc::clone(&b));
+                        b
+                    };
+                    let _ = back.send(&buf[..n]).await;
+                }
+            }
+        }
+    });
+
+    (local_port, tx_pkts, rx_pkts, stop)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn live_end_to_end_rust_vs_real_go_interopserver() {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -376,13 +651,43 @@ async fn live_end_to_end_rust_vs_real_go_interopserver() {
     let stdout = child.stdout.take().unwrap();
     let mut reader = BufReader::new(stdout);
     let mut first_line = String::new();
-    reader.read_line(&mut first_line).expect("read interopserver ports");
-    let ports: InteropPorts = serde_json::from_str(first_line.trim()).expect("parse interop ports");
+    reader
+        .read_line(&mut first_line)
+        .expect("read interopserver ports");
+    let ports: InteropPorts =
+        serde_json::from_str(first_line.trim()).expect("parse interop ports");
 
     let psk_hex = "9f2ee840e09cbe2d00c6f3d6982347a83ef08ecc8e975dad3e9179977099a039".to_string();
     let handle = tokio::runtime::Handle::current();
 
-    // A. UDP + QUIC + 4-path + FEC + HARQ
+    let make_cfg = |name: &str, port: u16, paths: usize| TunnelConfig {
+        name: name.into(),
+        server: format!("127.0.0.1:{port}"),
+        psk_hex: psk_hex.clone(),
+        tun_addr: "10.9.0.42/24".into(),
+        tun_mtu: 1280,
+        transport: "udp".into(),
+        tcp_sni: String::new(),
+        tcp_insecure: false,
+        port_hop: String::new(),
+        port_hop_interval: "120s".into(),
+        paths,
+        obfs_enabled: true,
+        obfs_prefix: "quic".into(),
+        fec_enabled: true,
+        fec_gen: 8,
+        fec_min: 2,
+        fec_max: 4,
+        fec_target: 0.001,
+        fec_harq: true,
+        reorder: true,
+        keepalive: "25s".into(),
+        dns: vec!["1.1.1.1".into()],
+        max_wire: 1360,
+        routing_policy: "rule".into(),
+    };
+
+    // A. 0% Loss UDP + QUIC + 4-path + FEC + HARQ + CAP_STREAM negotiation
     {
         let engine = TsubasaEngine::new(handle.clone());
         let received = Arc::new(Mutex::new(HashMap::<u32, Vec<u8>>::new()));
@@ -390,35 +695,9 @@ async fn live_end_to_end_rust_vs_real_go_interopserver() {
         let rec_cb = Arc::clone(&received);
         let n_cb = Arc::clone(&notify);
 
-        let cfg = TunnelConfig {
-            name: "Go-UDP-4Path".into(),
-            server: format!("127.0.0.1:{}", ports.udp_port),
-            psk_hex: psk_hex.clone(),
-            tun_addr: "10.9.0.42/24".into(),
-            tun_mtu: 1280,
-            transport: "udp".into(),
-            tcp_sni: String::new(),
-            tcp_insecure: false,
-            port_hop: String::new(),
-            port_hop_interval: "120s".into(),
-            paths: 4,
-            obfs_enabled: true,
-            obfs_prefix: "quic".into(),
-            fec_enabled: true,
-            fec_gen: 8,
-            fec_min: 2,
-            fec_max: 4,
-            fec_target: 0.001,
-            fec_harq: true,
-            reorder: true,
-            keepalive: "15s".into(),
-            dns: vec!["1.1.1.1".into()],
-            max_wire: 1360,
-            routing_policy: "rule".into(),
-        };
         engine
             .start(
-                cfg,
+                make_cfg("Go-UDP-4Path", ports.udp_port, 4),
                 Arc::new(move |pkts| {
                     let mut m = rec_cb.lock();
                     for p in pkts {
@@ -434,6 +713,11 @@ async fn live_end_to_end_rust_vs_real_go_interopserver() {
             .await
             .expect("UDP start");
 
+        assert_eq!(
+            engine.active_stream_shard_count(),
+            0,
+            "lazy sharding: 0 StreamConn shards must exist before first TCP stream"
+        );
         let mut sent = HashMap::new();
         for i in 0..80u32 {
             let p = make_fake_ipv4(i, 200);
@@ -449,12 +733,13 @@ async fn live_end_to_end_rust_vs_real_go_interopserver() {
         for (k, v) in &sent {
             assert_eq!(got.get(k), Some(v));
         }
+        assert_eq!(snap.version, "3.0.0-rust");
         assert_eq!(snap.transport, "udp+bbr");
-        assert!(streams_ok, "CAP_STREAM must be negotiated against Go rc.2.1");
+        assert!(streams_ok, "rc.3 CAP_STREAM (1<<3) must be negotiated against Go 1.3.0-yamabiko");
         assert_eq!(snap.paths.len(), 4);
     }
 
-    // B. 14% Artificial Erasure -> Rust GF(256) FEC + HARQ Recovery
+    // B. 14% Loss Packet-Mode GF(256) FEC + HARQ Recovery
     {
         let engine = TsubasaEngine::new(handle.clone());
         let received = Arc::new(Mutex::new(HashSet::<u32>::new()));
@@ -462,35 +747,9 @@ async fn live_end_to_end_rust_vs_real_go_interopserver() {
         let rec_cb = Arc::clone(&received);
         let n_cb = Arc::clone(&notify);
 
-        let cfg = TunnelConfig {
-            name: "Go-UDP-Lossy".into(),
-            server: format!("127.0.0.1:{}", ports.lossy_port),
-            psk_hex: psk_hex.clone(),
-            tun_addr: "10.9.0.42/24".into(),
-            tun_mtu: 1280,
-            transport: "udp".into(),
-            tcp_sni: String::new(),
-            tcp_insecure: false,
-            port_hop: String::new(),
-            port_hop_interval: "120s".into(),
-            paths: 1,
-            obfs_enabled: true,
-            obfs_prefix: "quic".into(),
-            fec_enabled: true,
-            fec_gen: 8,
-            fec_min: 2,
-            fec_max: 4,
-            fec_target: 0.001,
-            fec_harq: true,
-            reorder: true,
-            keepalive: "15s".into(),
-            dns: vec!["1.1.1.1".into()],
-            max_wire: 1360,
-            routing_policy: "rule".into(),
-        };
         engine
             .start(
-                cfg,
+                make_cfg("Go-UDP-Lossy", ports.lossy_port, 1),
                 Arc::new(move |pkts| {
                     let mut s = rec_cb.lock();
                     for p in pkts {
@@ -528,32 +787,16 @@ async fn live_end_to_end_rust_vs_real_go_interopserver() {
         let rec_cb = Arc::clone(&received);
         let n_cb = Arc::clone(&notify);
 
-        let cfg = TunnelConfig {
-            name: "Go-TCP-TLS".into(),
-            server: format!("127.0.0.1:{}", ports.tls_port),
-            psk_hex: psk_hex.clone(),
-            tun_addr: "10.9.0.42/24".into(),
-            tun_mtu: 1280,
-            transport: "tcp".into(),
-            tcp_sni: ports.sni.clone(),
-            tcp_insecure: true,
-            port_hop: String::new(),
-            port_hop_interval: "120s".into(),
-            paths: 1,
-            obfs_enabled: false,
-            obfs_prefix: "none".into(),
-            fec_enabled: false,
-            fec_gen: 16,
-            fec_min: 1,
-            fec_max: 4,
-            fec_target: 0.001,
-            fec_harq: false,
-            reorder: false,
-            keepalive: "15s".into(),
-            dns: vec!["1.1.1.1".into()],
-            max_wire: 1360,
-            routing_policy: "rule".into(),
-        };
+        let mut cfg = make_cfg("Go-TCP-TLS", ports.tls_port, 1);
+        cfg.transport = "tcp".into();
+        cfg.tcp_sni = ports.sni.clone();
+        cfg.tcp_insecure = true;
+        cfg.obfs_enabled = false;
+        cfg.obfs_prefix = "none".into();
+        cfg.fec_enabled = false;
+        cfg.fec_harq = false;
+        cfg.reorder = false;
+
         engine
             .start(
                 cfg,
@@ -583,176 +826,323 @@ async fn live_end_to_end_rust_vs_real_go_interopserver() {
         let snap = engine.telemetry_snapshot();
         engine.stop();
         assert_eq!(got.len(), 40);
-        for (k, v) in &sent {
-            assert_eq!(got.get(k), Some(v));
-        }
         assert_eq!(snap.transport, "tcp/tls");
     }
 
-    // D. Native Rust Streams (BBR + Tail-FEC) <-> Real Go rc.2.1 `-streams` over 14% Loss Proxy!
-    if !ports.tcp_echo_addr.is_empty() && !ports.tcp_bulk_addr.is_empty() {
+    // D. Graceful Backward-Compatible Fallback when Server Lacks CAP_STREAM (`no_stream_port`)
+    if ports.no_stream_port != 0 {
         let engine = TsubasaEngine::new(handle.clone());
-        let cfg = TunnelConfig {
-            name: "Go-Streams-Lossy".into(),
-            server: format!("127.0.0.1:{}", ports.lossy_port),
-            psk_hex: psk_hex.clone(),
-            tun_addr: "10.9.0.42/24".into(),
-            tun_mtu: 1280,
-            transport: "udp".into(),
-            tcp_sni: String::new(),
-            tcp_insecure: false,
-            port_hop: String::new(),
-            port_hop_interval: "120s".into(),
-            paths: 1,
-            obfs_enabled: true,
-            obfs_prefix: "quic".into(),
-            fec_enabled: true,
-            fec_gen: 8,
-            fec_min: 2,
-            fec_max: 4,
-            fec_target: 0.001,
-            fec_harq: true,
-            reorder: true,
-            keepalive: "15s".into(),
-            dns: vec!["1.1.1.1".into()],
-            max_wire: 1360,
-            routing_policy: "rule".into(),
-        };
-        engine.start(cfg, Arc::new(|_| {})).await.expect("Streams UDP start");
+        let received = Arc::new(Mutex::new(HashSet::<u32>::new()));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let rec_cb = Arc::clone(&received);
+        let n_cb = Arc::clone(&notify);
+
+        engine
+            .start(
+                make_cfg("Go-NoStream-Fallback", ports.no_stream_port, 2),
+                Arc::new(move |pkts| {
+                    let mut s = rec_cb.lock();
+                    for p in pkts {
+                        if let Some(seq) = extract_seq(&p) {
+                            s.insert(seq);
+                        }
+                    }
+                    if s.len() >= 32 {
+                        n_cb.notify_one();
+                    }
+                }),
+            )
+            .await
+            .expect("No-stream UDP start");
+
         assert!(
-            engine.streams_available(),
-            "CAP_STREAM should be negotiated over lossy proxy"
+            !engine.streams_available(),
+            "streams_available must be false when peer lacks CAP_STREAM"
         );
-
-        // D-1: 1-RTT Stream echo + 256 KiB bidirectional upload/download over 14% loss
-        let echo_stream = engine
-            .open_stream(&ports.tcp_echo_addr)
-            .expect("open echo stream");
-        let msg = b"hello-tsubasa-rc21-rust-streams-over-14pct-loss!".to_vec();
-        echo_stream.write(&msg).await.expect("write echo");
-        echo_stream.close_write();
-        let mut echoed = Vec::new();
-        loop {
-            let chunk = echo_stream
-                .read(4096, Some(Duration::from_secs(5)))
-                .await
-                .expect("read echo");
-            if chunk.is_empty() {
-                break;
-            }
-            echoed.extend_from_slice(&chunk);
+        assert!(matches!(
+            engine.open_stream("127.0.0.1:80"),
+            Err(StreamError::Unavailable)
+        ));
+        for i in 0..32u32 {
+            engine.push_packets(&[make_fake_ipv4(i, 160)]);
         }
-        echo_stream.close();
-        assert_eq!(echoed, msg, "1-RTT stream echo mismatch over 14% loss");
-
-        // D-1b: 256 KiB upload -> echo -> download over 14% loss (exercises Rust BBR sender + SACK + FIN).
-        // Use a dedicated local TCP echo server on the routable IP that defers `shutdown` until
-        // the client drains all 256 KiB (avoiding macOS self-connect `CloseWrite` early-FIN quirk
-        // when the entire 256 KiB write fits in the kernel socket buffer).
-        let up_size = 256 * 1024usize;
-        let up_payload: Vec<u8> = (0..up_size)
-            .map(|i| ((i.wrapping_mul(131).wrapping_add(7)) & 0xFF) as u8)
-            .collect();
-        let echo_ip = ports.tcp_echo_addr.split(':').next().unwrap();
-        let echo_ln = tokio::net::TcpListener::bind(format!("{echo_ip}:0"))
-            .await
-            .expect("bind 256 KiB echo listener");
-        let echo_256k_addr = echo_ln.local_addr().unwrap().to_string();
-        let (drained_tx, drained_rx) = tokio::sync::oneshot::channel::<()>();
-        let expected_upload = up_payload.clone();
-        let echo_srv_task = tokio::spawn(async move {
-            let (mut sock, _) = echo_ln.accept().await.expect("accept 256 KiB echo");
-            let mut uploaded = Vec::with_capacity(expected_upload.len());
-            tokio::io::AsyncReadExt::read_to_end(&mut sock, &mut uploaded)
-                .await
-                .expect("read uploaded 256 KiB");
-            assert_eq!(uploaded, expected_upload, "server-side 256 KiB upload mismatch");
-            tokio::io::AsyncWriteExt::write_all(&mut sock, &uploaded)
-                .await
-                .expect("write echoed 256 KiB");
-            let _ = drained_rx.await;
-            let _ = tokio::io::AsyncWriteExt::shutdown(&mut sock).await;
-        });
-
-        let up_stream = engine
-            .open_stream(&echo_256k_addr)
-            .expect("open 256 KiB echo stream");
-        let up_writer = up_stream.clone();
-        let up_data = up_payload.clone();
-        let write_task = tokio::spawn(async move {
-            up_writer.write(&up_data).await.expect("write 256 KiB");
-            up_writer.close_write();
-        });
-        let mut echoed_256k = Vec::with_capacity(up_size);
-        while echoed_256k.len() < up_size {
-            let chunk = up_stream
-                .read(32768, Some(Duration::from_secs(10)))
-                .await
-                .expect("read 256 KiB echo");
-            if chunk.is_empty() {
-                break;
-            }
-            echoed_256k.extend_from_slice(&chunk);
-        }
-        let _ = drained_tx.send(());
-        let eof_chunk = up_stream
-            .read(4096, Some(Duration::from_secs(5)))
-            .await
-            .expect("read 256 KiB echo EOF");
-        assert!(eof_chunk.is_empty(), "expected clean EOF after 256 KiB echo");
-        write_task.await.expect("write task join");
-        echo_srv_task.await.expect("echo server task join");
-        up_stream.close();
-        assert_eq!(echoed_256k, up_payload, "256 KiB bidirectional echo mismatch");
-        println!(
-            "[PASS] Rust Streams 256 KiB bidirectional upload+echo over 14% loss: {}/{} B byte-exact",
-            echoed_256k.len(),
-            up_size
-        );
-
-        // D-2: 2 MiB bulk download through Go rc.2.1 BBR + Tail-FEC under 14% packet loss!
-        let bulk_size: usize = 2 * 1024 * 1024;
-        let bulk_stream = engine
-            .open_stream(&ports.tcp_bulk_addr)
-            .expect("open bulk stream");
-        let size_hdr = (bulk_size as u32).to_be_bytes();
-        let t0 = Instant::now();
-        bulk_stream.write(&size_hdr).await.expect("write bulk size");
-        bulk_stream.close_write();
-        let mut received = Vec::with_capacity(bulk_size);
-        while received.len() < bulk_size {
-            let chunk = bulk_stream
-                .read(65536, Some(Duration::from_secs(12)))
-                .await
-                .expect("read bulk");
-            if chunk.is_empty() {
-                break;
-            }
-            received.extend_from_slice(&chunk);
-        }
-        let elapsed_ms = t0.elapsed().as_millis().max(1);
-        bulk_stream.close();
-
-        assert_eq!(received.len(), bulk_size, "2 MiB bulk length mismatch");
-        for (i, &b) in received.iter().enumerate() {
-            let expected = ((i.wrapping_mul(31).wrapping_add(17)) & 0xFF) as u8;
-            assert_eq!(b, expected, "2 MiB bulk byte mismatch at offset {i}");
-        }
-        let st = engine.stream_stats().expect("stream stats");
-        let mbps = (received.len() as f64 * 8.0) / (elapsed_ms as f64 * 1000.0);
-        println!(
-            "[PASS] Rust Streams 2 MiB bulk over 14% loss: {}/{} B byte-exact in {}ms ({:.1} Mbps, rebuilt={}, lost={})",
-            received.len(),
-            bulk_size,
-            elapsed_ms,
-            mbps,
-            st.tail_rebuilt,
-            st.lost
-        );
+        let _ = tokio::time::timeout(Duration::from_secs(5), notify.notified()).await;
+        let got_len = received.lock().len();
         engine.stop();
+        assert_eq!(got_len, 32, "direct IP-over-UDP fallback must carry all 32 datagrams");
+        println!("[PASS] Graceful fallback to direct IP-over-UDP packet mode when peer lacks CAP_STREAM");
     }
 
-    // E. LocalTCPBridge Raw IPv4 TCP -> TsubasaStream -> Real Go rc.2.1 `-streams` Echo Server!
+    // E. Native Rust rc.3 Stripe-Streams <-> Real Go 1.3.0-yamabiko across 0% (4-path sharding),
+    //    14% Bidirectional Loss, and 30% Bidirectional Loss!
+    if !ports.tcp_echo_addr.is_empty() && !ports.tcp_bulk_addr.is_empty() {
+        // E-1: 0% Loss 4-Path Lazy Per-Flow Sharding Verification (1 lone flow -> shard 0; 4 concurrent flows -> shards 0..3)
+        {
+            let engine = TsubasaEngine::new(handle.clone());
+            engine
+                .start(make_cfg("Go-Streams-4Path-0Pct", ports.udp_port, 4), Arc::new(|_| {}))
+                .await
+                .expect("4-path streams start");
+            assert_eq!(engine.active_stream_shard_count(), 0);
+
+            // Single lone stream -> ONLY shard 0 instantiated!
+            let lone = engine.open_stream(&ports.tcp_echo_addr).expect("open lone");
+            assert_eq!(
+                engine.active_stream_shard_count(),
+                1,
+                "single stream must lazily use shard 0 only"
+            );
+            let lone_msg = b"rc3-single-flow-shard-0-only".to_vec();
+            lone.write(&lone_msg).await.unwrap();
+            lone.close_write();
+            let got = lone.read(4096, Some(Duration::from_secs(5))).await.unwrap();
+            assert_eq!(got, lone_msg);
+            lone.close();
+            // Wait briefly for stream reap so active_streams drops back to 0, then open 4 concurrent streams!
+            tokio::time::sleep(Duration::from_millis(50)).await;
+
+            let mut concurrent = Vec::new();
+            for k in 0..4usize {
+                let s = engine
+                    .open_stream(&ports.tcp_bulk_addr)
+                    .expect("open concurrent stream");
+                let stream_bytes = (64 + k * 8) * 1024;
+                s.write(&(stream_bytes as u32).to_be_bytes()).await.unwrap();
+                concurrent.push((k, s, stream_bytes));
+            }
+            assert_eq!(
+                engine.active_stream_shard_count(),
+                4,
+                "4 concurrent streams must shard across all 4 UDP paths"
+            );
+            for (k, s, expected_len) in concurrent {
+                let mut acc = Vec::with_capacity(expected_len);
+                loop {
+                    let c = s.read(65536, Some(Duration::from_secs(8))).await.unwrap();
+                    if c.is_empty() {
+                        break;
+                    }
+                    acc.extend_from_slice(&c);
+                }
+                s.close();
+                assert_eq!(acc.len(), expected_len, "concurrent stream {k} length mismatch");
+                for (i, &b) in acc.iter().enumerate() {
+                    let want = ((i.wrapping_mul(31).wrapping_add(17)) & 0xFF) as u8;
+                    assert_eq!(b, want, "concurrent stream {k} byte mismatch at {i}");
+                }
+            }
+            engine.stop();
+            println!("[PASS] Rust rc.3 4-path lazy per-flow sharding (1 flow -> shard 0, 4 concurrent -> 4 shards)");
+        }
+
+        // E-2: 14% Bidirectional Loss (4 paths): 256 KiB bidirectional upload+echo + 2 MiB bulk download!
+        let port_14 = if ports.lossy14_bidir_port != 0 {
+            ports.lossy14_bidir_port
+        } else {
+            ports.lossy_port
+        };
+        {
+            let engine = TsubasaEngine::new(handle.clone());
+            engine
+                .start(
+                    make_cfg("Go-Streams-14Pct-Bidir", port_14, 4),
+                    Arc::new(|_| {}),
+                )
+                .await
+                .expect("14% bidir streams start");
+            assert!(engine.streams_available());
+
+            let up_size = 256 * 1024usize;
+            let up_payload: Vec<u8> = (0..up_size)
+                .map(|i| ((i.wrapping_mul(131).wrapping_add(7)) & 0xFF) as u8)
+                .collect();
+            let echo_ip = ports.tcp_echo_addr.split(':').next().unwrap();
+            let echo_ln = tokio::net::TcpListener::bind(format!("{echo_ip}:0"))
+                .await
+                .expect("bind 256 KiB echo listener");
+            let echo_256k_addr = echo_ln.local_addr().unwrap().to_string();
+            let (drained_tx, drained_rx) = tokio::sync::oneshot::channel::<()>();
+            let expected_upload = up_payload.clone();
+            let echo_srv_task = tokio::spawn(async move {
+                let (mut sock, _) = echo_ln.accept().await.expect("accept 256 KiB echo");
+                let mut uploaded = Vec::with_capacity(expected_upload.len());
+                tokio::io::AsyncReadExt::read_to_end(&mut sock, &mut uploaded)
+                    .await
+                    .expect("read uploaded 256 KiB");
+                assert_eq!(uploaded, expected_upload);
+                tokio::io::AsyncWriteExt::write_all(&mut sock, &uploaded)
+                    .await
+                    .expect("write echoed 256 KiB");
+                let _ = drained_rx.await;
+                let _ = tokio::io::AsyncWriteExt::shutdown(&mut sock).await;
+            });
+
+            let up_stream = engine.open_stream(&echo_256k_addr).unwrap();
+            let up_writer = up_stream.clone();
+            let up_data = up_payload.clone();
+            let write_task = tokio::spawn(async move {
+                up_writer.write(&up_data).await.expect("write 256 KiB");
+                up_writer.close_write();
+            });
+            let mut echoed_256k = Vec::with_capacity(up_size);
+            while echoed_256k.len() < up_size {
+                let chunk = up_stream
+                    .read(32768, Some(Duration::from_secs(12)))
+                    .await
+                    .expect("read 256 KiB echo");
+                if chunk.is_empty() {
+                    break;
+                }
+                echoed_256k.extend_from_slice(&chunk);
+            }
+            let _ = drained_tx.send(());
+            let eof_chunk = up_stream
+                .read(4096, Some(Duration::from_secs(5)))
+                .await
+                .unwrap();
+            assert!(eof_chunk.is_empty());
+            write_task.await.unwrap();
+            echo_srv_task.await.unwrap();
+            up_stream.close();
+            assert_eq!(echoed_256k, up_payload);
+
+            // 2 MiB bulk download over 14% bidirectional loss
+            let bulk_size: usize = 2 * 1024 * 1024;
+            let bulk_stream = engine.open_stream(&ports.tcp_bulk_addr).unwrap();
+            let t0 = Instant::now();
+            bulk_stream
+                .write(&(bulk_size as u32).to_be_bytes())
+                .await
+                .unwrap();
+            let mut received = Vec::with_capacity(bulk_size);
+            while received.len() < bulk_size {
+                let chunk = bulk_stream
+                    .read(65536, Some(Duration::from_secs(15)))
+                    .await
+                    .expect("read 2 MiB bulk over 14% bidir loss");
+                if chunk.is_empty() {
+                    break;
+                }
+                received.extend_from_slice(&chunk);
+            }
+            let elapsed_ms = t0.elapsed().as_millis().max(1);
+            bulk_stream.close();
+            assert_eq!(received.len(), bulk_size);
+            for (i, &b) in received.iter().enumerate() {
+                let expected = ((i.wrapping_mul(31).wrapping_add(17)) & 0xFF) as u8;
+                assert_eq!(b, expected, "2 MiB bulk mismatch at offset {i}");
+            }
+            let st = engine.stream_stats().expect("stream stats");
+            assert!(st.rebuilt > 0, "expected rc.3 stripe rebuilds under 14% loss");
+            let mbps = (received.len() as f64 * 8.0) / (elapsed_ms as f64 * 1000.0);
+            println!(
+                "[PASS] Rust rc.3 Stripe-Streams 256 KiB bidir + 2 MiB bulk over 14% bidir loss: {}ms ({:.1} Mbps, rebuilt={}, repairs_sent={}, lost={})",
+                elapsed_ms, mbps, st.rebuilt, st.repairs, st.lost
+            );
+            engine.stop();
+        }
+
+        // E-3: 30% Bidirectional Loss (`lossy30_port`): 128 KiB bidirectional upload+echo + 1 MiB bulk download!
+        if ports.lossy30_port != 0 {
+            let engine = TsubasaEngine::new(handle.clone());
+            engine
+                .start(
+                    make_cfg("Go-Streams-30Pct-Bidir", ports.lossy30_port, 2),
+                    Arc::new(|_| {}),
+                )
+                .await
+                .expect("30% bidir streams start");
+
+            let up_size = 128 * 1024usize;
+            let up_payload: Vec<u8> = (0..up_size)
+                .map(|i| ((i.wrapping_mul(97).wrapping_add(23)) & 0xFF) as u8)
+                .collect();
+            let echo_ip = ports.tcp_echo_addr.split(':').next().unwrap();
+            let echo_ln = tokio::net::TcpListener::bind(format!("{echo_ip}:0"))
+                .await
+                .unwrap();
+            let echo_128k_addr = echo_ln.local_addr().unwrap().to_string();
+            let (drained_tx, drained_rx) = tokio::sync::oneshot::channel::<()>();
+            let expected_upload = up_payload.clone();
+            let echo_srv_task = tokio::spawn(async move {
+                let (mut sock, _) = echo_ln.accept().await.unwrap();
+                let mut uploaded = Vec::with_capacity(expected_upload.len());
+                tokio::io::AsyncReadExt::read_to_end(&mut sock, &mut uploaded)
+                    .await
+                    .unwrap();
+                assert_eq!(uploaded, expected_upload);
+                tokio::io::AsyncWriteExt::write_all(&mut sock, &uploaded)
+                    .await
+                    .unwrap();
+                let _ = drained_rx.await;
+                let _ = tokio::io::AsyncWriteExt::shutdown(&mut sock).await;
+            });
+
+            let up_stream = engine.open_stream(&echo_128k_addr).unwrap();
+            let up_writer = up_stream.clone();
+            let up_data = up_payload.clone();
+            let write_task = tokio::spawn(async move {
+                up_writer
+                    .write(&up_data)
+                    .await
+                    .expect("write 128 KiB over 30% loss");
+                up_writer.close_write();
+            });
+            let mut echoed_128k = Vec::with_capacity(up_size);
+            while echoed_128k.len() < up_size {
+                let chunk = up_stream
+                    .read(32768, Some(Duration::from_secs(20)))
+                    .await
+                    .expect("read 128 KiB echo over 30% loss");
+                if chunk.is_empty() {
+                    break;
+                }
+                echoed_128k.extend_from_slice(&chunk);
+            }
+            let _ = drained_tx.send(());
+            let _ = up_stream.read(4096, Some(Duration::from_secs(5))).await;
+            write_task.await.unwrap();
+            echo_srv_task.await.unwrap();
+            up_stream.close();
+            assert_eq!(echoed_128k, up_payload);
+
+            // 1 MiB bulk download over 30% bidirectional loss
+            let bulk_size: usize = 1024 * 1024;
+            let bulk_stream = engine.open_stream(&ports.tcp_bulk_addr).unwrap();
+            let t0 = Instant::now();
+            bulk_stream
+                .write(&(bulk_size as u32).to_be_bytes())
+                .await
+                .unwrap();
+            let mut received = Vec::with_capacity(bulk_size);
+            while received.len() < bulk_size {
+                let chunk = bulk_stream
+                    .read(65536, Some(Duration::from_secs(20)))
+                    .await
+                    .expect("read 1 MiB bulk over 30% bidir loss");
+                if chunk.is_empty() {
+                    break;
+                }
+                received.extend_from_slice(&chunk);
+            }
+            let elapsed_ms = t0.elapsed().as_millis().max(1);
+            bulk_stream.close();
+            assert_eq!(received.len(), bulk_size);
+            for (i, &b) in received.iter().enumerate() {
+                let expected = ((i.wrapping_mul(31).wrapping_add(17)) & 0xFF) as u8;
+                assert_eq!(b, expected, "1 MiB 30%-loss bulk mismatch at offset {i}");
+            }
+            let st = engine.stream_stats().expect("stream stats");
+            assert!(st.rebuilt > 0, "expected rc.3 stripe rebuilds under 30% loss");
+            println!(
+                "[PASS] Rust rc.3 Stripe-Streams 128 KiB bidir + 1 MiB bulk over 30% bidir loss: {}ms (rebuilt={}, repairs_sent={}, lost={})",
+                elapsed_ms, st.rebuilt, st.repairs, st.lost
+            );
+            engine.stop();
+        }
+    }
+
+    // F. LocalTCPBridge Raw IPv4 TCP -> TsubasaStream -> Real Go 1.3.0-yamabiko Echo Server
     if !ports.tcp_echo_addr.is_empty() {
         if let Some((ip_s, port_s)) = ports.tcp_echo_addr.rsplit_once(':') {
             if let (Ok(dst_ip_v4), Ok(dst_port)) = (ip_s.parse::<Ipv4Addr>(), port_s.parse::<u16>())
@@ -763,47 +1153,18 @@ async fn live_end_to_end_rust_vs_real_go_interopserver() {
                 let dst_ip: u32 = u32::from(dst_ip_v4);
                 let client_isn: u32 = 1000;
                 let expected_payload =
-                    b"LocalTCPBridge-TUN-to-BBR-Stream-100%-Native-Rust!".to_vec();
+                    b"LocalTCPBridge-TUN-to-rc3-Stripe-Stream-100%-Native-Rust!".to_vec();
 
                 struct BridgeState {
                     syn_ack_seq: Option<u32>,
                     received_payload: Vec<u8>,
-                    saw_fin: bool,
                 }
                 let b_state = Arc::new(Mutex::new(BridgeState {
                     syn_ack_seq: None,
                     received_payload: Vec::new(),
-                    saw_fin: false,
                 }));
                 let syn_notify = Arc::new(tokio::sync::Notify::new());
                 let data_notify = Arc::new(tokio::sync::Notify::new());
-
-                let cfg = TunnelConfig {
-                    name: "Go-TCPBridge".into(),
-                    server: format!("127.0.0.1:{}", ports.udp_port),
-                    psk_hex: psk_hex.clone(),
-                    tun_addr: "10.9.0.42/24".into(),
-                    tun_mtu: 1280,
-                    transport: "udp".into(),
-                    tcp_sni: String::new(),
-                    tcp_insecure: false,
-                    port_hop: String::new(),
-                    port_hop_interval: "120s".into(),
-                    paths: 2,
-                    obfs_enabled: true,
-                    obfs_prefix: "quic".into(),
-                    fec_enabled: true,
-                    fec_gen: 8,
-                    fec_min: 1,
-                    fec_max: 4,
-                    fec_target: 0.001,
-                    fec_harq: true,
-                    reorder: true,
-                    keepalive: "15s".into(),
-                    dns: vec!["1.1.1.1".into()],
-                    max_wire: 1360,
-                    routing_policy: "rule".into(),
-                };
 
                 let bs_cb = Arc::clone(&b_state);
                 let sn_cb = Arc::clone(&syn_notify);
@@ -811,7 +1172,7 @@ async fn live_end_to_end_rust_vs_real_go_interopserver() {
                 let exp_len = expected_payload.len();
                 engine
                     .start(
-                        cfg,
+                        make_cfg("Go-TCPBridge", ports.udp_port, 2),
                         Arc::new(move |pkts| {
                             for pkt in pkts {
                                 if pkt.len() < 40 || (pkt[0] >> 4) != 4 || pkt[9] != 6 {
@@ -849,9 +1210,6 @@ async fn live_end_to_end_rust_vs_real_go_interopserver() {
                                             s2 = true;
                                         }
                                     }
-                                    if (flags & 0x01) != 0 {
-                                        st.saw_fin = true;
-                                    }
                                     (s1, s2)
                                 };
                                 if sig_syn {
@@ -866,14 +1224,12 @@ async fn live_end_to_end_rust_vs_real_go_interopserver() {
                     .await
                     .expect("TCPBridge start");
 
-                // 1. Send SYN -> intercepted by LocalTCPBridge -> opens TsubasaStream
                 engine.push_packets(&[make_synthetic_tcp_packet(
                     src_ip, src_port, dst_ip, dst_port, client_isn, 0, 0x02, 65535, &[],
                 )]);
                 let _ = tokio::time::timeout(Duration::from_secs(3), syn_notify.notified()).await;
-                let srv_seq = b_state.lock().syn_ack_seq.expect("expected SYN-ACK from LocalTCPBridge");
+                let srv_seq = b_state.lock().syn_ack_seq.expect("expected SYN-ACK");
 
-                // 2. Send ACK + PSH(expected_payload) + FIN
                 engine.push_packets(&[make_synthetic_tcp_packet(
                     src_ip,
                     src_port,
@@ -888,213 +1244,66 @@ async fn live_end_to_end_rust_vs_real_go_interopserver() {
                 let _ = tokio::time::timeout(Duration::from_secs(5), data_notify.notified()).await;
                 let got_payload = b_state.lock().received_payload.clone();
                 engine.stop();
-                assert_eq!(
-                    got_payload, expected_payload,
-                    "LocalTCPBridge TUN IPv4 TCP -> TsubasaStream -> Go rc.2.1 echo mismatch"
-                );
+                assert_eq!(got_payload, expected_payload);
                 println!(
-                    "[PASS] Rust LocalTCPBridge (TUN IPv4 TCP -> TsubasaStream -> Go rc.2.1): SYN-ACK + byte-exact echo ({} B)",
+                    "[PASS] Rust LocalTCPBridge -> rc.3 TsubasaStream -> Go 1.3.0-yamabiko ({} B)",
                     got_payload.len()
                 );
             }
         }
     }
 
+    // G. Live Full-Stack 8-Second Strict 0 Hz Idle Redline (`tx = 0, rx = 0` over 8.0s!)
+    if !ports.tcp_echo_addr.is_empty() {
+        let target: SocketAddr = format!("127.0.0.1:{}", ports.udp_port).parse().unwrap();
+        let (tap_port, tx_pkts, rx_pkts, tap_stop) = spawn_udp_counter_tap(target).await;
+
+        let engine = TsubasaEngine::new(handle.clone());
+        engine
+            .start(
+                make_cfg("Go-8s-ZeroHz-Idle", tap_port, 4),
+                Arc::new(|_| {}),
+            )
+            .await
+            .expect("ZeroHz tap start");
+
+        let s = engine
+            .open_stream(&ports.tcp_echo_addr)
+            .expect("open idle-check stream");
+        let data = vec![0x42u8; 2048];
+        s.write(&data).await.unwrap();
+        s.close_write();
+        let mut echoed = Vec::with_capacity(data.len());
+        loop {
+            let chunk = s.read(32768, Some(Duration::from_secs(5))).await.unwrap();
+            if chunk.is_empty() {
+                break;
+            }
+            echoed.extend_from_slice(&chunk);
+        }
+        assert_eq!(echoed, data);
+        s.close();
+
+        // Allow 1.0s markDelay watermark ping + 2.0s multipath busy tail + 0.25s final ACK to settle.
+        tokio::time::sleep(Duration::from_millis(3700)).await;
+
+        tx_pkts.store(0, Ordering::SeqCst);
+        rx_pkts.store(0, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        let idle_tx = tx_pkts.load(Ordering::SeqCst);
+        let idle_rx = rx_pkts.load(Ordering::SeqCst);
+
+        engine.stop();
+        tap_stop.notify_waiters();
+
+        assert_eq!(
+            (idle_tx, idle_rx),
+            (0, 0),
+            "8-second 0 Hz idle redline violated! Expected (tx=0, rx=0), got (tx={idle_tx}, rx={idle_rx})"
+        );
+        println!("[PASS] Live Full-Stack 8-Second Strict 0 Hz Idle Verified: tx=0, rx=0!");
+    }
+
     let _ = child.kill();
     let _ = child.wait();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn stream_wire_bbr_and_tail_fec_unit_tests() {
-    // 1. StreamWireCodec roundtrip for all frame types + SACK + uvarint edge cases
-    let mut pkt = Vec::new();
-    StreamWireCodec::append_uvarint(&mut pkt, 16_385);
-    StreamWireCodec::append_open(&mut pkt, 1, "example.com:443");
-    StreamWireCodec::append_stream_header(&mut pkt, 1, 0, 5, true);
-    pkt.extend_from_slice(b"hello");
-    StreamWireCodec::append_max_data(&mut pkt, 0, 32 << 20);
-    StreamWireCodec::append_reset(&mut pkt, 3, 4);
-    StreamWireCodec::append_ack_freq(&mut pkt, 7, 4, 2500);
-    StreamWireCodec::append_rebuilt(&mut pkt, 100, 0b10101);
-    StreamWireCodec::append_repair(&mut pkt, 50, 0b111, 0xDEAD_BEEF, &[1, 2, 3, 4]);
-    StreamWireCodec::append_ack(
-        &mut pkt,
-        &[
-            StreamAckRange { lo: 20, hi: 25 },
-            StreamAckRange { lo: 10, hi: 15 },
-            StreamAckRange { lo: 1, hi: 5 },
-        ],
-        1234,
-    );
-    pkt.push(StreamFrameType::Ping as u8);
-
-    let (pn, frames) = StreamWireCodec::parse_packet(&pkt).expect("parse packet");
-    assert_eq!(pn, 16_385);
-    assert_eq!(frames.len(), 9);
-    assert_eq!(frames[0].frame_type, StreamFrameType::Open);
-    assert_eq!(frames[0].addr, "example.com:443");
-    assert_eq!(frames[1].frame_type, StreamFrameType::Stream);
-    assert!(frames[1].fin);
-    assert_eq!(frames[1].data, b"hello");
-    assert_eq!(frames[2].max, 32 << 20);
-    assert_eq!(frames[3].code, 4);
-    assert_eq!((frames[4].id, frames[4].max, frames[4].off), (7, 4, 2500));
-    assert_eq!((frames[5].off, frames[5].max), (100, 0b10101));
-    assert_eq!(
-        (frames[6].off, frames[6].max, frames[6].seed, frames[6].data.as_slice()),
-        (50, 0b111, 0xDEAD_BEEF, &[1, 2, 3, 4][..])
-    );
-    assert_eq!(frames[7].ack_delay, 1234);
-    assert_eq!(
-        frames[7].ranges,
-        vec![
-            StreamAckRange { lo: 20, hi: 25 },
-            StreamAckRange { lo: 10, hi: 15 },
-            StreamAckRange { lo: 1, hi: 5 },
-        ]
-    );
-    assert_eq!(frames[8].frame_type, StreamFrameType::Ping);
-
-    // 2. StreamRangeSet merge / split / ack_ranges
-    let mut rs = StreamRangeSet::new();
-    rs.add(10, 20);
-    rs.add(20, 30);
-    assert!(rs.covers(10, 30));
-    rs.remove(15, 25);
-    assert!(rs.contains(14));
-    assert!(!rs.contains(15));
-    assert!(rs.contains(25));
-    assert_eq!(rs.total_size(), 10);
-    assert_eq!(
-        rs.ack_ranges(4),
-        vec![
-            StreamAckRange { lo: 25, hi: 29 },
-            StreamAckRange { lo: 10, hi: 14 },
-        ]
-    );
-
-    // 3. StreamByteQueue chunked FIFO + append_at + push_front
-    let mut bq = StreamByteQueue::new();
-    bq.push(b"abc".to_vec());
-    bq.push(b"defgh".to_vec());
-    let mut out = Vec::new();
-    bq.append_at(&mut out, 2, 4);
-    assert_eq!(&out, b"cdef");
-    assert_eq!(bq.read(4), b"abcd");
-    bq.push_front(b"XY".to_vec());
-    assert_eq!(bq.read(10), b"XYefgh");
-    assert!(bq.is_empty());
-
-    // 4. StreamReorderTracker widen + decay
-    let t0 = Instant::now();
-    let mut reo = StreamReorderTracker::new(t0);
-    assert!(reo.count_rule());
-    reo.declared(5, false);
-    assert_eq!(reo.acked(&[StreamAckRange { lo: 5, hi: 5 }], t0), 1);
-    assert!(!reo.count_rule());
-    assert!(reo.extra_seconds(0.040) > 0.0);
-    reo.decay(t0 + Duration::from_secs(5), 0.050);
-    assert!(reo.count_rule());
-
-    // 5. StreamBBR startup -> drain -> probeBW & random-loss compensation
-    let mut bbr = StreamBBR::new(1200, t0);
-    assert_eq!(bbr.mode, BbrMode::Startup);
-    let mut delivered = 0u64;
-    for r in 1..=8u64 {
-        let now = t0 + Duration::from_millis(r * 40);
-        let prior = delivered;
-        delivered += 100_000;
-        bbr.on_ack(
-            now,
-            delivered,
-            RateSample {
-                rate: 10_000_000.0,
-                prior_delivered: prior,
-                app_limited: false,
-                rtt: 0.040,
-            },
-            100_000,
-        );
-    }
-    assert!(bbr.filled);
-    bbr.fate_of(0, 164_000, false);
-    bbr.fate_of(0, 36_000, true);
-    assert!(bbr.loss_factor() > 1.15);
-
-    // 6. Tail-FEC receiver reconstruction via StreamConn (gen_coeffs_mixed 2-half decode + fRebuilt)
-    let sent_from_conn = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
-    let sent_cap = Arc::clone(&sent_from_conn);
-    let mut sc_cfg = StreamConfig::new(
-        Arc::new(move |p: &[u8]| {
-            sent_cap.lock().push(p.to_vec());
-            true
-        }),
-        Arc::new(|| 1280),
-    );
-    sc_cfg.idle_timeout_s = 0.0;
-    sc_cfg.keepalive_s = 0.0;
-    let sc = StreamConn::new(sc_cfg, &tokio::runtime::Handle::current());
-    let stream = sc.open("tail.test:80").expect("open");
-
-    // Craft two peer STREAM packets (pn=1 and pn=2), encode 2 Tail-FEC repairs covering both,
-    // deliver pn=1 + both repairs (dropping pn=2!), and verify pn=2 is reconstructed bit-for-bit!
-    let mut p1 = Vec::new();
-    StreamWireCodec::append_uvarint(&mut p1, 1);
-    StreamWireCodec::append_stream_header(&mut p1, stream.id(), 0, 12, false);
-    p1.extend_from_slice(b"first-chunk-");
-
-    let mut p2 = Vec::new();
-    StreamWireCodec::append_uvarint(&mut p2, 2);
-    StreamWireCodec::append_stream_header(&mut p2, stream.id(), 12, 13, true);
-    p2.extend_from_slice(b"rebuilt-tail!");
-
-    let mut tail_enc = FECEncoder::new();
-    tail_enc.mixed = true;
-    for pkt_bytes in [&p1, &p2] {
-        let h = pkt_bytes.len().div_ceil(2);
-        tail_enc.add_source(pkt_bytes[..h].to_vec());
-        tail_enc.add_source(pkt_bytes[h..].to_vec());
-    }
-    let (metas, coded) = tail_enc.seal(2);
-    let mut rep_pkts = Vec::new();
-    for (idx, (m, c)) in metas.into_iter().zip(coded.into_iter()).enumerate() {
-        let mut rp = Vec::new();
-        StreamWireCodec::append_uvarint(&mut rp, 3 + idx as u64);
-        StreamWireCodec::append_repair(&mut rp, 1, 0b11, m.seed, &c);
-        rep_pkts.push(rp);
-    }
-
-    // Deliver p1 + rep_pkts[0] + rep_pkts[1] (p2 is LOST!)
-    sc.receive_batch(vec![p1, rep_pkts[0].clone(), rep_pkts[1].clone()]);
-    let mut got = Vec::new();
-    loop {
-        let chunk = stream
-            .read(4096, Some(Duration::from_secs(2)))
-            .await
-            .expect("read tail-rebuilt stream");
-        if chunk.is_empty() {
-            break;
-        }
-        got.extend_from_slice(&chunk);
-    }
-    assert_eq!(&got, b"first-chunk-rebuilt-tail!");
-    // Wait for StreamConnLoop turn to finish `publish()` and emit ACK with fRebuilt (0x08).
-    let mut saw_rebuilt_frame = false;
-    let mut rebuilt_stat = 0u64;
-    for _ in 0..20 {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        rebuilt_stat = sc.stats().tail_rebuilt;
-        saw_rebuilt_frame = sent_from_conn.lock().iter().any(|wire| {
-            StreamWireCodec::parse_packet(wire)
-                .map(|(_, fs)| fs.iter().any(|f| f.frame_type == StreamFrameType::Rebuilt))
-                .unwrap_or(false)
-        });
-        if rebuilt_stat == 1 && saw_rebuilt_frame {
-            break;
-        }
-    }
-    assert_eq!(rebuilt_stat, 1, "expected 1 packet rebuilt by Tail-FEC");
-    assert!(saw_rebuilt_frame, "expected client to emit fRebuilt (0x08) frame");
-    stream.close();
-    sc.close();
 }

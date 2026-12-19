@@ -15,7 +15,13 @@ let package = Package(
     ],
     targets: [
         .target(
+            name: "CTsubasaGF",
+            path: "Sources/CTsubasaGF",
+            publicHeadersPath: "include"
+        ),
+        .target(
             name: "TsubasaCore",
+            dependencies: ["CTsubasaGF"],
             path: "Sources/TsubasaCore"
         ),
         .executableTarget(

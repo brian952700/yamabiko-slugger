@@ -19,6 +19,7 @@ pub enum FrameType {
     Nack = 0x0D,
     Kem = 0x0E,
     Stream = 0x0F,
+    Ports = 0x10,
 }
 
 impl FrameType {
@@ -39,6 +40,7 @@ impl FrameType {
             0x0D => Some(Self::Nack),
             0x0E => Some(Self::Kem),
             0x0F => Some(Self::Stream),
+            0x10 => Some(Self::Ports),
             _ => None,
         }
     }
@@ -118,6 +120,10 @@ pub struct ParsedFrame {
 
     // STREAM
     pub token: u32,
+
+    // PORTS (rc.3 multi-port advertisement)
+    pub carry: u8,
+    pub ports: Vec<u16>,
 }
 
 impl ParsedFrame {
@@ -152,6 +158,8 @@ impl ParsedFrame {
             loss_q16: 0,
             btl_bw_kbps: 0,
             token: 0,
+            carry: 0,
+            ports: Vec::new(),
         }
     }
 }
@@ -178,6 +186,13 @@ impl FrameCodec {
     pub const STREAM_HDR: usize = 7;
 
     pub const FEC_CFG_HARQ: u8 = 1 << 0;
+    pub const FEC_CFG_REST: u8 = 1 << 1;
+    pub const FEC_CFG_KEEP: u8 = 1 << 2;
+    pub const FEC_CFG_WIDE: u8 = 1 << 3;
+
+    pub const KEEP_MOVED: u8 = 1;
+    pub const KEEP_IN_PLACE: u8 = 2;
+    pub const MAX_PORTS: usize = 16;
 
     pub fn build_data(data: &[u8], seq: u32, pad_to: usize) -> Result<Vec<u8>, FrameError> {
         if data.len() > 0xFFFF {
@@ -578,6 +593,26 @@ impl FrameCodec {
                 let mut f = ParsedFrame::new(FrameType::Stream);
                 f.token = read_be32(plain, 3);
                 f.data = plain[Self::STREAM_HDR..Self::STREAM_HDR + n].to_vec();
+                Ok(f)
+            }
+            FrameType::Ports => {
+                if plain.len() < 3 {
+                    return Err(FrameError::Truncated);
+                }
+                let n = plain[1] as usize;
+                let mut f = ParsedFrame::new(FrameType::Ports);
+                if n == 0 {
+                    f.carry = plain[2];
+                    return Ok(f);
+                }
+                if n > Self::MAX_PORTS || 2 + 2 * n > plain.len() {
+                    return Err(FrameError::OutOfBounds);
+                }
+                let mut ports = Vec::with_capacity(n);
+                for i in 0..n {
+                    ports.push(read_be16(plain, 2 + 2 * i));
+                }
+                f.ports = ports;
                 Ok(f)
             }
         }

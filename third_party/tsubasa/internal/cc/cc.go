@@ -63,8 +63,16 @@ type Estimator struct {
 	// Loss: packets sent and packets the receiver counted, each decayed with the
 	// same time constant so that the ratio follows the path.
 	lossSent, lossRecv float64
+	lossCounted        float64 // packets the loss was ever measured on, not aged: since Reset
 	lossAt             time.Time
+	// The same sums counted from each of Marks moments (Mark): what the path
+	// has lost since something else began, aged as the sums above are.
+	since [Marks]struct{ sent, recv float64 }
 }
+
+// Marks is how many moments an Estimator counts its loss from (Mark,
+// LossSince).
+const Marks = 16
 
 // Ack is what the receiving end reports about one path.
 type Ack struct {
@@ -113,6 +121,17 @@ func (w *windowedMin) add(v time.Duration, now time.Time) time.Duration {
 	return w.cur
 }
 
+// min is the minimum as add last left it; ok is false before any sample.
+func (w *windowedMin) min() (v time.Duration, ok bool) {
+	if !w.haveCur {
+		return 0, false
+	}
+	if w.havePrev && w.prev < w.cur {
+		return w.prev, true
+	}
+	return w.cur, true
+}
+
 type sendInfo struct {
 	ctr   uint64
 	at    time.Duration // since epoch
@@ -131,6 +150,15 @@ func New() *Estimator {
 		bwWindow:  10 * time.Second,
 		owd:       windowedMin{window: 10 * time.Second},
 	}
+}
+
+// NewAt is New with the sender's clock zero given. The estimators of the paths
+// of one session, made with one zero, measure one-way delays that can be
+// compared with each other (Out).
+func NewAt(epoch time.Time) *Estimator {
+	e := New()
+	e.epoch = epoch
+	return e
 }
 
 // OnSend records that the packet with monotonic counter ctr (wire size bytes)
@@ -208,7 +236,12 @@ func (e *Estimator) OnAck(a Ack, now time.Time) Sample {
 		if sent := a.Number - e.last.Number; sent > 0 {
 			e.decayLoss(now)
 			e.lossSent += float64(sent)
+			e.lossCounted += float64(sent)
 			e.lossRecv += float64(a.Packets - e.last.Packets)
+			for i := range e.since {
+				e.since[i].sent += float64(sent)
+				e.since[i].recv += float64(a.Packets - e.last.Packets)
+			}
 		}
 	} else {
 		e.decayLoss(now) // the first report, or the first after SkipOutage: nothing to add, but time has passed
@@ -235,8 +268,35 @@ func (e *Estimator) decayLoss(now time.Time) {
 		decay := math.Exp(-now.Sub(e.lossAt).Seconds() / lossTau.Seconds())
 		e.lossSent *= decay
 		e.lossRecv *= decay
+		for i := range e.since {
+			e.since[i].sent *= decay
+			e.since[i].recv *= decay
+		}
 	}
 	e.lossAt = now
+}
+
+// Mark begins the i-th count again: LossSince(i) is from now on the loss of
+// what is sent after this moment.
+func (e *Estimator) Mark(i int) {
+	e.mu.Lock()
+	e.since[i].sent, e.since[i].recv = 0, 0
+	e.mu.Unlock()
+}
+
+// LossSince is the path's loss since Mark(i), aged as Loss is, and how many
+// packets it rests on: for comparing two paths over the same time, the time
+// since the younger of them began. A path's loss over its last quarter
+// minute and another's over its first five seconds are not the same path
+// conditions, on a path whose loss moves by the second.
+func (e *Estimator) LossSince(i int) (loss, n float64) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	s := e.since[i]
+	if s.sent <= 0 {
+		return 0, 0
+	}
+	return math.Min(1, math.Max(0, 1-s.recv/s.sent)), s.sent
 }
 
 // SkipOutage is for a path that was dead and is heard from again: the next
@@ -248,6 +308,82 @@ func (e *Estimator) SkipOutage() {
 	e.haveLast = false
 	e.mu.Unlock()
 }
+
+// Out is the shortest delay on the way to the peer in the last window or two,
+// plus the constant by which the two ends' clocks differ: of no use by itself,
+// and comparable between the paths of one session whose estimators were made
+// with one zero (NewAt). A round trip cannot tell a path that is quick out and
+// slow back from one that is the reverse, and the two ways of a path are
+// routed apart; this is the way an end sends. ok is false before a report.
+func (e *Estimator) Out() (d time.Duration, ok bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.owd.min()
+}
+
+// Reset forgets all that was measured, for a path whose flow has been
+// exchanged for another: the sends it remembers and its clock's zero stay.
+func (e *Estimator) Reset() {
+	e.mu.Lock()
+	e.minRTT, e.lastRTT, e.btlBw, e.queue = 0, 0, 0, 0
+	e.owd = windowedMin{window: e.owd.window}
+	e.lossSent, e.lossRecv, e.lossCounted, e.haveLast = 0, 0, 0, false
+	e.since = [Marks]struct{ sent, recv float64 }{}
+	e.mu.Unlock()
+}
+
+// LossCounted is how many packets the loss has been measured on since the
+// path was made or Reset, with no ageing: whether it has been measured well
+// once, where LossSamples is how well it is known now.
+func (e *Estimator) LossCounted() float64 {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.lossCounted
+}
+
+// Tally is the loss of packets counted at one end both ways -- how many the
+// other end had sent by the newest to arrive, and how many arrived -- over
+// about the last lossTau: the figure Estimator.Loss has from reports, for the
+// end that makes the reports.
+type Tally struct {
+	sent, recv         float64
+	counted            float64 // packets ever counted, not aged
+	at                 time.Time
+	lastSent, lastRecv uint64
+	have               bool
+}
+
+// Add takes the totals as they are now.
+func (t *Tally) Add(sent, recv uint64, now time.Time) {
+	if !t.at.IsZero() {
+		decay := math.Exp(-now.Sub(t.at).Seconds() / lossTau.Seconds())
+		t.sent *= decay
+		t.recv *= decay
+	}
+	t.at = now
+	if t.have && sent >= t.lastSent && recv >= t.lastRecv {
+		t.sent += float64(sent - t.lastSent)
+		t.recv += float64(recv - t.lastRecv)
+		t.counted += float64(sent - t.lastSent)
+	}
+	t.lastSent, t.lastRecv, t.have = sent, recv, true
+}
+
+// Loss is the fraction that did not arrive, and how many packets that rests
+// on; ok is false until there are enough to say.
+func (t *Tally) Loss() (loss, n float64, ok bool) {
+	if t.sent < minLossPackets {
+		return 0, t.sent, false
+	}
+	return math.Min(1, math.Max(0, 1-t.recv/t.sent)), t.sent, true
+}
+
+// Counted is how many packets have been counted since the Tally was made or
+// Reset, with no ageing.
+func (t *Tally) Counted() float64 { return t.counted }
+
+// Reset forgets what was counted.
+func (t *Tally) Reset() { *t = Tally{} }
 
 // ResetLoss forgets the loss measured so far.
 func (e *Estimator) ResetLoss() {

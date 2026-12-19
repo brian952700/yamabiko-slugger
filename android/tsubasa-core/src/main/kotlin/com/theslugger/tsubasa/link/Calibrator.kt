@@ -8,6 +8,7 @@ import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 import kotlin.math.ceil
 import kotlin.math.ln
+import kotlin.random.Random
 
 /**
  * In-band `PROBEREQ` / `PROBE` drop-window calibrator matching `tsubasa/internal/calib/calib.go`
@@ -88,6 +89,9 @@ internal class SizeWindowCalibrator(
         }
     }
 
+    private fun jitteredMs(ms: Long): Long =
+        maxOf(1L, (ms.toDouble() * Random.nextDouble(0.8, 1.2)).toLong())
+
     private fun runLoop() {
         if (!sleepOrStop(INITIAL_DELAY_MS)) return
         var retry = RETRY_AFTER_MS
@@ -95,7 +99,7 @@ internal class SizeWindowCalibrator(
         while (!isStopped()) {
             var wait = INTERVAL_MS
             if (completedInitial && !shouldRunPeriodic()) {
-                if (!sleepOrStop(wait)) return
+                if (!sleepOrStop(jitteredMs(wait))) return
                 continue
             }
             val win = calibrateOnce()
@@ -108,7 +112,7 @@ internal class SizeWindowCalibrator(
                 wait = minOf(retry, wait)
                 retry = minOf(retry * 2L, INTERVAL_MS)
             }
-            if (!sleepOrStop(wait)) return
+            if (!sleepOrStop(jitteredMs(wait))) return
         }
     }
 

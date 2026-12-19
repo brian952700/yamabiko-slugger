@@ -33,14 +33,17 @@ import kotlin.concurrent.withLock
 import kotlin.random.Random
 
 /**
- * Pure Kotlin `tsubasa-stealth` VPN Tunnel Engine for Android `VpnService` & JVM.
+ * Pure Kotlin `tsubasa-stealth` (`v1.0.0-rc.3` wire-compatible) VPN Tunnel Engine for Android `VpnService` & JVM.
  *
  * Full feature parity with Swift `TsubasaEngine`:
- * - 1-RTT X25519+PSK authenticated session (AES-256-GCM)
+ * - 1-RTT X25519+PSK authenticated session (AES-256-GCM, 128..280B randomized Init padding, `CAP_STREAM = 1<<3`)
+ * - Graceful automatic fallback to 4-path IP-over-UDP packet mode when peer lacks `rc.3` `CAP_STREAM` (`CAP_OLD_STREAM`)
+ * - `rc.3` Two-Halves Stripe-Streams + BBRv3 (`1ms` `pacingQuantum` batching, `fWindows(6 MiB, 16 MiB)`, 0 Hz idle)
+ * - Lazy 4-path per-flow `StreamConn` shard pool (1 flow = shard 0 only; concurrent flows round-robin across paths 0..3)
  * - QUIC / DTLS / TLS / Plain AES-256-CTR obfuscation
- * - Multi-path UDP (5G/CGNAT staggered probing) + make-before-break port hopping
- * - Immediate `SHAPECFG(1360)` + in-band `SizeWindowCalibrator`
- * - GF(256) Random Linear FEC + HARQ NACK + `FECDATAR` piggybacking + ReorderBuffer
+ * - Multi-path UDP (5G/CGNAT staggered probing, 10s steady cooldown) + make-before-break port hopping
+ * - Immediate `SHAPECFG(1360)` + in-band `SizeWindowCalibrator` (±20% jitter) + ±30% keepalive jitter
+ * - GF(256) Random Linear FEC (`FecCfgRest/Keep/Wide`) + HARQ NACK + `FECDATAR` piggybacking + ReorderBuffer
  * - `auto` mode with 6s UDP timeout + `allPathsDead >= 4s` make-before-break reconnect & TCP/TLS escalation
  * - Android `VpnService.protect` socket hooks & Wi-Fi <-> 5G `handleNetworkPathChange()`
  */
@@ -50,8 +53,12 @@ class TsubasaEngine(
     private val tcpProtector: ((Socket) -> Boolean)? = null
 ) {
     companion object {
-        const val ENGINE_VERSION = "2.2.8-kotlin"
+        const val ENGINE_VERSION = "3.0.0-kotlin"
         private const val IDLE_QUIET_SECONDS = 5.5
+        private const val MAX_STREAM_SHARDS = 4
+        private const val ANDROID_STREAM_WINDOW = 6L shl 20 // 6 MiB
+        private const val ANDROID_CONN_WINDOW = 16L shl 20  // 16 MiB
+        private const val ANDROID_SEND_BUFFER = 2 shl 20    // 2 MiB
     }
 
     private sealed class ActiveTransport(val wireName: String) {
@@ -60,12 +67,18 @@ class TsubasaEngine(
         class Stream(val stream: TCPTLSStream) : ActiveTransport("tcp/tls")
     }
 
+    private class StreamShard(
+        val path: Int,
+        val token: Long,
+        val conn: StreamConn
+    )
+
     private val stateLock = ReentrantLock()
     private val reorderLock = ReentrantLock()
     private val deliverRef = AtomicReference<((List<ByteArray>) -> Unit)?>(null)
 
     private var scheduler: ScheduledExecutorService? = null
-    private var reconnectExec = Executors.newSingleThreadExecutor { r ->
+    private val reconnectExec = Executors.newSingleThreadExecutor { r ->
         Thread(r, "yamabiko-reconnect").apply { isDaemon = true }
     }
     private val logger = RingLogger(RingLogger.DEFAULT_CAPACITY, logSink)
@@ -84,10 +97,16 @@ class TsubasaEngine(
     private var link: TsubasaLink? = null
     private var reorder: ReorderBuffer? = null
     private var calibrator: SizeWindowCalibrator? = null
-    private var streamConn: StreamConn? = null
-    private var streamToken: Long = 0L
+
+    // Lazy 4-path StreamConn shard pool
+    private val streamShards = HashMap<Int, StreamShard>()
+    private val streamByToken = HashMap<Long, StreamConn>()
+    private val reservedStreamTokens = HashSet<Long>()
+    private var streamRRNext = 0
+    private var streamOpeningCount = 0
     private var streamServer: String = ""
     private var tcpBridge: LocalTCPBridge? = null
+
     private var haveCalib = false
     private var calibWin = DropWindow()
     private var calibMaxWire = 1360
@@ -95,6 +114,7 @@ class TsubasaEngine(
     private var lastRXNanos = 0L
     private var lastProgressRXNanos = 0L
     private var lastTXNanos: Long? = null
+    private var txUnansweredSinceNanos: Long? = null
     private var lastHSNanos = 0L
     private var allDeadSinceNanos: Long? = null
     private var consecutiveDeadUDPs = 0
@@ -153,12 +173,15 @@ class TsubasaEngine(
             running = true
             bytesUp = 0L
             bytesDown = 0L
+            streamRRNext = 0
+            streamOpeningCount = 0
             startedAtMs = System.currentTimeMillis()
             lastRXNanos = nowNanos
             lastProgressRXNanos = nowNanos
             lastDataActivityNanos = nowNanos
             lastFecAdaptDataNanos = -1L
             lastTXNanos = null
+            txUnansweredSinceNanos = null
             lastHSNanos = nowNanos
             allDeadSinceNanos = null
             consecutiveDeadUDPs = 0
@@ -200,7 +223,7 @@ class TsubasaEngine(
     fun stop() {
         val oldTransport: ActiveTransport
         val oldCalib: SizeWindowCalibrator?
-        val oldStreamConn: StreamConn?
+        val oldStreamConns: List<StreamConn>
         val oldBridge: LocalTCPBridge?
         val oldSched: ScheduledExecutorService?
         val oldFast: ScheduledFuture<*>?
@@ -210,7 +233,7 @@ class TsubasaEngine(
             reconnecting = false
             oldTransport = transport
             oldCalib = calibrator
-            oldStreamConn = streamConn
+            oldStreamConns = streamShards.values.map { it.conn }
             oldBridge = tcpBridge
             oldSched = scheduler
             oldFast = fastFuture
@@ -218,8 +241,11 @@ class TsubasaEngine(
             transport = ActiveTransport.None
             link = null
             calibrator = null
-            streamConn = null
-            streamToken = 0L
+            streamShards.clear()
+            streamByToken.clear()
+            reservedStreamTokens.clear()
+            streamRRNext = 0
+            streamOpeningCount = 0
             streamServer = ""
             tcpBridge = null
             scheduler = null
@@ -227,7 +253,7 @@ class TsubasaEngine(
             keepaliveFuture = null
         }
         oldBridge?.stop()
-        oldStreamConn?.close()
+        for (sc in oldStreamConns) sc.close()
         oldCalib?.stop()
         reorderLock.withLock { reorder = null }
         deliverRef.set(null)
@@ -241,7 +267,7 @@ class TsubasaEngine(
         }
     }
 
-    /** Reports whether the active UDP session negotiated `CapStream` (BBR + Tail-FEC reliable streams). */
+    /** Reports whether the active UDP session negotiated `rc.3` `CAP_STREAM` (`1 << 3`). */
     val streamsAvailable: Boolean
         get() = stateLock.withLock {
             if (!running || transport !is ActiveTransport.Udp) return@withLock false
@@ -249,80 +275,310 @@ class TsubasaEngine(
             lk.hasCapability(TsubasaCrypto.CAP_STREAM)
         }
 
+    internal fun activeStreamShardCount(): Int {
+        val conns = stateLock.withLock { streamShards.values.map { it.conn } }
+        return conns.count { !it.isClosed }
+    }
+
+    internal fun activeStreamShardTokens(): List<Long> {
+        val entries = stateLock.withLock {
+            streamShards.entries.sortedBy { it.key }.map { it.value.token to it.value.conn }
+        }
+        return entries.filter { !it.second.isClosed }.map { it.first }
+    }
+
     /**
-     * Opens a reliable BBR + Tail-FEC stream directly to `addr` (`"host:port"`).
+     * Opens a reliable `rc.3` Stripe-Streams + BBRv3 stream directly to `addr` (`"host:port"`).
      * Returns immediately (1-RTT: `OPEN` rides in the first data packet).
+     *
+     * Multi-path sharding:
+     * - A lone first flow (zero currently open streams) always uses shard 0 so unused shards
+     *   are never allocated and idle overhead stays strictly 0 Hz.
+     * - Concurrent flows round-robin across live (non-dead) path shards `0..<min(4, pathCount)`
+     *   so each flow stays pinned to one UDP 5-tuple (zero cross-path reordering) while multi-flow
+     *   transfers aggregate across independent 5-tuples.
      */
     fun openStream(addr: String): TsubasaStream {
-        val conn = ensureStreamConn() ?: throw StreamException.Unavailable()
-        return conn.open(addr)
-    }
+        val snap = stateLock.withLock {
+            val tr = transport as? ActiveTransport.Udp ?: return@withLock null
+            val lk = link ?: return@withLock null
+            if (!running || !lk.hasCapability(TsubasaCrypto.CAP_STREAM)) return@withLock null
+            val count = maxOf(1, minOf(MAX_STREAM_SHARDS, tr.wire.pathCount))
+            Triple(lk, count, streamShards.values.map { it.conn })
+        } ?: throw StreamException.Unavailable()
 
-    fun streamStats(): StreamStats? = stateLock.withLock { streamConn?.stats }
-
-    private fun ensureStreamConn(): StreamConn? {
-        val (conn, oldToClose) = stateLock.withLock {
-            if (!running || transport !is ActiveTransport.Udp) return@withLock (null to null)
-            val lk = link ?: return@withLock (null to null)
-            if (!lk.hasCapability(TsubasaCrypto.CAP_STREAM)) return@withLock (null to null)
-            val server = config?.server ?: return@withLock (null to null)
-            val cur = streamConn
-            if (cur != null && !cur.isClosed && streamServer == server) {
-                return@withLock (cur to null)
-            }
-            val old = streamConn
-            var rawToken = Random.nextLong(1L, 0x1_0000_0000L)
-            if (rawToken == streamToken) {
-                rawToken = (rawToken + 1L) and 0xFFFF_FFFFL
-                if (rawToken == 0L) rawToken = 1L
-            }
-            val token = rawToken
-            val initRTT = lk.minRTTSeconds()
-            val initMSS = lk.maxStreamPayload()
-            val sc = StreamConn(
-                StreamConfig(
-                    send = { pkt -> sendStreamPacket(token, pkt) },
-                    maxPacket = { maxStreamPacket() },
-                    initialRTTSeconds = if (initRTT > 0.0) initRTT else 0.250,
-                    initialMSS = if (initMSS > 0) initMSS else 1200,
-                    tailRepair = true,
-                    idleTimeoutSeconds = 110.0,
-                    keepaliveSeconds = 25.0,
-                    log = { msg -> logger.log(msg) }
-                )
-            )
-            streamConn = sc
-            streamToken = token
-            streamServer = server
-            sc to old
+        // Compute alive paths and open stream count outside stateLock to avoid nested lock acquisition.
+        val pathStats = snap.first.pathsSnapshot()
+        val deadSet = HashSet<Int>(pathStats.size)
+        for (ps in pathStats) {
+            if (ps.dead) deadSet.add(ps.id)
         }
-        oldToClose?.close()
-        return conn
+        val alivePaths = ArrayList<Int>(snap.second)
+        for (i in 0 until snap.second) {
+            if (!deadSet.contains(i)) alivePaths.add(i)
+        }
+        if (alivePaths.isEmpty()) {
+            for (i in 0 until snap.second) alivePaths.add(i)
+        }
+
+        var openStreamTotal = 0
+        for (sc in snap.third) {
+            if (!sc.isClosed) openStreamTotal += sc.openStreamCount
+        }
+
+        val chosenPath: Int = stateLock.withLock {
+            if (!running || transport !is ActiveTransport.Udp) return@withLock -1
+            if (openStreamTotal == 0 && streamOpeningCount == 0) {
+                streamRRNext = 0
+            }
+            val idx = Math.floorMod(streamRRNext, alivePaths.size)
+            streamRRNext += 1
+            streamOpeningCount += 1
+            alivePaths[idx]
+        }
+        if (chosenPath < 0) throw StreamException.Unavailable()
+
+        try {
+            val conn = ensureStreamConn(chosenPath) ?: throw StreamException.Unavailable()
+            return try {
+                conn.open(addr)
+            } catch (_: StreamException.Closed) {
+                val fresh = ensureStreamConn(chosenPath) ?: throw StreamException.Unavailable()
+                fresh.open(addr)
+            }
+        } finally {
+            stateLock.withLock {
+                if (streamOpeningCount > 0) streamOpeningCount -= 1
+            }
+        }
     }
 
-    private fun maxStreamPacket(): Int = stateLock.withLock {
-        if (!running || transport !is ActiveTransport.Udp) return@withLock 0
-        link?.maxStreamPayload() ?: 0
+    fun streamStats(): StreamStats? {
+        val conns = stateLock.withLock { streamShards.values.map { it.conn } }
+        return aggregatedStreamStats(conns)
     }
 
-    private fun sendStreamPacket(token: Long, pkt: ByteArray): Boolean {
+    private fun aggregatedStreamStats(conns: List<StreamConn>): StreamStats? {
+        if (conns.isEmpty()) return null
+        val liveStats = ArrayList<StreamStats>(conns.size)
+        for (c in conns) {
+            if (!c.isClosed) liveStats.add(c.stats)
+        }
+        if (liveStats.isEmpty()) return null
+        if (liveStats.size == 1) return liveStats[0]
+
+        var bw = 0.0
+        var cwnd = 0
+        var inflight = 0
+        var streams = 0
+        var tailRepairs = 0L
+        var tailRebuilt = 0L
+        var lost = 0L
+        var ptos = 0L
+        var minRttMs = 0.0
+        var srttSum = 0.0
+        var srttCount = 0
+        var activeSrttSum = 0.0
+        var activeSrttCount = 0
+        var lossSum = 0.0
+        var lossCount = 0
+
+        for (s in liveStats) {
+            bw += s.bandwidthBps
+            cwnd += s.cwnd
+            inflight += s.inflight
+            streams += s.streams
+            tailRepairs += s.tailRepairs
+            tailRebuilt += s.tailRebuilt
+            lost += s.lost
+            ptos += s.ptos
+            if (s.minRttMs > 0.0 && (minRttMs == 0.0 || s.minRttMs < minRttMs)) {
+                minRttMs = s.minRttMs
+            }
+            if (s.srttMs > 0.0) {
+                srttSum += s.srttMs
+                srttCount += 1
+                if (s.streams > 0) {
+                    activeSrttSum += s.srttMs
+                    activeSrttCount += 1
+                }
+            }
+            if (s.lossRate >= 0.0) {
+                lossSum += s.lossRate
+                lossCount += 1
+            }
+        }
+        val srttMs = when {
+            activeSrttCount > 0 -> activeSrttSum / activeSrttCount.toDouble()
+            srttCount > 0 -> srttSum / srttCount.toDouble()
+            else -> 0.0
+        }
+        val lossRate = if (lossCount > 0) lossSum / lossCount.toDouble() else -1.0
+        return StreamStats(
+            srttMs = srttMs,
+            minRttMs = minRttMs,
+            bandwidthBps = bw,
+            cwnd = cwnd,
+            inflight = inflight,
+            lossRate = lossRate,
+            streams = streams,
+            tailRepairs = tailRepairs,
+            tailRebuilt = tailRebuilt,
+            lost = lost,
+            ptos = ptos
+        )
+    }
+
+    private fun allocateUniqueStreamToken(): Long = stateLock.withLock {
+        var rawToken = Random.nextLong(1L, 0x1_0000_0000L)
+        while (rawToken == 0L || streamByToken.containsKey(rawToken) || reservedStreamTokens.contains(rawToken)) {
+            rawToken = (rawToken + 1L) and 0xFFFF_FFFFL
+            if (rawToken == 0L) rawToken = 1L
+        }
+        reservedStreamTokens.add(rawToken)
+        rawToken
+    }
+
+    private fun ensureStreamConn(path: Int): StreamConn? {
+        val fast = stateLock.withLock {
+            if (!running || transport !is ActiveTransport.Udp) return@withLock null
+            val lk = link ?: return@withLock null
+            if (!lk.hasCapability(TsubasaCrypto.CAP_STREAM)) return@withLock null
+            val server = config?.server ?: return@withLock null
+            val cur = if (streamServer == server) streamShards[path] else null
+            Triple(lk, server, cur)
+        } ?: return null
+
+        val fastCur = fast.third
+        if (fastCur != null && !fastCur.conn.isClosed) {
+            return fastCur.conn
+        }
+
+        val lk = fast.first
+        val server = fast.second
+        val initRTT = lk.minRTTSeconds()
+        val initMSS = lk.maxStreamPayload()
+        val token = allocateUniqueStreamToken()
+        val candidate = StreamConn(
+            StreamConfig(
+                send = { pkt -> sendStreamPacket(path, token, pkt) },
+                sendBatch = { pkts -> sendStreamBatch(path, token, pkts) },
+                maxPacket = { maxStreamPacket() },
+                arrived = { streamArrived() },
+                streamWindow = ANDROID_STREAM_WINDOW,
+                connWindow = ANDROID_CONN_WINDOW,
+                sendBuffer = ANDROID_SEND_BUFFER,
+                initialRTTSeconds = if (initRTT > 0.0) initRTT else 0.250,
+                initialMSS = if (initMSS > 0) initMSS else 1200,
+                idleTimeoutSeconds = 110.0,
+                log = { msg -> logger.log(msg) }
+            )
+        )
+
+        var chosen: StreamConn? = null
+        val staleToClose = ArrayList<StreamConn>(1)
+        stateLock.withLock {
+            reservedStreamTokens.remove(token)
+            val curLink = link
+            if (!running || transport !is ActiveTransport.Udp || curLink == null ||
+                !curLink.hasCapability(TsubasaCrypto.CAP_STREAM) || config?.server != server
+            ) {
+                staleToClose.add(candidate)
+                return@withLock
+            }
+            if (streamServer != server) {
+                for (s in streamShards.values) staleToClose.add(s.conn)
+                streamShards.clear()
+                streamByToken.clear()
+                streamServer = server
+            } else {
+                val existing = streamShards[path]
+                if (existing != null && existing.conn !== fastCur?.conn) {
+                    chosen = existing.conn
+                    staleToClose.add(candidate)
+                    return@withLock
+                } else if (existing != null) {
+                    streamByToken.remove(existing.token)
+                    staleToClose.add(existing.conn)
+                }
+            }
+            val shard = StreamShard(path = path, token = token, conn = candidate)
+            streamShards[path] = shard
+            streamByToken[token] = candidate
+            streamServer = server
+            chosen = candidate
+        }
+        for (old in staleToClose) old.close()
+        return chosen
+    }
+
+    private fun maxStreamPacket(): Int {
+        val lk = stateLock.withLock {
+            if (!running || transport !is ActiveTransport.Udp) null else link
+        }
+        return lk?.maxStreamPayload() ?: 0
+    }
+
+    private fun streamArrived(): Pair<Long, Long> {
+        val lk = stateLock.withLock {
+            if (!running || transport !is ActiveTransport.Udp) null else link
+        }
+        return lk?.arrived() ?: (0L to 0L)
+    }
+
+    private fun noteOutboundTXLocked(now: Long, byteCount: Long): UDPMultiPath? {
+        val prevTX = lastTXNanos
+        if (txUnansweredSinceNanos == null || (prevTX != null && (now - prevTX) * 1e-9 >= 5.0)) {
+            txUnansweredSinceNanos = now
+        }
+        lastTXNanos = now
+        lastDataActivityNanos = now
+        bytesUp += byteCount
+        return wakeFastTimerLocked(resumePortHop = true)
+    }
+
+    private fun sendStreamPacket(path: Int, token: Long, pkt: ByteArray): Boolean {
         val now = System.nanoTime()
         val snap = stateLock.withLock {
             if (!running || transport !is ActiveTransport.Udp) return@withLock null
             val lk = link ?: return@withLock null
-            lastTXNanos = now
-            lastDataActivityNanos = now
-            bytesUp += pkt.size.toLong()
-            val wakeWire = wakeFastTimerLocked(resumePortHop = true)
+            val wakeWire = noteOutboundTXLocked(now, pkt.size.toLong())
             Triple(lk, transport as ActiveTransport.Udp, wakeWire)
         } ?: return false
         snap.third?.setIdle(false)
         val sealed = try {
-            snap.first.encodeStream(token, pkt)
+            snap.first.encodeStreamOn(path, token, pkt)
         } catch (_: Exception) {
             return false
         }
         return snap.second.wire.send(sealed)
+    }
+
+    private fun sendStreamBatch(path: Int, token: Long, pkts: List<ByteArray>): Boolean {
+        if (pkts.isEmpty()) return true
+        var totalPayload = 0L
+        for (i in pkts.indices) totalPayload += pkts[i].size.toLong()
+        val now = System.nanoTime()
+        val snap = stateLock.withLock {
+            if (!running || transport !is ActiveTransport.Udp) return@withLock null
+            val lk = link ?: return@withLock null
+            val wakeWire = noteOutboundTXLocked(now, totalPayload)
+            Triple(lk, transport as ActiveTransport.Udp, wakeWire)
+        } ?: return false
+        snap.third?.setIdle(false)
+        val lk = snap.first
+        val wire = snap.second.wire
+        var sent = 0
+        for (i in pkts.indices) {
+            val sealed = try {
+                lk.encodeStreamOn(path, token, pkts[i])
+            } catch (_: Exception) {
+                break
+            }
+            if (!wire.send(sealed)) break
+            sent += 1
+        }
+        return sent == pkts.size
     }
 
     fun pushPacket(pkt: ByteArray) {
@@ -343,11 +599,9 @@ class TsubasaEngine(
         val wakeWire: UDPMultiPath?
         stateLock.withLock {
             if (!running) return
-            lastTXNanos = now
-            lastDataActivityNanos = now
-            wakeWire = wakeFastTimerLocked(resumePortHop = true)
             lk = link ?: return
             tr = transport
+            wakeWire = noteOutboundTXLocked(now, pkt.size.toLong())
         }
         wakeWire?.setIdle(false)
         val wires = try {
@@ -356,7 +610,6 @@ class TsubasaEngine(
             return
         }
         for (w in wires) sendWire(w, tr)
-        stateLock.withLock { bytesUp += pkt.size.toLong() }
     }
 
     fun pushPackets(packets: List<ByteArray>) {
@@ -381,11 +634,9 @@ class TsubasaEngine(
         val wakeWire: UDPMultiPath?
         stateLock.withLock {
             if (!running) return
-            lastTXNanos = now
-            lastDataActivityNanos = now
-            wakeWire = wakeFastTimerLocked(resumePortHop = true)
             lk = link ?: return
             tr = transport
+            wakeWire = noteOutboundTXLocked(now, 0L)
         }
         wakeWire?.setIdle(false)
         var totalBytes = 0L
@@ -434,7 +685,8 @@ class TsubasaEngine(
             } else {
                 transport.wireName
             }
-            TelemetryStateSnap(config?.name ?: "", trName, up, lk, bytesUp, bytesDown, streamConn?.stats)
+            val conns = streamShards.values.map { it.conn }
+            TelemetryStateSnap(config?.name ?: "", trName, up, lk, bytesUp, bytesDown, conns)
         } ?: return TelemetrySnapshot(
             running = false,
             logSeq = logSeq,
@@ -445,7 +697,7 @@ class TsubasaEngine(
         val lk = snap.link
         val (del, rec) = lk.deliveryStats()
         val rep = lk.repairStats()
-        val sStats = snap.streamStats
+        val sStats = aggregatedStreamStats(snap.streamConns)
         val linkRttMs = lk.lastRTTSeconds() * 1000.0
         val linkMinRttMs = lk.minRTTSeconds() * 1000.0
         val linkBwMbps = lk.btlBwBytesPerSec() * 8.0 / 1_000_000.0
@@ -513,13 +765,16 @@ class TsubasaEngine(
             onDatagram = { wire -> handleInboundDatagram(wire, isStream = false) }
         )
 
-        val (savedWin, savedMaxWire) = stateLock.withLock {
-            if (haveCalib) calibWin to calibMaxWire else DropWindow() to cfg.maxWire
+        val (savedWin, savedMaxWire, prevLink) = stateLock.withLock {
+            val win = if (haveCalib) calibWin else DropWindow()
+            val mw = if (haveCalib) calibMaxWire else cfg.maxWire
+            Triple(win, mw, link)
         }
         val lk = TsubasaLink(res.session, savedWin, savedMaxWire, SizingPolicy.AUTO)
         if (cfg.fecEnabled) {
             lk.enableFEC(cfg.fecGen, cfg.fecMin)
             if (cfg.fecHARQ) lk.enableHARQ(HARQConfig())
+            if (prevLink != null) lk.inheritFEC(prevLink)
         }
         if (obf != null) lk.enableObfs(Obfuscator.OVERHEAD)
         if (res.wire.pathCount > 1) lk.openPaths(res.wire.pathCount)
@@ -539,13 +794,15 @@ class TsubasaEngine(
         )
 
         val hasStreams = lk.hasCapability(TsubasaCrypto.CAP_STREAM)
+        val peerLegacyStreams = !hasStreams && lk.peerAnnounced(TsubasaCrypto.CAP_OLD_STREAM)
         val vdnsIP = if (cfg.isRuleMode) {
             SplitRules.parseIPv4HostOrder(SplitRules.virtualDNSIP(cfg.tunAddr)) ?: 0L
         } else 0L
         val remoteDNSIP = SplitRules.parseIPv4HostOrder(cfg.dns.firstOrNull() ?: "1.1.1.1") ?: 0x0101_0101L
 
-        var streamToPing: StreamConn? = null
-        var streamToClose: StreamConn? = null
+        val streamsToPing = ArrayList<StreamConn>()
+        val streamsToClose = ArrayList<StreamConn>()
+        var bridgeToStop: LocalTCPBridge? = null
         val (oldTr, oldCal) = stateLock.withLock {
             val prev = transport
             val prevC = calibrator
@@ -556,6 +813,7 @@ class TsubasaEngine(
             lastHSNanos = now
             lastRXNanos = now
             lastProgressRXNanos = now
+            txUnansweredSinceNanos = null
             lastDataActivityNanos = now
             lastFecAdaptDataNanos = -1L
             allDeadSinceNanos = null
@@ -563,42 +821,72 @@ class TsubasaEngine(
             fastTickCount = 0
             wakeFastTimerLocked(resumePortHop = false)
 
-            if (hasStreams && tcpBridge == null) {
-                tcpBridge = LocalTCPBridge(
-                    tunMTU = cfg.tunMTU,
-                    virtualDNSIP = vdnsIP,
-                    remoteDNSIP = remoteDNSIP,
-                    openStream = { addr -> openStream(addr) },
-                    deliverToTUN = { pkts -> deliverFromBridge(pkts) }
-                )
-            }
-
-            val cur = streamConn
-            if (cur != null) {
-                if (hasStreams && !cur.isClosed && streamServer == cfg.server) {
-                    streamToPing = cur
-                } else {
-                    streamToClose = cur
-                    streamConn = null
-                    streamToken = 0L
-                    streamServer = ""
+            if (hasStreams) {
+                if (tcpBridge == null) {
+                    tcpBridge = LocalTCPBridge(
+                        tunMTU = cfg.tunMTU,
+                        virtualDNSIP = vdnsIP,
+                        remoteDNSIP = remoteDNSIP,
+                        openStream = { addr -> openStream(addr) },
+                        deliverToTUN = { pkts -> deliverFromBridge(pkts) }
+                    )
                 }
+                if (streamServer == cfg.server) {
+                    val deadPaths = ArrayList<Int>()
+                    for ((p, shard) in streamShards) {
+                        if (!shard.conn.isClosed) {
+                            streamsToPing.add(shard.conn)
+                        } else {
+                            deadPaths.add(p)
+                            streamByToken.remove(shard.token)
+                        }
+                    }
+                    for (p in deadPaths) streamShards.remove(p)
+                } else {
+                    for (shard in streamShards.values) streamsToClose.add(shard.conn)
+                    streamShards.clear()
+                    streamByToken.clear()
+                    streamRRNext = 0
+                    streamServer = cfg.server
+                }
+            } else {
+                bridgeToStop = tcpBridge
+                tcpBridge = null
+                for (shard in streamShards.values) streamsToClose.add(shard.conn)
+                streamShards.clear()
+                streamByToken.clear()
+                streamRRNext = 0
+                streamServer = ""
             }
             prev to prevC
         }
+        bridgeToStop?.stop()
         oldCal?.stop()
-        streamToClose?.close()
+        for (sc in streamsToClose) sc.close()
         reorderLock.withLock { reorder = rb }
         retireOldTransport(oldTr, sched)
 
-        logger.log("UDP connected session=${lk.id} rtt=${res.rttMs}ms paths=${res.wire.pathCount} obfs=${cfg.obfsPrefix} maxWire=$savedMaxWire streams=${if (hasStreams) "on" else "off"}")
+        val streamDesc = when {
+            hasStreams -> "on(rc.3)"
+            peerLegacyStreams -> "fallback(ip-over-udp:peer-pre-rc.3)"
+            else -> "off(ip-over-udp)"
+        }
+        logger.log("UDP connected session=${lk.id} rtt=${res.rttMs}ms paths=${res.wire.pathCount} obfs=${cfg.obfsPrefix} maxWire=$savedMaxWire streams=$streamDesc")
+        if (peerLegacyStreams) {
+            logger.log("server announced legacy stream capability (pre-rc.3); falling back to direct IP-over-UDP packet mode")
+        }
         res.wire.send(lk.encodeShapeCfg(savedWin, savedMaxWire))
         if (cfg.fecEnabled && cfg.fecHARQ) {
-            res.wire.send(lk.encodeFecCfg(cfg.fecMin, 0))
+            val initFecCfg = if (prevLink != null) {
+                lk.encodeFecKeep(cfg.fecMin, prevLink.isWide)
+            } else {
+                lk.encodeFecCfg(cfg.fecMin, 0)
+            }
+            res.wire.send(initFecCfg)
             stateLock.withLock { announcedHARQLinkID = lk.id }
         }
-        // Rebind surviving StreamConn token to the new UDP session immediately.
-        streamToPing?.ping()
+        // Rebind surviving StreamConn shard tokens to the new UDP session immediately.
+        for (sc in streamsToPing) sc.ping()
         cal.start()
     }
 
@@ -623,30 +911,32 @@ class TsubasaEngine(
         )
 
         val lk = TsubasaLink(res.session, DropWindow(), SizingParams.MAX_UDP_PAYLOAD, SizingPolicy.AUTO)
-        var oldStreamConn: StreamConn? = null
+        val oldStreamConns = ArrayList<StreamConn>()
         var oldBridge: LocalTCPBridge? = null
         val (oldTr, oldCal) = stateLock.withLock {
             val prev = transport
             val prevC = calibrator
-            oldStreamConn = streamConn
+            for (shard in streamShards.values) oldStreamConns.add(shard.conn)
             oldBridge = tcpBridge
             val now = System.nanoTime()
             transport = ActiveTransport.Stream(res.stream)
             link = lk
             calibrator = null
-            streamConn = null
-            streamToken = 0L
+            streamShards.clear()
+            streamByToken.clear()
+            streamRRNext = 0
             streamServer = ""
             tcpBridge = null
             lastHSNanos = now
             lastRXNanos = now
             lastProgressRXNanos = now
+            txUnansweredSinceNanos = null
             allDeadSinceNanos = null
             consecutiveDeadUDPs = 0
             prev to prevC
         }
         oldBridge?.stop()
-        oldStreamConn?.close()
+        for (sc in oldStreamConns) sc.close()
         oldCal?.stop()
         reorderLock.withLock { reorder = null }
         retireOldTransport(oldTr, sched)
@@ -698,13 +988,11 @@ class TsubasaEngine(
         val snap = stateLock.withLock {
             if (!running) return
             val lk = link ?: return
-            InboundSnap(lk, transport, calibrator, streamConn, streamToken)
+            InboundSnap(lk, transport, calibrator)
         }
         val lk = snap.link
         val tr = snap.transport
         val cal = snap.calibrator
-        val activeStreamConn = snap.streamConn
-        val activeStreamToken = snap.streamToken
 
         val events = try {
             lk.decode(wire)
@@ -717,7 +1005,9 @@ class TsubasaEngine(
         var sawData = false
         var sawStreamKA = false
         var streamBytesDown = 0L
-        var streamPackets: ArrayList<ByteArray>? = null
+        var singleToken = 0L
+        var singlePackets: ArrayList<ByteArray>? = null
+        var multiPackets: HashMap<Long, ArrayList<ByteArray>>? = null
         val toDeliver = ArrayList<ByteArray>()
 
         for (ev in events) {
@@ -741,10 +1031,21 @@ class TsubasaEngine(
                 is LinkEvent.Stream -> {
                     sawProgress = true
                     sawData = true
-                    if (activeStreamConn != null && ev.token == activeStreamToken) {
-                        streamBytesDown += ev.data.size.toLong()
-                        val list = streamPackets ?: ArrayList<ByteArray>(1).also { streamPackets = it }
-                        list.add(ev.data)
+                    streamBytesDown += ev.data.size.toLong()
+                    val mp = multiPackets
+                    if (mp != null) {
+                        mp.getOrPut(ev.token) { ArrayList(1) }.add(ev.data)
+                    } else if (singlePackets == null) {
+                        singleToken = ev.token
+                        singlePackets = ArrayList<ByteArray>(1).apply { add(ev.data) }
+                    } else if (singleToken == ev.token) {
+                        singlePackets.add(ev.data)
+                    } else {
+                        val map = HashMap<Long, ArrayList<ByteArray>>(4)
+                        map[singleToken] = singlePackets
+                        map[ev.token] = ArrayList<ByteArray>(1).apply { add(ev.data) }
+                        multiPackets = map
+                        singlePackets = null
                     }
                 }
                 is LinkEvent.FecCfg -> {
@@ -777,17 +1078,41 @@ class TsubasaEngine(
                     sawProgress = true
                     cal?.onProbe(ev.gen, ev.size)
                 }
+                is LinkEvent.PortsAsk, is LinkEvent.Ports -> {
+                    sawProgress = true
+                }
             }
         }
 
         val needsFastAck = !isStream && lk.hasOwedAcks()
+        var singleConn: StreamConn? = null
+        var multiDispatches: ArrayList<Pair<StreamConn, List<ByteArray>>>? = null
         val wakeWire: UDPMultiPath? = stateLock.withLock {
             lastRXNanos = now
-            if (streamBytesDown > 0L) {
-                bytesDown += streamBytesDown
+            val mp = multiPackets
+            val sp = singlePackets
+            if (mp != null) {
+                var validBytes = 0L
+                val dispatches = ArrayList<Pair<StreamConn, List<ByteArray>>>(mp.size)
+                for ((tok, pkts) in mp) {
+                    val sc = streamByToken[tok]
+                    if (sc != null) {
+                        dispatches.add(sc to pkts)
+                        for (p in pkts) validBytes += p.size.toLong()
+                    }
+                }
+                multiDispatches = dispatches
+                bytesDown += validBytes
+            } else if (sp != null) {
+                val sc = streamByToken[singleToken]
+                if (sc != null) {
+                    singleConn = sc
+                    bytesDown += streamBytesDown
+                }
             }
             if (sawProgress) {
                 lastProgressRXNanos = now
+                txUnansweredSinceNanos = null
                 allDeadSinceNanos = null
             }
             if (sawData) {
@@ -802,9 +1127,17 @@ class TsubasaEngine(
             }
         }
         wakeWire?.setIdle(false)
-        val sp = streamPackets
-        if (sp != null && sp.isNotEmpty() && activeStreamConn != null) {
-            activeStreamConn.receiveBatch(sp)
+        val sc = singleConn
+        val sp = singlePackets
+        if (sc != null && sp != null && sp.isNotEmpty()) {
+            sc.receiveBatch(sp)
+        } else {
+            val md = multiDispatches
+            if (md != null) {
+                for ((conn, pkts) in md) {
+                    conn.receiveBatch(pkts)
+                }
+            }
         }
         if (isStream && tr is ActiveTransport.Stream) {
             tr.stream.noteAuthenticated(sawStreamKA)
@@ -863,15 +1196,37 @@ class TsubasaEngine(
         }
     }
 
+    internal fun jitteredKeepaliveDelayMs(baseSec: Double): Long =
+        maxOf(1000L, (baseSec * 1000.0 * Random.nextDouble(0.7, 1.3)).toLong())
+
+    private fun scheduleNextKeepalive(sched: ScheduledExecutorService, kaSec: Double): ScheduledFuture<*>? {
+        if (kaSec <= 0.0) return null
+        val delayMs = jitteredKeepaliveDelayMs(kaSec)
+        return try {
+            sched.schedule({
+                safeRun { onKeepaliveTick() }
+                var cancelNew: ScheduledFuture<*>? = null
+                stateLock.withLock {
+                    if (running && scheduler === sched && keepaliveSec > 0.0) {
+                        keepaliveFuture = scheduleNextKeepalive(sched, keepaliveSec)
+                    } else {
+                        cancelNew = keepaliveFuture
+                        keepaliveFuture = null
+                    }
+                }
+                cancelNew?.cancel(false)
+            }, delayMs, TimeUnit.MILLISECONDS)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     private fun installTimers(sched: ScheduledExecutorService) {
         val (cfg, kaSec) = stateLock.withLock { config to keepaliveSec }
         if (cfg == null) return
 
         val fast = sched.scheduleAtFixedRate({ safeRun { onConsolidatedFastTick() } }, 25, 25, TimeUnit.MILLISECONDS)
-        val ka = if (kaSec > 0.0) {
-            val ms = maxOf(1000L, (kaSec * 1000.0).toLong())
-            sched.scheduleAtFixedRate({ safeRun { onKeepaliveTick() } }, ms, ms, TimeUnit.MILLISECONDS)
-        } else null
+        val ka = scheduleNextKeepalive(sched, kaSec)
 
         var oldFast: ScheduledFuture<*>? = null
         var oldKA: ScheduledFuture<*>? = null
@@ -1020,7 +1375,12 @@ class TsubasaEngine(
         }
         if (!shouldSend) return
 
-        wire.send(lk.encodeFecCfg(r, (loss * 1_000_000.0).toInt()))
+        val cfgFrame = if (symbols >= 128 && loss == 0.0) {
+            lk.encodeFecWide(r, 0)
+        } else {
+            lk.encodeFecCfg(r, (loss * 1_000_000.0).toInt())
+        }
+        wire.send(cfgFrame)
 
         val logLine = stateLock.withLock {
             fecAdaptRounds += 1
@@ -1070,10 +1430,12 @@ class TsubasaEngine(
                 return@withLock null
             }
 
+            val unansweredSince = txUnansweredSinceNanos
+            val unansweredFor = if (unansweredSince != null) (now - unansweredSince) * 1e-9 else 0.0
             val progressSilent = (now - lastProgressRXNanos) * 1e-9
             var reason: String? = null
-            if (progressSilent > 8.0) {
-                reason = "UDP uplink silent %.1fs (ignoring keepalives)".format(progressSilent)
+            if (unansweredFor > 8.0 && progressSilent > 8.0) {
+                reason = "UDP uplink silent %.1fs (ignoring keepalives)".format(unansweredFor)
             }
             if (lk.isMultipath && lk.allPathsDead()) {
                 if (allDeadSinceNanos == null) allDeadSinceNanos = now
@@ -1242,15 +1604,13 @@ class TsubasaEngine(
         val link: TsubasaLink,
         val bytesUp: Long,
         val bytesDown: Long,
-        val streamStats: StreamStats?
+        val streamConns: List<StreamConn>
     )
 
     private class InboundSnap(
         val link: TsubasaLink,
         val transport: ActiveTransport,
-        val calibrator: SizeWindowCalibrator?,
-        val streamConn: StreamConn?,
-        val streamToken: Long
+        val calibrator: SizeWindowCalibrator?
     )
 
     private data class FastTickSnap(
@@ -1262,6 +1622,7 @@ class TsubasaEngine(
         val lastDataNanos: Long,
         val lastHSNanos: Long
     )
+
     private data class ReconnectSnap(
         val cfg: TunnelConfig,
         val ep: ServerEndpoint,

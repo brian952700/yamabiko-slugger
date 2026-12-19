@@ -3,7 +3,6 @@
 package relay
 
 import (
-	"crypto/rand"
 	"errors"
 	"fmt"
 	"time"
@@ -44,13 +43,7 @@ func upgradeLink(io pqIO, l *link.Link, rtt time.Duration) error {
 		return nil
 	}
 	send := func(wires [][]byte) error {
-		for idx, w := range wires {
-			if idx > 0 && io.deadline != nil && len(wires) > 1 {
-				// Subtle random inter-packet pacing (0.5..3.5ms) breaks microsecond burst fingerprints.
-				var rb [1]byte
-				_, _ = rand.Read(rb[:])
-				time.Sleep(500*time.Microsecond + time.Duration(rb[0]%30)*100*time.Microsecond)
-			}
+		for _, w := range wires {
 			if err := io.write(w); err != nil {
 				return err
 			}
@@ -108,11 +101,25 @@ func upgradeLink(io pqIO, l *link.Link, rtt time.Duration) error {
 	return nil
 }
 
+// announced is caps as this configuration announces them: tests take parts out.
+func (c Config) announced(caps crypto.Caps) crypto.Caps {
+	if c.noPQ {
+		caps &^= crypto.CapPQ
+	}
+	if c.oldStreams {
+		caps = caps&^(crypto.CapStream|crypto.CapDatagram) | crypto.CapOldStream
+	}
+	if c.bare && !c.noBare {
+		caps |= crypto.CapCarry
+	}
+	return caps
+}
+
 // newInitiator is a handshake initiator announcing what this configuration does.
 func (c Config) newInitiator() (*crypto.Initiator, error) {
 	i, err := crypto.NewInitiator(c.PSK)
-	if err == nil && (c.noPQ || c.NoPQ) {
-		i.Announce(crypto.Capabilities &^ crypto.CapPQ)
+	if err == nil && (c.noPQ || c.oldStreams || c.bare) {
+		i.Announce(c.announced(crypto.Capabilities))
 	}
 	return i, err
 }

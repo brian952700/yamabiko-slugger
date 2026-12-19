@@ -1,11 +1,18 @@
-use crate::fec::{FECDecoder, FECEncoder, RepairMeta, SYM_OVERHEAD};
-use crate::stream::bbr::{BbrMode, RateSample, StreamBBR};
+use crate::fec::{fec_rebuild, BlockRepair, FECBlock};
+use crate::stream::bbr::{BbrMode, PhaseFate, RateSample, StreamBBR, StreamResume};
+use crate::stream::stripe::{
+    covered, AckableFrame, LossShare, RecvRepair, RecvSet, RecvStore, Stripe, StripeMember, BULK,
+    LOSS_HINT, LOSS_RECENT, LOSS_SPAN, MARK_DELAY, MAX_RECV_SETS, MAX_STRIPE_SPAN, MEMBER_ROOM,
+    REPAIR_HEADER, REPORT_REPEAT, SEEN_EVERY, SEEN_ROOM, STRIPE_MAX, STRIPE_MIN, STRIPE_QUIET,
+    SURE,
+};
+use crate::stream::tally::{Arrivals, FarState, HeldStripe, Tally, MAX_STRIPES_NAMED};
 use crate::stream::wire::{
-    StreamByteQueue, StreamFrameType, StreamRangeSet, StreamReorderTracker, StreamWireCodec,
-    StreamWireFrame, REPAIR_HEADER, STREAM_FRAME_OVERHEAD,
+    StreamByteQueue, StreamFrameType, StreamWireCodec, StreamWireFrame, STREAM_FRAME_OVERHEAD,
 };
 use parking_lot::{Condvar, Mutex};
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use thiserror::Error;
@@ -25,6 +32,8 @@ pub enum StreamError {
     AddressTooLong,
     #[error("stream: server does not support streams")]
     Unavailable,
+    #[error("stream: datagram too large for a packet")]
+    DatagramTooLarge,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -37,9 +46,33 @@ pub struct StreamStats {
     pub streams: usize,
     pub tail_repairs: u64,
     pub tail_rebuilt: u64,
+    pub repairs: u64,
+    pub repaired: u64,
+    pub rebuilt: u64,
+    pub stripes: u64,
+    pub stripe_packets: u64,
+    pub repairs_in: u64,
+    pub repairs_late: u64,
+    pub repairs_over: u64,
     pub lost: u64,
     pub ptos: u64,
+    pub spurious: u64,
     pub loss_rate: f64,
+    pub packet_loss: f64,
+    pub pacing_rate_bps: f64,
+    pub loss_factor: f64,
+    pub knee_bps: f64,
+    pub overdriven: bool,
+    pub filled: bool,
+    pub flushes: u64,
+    pub sent_bytes: u64,
+    pub sent_packets: u64,
+    pub lost_bytes: u64,
+    pub delivered_bytes: u64,
+    pub datagrams_sent: u64,
+    pub datagrams_dropped: u64,
+    pub datagrams_recv: u64,
+    pub datagrams_overrun: u64,
 }
 
 impl Default for StreamStats {
@@ -53,20 +86,54 @@ impl Default for StreamStats {
             streams: 0,
             tail_repairs: 0,
             tail_rebuilt: 0,
+            repairs: 0,
+            repaired: 0,
+            rebuilt: 0,
+            stripes: 0,
+            stripe_packets: 0,
+            repairs_in: 0,
+            repairs_late: 0,
+            repairs_over: 0,
             lost: 0,
             ptos: 0,
+            spurious: 0,
             loss_rate: -1.0,
+            packet_loss: 0.0,
+            pacing_rate_bps: 0.0,
+            loss_factor: 1.0,
+            knee_bps: 0.0,
+            overdriven: false,
+            filled: false,
+            flushes: 0,
+            sent_bytes: 0,
+            sent_packets: 0,
+            lost_bytes: 0,
+            delivered_bytes: 0,
+            datagrams_sent: 0,
+            datagrams_dropped: 0,
+            datagrams_recv: 0,
+            datagrams_overrun: 0,
         }
     }
 }
 
+pub type SendPacketFn = Arc<dyn Fn(&[u8]) -> bool + Send + Sync>;
+pub type SendBatchFn = Arc<dyn Fn(&[Vec<u8>]) -> bool + Send + Sync>;
+pub type MaxPacketFn = Arc<dyn Fn() -> usize + Send + Sync>;
+pub type ArrivedFn = Arc<dyn Fn() -> (u64, u64) + Send + Sync>;
+
 pub struct StreamConfig {
-    pub send: Arc<dyn Fn(&[u8]) -> bool + Send + Sync>,
-    pub max_packet: Arc<dyn Fn() -> usize + Send + Sync>,
+    pub client: bool,
+    pub send: SendPacketFn,
+    pub send_batch: Option<SendBatchFn>,
+    pub max_packet: MaxPacketFn,
+    pub arrived: Option<ArrivedFn>,
+    pub resume: Option<StreamResume>,
     pub stream_window: u64,
     pub conn_window: u64,
     pub send_buffer: usize,
     pub max_ack_delay_s: f64,
+    pub max_streams: usize,
     pub initial_rtt_s: f64,
     pub initial_mss: usize,
     pub tail_repair: bool,
@@ -76,22 +143,26 @@ pub struct StreamConfig {
 }
 
 impl StreamConfig {
-    /// Protocol-assumed initial receive windows (must match Go `internal/stream/conn.go` defaults).
+    /// Protocol-assumed initial receive windows (`internal/stream/conn.go`: 8 MiB / 32 MiB).
     pub const PROTOCOL_INITIAL_STREAM_WINDOW: u64 = 8 << 20;
     pub const PROTOCOL_INITIAL_CONN_WINDOW: u64 = 32 << 20;
+    /// Windows desktop per-stream unsent write buffer default (8 MiB).
+    pub const DEFAULT_SEND_BUFFER: usize = 8 << 20;
 
-    pub fn new(
-        send: Arc<dyn Fn(&[u8]) -> bool + Send + Sync>,
-        max_packet: Arc<dyn Fn() -> usize + Send + Sync>,
-    ) -> Self {
+    pub fn new(send: SendPacketFn, max_packet: MaxPacketFn) -> Self {
         Self {
+            client: true,
             send,
+            send_batch: None,
             max_packet,
+            arrived: None,
+            resume: None,
             stream_window: Self::PROTOCOL_INITIAL_STREAM_WINDOW,
             conn_window: Self::PROTOCOL_INITIAL_CONN_WINDOW,
-            send_buffer: 4 << 20,
+            send_buffer: Self::DEFAULT_SEND_BUFFER,
             max_ack_delay_s: 0.005,
-            initial_rtt_s: 0.250,
+            max_streams: 1024,
+            initial_rtt_s: 0.300,
             initial_mss: 1200,
             tail_repair: true,
             idle_timeout_s: 110.0,
@@ -101,7 +172,13 @@ impl StreamConfig {
     }
 }
 
-// MARK: - TsubasaStream (Reliable Ordered Bidirectional Stream)
+const WINDOW_STEP: u64 = 8;
+const MAX_DATAGRAMS_OUT: usize = 64;
+const MAX_DATAGRAMS_IN: usize = 64;
+const DATAGRAM_MAX_AGE: Duration = Duration::from_millis(50);
+const DATAGRAM_OVERHEAD: usize = 64;
+
+// MARK: - TsubasaStream (Reliable Ordered Bidirectional Stream + RFC 9221 Datagrams)
 
 #[derive(Debug)]
 pub enum NonBlockingReadResult {
@@ -119,29 +196,33 @@ struct OutOfOrderSegment {
 }
 
 struct StreamMutableState {
-    // Sending state
+    addr: String,
+    accepted: bool,
+
+    // Sending state (`rc.3` stripe recovery: no stream-level byte retransmission)
     send_q: StreamByteQueue,
-    send_base: u64,
     send_next: u64,
+    unacked: u64,
     write_closed: bool,
     fin_sent: bool,
     fin_acked: bool,
-    retx: StreamRangeSet,
-    retx_tries: HashMap<u64, u8>,
-    acked: StreamRangeSet,
+    fed: bool,
     peer_max: u64,
+    peer_told: bool,
     open_sent: bool,
     open_acked: bool,
 
-    // Receiving state
+    // Receiving state + `readerPace` dynamic windowing (`stream.go:281-330`)
     read_q: StreamByteQueue,
     read_closed: bool,
     consumed: u64,
     recv_next: u64,
     recv_high: u64,
     recv_max: u64,
+    pace: u64,
+    took: u64,
+    took_at: Option<Instant>,
     segs: Vec<OutOfOrderSegment>,
-    seg_bytes: usize,
     fin_recv: bool,
     recv_fin_off: u64,
 
@@ -153,13 +234,17 @@ struct StreamMutableState {
     reset_code: u8,
     stream_err: Option<StreamError>,
 
-    // Optional non-blocking event observer (for LocalTCPBridge)
+    // Stream-associated datagrams
+    dg_in: VecDeque<Vec<u8>>,
+
+    // Optional non-blocking event observer (for `LocalTCPBridge`)
     observer: Option<ObserverFn>,
 }
 
 impl StreamMutableState {
+    #[inline]
     fn fin_off(&self) -> u64 {
-        self.send_base.wrapping_add(self.send_q.len() as u64)
+        self.send_next.wrapping_add(self.send_q.len() as u64)
     }
 
     fn has_sendable(&self, local: bool, conn_credit: bool) -> bool {
@@ -169,9 +254,6 @@ impl StreamMutableState {
         if local && !self.open_sent {
             return true;
         }
-        if !self.retx.is_empty() {
-            return true;
-        }
         let fo = self.fin_off();
         if self.send_next < fo && self.send_next < self.peer_max && conn_credit {
             return true;
@@ -179,28 +261,61 @@ impl StreamMutableState {
         self.write_closed && !self.fin_sent && self.send_next == fo
     }
 
-    fn has(&self, off: u64, length: u64) -> bool {
-        off >= self.send_base && off.wrapping_add(length) <= self.fin_off()
+    #[inline]
+    fn consumed_total(&self) -> u64 {
+        self.consumed
     }
 
-    fn consumed_total(&self) -> u64 {
-        if self.read_closed {
-            self.recv_high
-        } else {
-            self.consumed
+    fn window(&self, stream_window: u64, max_pkt: usize) -> u64 {
+        if self.took_at.is_none() {
+            return stream_window;
         }
+        let mut w = 4u64.saturating_mul(self.pace);
+        w = w.saturating_add(w / (WINDOW_STEP - 1));
+        let min_w = (StreamBBR::INIT_CWND_PACKETS * max_pkt.max(1200)) as u64;
+        w.max(min_w).min(stream_window)
+    }
+
+    #[inline]
+    fn recv_limit(&self, stream_window: u64, max_pkt: usize) -> u64 {
+        self.consumed
+            .saturating_add(self.window(stream_window, max_pkt))
+            .saturating_add(self.recv_high.saturating_sub(self.recv_next))
+    }
+
+    fn reader_pace(&mut self, now: Instant, rtt: Duration, stream_window: u64) {
+        if rtt.is_zero() {
+            return;
+        }
+        let Some(took_at) = self.took_at else {
+            self.pace = stream_window;
+            self.took = self.consumed;
+            self.took_at = Some(now);
+            return;
+        };
+        let elapsed = now.saturating_duration_since(took_at);
+        let rtt_ns = rtt.as_nanos().max(1);
+        let trips = (elapsed.as_nanos() / rtt_ns) as u64;
+        if trips == 0 {
+            return;
+        }
+        let shift = trips.min(63) as u32;
+        let decayed = self.pace.checked_shr(shift).unwrap_or(0);
+        let recent = self.consumed.saturating_sub(self.took) / trips;
+        self.pace = recent.max(decayed);
+        self.took = self.consumed;
+        self.took_at = Some(now);
     }
 
     fn finished(&self) -> bool {
-        if self.reset_recv {
+        if self.reset_recv || (self.reset_sent && self.reset_acked) {
             return true;
         }
-        if self.reset_sent {
-            return self.reset_acked;
-        }
-        let send_done = self.write_closed && self.fin_acked && self.send_q.is_empty();
-        let recv_done = (self.fin_recv && self.recv_next >= self.recv_fin_off && self.read_q.is_empty())
-            || (self.read_closed && self.fin_recv);
+        let send_done =
+            self.write_closed && self.fin_acked && self.send_q.is_empty() && self.unacked == 0;
+        let recv_done = self.fin_recv
+            && self.recv_next >= self.recv_fin_off
+            && (self.read_closed || self.read_q.is_empty());
         send_done && recv_done
     }
 
@@ -209,54 +324,54 @@ impl StreamMutableState {
             return;
         }
         let n = chunk.len() as u64;
-        if !self.read_closed {
-            self.read_q.push(chunk);
-        } else {
+        if self.read_closed {
             self.consumed = self.consumed.wrapping_add(n);
+        } else {
+            self.read_q.push(chunk);
         }
         self.recv_next = self.recv_next.wrapping_add(n);
     }
 
-    fn keep_segment(&mut self, off: u64, data: Vec<u8>, ooo_cap: usize) {
-        let mut lo = 0usize;
-        let mut hi = self.segs.len();
-        while lo < hi {
-            let mid = (lo + hi) >> 1;
-            if self.segs[mid].off < off {
-                lo = mid + 1;
-            } else {
-                hi = mid;
+    fn keep_segment(&mut self, off: u64, data: Vec<u8>) {
+        let idx = self.segs.partition_point(|s| s.off < off);
+        if idx < self.segs.len() && self.segs[idx].off == off {
+            if self.segs[idx].data.len() < data.len() {
+                self.segs[idx].data = data;
             }
-        }
-        let end = off.wrapping_add(data.len() as u64);
-        if lo < self.segs.len() && self.segs[lo].off == off && self.segs[lo].data.len() >= data.len()
-        {
             return;
         }
-        if lo > 0
-            && self.segs[lo - 1]
-                .off
-                .wrapping_add(self.segs[lo - 1].data.len() as u64)
-                >= end
-        {
-            return;
-        }
-        if self.seg_bytes + data.len() > ooo_cap {
-            return;
-        }
-        self.seg_bytes += data.len();
-        self.segs.insert(lo, OutOfOrderSegment { off, data });
+        self.segs.insert(idx, OutOfOrderSegment { off, data });
     }
+}
+
+struct OutDatagram {
+    stream_id: u64,
+    data: Vec<u8>,
+    at: Instant,
+}
+
+struct SharedState {
+    streams: HashMap<u64, TsubasaStream>,
+    next_id: u64,
+    peer_window: u64,
+    closed: bool,
+    stats: StreamStats,
+    inbound: VecDeque<Vec<u8>>,
+    accept_q: VecDeque<TsubasaStream>,
+    dg_out: VecDeque<OutDatagram>,
+    dg_sent: u64,
+    dg_dropped: u64,
+    ping_pending: bool,
 }
 
 struct StreamInner {
     id: u64,
-    addr: String,
     local: bool,
     conn_wake: Arc<Notify>,
+    conn_shared: Arc<Mutex<SharedState>>,
+    max_packet: MaxPacketFn,
     send_buffer_limit: usize,
-    refill_window: u64,
-    ooo_cap: usize,
+    stream_window: u64,
     state: Mutex<StreamMutableState>,
     cond: Condvar,
     read_notify: Notify,
@@ -269,35 +384,39 @@ pub struct TsubasaStream {
 }
 
 impl TsubasaStream {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         conn_wake: Arc<Notify>,
+        conn_shared: Arc<Mutex<SharedState>>,
+        max_packet: MaxPacketFn,
         id: u64,
         addr: String,
         local: bool,
         send_buffer_limit: usize,
-        refill_window: u64,
+        stream_window: u64,
+        peer_window: u64,
     ) -> Self {
-        let ooo_cap = StreamConfig::PROTOCOL_INITIAL_STREAM_WINDOW.max(refill_window) as usize;
         Self {
             inner: Arc::new(StreamInner {
                 id,
-                addr,
                 local,
                 conn_wake,
+                conn_shared,
+                max_packet,
                 send_buffer_limit,
-                refill_window,
-                ooo_cap,
+                stream_window,
                 state: Mutex::new(StreamMutableState {
+                    addr,
+                    accepted: false,
                     send_q: StreamByteQueue::new(),
-                    send_base: 0,
                     send_next: 0,
+                    unacked: 0,
                     write_closed: false,
                     fin_sent: false,
                     fin_acked: false,
-                    retx: StreamRangeSet::new(),
-                    retx_tries: HashMap::new(),
-                    acked: StreamRangeSet::new(),
-                    peer_max: StreamConfig::PROTOCOL_INITIAL_STREAM_WINDOW,
+                    fed: false,
+                    peer_max: peer_window,
+                    peer_told: false,
                     open_sent: false,
                     open_acked: false,
                     read_q: StreamByteQueue::new(),
@@ -305,9 +424,11 @@ impl TsubasaStream {
                     consumed: 0,
                     recv_next: 0,
                     recv_high: 0,
-                    recv_max: StreamConfig::PROTOCOL_INITIAL_STREAM_WINDOW,
+                    recv_max: stream_window,
+                    pace: stream_window,
+                    took: 0,
+                    took_at: None,
                     segs: Vec::new(),
-                    seg_bytes: 0,
                     fin_recv: false,
                     recv_fin_off: 0,
                     reset_sent: false,
@@ -316,6 +437,7 @@ impl TsubasaStream {
                     want_reset: false,
                     reset_code: 0,
                     stream_err: None,
+                    dg_in: VecDeque::new(),
                     observer: None,
                 }),
                 cond: Condvar::new(),
@@ -331,8 +453,8 @@ impl TsubasaStream {
     }
 
     #[inline]
-    pub fn addr(&self) -> &str {
-        &self.inner.addr
+    pub fn addr(&self) -> String {
+        self.inner.state.lock().addr.clone()
     }
 
     /// Registers an observer invoked (outside locks) whenever new inbound bytes, EOF,
@@ -356,7 +478,14 @@ impl TsubasaStream {
         }
     }
 
-    // MARK: - Async API (for Tokio ProxyServer & Async Tests)
+    #[inline]
+    fn should_signal_window_locked(&self, st: &StreamMutableState) -> bool {
+        let mp = (self.inner.max_packet)().max(1200);
+        let win = st.window(self.inner.stream_window, mp);
+        st.recv_limit(self.inner.stream_window, mp) >= st.recv_max.saturating_add(win / WINDOW_STEP)
+    }
+
+    // MARK: - Async API
 
     pub async fn write(&self, data: &[u8]) -> Result<(), StreamError> {
         if data.is_empty() {
@@ -369,7 +498,7 @@ impl TsubasaStream {
             tokio::pin!(notified);
             notified.as_mut().enable();
 
-            let mut pushed = false;
+            let mut wake_conn = false;
             let mut need_wait = false;
             {
                 let mut st = self.inner.state.lock();
@@ -379,17 +508,20 @@ impl TsubasaStream {
                 if st.write_closed {
                     return Err(StreamError::Closed);
                 }
-                let room = self.inner.send_buffer_limit.saturating_sub(st.send_q.len());
+                let had = st.send_q.len();
+                let room = self.inner.send_buffer_limit.saturating_sub(had);
                 if room == 0 {
                     need_wait = true;
                 } else {
                     let take = room.min(total - offset);
                     st.send_q.push(data[offset..offset + take].to_vec());
                     offset += take;
-                    pushed = true;
+                    if had == 0 {
+                        wake_conn = true;
+                    }
                 }
             }
-            if pushed {
+            if wake_conn {
                 self.inner.conn_wake.notify_one();
             }
             if need_wait {
@@ -417,9 +549,7 @@ impl TsubasaStream {
                 if !st.read_q.is_empty() {
                     let out = st.read_q.read(max_bytes);
                     st.consumed = st.consumed.wrapping_add(out.len() as u64);
-                    if st.recv_max.wrapping_sub(st.consumed) < self.inner.refill_window / 2 {
-                        need_signal = true;
-                    }
+                    need_signal = self.should_signal_window_locked(&st);
                     Some(Ok(out))
                 } else if st.fin_recv && st.recv_next >= st.recv_fin_off {
                     Some(Ok(Vec::new()))
@@ -461,6 +591,79 @@ impl TsubasaStream {
         }
     }
 
+    // MARK: - Datagram API (`datagram.go`)
+
+    pub fn send_datagram(&self, payload: &[u8]) -> Result<(), StreamError> {
+        let max_dg = (self.inner.max_packet)().saturating_sub(DATAGRAM_OVERHEAD);
+        if payload.len() > max_dg {
+            return Err(StreamError::DatagramTooLarge);
+        }
+        {
+            let st = self.inner.state.lock();
+            if let Some(err) = st.stream_err {
+                return Err(err);
+            }
+            if st.reset_sent || st.reset_recv || st.write_closed {
+                return Err(StreamError::Closed);
+            }
+        }
+        {
+            let mut sh = self.inner.conn_shared.lock();
+            if sh.closed {
+                return Err(StreamError::Closed);
+            }
+            if sh.dg_out.len() >= MAX_DATAGRAMS_OUT {
+                sh.dg_out.pop_front();
+                sh.dg_dropped += 1;
+            }
+            sh.dg_out.push_back(OutDatagram {
+                stream_id: self.inner.id,
+                data: payload.to_vec(),
+                at: Instant::now(),
+            });
+        }
+        self.inner.conn_wake.notify_one();
+        Ok(())
+    }
+
+    pub async fn read_datagram(&self, timeout: Option<Duration>) -> Result<Vec<u8>, StreamError> {
+        let deadline = timeout.map(|d| Instant::now() + d);
+        loop {
+            let notified = self.inner.read_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            {
+                let mut st = self.inner.state.lock();
+                if let Some(pkt) = st.dg_in.pop_front() {
+                    return Ok(pkt);
+                }
+                if st.fin_recv {
+                    return Ok(Vec::new());
+                }
+                if let Some(err) = st.stream_err {
+                    return Err(err);
+                }
+                if st.read_closed {
+                    return Err(StreamError::Closed);
+                }
+            }
+            if let Some(dl) = deadline {
+                if Instant::now() >= dl {
+                    return Err(StreamError::Timeout);
+                }
+                let sleep_fut = tokio::time::sleep_until(tokio::time::Instant::from_std(dl));
+                tokio::select! {
+                    biased;
+                    _ = notified => {}
+                    _ = sleep_fut => {}
+                }
+            } else {
+                notified.await;
+            }
+        }
+    }
+
     // MARK: - Blocking API
 
     pub fn write_blocking(&self, data: &[u8]) -> Result<(), StreamError> {
@@ -483,14 +686,17 @@ impl TsubasaStream {
             if st.write_closed {
                 return Err(StreamError::Closed);
             }
-            let room = self.inner.send_buffer_limit.saturating_sub(st.send_q.len());
+            let had = st.send_q.len();
+            let room = self.inner.send_buffer_limit.saturating_sub(had);
             let take = room.min(total - offset);
             if take == 0 {
                 continue;
             }
             st.send_q.push(data[offset..offset + take].to_vec());
             offset += take;
-            self.inner.conn_wake.notify_one();
+            if had == 0 {
+                self.inner.conn_wake.notify_one();
+            }
         }
         Ok(())
     }
@@ -506,7 +712,7 @@ impl TsubasaStream {
             if !st.read_q.is_empty() {
                 let out = st.read_q.read(max_bytes);
                 st.consumed = st.consumed.wrapping_add(out.len() as u64);
-                let sig = st.recv_max.wrapping_sub(st.consumed) < self.inner.refill_window / 2;
+                let sig = self.should_signal_window_locked(&st);
                 drop(st);
                 if sig {
                     self.inner.conn_wake.notify_one();
@@ -537,7 +743,7 @@ impl TsubasaStream {
         }
     }
 
-    // MARK: - Non-Blocking API (for LocalTCPBridge)
+    // MARK: - Non-Blocking API (for `LocalTCPBridge`)
 
     pub fn available_write_capacity(&self) -> usize {
         let st = self.inner.state.lock();
@@ -555,19 +761,24 @@ impl TsubasaStream {
         if data.is_empty() {
             return 0;
         }
+        let mut wake_conn = false;
         let take = {
             let mut st = self.inner.state.lock();
             if st.stream_err.is_some() || st.write_closed {
                 return -1;
             }
-            let room = self.inner.send_buffer_limit.saturating_sub(st.send_q.len());
+            let had = st.send_q.len();
+            let room = self.inner.send_buffer_limit.saturating_sub(had);
             let take = room.min(data.len());
             if take > 0 {
                 st.send_q.push(data[..take].to_vec());
+                if had == 0 {
+                    wake_conn = true;
+                }
             }
             take
         };
-        if take > 0 {
+        if wake_conn {
             self.inner.conn_wake.notify_one();
         }
         take as isize
@@ -580,9 +791,7 @@ impl TsubasaStream {
             if !st.read_q.is_empty() {
                 let out = st.read_q.read(max_bytes);
                 st.consumed = st.consumed.wrapping_add(out.len() as u64);
-                if st.recv_max.wrapping_sub(st.consumed) < self.inner.refill_window / 2 {
-                    need_signal = true;
-                }
+                need_signal = self.should_signal_window_locked(&st);
                 NonBlockingReadResult::Data(out)
             } else if st.fin_recv && st.recv_next >= st.recv_fin_off {
                 NonBlockingReadResult::Eof
@@ -620,7 +829,7 @@ impl TsubasaStream {
             st.read_q.reset();
             st.segs.clear();
             st.segs.shrink_to_fit();
-            st.seg_bytes = 0;
+            st.dg_in.clear();
             st.observer = None;
             self.inner.cond.notify_all();
             self.inner.read_notify.notify_waiters();
@@ -650,7 +859,7 @@ impl TsubasaStream {
         }
     }
 
-    // MARK: - Internal Helpers (Called by StreamConn event loop)
+    // MARK: - Internal Helpers (Called by `StreamConnLoop`)
 
     fn fail(&self, err: StreamError) {
         let obs = {
@@ -668,22 +877,27 @@ impl TsubasaStream {
         }
     }
 
-    fn release_acked_locked(&self, st: &mut StreamMutableState) -> Option<ObserverFn> {
-        let end = st.acked.prefix_end(st.send_base).min(st.fin_off());
-        if end <= st.send_base {
-            return None;
+    fn push_datagram(&self, payload: Vec<u8>) -> bool {
+        let mut overrun = false;
+        let obs = {
+            let mut st = self.inner.state.lock();
+            if !st.reset_recv && !st.reset_sent && !st.read_closed {
+                if st.dg_in.len() >= MAX_DATAGRAMS_IN {
+                    st.dg_in.pop_front();
+                    overrun = true;
+                }
+                st.dg_in.push_back(payload);
+                self.inner.cond.notify_all();
+                self.inner.read_notify.notify_waiters();
+                st.observer.clone()
+            } else {
+                None
+            }
+        };
+        if let Some(cb) = obs {
+            cb();
         }
-        let was_full = st.send_q.len() >= self.inner.send_buffer_limit;
-        st.send_q.discard((end - st.send_base) as usize);
-        st.send_base = end;
-        st.acked.trim_below(st.send_base);
-        self.inner.cond.notify_all();
-        self.inner.write_notify.notify_waiters();
-        if was_full || st.send_q.len() < self.inner.send_buffer_limit / 2 {
-            st.observer.clone()
-        } else {
-            None
-        }
+        overrun
     }
 
     fn ingest_data(
@@ -691,13 +905,16 @@ impl TsubasaStream {
         off: u64,
         data: Vec<u8>,
         fin: bool,
+        cfg_stream_win: u64,
     ) -> (u64, Option<u8>, Option<ObserverFn>) {
         let end = off.wrapping_add(data.len() as u64);
         let mut st = self.inner.state.lock();
         if st.reset_recv || st.reset_sent {
             return (0, None, None);
         }
-        if end > st.recv_max {
+        let slack =
+            StreamConfig::PROTOCOL_INITIAL_STREAM_WINDOW.max(cfg_stream_win) - cfg_stream_win;
+        if end > st.recv_max.saturating_add(slack) {
             return (0, Some(2), None);
         }
         if st.read_closed && end > st.recv_next && !data.is_empty() {
@@ -715,7 +932,7 @@ impl TsubasaStream {
         let mut delivered = false;
         if end > st.recv_next && !data.is_empty() {
             if off > st.recv_next {
-                st.keep_segment(off, data, self.inner.ooo_cap);
+                st.keep_segment(off, data);
             } else {
                 let skip = (st.recv_next - off) as usize;
                 let slice = if skip == 0 {
@@ -730,7 +947,6 @@ impl TsubasaStream {
                         break;
                     }
                     let seg = st.segs.remove(0);
-                    st.seg_bytes = st.seg_bytes.saturating_sub(seg.data.len());
                     let seg_end = seg.off.wrapping_add(seg.data.len() as u64);
                     if seg_end > st.recv_next {
                         let s_skip = (st.recv_next - seg.off) as usize;
@@ -755,7 +971,7 @@ impl TsubasaStream {
     }
 }
 
-// MARK: - StreamConn (BBR + RFC 9002 + SACK + Tail-FEC + 0 Hz Idle Timer)
+// MARK: - StreamConn (`rc.3` Stripe-Streams + BBR + 1ms Pacing Quantum + 0 Hz Idle)
 
 #[derive(Clone, Copy)]
 struct CtrlFrame {
@@ -775,7 +991,6 @@ struct SentFrame {
     fin: bool,
     max: u64,
     code: u8,
-    tries: u8,
 }
 
 impl SentFrame {
@@ -788,7 +1003,6 @@ impl SentFrame {
             fin: false,
             max: 0,
             code: 0,
-            tries: 0,
         }
     }
 }
@@ -797,115 +1011,112 @@ struct SentPacket {
     pn: u64,
     at: Instant,
     size: usize,
-    frames: Vec<SentFrame>,
     delivered: u64,
     delivered_at: Instant,
     first_sent_at: Instant,
     app_limited: bool,
     phase: u8,
-    gap_seen: bool,
-    rebuilt: bool,
-    copied: bool,
-    last_copy_at: Option<Instant>,
-    repaired_at: Option<Instant>,
+    cycle: u8,
+    mark: u64,
 }
 
-#[derive(Clone, Default)]
-struct SentRecord {
-    pn: u64,
-    bytes: Option<Vec<u8>>,
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum CrState {
+    #[default]
+    Off,
+    Recon,
+    Unvalidated,
+    Validating,
+    Done,
 }
 
-struct TailRepair {
-    seed: u32,
-    coded: Vec<u8>,
-}
-
-struct TailSet {
-    uid: u64,
-    first: u64,
-    bitmap: u64,
-    e: usize,
-    repairs: Vec<TailRepair>,
-}
-
-impl TailSet {
-    fn covered(&self) -> Vec<u64> {
-        let mut out = Vec::new();
-        for i in 0..StreamConnLoop::TAIL_SPAN {
-            if (self.bitmap & (1u64 << i)) != 0 {
-                out.push(self.first.wrapping_add(i));
-            }
-        }
-        out
-    }
-}
-
-#[derive(Clone, Copy)]
-struct RebuiltReport {
-    first: u64,
-    bitmap: u64,
-    left: usize,
-}
-
-struct LaterCopy {
-    at: Instant,
-    bytes: Vec<u8>,
-}
-
-struct SharedState {
-    streams: HashMap<u64, TsubasaStream>,
-    next_id: u64, // client uses odd stream IDs 1, 3, 5...
-    closed: bool,
-    stats: StreamStats,
-    inbound: VecDeque<Vec<u8>>,
-    ping_pending: bool,
+#[derive(Default)]
+struct CarefulState {
+    state: CrState,
+    hint: StreamResume,
+    until: Option<Instant>,
+    jumped_at: Option<Instant>,
+    sent: f64,
+    fate: PhaseFate,
+    max_rtt: Duration,
 }
 
 pub struct StreamConn {
     cfg: Arc<StreamConfig>,
     shared: Arc<Mutex<SharedState>>,
     wake: Arc<Notify>,
+    accept_notify: Arc<Notify>,
+    loss_permille: Arc<AtomicU32>,
 }
 
 impl StreamConn {
     pub fn new(config: StreamConfig, rt: &tokio::runtime::Handle) -> Arc<Self> {
+        let next_id = if config.client { 1 } else { 2 };
         let cfg = Arc::new(config);
         let shared = Arc::new(Mutex::new(SharedState {
             streams: HashMap::new(),
-            next_id: 1,
+            next_id,
+            peer_window: StreamConfig::PROTOCOL_INITIAL_STREAM_WINDOW,
             closed: false,
             stats: StreamStats::default(),
             inbound: VecDeque::new(),
+            accept_q: VecDeque::new(),
+            dg_out: VecDeque::new(),
+            dg_sent: 0,
+            dg_dropped: 0,
             ping_pending: false,
         }));
         let wake = Arc::new(Notify::new());
+        let accept_notify = Arc::new(Notify::new());
+        let loss_permille = Arc::new(AtomicU32::new(0));
 
         let loop_cfg = Arc::clone(&cfg);
         let loop_shared = Arc::clone(&shared);
         let loop_wake = Arc::clone(&wake);
+        let loop_accept = Arc::clone(&accept_notify);
+        let loop_loss = Arc::clone(&loss_permille);
         rt.spawn(async move {
-            let mut driver = StreamConnLoop::new(loop_cfg, loop_shared, Arc::clone(&loop_wake));
+            let mut driver =
+                StreamConnLoop::new(loop_cfg, loop_shared, loop_wake, loop_accept, loop_loss);
             driver.run().await;
         });
 
-        Arc::new(Self { cfg, shared, wake })
+        Arc::new(Self {
+            cfg,
+            shared,
+            wake,
+            accept_notify,
+            loss_permille,
+        })
     }
 
+    #[inline]
     pub fn is_closed(&self) -> bool {
         self.shared.lock().closed
     }
 
+    #[inline]
     pub fn open_stream_count(&self) -> usize {
         self.shared.lock().streams.len()
     }
 
+    #[inline]
     pub fn stats(&self) -> StreamStats {
         self.shared.lock().stats
     }
 
-    /// Opens a new client stream to `addr` (`"host:port"`). Returns immediately (1-RTT: `OPEN`
-    /// rides in the very first packet alongside initial application data).
+    #[inline]
+    pub fn packet_loss(&self) -> f64 {
+        (self.loss_permille.load(Ordering::Relaxed) as f64) / 1000.0
+    }
+
+    #[inline]
+    pub fn max_datagram(&self) -> usize {
+        (self.cfg.max_packet)().saturating_sub(DATAGRAM_OVERHEAD)
+    }
+
+    /// Opens a new stream to `addr` (`"host:port"`). Returns immediately (1-RTT: `OPEN` rides
+    /// alongside initial application data in the first packet).
     pub fn open(&self, addr: &str) -> Result<TsubasaStream, StreamError> {
         if addr.len() > 255 {
             return Err(StreamError::AddressTooLong);
@@ -917,13 +1128,17 @@ impl StreamConn {
             }
             let id = st.next_id;
             st.next_id = st.next_id.wrapping_add(2);
+            let peer_win = st.peer_window;
             let stream = TsubasaStream::new(
                 Arc::clone(&self.wake),
+                Arc::clone(&self.shared),
+                Arc::clone(&self.cfg.max_packet),
                 id,
                 addr.to_string(),
                 true,
                 self.cfg.send_buffer,
                 self.cfg.stream_window,
+                peer_win,
             );
             st.streams.insert(id, stream.clone());
             stream
@@ -932,7 +1147,39 @@ impl StreamConn {
         Ok(s)
     }
 
-    /// Hands a batch of inbound stream-layer packets to this connection.
+    /// Waits for an inbound peer-opened stream (`client == false` server / test peer).
+    pub async fn accept(&self, timeout: Option<Duration>) -> Result<TsubasaStream, StreamError> {
+        let deadline = timeout.map(|d| Instant::now() + d);
+        loop {
+            let notified = self.accept_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            {
+                let mut st = self.shared.lock();
+                if let Some(s) = st.accept_q.pop_front() {
+                    return Ok(s);
+                }
+                if st.closed {
+                    return Err(StreamError::Closed);
+                }
+            }
+            if let Some(dl) = deadline {
+                if Instant::now() >= dl {
+                    return Err(StreamError::Timeout);
+                }
+                let sleep_fut = tokio::time::sleep_until(tokio::time::Instant::from_std(dl));
+                tokio::select! {
+                    biased;
+                    _ = notified => {}
+                    _ = sleep_fut => {}
+                }
+            } else {
+                notified.await;
+            }
+        }
+    }
+
     pub fn receive_batch(&self, packets: Vec<Vec<u8>>) {
         if packets.is_empty() {
             return;
@@ -942,17 +1189,19 @@ impl StreamConn {
             if st.closed {
                 return;
             }
-            st.inbound.extend(packets);
+            for pkt in packets {
+                if st.inbound.len() < 4096 {
+                    st.inbound.push_back(pkt);
+                }
+            }
         }
         self.wake.notify_one();
     }
 
-    /// Hands a single inbound stream-layer packet to this connection.
     pub fn receive(&self, packet: Vec<u8>) {
         self.receive_batch(vec![packet]);
     }
 
-    /// Sends a PING so the server rebinds this `StreamConn` token to a newly-rehandshaked UDP session.
     pub fn ping(&self) {
         {
             let mut st = self.shared.lock();
@@ -972,32 +1221,38 @@ impl StreamConn {
             }
             st.closed = true;
             st.inbound.clear();
-            st.streams.drain().map(|(_, s)| s).collect()
+            st.accept_q.clear();
+            st.dg_out.clear();
+            st.streams.values().cloned().collect()
         };
         for s in streams {
             s.fail(StreamError::Closed);
         }
+        self.accept_notify.notify_waiters();
         self.wake.notify_one();
     }
 }
+
+// MARK: - Event-Driven Single-Task Connection Driver (`StreamConnLoop`)
 
 struct StreamConnLoop {
     cfg: Arc<StreamConfig>,
     shared: Arc<Mutex<SharedState>>,
     wake: Arc<Notify>,
+    accept_notify: Arc<Notify>,
+    loss_permille: Arc<AtomicU32>,
 
     pn: u64,
-    unacked: VecDeque<Option<SentPacket>>,
+    unacked: VecDeque<SentPacket>,
+    listed: usize,
+    settled: u64,
     inflight: usize,
 
-    largest_acked: u64,
-    have_acked: bool,
-    srtt: f64,
-    rttvar: f64,
-    latest_rtt: f64,
-    min_rtt: f64,
-    loss_time: Option<Instant>,
-    pto_count: usize,
+    srtt: Duration,
+    rttvar: Duration,
+    latest_rtt: Duration,
+    min_rtt: Duration,
+    pto_count: u32,
     last_eliciting: Option<Instant>,
     probes_due: usize,
     delivered: u64,
@@ -1007,22 +1262,19 @@ struct StreamConnLoop {
     cc: StreamBBR,
     next_send: Instant,
 
-    recvd: StreamRangeSet,
-    largest_recv: u64,
-    largest_at: Option<Instant>,
     elicited_no_ack: usize,
-    gap_ack_at: u64,
-    last_gap_ack: Option<Instant>,
     ack_thresh: usize,
-    ack_delay: f64,
+    ack_delay: Duration,
     peer_af_seq: u64,
     af_seq: u64,
     af_thresh: usize,
-    af_delay: f64,
+    af_delay: Duration,
     ack_due: Option<Instant>,
     ack_now: bool,
 
     conn_peer_max: u64,
+    conn_told: bool,
+    windows_due: bool,
     conn_sent: u64,
     conn_recv_max: u64,
     conn_recvd: u64,
@@ -1033,91 +1285,116 @@ struct StreamConnLoop {
     last_recv: Instant,
     last_send_at: Instant,
     ping_due: bool,
+    sent_bytes: u64,
+    sent_packets: u64,
+    flushes: u64,
+    fed: Vec<TsubasaStream>,
+    lost_bytes: u64,
+    outq: Vec<Vec<u8>>,
+    head_len: usize,
+    send_err_at: Option<Instant>,
+    send_err_count: usize,
 
-    // Tail-FEC sender & receiver state
-    tail_ring: Vec<SentRecord>,
-    tail_pns: VecDeque<u64>,
-    tail_due: Option<Instant>,
-    tail_tau: f64,
-    tail_sent_at: Option<Instant>,
-    tail_budget: f64,
-    tail_loss_ewma: f64,
-    tail_loss_seen: usize,
-    tail_repairs_sent: u64,
-    tail_small: f64,
-    tail_small_at: Instant,
-
-    tail_sets: Vec<TailSet>,
-    next_tail_uid: u64,
-    recv_ring: Vec<SentRecord>,
-    tail_rebuilt: u64,
-    rebuilt_reports: Vec<RebuiltReport>,
-
-    reo: StreamReorderTracker,
-    later_copies: Vec<LaterCopy>,
-    copy_credit: usize,
+    loss: LossShare,
+    seen_said: usize,
+    seen_once: bool,
+    told: LossShare,
+    tunnel: [(u64, u64); 2], // (got, of)
+    stand_in: LossShare,
+    cr: CarefulState,
+    spurious: u64,
+    dg_recv: u64,
+    dg_overrun: u64,
     new_data: bool,
     backlog: u64,
     burst_left: isize,
     burst_rate: f64,
     lost_count: u64,
     pto_total: u64,
+
+    // Stripes (sender)
+    stripes: VecDeque<Stripe>,
+    live: usize,
+    open: Option<u64>, // `first` pn of currently open stripe
+    touched: Vec<u64>,
+    supply: Vec<u64>, // sorted ascending by `first`
+    quiet_due: Option<Instant>,
+    quiet_held: bool,
+    quiet_done: bool,
+    last_member: u64,
+    peer_mark: u64,
+    mark_due: Option<Instant>,
+    repairs_sent: u64,
+    repaired: u64,
+    stripes_closed: u64,
+    stripe_packets: u64,
+
+    // Stripes & Ledger (receiver)
+    store: RecvStore,
+    sets: Vec<RecvSet>,
+    arr: Arrivals,
+    far: FarState,
+    tell_whole: usize,
+    rebuilt: u64,
+    repairs_in: u64,
+    repairs_late: u64,
+    repairs_over: u64,
+
+    closed_peer: HashMap<u64, Instant>,
 }
 
 impl StreamConnLoop {
     const ACK_EVERY: usize = 8;
-    const MAX_ACK_RANGES: usize = 32;
-    const MAX_RECV_RANGES: usize = 64;
-    const PACKET_THRESH: u64 = 3;
     const MAX_PTO_PROBES: usize = 2;
     const MAX_SHORT_BURST: u64 = 256 << 10;
-    const PACING_QUANTUM_SEC: f64 = 0.001;
+    const MAX_BATCH: usize = 64;
+    const PACING_QUANTUM: Duration = Duration::from_millis(1);
     const MIN_PACKET_BYTES: usize = 256;
     const NO_PACKET_POLL: Duration = Duration::from_millis(20);
-    const MAX_COPIES: u8 = 3;
-    const COPY_SHARE: usize = 8;
-    const COPY_CREDIT_MAX: usize = 64 << 10;
 
-    // Tail-FEC constants (matching `internal/stream/tail.go`)
-    const TAIL_MAX: usize = 64;
-    const TAIL_SPAN: u64 = 64;
-    const TAIL_RING_SIZE: usize = 128;
-    const RECV_RING_SIZE: usize = 256;
-    const LOSS_SPAN: usize = 512;
-    const TAIL_MIN_LOSS: f64 = 0.003;
-    const TAIL_FAIL: f64 = 0.03;
-    const TAIL_BUDGET_SHARE: f64 = 0.50;
-    const TAIL_START_PACKETS: f64 = 16.0;
-    const TAIL_TAU_MIN_SEC: f64 = 0.001;
-    const TAIL_TAU_START_SEC: f64 = 0.002;
-    const MAX_TAIL_SETS: usize = 16;
-    const SMALL_PACKET_BYTES: usize = 512;
-    const SMALL_PER_SEC: f64 = 50.0;
-    const REBUILT_REPEAT: usize = 3;
-    const MAX_REBUILT_REPS: usize = 8;
+    const CR_RTT_LOW: f64 = 0.5;
+    const CR_RTT_HIGH: f64 = 2.0;
+    const CR_QUEUE_RTT: f64 = 1.5;
+    const CR_EXCESS_LOSS: f64 = 0.05;
 
     fn new(
         cfg: Arc<StreamConfig>,
         shared: Arc<Mutex<SharedState>>,
         wake: Arc<Notify>,
+        accept_notify: Arc<Notify>,
+        loss_permille: Arc<AtomicU32>,
     ) -> Self {
         let now = Instant::now();
-        let mss = cfg.initial_mss.max(1200);
-        let ack_delay = cfg.max_ack_delay_s;
+        let mss = (cfg.max_packet)().max(cfg.initial_mss).max(1200);
+        let max_ack_delay = Duration::from_secs_f64(cfg.max_ack_delay_s.max(0.001));
+        let windows_due = cfg.stream_window != StreamConfig::PROTOCOL_INITIAL_STREAM_WINDOW
+            || cfg.conn_window != StreamConfig::PROTOCOL_INITIAL_CONN_WINDOW;
+
+        let mut loss = LossShare::default();
+        let mut cr = CarefulState::default();
+        if let Some(r) = cfg.resume {
+            if r.bandwidth_bps > 0.0 && r.min_rtt_s > 0.0 {
+                cr.state = CrState::Recon;
+                cr.hint = r;
+                loss.remember(r.seen.max(r.loss));
+            }
+        }
+
         Self {
-            cfg,
+            cfg: Arc::clone(&cfg),
             shared,
             wake,
+            accept_notify,
+            loss_permille,
             pn: 0,
             unacked: VecDeque::new(),
+            listed: 0,
+            settled: 0,
             inflight: 0,
-            largest_acked: 0,
-            have_acked: false,
-            srtt: 0.0,
-            rttvar: 0.0,
-            latest_rtt: 0.0,
-            min_rtt: 0.0,
-            loss_time: None,
+            srtt: Duration::ZERO,
+            rttvar: Duration::ZERO,
+            latest_rtt: Duration::ZERO,
+            min_rtt: Duration::ZERO,
             pto_count: 0,
             last_eliciting: None,
             probes_due: 0,
@@ -1127,23 +1404,20 @@ impl StreamConnLoop {
             app_limited_until: 0,
             cc: StreamBBR::new(mss, now),
             next_send: now,
-            recvd: StreamRangeSet::new(),
-            largest_recv: 0,
-            largest_at: None,
             elicited_no_ack: 0,
-            gap_ack_at: 0,
-            last_gap_ack: None,
             ack_thresh: Self::ACK_EVERY,
-            ack_delay,
+            ack_delay: max_ack_delay,
             peer_af_seq: 0,
             af_seq: 0,
             af_thresh: 0,
-            af_delay: 0.0,
+            af_delay: Duration::ZERO,
             ack_due: None,
             ack_now: false,
             conn_peer_max: StreamConfig::PROTOCOL_INITIAL_CONN_WINDOW,
+            conn_told: false,
+            windows_due,
             conn_sent: 0,
-            conn_recv_max: StreamConfig::PROTOCOL_INITIAL_CONN_WINDOW,
+            conn_recv_max: cfg.conn_window,
             conn_recvd: 0,
             conn_consumed: 0,
             conn_consumed_base: 0,
@@ -1151,95 +1425,71 @@ impl StreamConnLoop {
             last_recv: now,
             last_send_at: now,
             ping_due: false,
-            tail_ring: vec![SentRecord::default(); Self::TAIL_RING_SIZE],
-            tail_pns: VecDeque::new(),
-            tail_due: None,
-            tail_tau: Self::TAIL_TAU_START_SEC,
-            tail_sent_at: None,
-            tail_budget: Self::TAIL_START_PACKETS * (mss as f64),
-            tail_loss_ewma: 0.0,
-            tail_loss_seen: 0,
-            tail_repairs_sent: 0,
-            tail_small: 0.0,
-            tail_small_at: now,
-            tail_sets: Vec::new(),
-            next_tail_uid: 1,
-            recv_ring: vec![SentRecord::default(); Self::RECV_RING_SIZE],
-            tail_rebuilt: 0,
-            rebuilt_reports: Vec::new(),
-            reo: StreamReorderTracker::new(now),
-            later_copies: Vec::new(),
-            copy_credit: 0,
+            sent_bytes: 0,
+            sent_packets: 0,
+            flushes: 0,
+            fed: Vec::new(),
+            lost_bytes: 0,
+            outq: Vec::with_capacity(Self::MAX_BATCH),
+            head_len: 0,
+            send_err_at: None,
+            send_err_count: 0,
+            loss,
+            seen_said: 0,
+            seen_once: false,
+            told: LossShare::default(),
+            tunnel: [(0, 0); 2],
+            stand_in: LossShare::default(),
+            cr,
+            spurious: 0,
+            dg_recv: 0,
+            dg_overrun: 0,
             new_data: false,
             backlog: 0,
             burst_left: 0,
             burst_rate: 0.0,
             lost_count: 0,
             pto_total: 0,
+            stripes: VecDeque::new(),
+            live: 0,
+            open: None,
+            touched: Vec::new(),
+            supply: Vec::new(),
+            quiet_due: None,
+            quiet_held: false,
+            quiet_done: false,
+            last_member: 0,
+            peer_mark: 0,
+            mark_due: None,
+            repairs_sent: 0,
+            repaired: 0,
+            stripes_closed: 0,
+            stripe_packets: 0,
+            store: RecvStore::new(),
+            sets: Vec::new(),
+            arr: Arrivals::new(),
+            far: FarState::default(),
+            tell_whole: 0,
+            rebuilt: 0,
+            repairs_in: 0,
+            repairs_late: 0,
+            repairs_over: 0,
+            closed_peer: HashMap::new(),
         }
     }
+}
 
-    async fn run(&mut self) {
-        loop {
-            let (closed, got_ping, inbound) = {
-                let mut st = self.shared.lock();
-                if st.closed {
-                    return;
-                }
-                let p = st.ping_pending;
-                st.ping_pending = false;
-                let pkts: Vec<Vec<u8>> = st.inbound.drain(..).collect();
-                (false, p, pkts)
-            };
-            if closed {
-                return;
-            }
-            if got_ping {
-                self.ping_due = true;
-            }
-
-            let now = Instant::now();
-            for pkt in inbound {
-                self.on_packet(pkt, now);
-            }
-            let turn_now = Instant::now();
-            if self.on_timers(turn_now) {
-                return;
-            }
-            self.send_all(turn_now);
-            self.reap();
-            self.publish();
-
-            if self.is_closed() {
-                return;
-            }
-
-            // Truly 0 Hz deadline-driven sleep: parks until the exact next protocol deadline or wakeup.
-            let now = Instant::now();
-            if let Some(target) = self.next_deadline(now) {
-                if target <= now {
-                    tokio::task::yield_now().await;
-                } else {
-                    let sleep_fut =
-                        tokio::time::sleep_until(tokio::time::Instant::from_std(target));
-                    tokio::select! {
-                        biased;
-                        _ = self.wake.notified() => {}
-                        _ = sleep_fut => {}
-                    }
-                }
-            } else {
-                self.wake.notified().await;
-            }
-        }
-    }
-
+impl StreamConnLoop {
+    #[inline]
     fn is_closed(&self) -> bool {
         self.shared.lock().closed
     }
 
-    fn open_stream_count(&self) -> usize {
-        self.shared.lock().streams.len()
+    #[inline]
+    fn log_msg(&self, msg: String) {
+        if let Some(ref cb) = self.cfg.log {
+            cb(msg);
+        }
     }
 
     fn close_conn(&self) {
@@ -1250,138 +1500,823 @@ impl StreamConnLoop {
             }
             st.closed = true;
             st.inbound.clear();
-            st.streams.drain().map(|(_, s)| s).collect()
+            st.accept_q.clear();
+            st.dg_out.clear();
+            st.streams.values().cloned().collect()
         };
         for s in streams {
             s.fail(StreamError::Closed);
         }
+        self.accept_notify.notify_waiters();
     }
 
-    fn stream_for(&self, id: u64) -> Option<TsubasaStream> {
-        self.shared.lock().streams.get(&id).cloned()
+    fn gone(&self) {
+        self.log_msg(
+            "stream: far end reports packets never sent by this connection; sending GONE and closing"
+                .to_string(),
+        );
+        let mut pkt = Vec::with_capacity(4);
+        StreamWireCodec::report_part(&mut pkt, &[StreamFrameType::Gone as u8]);
+        let _ = (self.cfg.send)(&pkt);
+        self.close_conn();
     }
 
-    fn all_streams_snapshot(&self) -> Vec<TsubasaStream> {
-        self.shared.lock().streams.values().cloned().collect()
+    async fn run(&mut self) {
+        let wake = Arc::clone(&self.wake);
+        loop {
+            let notified = wake.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            let mut batch = Vec::new();
+            let mut ping_req = false;
+            {
+                let mut st = self.shared.lock();
+                if st.closed {
+                    return;
+                }
+                while batch.len() < 65 {
+                    let Some(pkt) = st.inbound.pop_front() else {
+                        break;
+                    };
+                    batch.push(pkt);
+                }
+                if st.ping_pending {
+                    st.ping_pending = false;
+                    ping_req = true;
+                }
+            }
+
+            if ping_req {
+                self.ping_due = true;
+            }
+            let now = Instant::now();
+            for pkt in batch {
+                self.on_packet(&pkt, now);
+                if self.is_closed() {
+                    return;
+                }
+            }
+
+            let turn_now = Instant::now();
+            self.on_timers(turn_now);
+            if self.is_closed() {
+                return;
+            }
+            self.send_all(turn_now);
+            self.reap(turn_now);
+            self.publish();
+
+            // Re-check if more inbound packets arrived while we were sending/publishing.
+            let has_more = {
+                let st = self.shared.lock();
+                if st.closed {
+                    return;
+                }
+                !st.inbound.is_empty() || st.ping_pending
+            };
+            if has_more {
+                continue;
+            }
+
+            match self.next_deadline(Instant::now()) {
+                Some(delay) => {
+                    let sleep_fut = tokio::time::sleep(delay);
+                    tokio::select! {
+                        biased;
+                        _ = notified => {}
+                        _ = sleep_fut => {}
+                    }
+                }
+                None => {
+                    // Strict 0 Hz idle sleep: zero active timers registered in Tokio's timer wheel.
+                    notified.await;
+                }
+            }
+        }
     }
 
-    // MARK: - Inbound Packet Handling
+    // MARK: - Stripe Lookup Helpers
 
-    fn on_packet(&mut self, packet: Vec<u8>, now: Instant) {
-        let Some((rx_pn, frames)) = StreamWireCodec::parse_packet(&packet) else {
+    #[inline]
+    fn find_stripe_idx(&self, first: u64) -> Option<usize> {
+        self.stripes.binary_search_by_key(&first, |s| s.first).ok()
+    }
+
+    fn touch(&mut self, first: u64) {
+        if let Some(idx) = self.find_stripe_idx(first) {
+            let s = &mut self.stripes[idx];
+            if !s.touched && !s.done {
+                s.touched = true;
+                self.touched.push(first);
+            }
+        }
+    }
+
+    fn watermark(&mut self, pn: u64) -> u64 {
+        while self.stripes.front().is_some_and(|s| s.done) {
+            self.stripes.pop_front();
+        }
+        self.stripes.front().map_or(pn, |s| s.first)
+    }
+
+    #[inline]
+    fn mark_heard(&mut self, w: u64) {
+        if w > self.peer_mark {
+            self.peer_mark = w;
+        }
+    }
+
+    fn mark_timer(&mut self, now: Instant) {
+        let Some(due) = self.mark_due else {
             return;
         };
-        self.last_recv = now;
-        let dup = self.recvd.contains(rx_pn);
-        if !dup {
-            self.recv_ring[(rx_pn % (Self::RECV_RING_SIZE as u64)) as usize] = SentRecord {
-                pn: rx_pn,
-                bytes: Some(packet),
-            };
+        if now < due {
+            return;
         }
-        self.recvd.add(rx_pn, rx_pn.wrapping_add(1));
-        self.recvd.keep_newest(Self::MAX_RECV_RANGES);
+        self.mark_due = None;
+        if self.live == 0 && self.peer_mark <= self.last_member {
+            self.ping_due = true;
+        }
+    }
+
+    // MARK: - Loss Sizing & `fSeen` Tunnel Feedback (`stripe.go:255-295`)
+
+    fn append_seen(&mut self, out: &mut Vec<u8>) {
+        let Some(ref arrived_fn) = self.cfg.arrived else {
+            return;
+        };
+        let (got, n) = arrived_fn();
+        if n < self.tunnel[1].1 || got < self.tunnel[1].0 {
+            self.tunnel = [(0, 0); 2];
+        } else if n - self.tunnel[1].1 >= (LOSS_SPAN as u64) {
+            self.tunnel[0] = self.tunnel[1];
+            self.tunnel[1] = (got, n);
+        }
+        let dn = n.saturating_sub(self.tunnel[0].1);
+        let dg = got.saturating_sub(self.tunnel[0].0);
+        if dn == 0 || dg > dn {
+            return;
+        }
+        let m = dn.min(LOSS_SPAN as u64);
+        let lost = (((dn - dg) as f64) / (dn as f64) * (m as f64) + 0.5) as u64;
+        StreamWireCodec::append_seen(out, lost.min(m), m);
+    }
+
+    fn sizing(&mut self) -> LossShare {
+        if self.told.seen > self.loss.seen {
+            return self.told;
+        }
+        if self.loss.seen == 0 {
+            if let Some(ref arrived_fn) = self.cfg.arrived {
+                let (got, n) = arrived_fn();
+                if n >= (LOSS_RECENT as u64) && got < n {
+                    self.stand_in = LossShare {
+                        share: ((n - got) as f64) / (n as f64),
+                        seen: LOSS_HINT,
+                        recent: 0,
+                        filled: 0,
+                        settle: 0,
+                    };
+                    return self.stand_in;
+                }
+            }
+        }
+        self.loss
+    }
+
+    // MARK: - Careful Resume (`resume.go:87-156`)
+
+    fn cr_check(&mut self, now: Instant) {
+        match self.cr.state {
+            CrState::Recon => {
+                if self.min_rtt.is_zero() || self.backlog <= (self.cc.init_cwnd as u64) {
+                    return;
+                }
+                let rtt_s = self.min_rtt.as_secs_f64();
+                let lo = self.cr.hint.min_rtt_s * Self::CR_RTT_LOW;
+                let hi = self.cr.hint.min_rtt_s * Self::CR_RTT_HIGH;
+                let init_rate = (self.cc.init_cwnd as f64) / rtt_s.max(0.001);
+                if rtt_s < lo || rtt_s > hi || self.cr.hint.bandwidth_bps <= init_rate {
+                    self.cr.state = CrState::Done;
+                    return;
+                }
+                self.cc.jump(self.cr.hint, rtt_s, now);
+                self.cr.state = CrState::Unvalidated;
+                self.cr.until = Some(now + self.min_rtt);
+                self.cr.jumped_at = Some(now);
+            }
+            CrState::Unvalidated => {
+                if self.cr.until.is_some_and(|u| now >= u) {
+                    self.cr.state = CrState::Validating;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[inline]
+    fn cr_phase_now(&self, limited: bool) -> u8 {
+        if self.cr.state == CrState::Unvalidated {
+            StreamBBR::CR_PHASE
+        } else {
+            self.cc.phase(limited)
+        }
+    }
+
+    fn cr_fate(&mut self, phase: u8, delivered: f64, lost: f64) {
+        if phase != StreamBBR::CR_PHASE {
+            return;
+        }
+        self.cr.fate.lost += lost;
+        self.cr.fate.delivered += delivered;
+        if self.cr.state != CrState::Validating {
+            return;
+        }
+        let total = self.cr.fate.lost + self.cr.fate.delivered;
+        if total < self.cr.sent - 0.5 || total <= 0.0 {
+            return;
+        }
+        let loss = self.cr.fate.lost / total;
+        let queue = !self.min_rtt.is_zero()
+            && self.cr.max_rtt.as_secs_f64()
+                > self.min_rtt.as_secs_f64() * Self::CR_QUEUE_RTT + 0.010;
+        let usual = self.cr.hint.loss.max(self.cr.hint.seen);
+        if loss > usual + Self::CR_EXCESS_LOSS.max(usual / 2.0) || queue {
+            let dur_s = self
+                .cr
+                .until
+                .zip(self.cr.jumped_at)
+                .map(|(u, j)| u.saturating_duration_since(j))
+                .unwrap_or(self.min_rtt)
+                .max(self.min_rtt)
+                .as_secs_f64()
+                .max(0.001);
+            self.cc
+                .retreat(StreamBBR::CR_RETREAT_SHARE * self.cr.fate.delivered / dur_s);
+        } else {
+            self.cc.resume_startup(0.0);
+        }
+        self.cr.state = CrState::Done;
+    }
+
+    #[inline]
+    fn cr_rtt(&mut self, rtt: Duration) {
+        if matches!(self.cr.state, CrState::Unvalidated | CrState::Validating)
+            && rtt > self.cr.max_rtt
+        {
+            self.cr.max_rtt = rtt;
+        }
+    }
+
+    // MARK: - Receiving & Packet Ledger (`conn.go:647`, `tally.go:275`, `stripe.go:917`)
+
+    fn recv_next(&mut self) -> u64 {
+        if self.arr.next < self.store.base {
+            self.arr.next = self.store.base;
+        }
+        if self.arr.next == 0 {
+            self.arr.next = 1;
+        }
+        while self.arr.next <= self.arr.top && self.store.got(self.arr.next) {
+            self.arr.next += 1;
+        }
+        self.arr.next
+    }
+
+    fn append_report(&mut self, out: &mut Vec<u8>, now: Instant) {
+        self.arr.settle(now);
+        let next = self.recv_next();
+        let delay_us = self
+            .arr
+            .top_at
+            .map_or(0, |at| now.saturating_duration_since(at).as_micros() as u64);
+        self.sets_below(next);
+        let n = self.sets.len().min(MAX_STRIPES_NAMED);
+        let more = n < self.sets.len();
+        let mut named = Vec::with_capacity(n);
+        for set in &self.sets[..n] {
+            named.push(HeldStripe {
+                first: set.first,
+                whole: set.whole,
+                packets: set.got,
+                repairs: set.repairs.len(),
+            });
+        }
+        let t = Tally {
+            largest: self.arr.top,
+            delay: delay_us,
+            settled: self.arr.settled,
+            next: next.min(self.arr.top + 1),
+            missing: self.arr.missing,
+            bytes: self.arr.bytes,
+            ahead: self.arr.ahead,
+            stripes: named,
+            more,
+        };
+        StreamWireCodec::append_tally(out, &t);
+    }
+
+    fn recv_advance(&mut self, w: u64) {
+        if w <= self.store.base {
+            return;
+        }
+        self.store.advance(w);
+        let drop_n = self.sets.partition_point(|s| s.first < w);
+        if drop_n > 0 {
+            self.sets.drain(0..drop_n);
+        }
+    }
+
+    fn sets_below(&mut self, next: u64) {
+        while self.sets.len() > 1 && self.sets[1].first <= next {
+            self.sets.remove(0);
+        }
+    }
+
+    #[inline]
+    fn find_set(&self, first: u64) -> Result<usize, usize> {
+        self.sets.binary_search_by_key(&first, |s| s.first)
+    }
+
+    #[inline]
+    fn set_fits(&self, first: u64) -> bool {
+        self.find_set(first).is_ok() || self.sets.len() < MAX_RECV_SETS
+    }
+
+    fn set_of_mut(&mut self, first: u64) -> &mut RecvSet {
+        match self.find_set(first) {
+            Ok(i) => &mut self.sets[i],
+            Err(i) => {
+                self.sets.insert(i, RecvSet::new(first));
+                &mut self.sets[i]
+            }
+        }
+    }
+
+    #[inline]
+    fn recv_cap(&self) -> usize {
+        (2usize).saturating_mul(self.cfg.conn_window as usize) + (4 << 20)
+    }
+
+    fn member_of(pn: u64, frames: &[StreamWireFrame]) -> (u64, usize) {
+        for f in frames {
+            if f.frame_type == StreamFrameType::Member && f.off < pn && f.id < (STRIPE_MAX as u64) {
+                return (pn - f.off, f.id as usize);
+            }
+        }
+        (0, 0)
+    }
+
+    fn on_packet(&mut self, p: &[u8], now: Instant) {
+        let Some((pn, below, frames)) = StreamWireCodec::parse_packet(p) else {
+            return;
+        };
+        if below > pn {
+            return;
+        }
+        self.last_recv = now;
+
+        let mut nr = 0usize;
+        while nr < frames.len() && frames[nr].frame_type.is_report() {
+            nr += 1;
+        }
+        if nr > 0 {
+            self.on_frames(&frames[..nr], now);
+            if self.is_closed() {
+                return;
+            }
+        }
+        if pn == 0 {
+            return;
+        }
+        let body = &frames[nr..];
+        self.recv_advance(pn - below);
 
         let mut eliciting = false;
-        for f in &frames {
-            if f.frame_type != StreamFrameType::Ack
-                && f.frame_type != StreamFrameType::Repair
-                && f.frame_type != StreamFrameType::Rebuilt
+        let mut repair_first: Option<u64> = None;
+        let (of, index) = Self::member_of(pn, body);
+        for f in body {
+            match f.frame_type {
+                StreamFrameType::Tally | StreamFrameType::Member | StreamFrameType::Seen => {}
+                StreamFrameType::Repair => {
+                    eliciting = true;
+                    repair_first = Some(f.off);
+                }
+                _ => {
+                    eliciting = true;
+                }
+            }
+        }
+        let is_member = of != 0;
+        let dup = self.store.got(pn);
+        if !dup {
+            if (is_member && (self.store.held > self.recv_cap() || !self.set_fits(of)))
+                || repair_first.is_some_and(|rf| !self.set_fits(rf))
             {
-                eliciting = true;
+                return;
+            }
+            let keep = if is_member {
+                let Some(own) = StreamWireCodec::own_part(p) else {
+                    return;
+                };
+                Some(own.to_vec())
+            } else {
+                None
+            };
+            if !self.store.put(pn, keep, of, index) {
+                return;
+            }
+            if is_member {
+                self.set_of_mut(of).got += 1;
             }
         }
 
-        let gap_cooldown_s = (0.002_f64)
-            .max(self.srtt / 16.0)
-            .min(self.cfg.max_ack_delay_s);
-        let maybe_gap_ack = |ack_now: &mut bool, last_gap_ack: &mut Option<Instant>| {
-            if last_gap_ack
-                .is_none_or(|t| now.saturating_duration_since(t).as_secs_f64() >= gap_cooldown_s)
-            {
-                *ack_now = true;
-                *last_gap_ack = Some(now);
+        let prev_top = self.arr.top;
+        let prev_settled = self.arr.settled;
+        self.arr.add(pn, p.len(), now, !dup);
+        self.seen_said += 1;
+        if pn > prev_top {
+            if self.arr.settle(now) {
+                self.ack_now = true;
             }
-        };
-        if self.largest_at.is_none() || rx_pn > self.largest_recv {
-            if self.largest_at.is_some() && rx_pn != self.largest_recv.wrapping_add(1) {
-                maybe_gap_ack(&mut self.ack_now, &mut self.last_gap_ack);
-                let missing = self.largest_recv.wrapping_add(1);
-                if rx_pn < missing.wrapping_add(Self::PACKET_THRESH) {
-                    self.gap_ack_at = missing.wrapping_add(Self::PACKET_THRESH);
-                }
-            } else if self.gap_ack_at != 0 && rx_pn >= self.gap_ack_at {
-                maybe_gap_ack(&mut self.ack_now, &mut self.last_gap_ack);
-                self.gap_ack_at = 0;
-            }
-            self.largest_recv = rx_pn;
-            self.largest_at = Some(now);
-        } else if eliciting {
-            maybe_gap_ack(&mut self.ack_now, &mut self.last_gap_ack);
+        } else if eliciting && pn < prev_settled {
+            self.ack_now = true;
         }
         if eliciting {
             self.elicited_no_ack += 1;
             if self.elicited_no_ack >= self.ack_thresh {
                 self.ack_now = true;
             } else if self.ack_due.is_none() {
-                self.ack_due = Some(now + Duration::from_secs_f64(self.ack_delay.max(0.0)));
+                self.ack_due = Some(now + self.ack_delay);
             }
         }
         if dup {
             return;
         }
+        self.on_frames(body, now);
+        if is_member && !self.sets.is_empty() {
+            self.sets_on_data(of, now);
+        }
+    }
 
-        let mut notify_list: Vec<ObserverFn> = Vec::new();
+    fn on_rebuilt(&mut self, b: &[u8], now: Instant) {
+        let Some((pn, _, frames)) = StreamWireCodec::parse_packet(b) else {
+            return;
+        };
+        if pn == 0 || self.store.got(pn) || !self.store.put(pn, None, 0, 0) {
+            return;
+        }
+        self.rebuilt += 1;
+        self.on_frames(&frames, now);
+    }
+
+    fn on_repair(&mut self, f: &StreamWireFrame, now: Instant) {
+        let first = f.off;
+        let span = f.max;
+        let k = f.id as usize;
+        self.repairs_in += 1;
+        if first != 0 && first < self.store.base {
+            self.repairs_late += 1;
+        }
+        if !(1..=STRIPE_MAX).contains(&k)
+            || span >= MAX_STRIPE_SPAN
+            || (k as u64) > span + 1
+            || f.data.is_empty()
+            || first < self.store.base
+            || first == 0
+        {
+            return;
+        }
+        let next = self.recv_next();
+        match self.find_set(first) {
+            Err(_) if first < next => {
+                self.repairs_late += 1;
+                self.report_whole();
+                return;
+            }
+            Ok(idx) if self.sets[idx].whole => {
+                self.repairs_late += 1;
+                self.report_whole();
+                return;
+            }
+            _ => {}
+        }
+        {
+            let set = self.set_of_mut(first);
+            if set.k == 0 {
+                set.span = span;
+                set.k = k;
+                set.e = f.data.len();
+            }
+            if set.span != span
+                || set.k != k
+                || f.data.len() != set.e
+                || set.repairs.len() >= 2 * k + 8
+            {
+                return;
+            }
+            set.repairs.push(RecvRepair {
+                seed: f.seed,
+                coded: f.data.clone(),
+            });
+        }
+        self.set_try(first, now);
+    }
+
+    fn sets_on_data(&mut self, first: u64, now: Instant) {
+        if self.find_set(first).is_ok() {
+            self.set_try(first, now);
+        }
+    }
+
+    fn set_try(&mut self, set_first: u64, now: Instant) {
+        let Some(set_idx) = self.find_set(set_first).ok() else {
+            return;
+        };
+        let (span, k, e, whole, rep_len) = {
+            let set = &self.sets[set_idx];
+            (set.span, set.k, set.e, set.whole, set.repairs.len())
+        };
+        if k == 0 || whole {
+            return;
+        }
+
+        // Gather kept source packets by stripe index.
+        let mut have: Vec<Option<&[u8]>> = vec![None; k];
+        let mut missing = k;
+        for pn in set_first..=set_first + span {
+            if let Some(sl) = self.store.slot(pn) {
+                if sl.got && sl.first == set_first && sl.index < k && have[sl.index].is_none() {
+                    let Some(ref raw) = sl.b else {
+                        return; // already released, cannot rebuild
+                    };
+                    have[sl.index] = Some(raw.as_slice());
+                    missing -= 1;
+                }
+            }
+        }
+
+        if missing == 0 {
+            self.repairs_over += rep_len as u64;
+            self.set_whole(set_first);
+            return;
+        }
+        if rep_len < 2 * missing {
+            return;
+        }
+
+        let rebuilt_packets: Option<Vec<Vec<u8>>> = {
+            let mut halves: Vec<Option<&[u8]>> = vec![None; 2 * k];
+            for (i, slot) in have.iter().enumerate() {
+                if let Some(b) = slot {
+                    let h = b.len().div_ceil(2);
+                    halves[2 * i] = Some(&b[..h]);
+                    halves[2 * i + 1] = Some(&b[h..]);
+                }
+            }
+            let set = &self.sets[set_idx];
+            let reps: Vec<BlockRepair> = set
+                .repairs
+                .iter()
+                .map(|r| BlockRepair {
+                    seed: r.seed,
+                    coded: r.coded.clone(),
+                })
+                .collect();
+            fec_rebuild(&halves, &reps, e).map(|got| {
+                let mut out = Vec::with_capacity(missing);
+                for (i, slot) in have.iter().enumerate() {
+                    if slot.is_none() {
+                        let h0 = &got[&(2 * i)];
+                        let h1 = &got[&(2 * i + 1)];
+                        let mut pkt = Vec::with_capacity(h0.len() + h1.len());
+                        pkt.extend_from_slice(h0);
+                        pkt.extend_from_slice(h1);
+                        out.push(pkt);
+                    }
+                }
+                out
+            })
+        };
+
+        let Some(rebuilt_list) = rebuilt_packets else {
+            return; // repairs not yet linearly independent
+        };
+        self.repairs_over += (rep_len - 2 * missing) as u64;
+        self.set_whole(set_first);
+        for pkt in rebuilt_list {
+            self.on_rebuilt(&pkt, now);
+        }
+    }
+
+    fn set_whole(&mut self, set_first: u64) {
+        let Some(set_idx) = self.find_set(set_first).ok() else {
+            return;
+        };
+        let span = self.sets[set_idx].span;
+        for pn in set_first..=set_first + span {
+            let drop_len = if let Some(sl) = self.store.slot_mut(pn) {
+                if sl.first == set_first {
+                    sl.b.take().map_or(0, |v| v.len())
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+            self.store.held = self.store.held.saturating_sub(drop_len);
+        }
+        self.sets[set_idx].whole = true;
+        self.sets[set_idx].repairs.clear();
+        self.report_whole();
+    }
+
+    #[inline]
+    fn report_whole(&mut self) {
+        self.tell_whole = REPORT_REPEAT;
+        self.ack_now = true;
+    }
+
+    fn reports_sent(&mut self, now: Instant) {
+        if self.tell_whole == 0 {
+            return;
+        }
+        self.tell_whole -= 1;
+        if self.tell_whole > 0 && self.ack_due.is_none() {
+            self.ack_due = Some(now + self.report_gap());
+        }
+    }
+
+    fn report_gap(&self) -> Duration {
+        let srtt = if self.srtt.is_zero() {
+            Duration::from_secs_f64(self.cfg.initial_rtt_s.max(0.020))
+        } else {
+            self.srtt
+        };
+        (srtt / 16).clamp(Duration::from_millis(2), Duration::from_millis(20))
+    }
+
+    fn get_stream(&self, id: u64) -> Option<TsubasaStream> {
+        self.shared.lock().streams.get(&id).cloned()
+    }
+
+    fn peer_stream(&mut self, id: u64) -> Option<TsubasaStream> {
+        let mut st = self.shared.lock();
+        if let Some(s) = st.streams.get(&id) {
+            return Some(s.clone());
+        }
+        let peer_odd = !self.cfg.client;
+        if id == 0 || ((id % 2 == 1) != peer_odd) || st.closed {
+            return None;
+        }
+        if self.closed_peer.contains_key(&id) {
+            return None;
+        }
+        let peer_count = st
+            .streams
+            .keys()
+            .filter(|&&sid| (sid % 2 == 1) == peer_odd)
+            .count();
+        if peer_count >= self.cfg.max_streams {
+            return None;
+        }
+        let peer_win = st.peer_window;
+        let s = TsubasaStream::new(
+            Arc::clone(&self.wake),
+            Arc::clone(&self.shared),
+            Arc::clone(&self.cfg.max_packet),
+            id,
+            String::new(),
+            false,
+            self.cfg.send_buffer,
+            self.cfg.stream_window,
+            peer_win,
+        );
+        st.streams.insert(id, s.clone());
+        Some(s)
+    }
+
+    fn on_frames(&mut self, frames: &[StreamWireFrame], now: Instant) {
         for f in frames {
             match f.frame_type {
-                StreamFrameType::Ack => {
-                    self.on_ack(&f, now, &mut notify_list);
+                StreamFrameType::Tally => {
+                    if let Some(ref t) = f.tally {
+                        self.on_tally(t, now);
+                        if self.is_closed() {
+                            return;
+                        }
+                    }
+                }
+                StreamFrameType::Gone => {
+                    self.log_msg(
+                        "stream: received GONE from far end; closing stream connection".to_string(),
+                    );
+                    self.close_conn();
+                    return;
+                }
+                StreamFrameType::Seen => {
+                    if f.max > 0 {
+                        self.told = LossShare {
+                            share: (f.off as f64) / (f.max as f64),
+                            seen: (f.max as usize).min(LOSS_SPAN),
+                            recent: 0,
+                            filled: 0,
+                            settle: 0,
+                        };
+                    }
                 }
                 StreamFrameType::Repair => {
-                    if self.elicited_no_ack > 0 {
-                        self.ack_now = true;
-                    }
-                    self.tail_on_repair(&f, now);
+                    self.on_repair(f, now);
                 }
-                StreamFrameType::Rebuilt => {
-                    self.on_rebuilt(f.off, f.max);
+                StreamFrameType::Datagram => {
+                    if let Some(s) = self.peer_stream(f.id) {
+                        if s.push_datagram(f.data.clone()) {
+                            self.dg_overrun += 1;
+                        }
+                        self.dg_recv += 1;
+                    }
                 }
                 StreamFrameType::AckFreq => {
                     if f.id > self.peer_af_seq {
                         self.peer_af_seq = f.id;
-                        self.ack_thresh =
-                            (f.max.clamp(1, Self::ACK_EVERY as u64)) as usize;
-                        self.ack_delay =
-                            ((f.off as f64) / 1_000_000.0).min(self.cfg.max_ack_delay_s);
+                        self.ack_thresh = (f.max as usize).clamp(1, Self::ACK_EVERY);
+                        let max_delay = Duration::from_secs_f64(self.cfg.max_ack_delay_s.max(0.001));
+                        self.ack_delay = Duration::from_micros(f.off).min(max_delay);
                     }
                 }
                 StreamFrameType::Stream => {
-                    if let Some(s) = self.stream_for(f.id) {
+                    if let Some(s) = self.peer_stream(f.id) {
                         let (delta_high, reset_code, notify) =
-                            s.ingest_data(f.off, f.data, f.fin);
+                            s.ingest_data(f.off, f.data.clone(), f.fin, self.cfg.stream_window);
                         self.conn_recvd = self.conn_recvd.wrapping_add(delta_high);
                         if let Some(code) = reset_code {
                             self.reset_stream(&s, code);
                         }
                         if let Some(cb) = notify {
-                            notify_list.push(cb);
+                            cb();
+                        }
+                    }
+                }
+                StreamFrameType::Open => {
+                    if let Some(s) = self.peer_stream(f.id) {
+                        let announce = {
+                            let mut st = s.inner.state.lock();
+                            let ann = st.addr.is_empty() && !st.accepted;
+                            st.addr = f.addr.clone();
+                            st.accepted = st.accepted || ann;
+                            ann
+                        };
+                        if announce {
+                            let mut rejected = false;
+                            {
+                                let mut sh = self.shared.lock();
+                                if sh.accept_q.len() < 64 {
+                                    sh.accept_q.push_back(s.clone());
+                                } else {
+                                    rejected = true;
+                                }
+                            }
+                            if rejected {
+                                self.reset_stream(&s, 1);
+                            } else {
+                                self.accept_notify.notify_one();
+                            }
+                        }
+                    }
+                }
+                StreamFrameType::Windows => {
+                    if !self.conn_told {
+                        self.conn_peer_max = f.max;
+                    }
+                    let streams: Vec<TsubasaStream> = {
+                        let mut sh = self.shared.lock();
+                        sh.peer_window = f.id;
+                        sh.streams.values().cloned().collect()
+                    };
+                    for s in streams {
+                        let mut st = s.inner.state.lock();
+                        if !st.peer_told {
+                            st.peer_max = f.id;
                         }
                     }
                 }
                 StreamFrameType::MaxData => {
                     if f.id == 0 {
+                        self.conn_told = true;
                         if f.max > self.conn_peer_max {
                             self.conn_peer_max = f.max;
                         }
-                    } else if let Some(s) = self.stream_for(f.id) {
+                    } else if let Some(s) = self.get_stream(f.id) {
                         let mut st = s.inner.state.lock();
-                        if f.max > st.peer_max {
+                        if f.max > st.peer_max || !st.peer_told {
                             st.peer_max = f.max;
                         }
+                        st.peer_told = true;
                     }
                 }
                 StreamFrameType::Reset => {
-                    if let Some(s) = self.stream_for(f.id) {
+                    if let Some(s) = self.get_stream(f.id) {
                         {
                             let mut st = s.inner.state.lock();
                             st.reset_recv = true;
@@ -1389,182 +2324,259 @@ impl StreamConnLoop {
                         s.fail(StreamError::Reset(f.code));
                     }
                 }
-                StreamFrameType::Open | StreamFrameType::Ping | StreamFrameType::Datagram => {}
+                StreamFrameType::Ping | StreamFrameType::Member => {}
             }
-        }
-
-        if !self.tail_sets.is_empty() {
-            self.tail_on_data(rx_pn, now);
-        }
-        for cb in notify_list {
-            cb();
         }
     }
 
-    // MARK: - ACK, RTT & RFC 9002 Loss Detection
+    // MARK: - Sender `onTally` & Stripe State Machine (`tally.go:331-513`, `stripe.go:399-756`)
 
-    fn on_ack(
-        &mut self,
-        f: &StreamWireFrame,
-        now: Instant,
-        notify_list: &mut Vec<ObserverFn>,
-    ) {
-        if f.ranges.is_empty() {
+    fn sent_packet(&self, pn: u64) -> Option<&SentPacket> {
+        let first = self.unacked.front()?;
+        if pn < first.pn {
+            return None;
+        }
+        let idx = (pn - first.pn) as usize;
+        self.unacked.get(idx)
+    }
+
+    fn on_tally(&mut self, t: &Tally, now: Instant) {
+        if t.largest > self.pn {
+            self.gone();
             return;
         }
-        let largest = f.ranges[0].hi;
-        let lowest = f.ranges[f.ranges.len() - 1].lo;
-        let mut spurious: Vec<(u8, usize, bool)> = Vec::new();
-        let _ = self.reo.acked_with(&f.ranges, now, |phase, size, copied| {
-            spurious.push((phase, size, copied));
-        });
-        for (phase, size, copied) in spurious {
-            self.cc.undo_lost(phase, size);
-            if !copied {
-                self.tail_undo_lost();
-            }
-            self.lost_count = self.lost_count.saturating_sub(1);
-        }
-
-        let mut newest_acked: Option<(u64, Instant, u64, Instant, Instant, bool)> = None;
-        let mut acked_any = false;
-
-        let mut acked_packets = Vec::new();
-        for slot in self.unacked.iter_mut() {
-            let Some(p) = slot.as_mut() else {
-                continue;
-            };
-            if p.pn > largest {
-                break;
-            }
-            if !StreamWireCodec::in_ranges(&f.ranges, p.pn) {
-                if p.pn >= lowest {
-                    p.gap_seen = true;
-                }
-                continue;
-            }
-            let pkt = slot.take().unwrap();
-            acked_any = true;
-            acked_packets.push(pkt);
-        }
-
-        if !acked_any {
+        let was = self.far;
+        if t.bytes < was.bytes
+            || t.settled < was.settled
+            || t.next < was.next
+            || t.largest < was.largest
+        {
             return;
         }
-
-        for p in acked_packets {
-            self.cc.fate_of(p.phase, p.size, false);
-            if !p.copied {
-                self.tail_on_fate((p.gap_seen && p.repaired_at.is_some()) || p.rebuilt);
-            }
-            self.inflight = self.inflight.saturating_sub(p.size);
-            self.delivered = self.delivered.wrapping_add(p.size as u64);
+        self.far = FarState {
+            largest: t.largest,
+            settled: t.settled,
+            next: t.next,
+            bytes: t.bytes,
+            ahead: t.ahead,
+            missing: t.missing,
+        };
+        if t.bytes > was.bytes {
+            self.delivered = t.bytes;
             self.delivered_at = now;
-            if newest_acked.is_none_or(|(npn, ..)| p.pn > npn) {
-                newest_acked = Some((
-                    p.pn,
-                    p.at,
-                    p.delivered,
-                    p.delivered_at,
-                    p.first_sent_at,
-                    p.app_limited,
-                ));
-            }
-            self.on_frames_acked(&p.frames, notify_list);
-        }
-
-        if !self.have_acked || largest > self.largest_acked {
-            self.largest_acked = largest;
-            self.have_acked = true;
+            self.pto_count = 0;
         }
 
         let mut rs = RateSample::default();
-        if let Some((npn, nat, ndel, ndel_at, nfirst_at, napp_lim)) = newest_acked {
-            if npn == largest {
-                let raw_sample = now.saturating_duration_since(nat).as_secs_f64();
-                let sample = if raw_sample > 0.0 {
-                    raw_sample
+        if t.largest > was.largest {
+            if let Some(p_copy) = self.sent_packet(t.largest).map(|p| {
+                (
+                    p.mark,
+                    p.at,
+                    p.first_sent_at,
+                    p.delivered_at,
+                    p.delivered,
+                    p.app_limited,
+                )
+            }) {
+                let (p_mark, p_at, p_first_sent, p_deliv_at, p_deliv, p_app_lim) = p_copy;
+                self.mark_heard(p_mark);
+                let mut sample = now.saturating_duration_since(p_at);
+                if sample.is_zero() {
+                    sample = Duration::from_micros(1);
+                }
+                self.update_rtt(sample, Duration::from_micros(t.delay));
+                self.cr_rtt(sample);
+                rs.rtt = self.latest_rtt.as_secs_f64();
+                self.first_sent_at = p_at;
+                let send_int = p_at.saturating_duration_since(p_first_sent);
+                let ack_int = now.saturating_duration_since(p_deliv_at);
+                let interval = send_int.max(ack_int);
+                let floor = if self.min_rtt.is_zero() {
+                    Duration::from_millis(1)
                 } else {
-                    0.000_001
+                    self.min_rtt
                 };
-                self.update_rtt(sample, (f.ack_delay as f64) / 1_000_000.0);
-                rs.rtt = self.latest_rtt;
+                if interval >= floor / 2 && !interval.is_zero() && self.delivered > p_deliv {
+                    rs.rate = ((self.delivered - p_deliv) as f64) / interval.as_secs_f64();
+                }
+                rs.prior_delivered = p_deliv;
+                rs.app_limited = p_app_lim;
             }
-            self.first_sent_at = nat;
-            let send_int = nat.saturating_duration_since(nfirst_at).as_secs_f64();
-            let ack_int = now.saturating_duration_since(ndel_at).as_secs_f64();
-            let interval = send_int.max(ack_int);
-            let floor = if self.min_rtt > 0.0 {
-                self.min_rtt
-            } else {
-                0.001
-            };
-            if interval >= floor / 2.0 && interval > 0.0 {
-                rs.rate = (self.delivered.wrapping_sub(ndel) as f64) / interval;
-            }
-            rs.prior_delivered = ndel;
-            rs.app_limited = napp_lim;
         }
-
         if self.app_limited_until > 0 && self.delivered > self.app_limited_until {
             self.app_limited_until = 0;
         }
-        self.pto_count = 0;
-        self.detect_lost(now);
-        self.cc.on_ack(now, self.delivered, rs, self.inflight);
-        self.compact_unacked();
+
+        self.settle(t, &was);
+        self.inflight = self.listed.saturating_sub(t.ahead as usize);
+        self.stripes_held(t, now);
+        if t.bytes > was.bytes || t.settled > was.settled {
+            self.cc.on_ack(now, self.delivered, rs, self.inflight);
+        }
     }
 
-    fn update_rtt(&mut self, sample: f64, raw_delay: f64) {
-        if sample <= 0.0 {
+    fn settle(&mut self, t: &Tally, was: &FarState) {
+        let mut n = 0usize;
+        let mut sent = 0usize;
+        while n < self.unacked.len() && self.unacked[n].pn < t.settled {
+            sent += self.unacked[n].size;
+            n += 1;
+        }
+        let mut missing_delta = (t.missing as i64) - (was.missing as i64);
+        if missing_delta < 0 {
+            self.spurious += (-missing_delta) as u64;
+            missing_delta = 0;
+        }
+        self.lost_count = t.missing;
+        if n == 0 {
             return;
         }
-        self.latest_rtt = sample;
-        if self.min_rtt == 0.0 || sample < self.min_rtt {
-            self.min_rtt = sample;
-        }
-        let delay = raw_delay.min(self.cfg.max_ack_delay_s);
-        let adj = if sample - delay >= self.min_rtt {
-            sample - delay
+        let arrived = ((t.bytes.saturating_sub(t.ahead)) as f64)
+            - ((was.bytes.saturating_sub(was.ahead)) as f64);
+        let share = if sent > 0 {
+            (arrived / (sent as f64)).clamp(0.0, 1.0)
         } else {
-            sample
+            1.0
         };
-        if self.srtt == 0.0 {
-            self.srtt = adj;
-            self.rttvar = adj / 2.0;
-            return;
+        for _ in 0..n {
+            if let Some(p) = self.unacked.pop_front() {
+                let got = (p.size as f64) * share;
+                let lost = (p.size as f64) - got;
+                self.cc.fate_of(p.phase, got, lost);
+                self.cc.cycle_fate_of(p.cycle, p.phase, got, lost);
+                self.cr_fate(p.phase, got, lost);
+            }
         }
-        let diff = (self.srtt - adj).abs();
-        self.rttvar = (3.0 * self.rttvar + diff) / 4.0;
-        self.srtt = (7.0 * self.srtt + adj) / 8.0;
+        let lost_pkts = (missing_delta as usize).min(n);
+        self.loss.fates(n, lost_pkts);
+        self.listed = self.listed.saturating_sub(sent);
+        self.settled = self.settled.wrapping_add(sent as u64);
+        let far_settled_bytes = t.bytes.saturating_sub(t.ahead);
+        self.lost_bytes = self.settled.saturating_sub(self.settled.min(far_settled_bytes));
+        if self.unacked.len() > 256 && self.unacked.capacity() > 4 * self.unacked.len() {
+            self.unacked.shrink_to_fit();
+        }
     }
 
-    fn on_frames_acked(&self, frames: &[SentFrame], notify_list: &mut Vec<ObserverFn>) {
-        for f in frames {
-            match f.frame_type {
+    fn stripes_held(&mut self, t: &Tally, now: Instant) {
+        let mut named_slice = t.stripes.as_slice();
+        let last = named_slice.last().map_or(0, |s| s.first);
+        let bound = t.settled.max(t.next);
+
+        for idx in 0..self.stripes.len() {
+            let s_first = self.stripes[idx].first;
+            if s_first >= bound && s_first > last {
+                break;
+            }
+            if self.stripes[idx].done {
+                continue;
+            }
+            while !named_slice.is_empty() && named_slice[0].first < s_first {
+                named_slice = &named_slice[1..];
+            }
+
+            // Acknowledge any member packets below `t.next`.
+            let mut to_ack = Vec::new();
+            {
+                let s = &mut self.stripes[idx];
+                while s.heard < s.members.len() && s.members[s.heard].pn < t.next {
+                    if !s.members[s.heard].in_far {
+                        s.members[s.heard].in_far = true;
+                        to_ack.extend_from_slice(&s.members[s.heard].frames);
+                    }
+                    s.heard += 1;
+                }
+            }
+            for af in to_ack {
+                self.on_frame_acked(af);
+            }
+
+            let closed = self.stripes[idx].closed;
+            let span = self.stripes[idx].span;
+            if closed && s_first + span < t.next {
+                self.stripe_whole_by_idx(idx);
+            } else if !named_slice.is_empty() && named_slice[0].first == s_first {
+                if named_slice[0].whole {
+                    if closed {
+                        self.stripe_whole_by_idx(idx);
+                    }
+                } else {
+                    self.stripe_count_by_idx(
+                        idx,
+                        named_slice[0].packets,
+                        named_slice[0].repairs,
+                        t.settled,
+                    );
+                }
+            } else if s_first < t.settled && (!t.more || s_first < last) {
+                let below = self.stripes[idx]
+                    .members
+                    .partition_point(|m| m.pn < t.next);
+                self.stripe_count_by_idx(idx, below, 0, t.settled);
+            }
+        }
+
+        if t.more && !t.stripes.is_empty() {
+            self.stripes_review(now);
+            let wm = self.watermark(self.pn + 1);
+            if t.stripes[0].first < wm {
+                self.ping_due = true;
+            }
+        }
+    }
+
+    fn stripe_count_by_idx(&mut self, idx: usize, packets: usize, repairs: usize, settled: u64) {
+        let first = {
+            let s = &mut self.stripes[idx];
+            s.got = packets.min(s.k);
+            s.rep_got = repairs;
+            s.fly = s.members.len() - s.members.partition_point(|m| m.pn < settled);
+            s.rep_fly = s.reps.len() - s.reps.partition_point(|&rpn| rpn < settled);
+            s.first
+        };
+        self.touch(first);
+    }
+
+    fn stripe_whole_by_idx(&mut self, idx: usize) {
+        let mut to_ack = Vec::new();
+        let first = {
+            let s = &mut self.stripes[idx];
+            for m in &mut s.members {
+                if !m.in_far {
+                    m.in_far = true;
+                    to_ack.extend_from_slice(&m.frames);
+                }
+            }
+            s.got = s.k;
+            s.fly = 0;
+            s.first
+        };
+        for af in to_ack {
+            self.on_frame_acked(af);
+        }
+        self.touch(first);
+    }
+
+    fn on_frame_acked(&self, f: AckableFrame) {
+        if let Some(ty) = StreamFrameType::from_u8(f.frame_type) {
+            match ty {
                 StreamFrameType::Stream => {
-                    if let Some(s) = self.stream_for(f.id) {
-                        let obs = {
-                            let mut st = s.inner.state.lock();
-                            st.acked.add(f.off, f.off.wrapping_add(f.len));
-                            st.retx.remove(f.off, f.off.wrapping_add(f.len));
-                            if f.fin {
-                                st.fin_acked = true;
-                            }
-                            s.release_acked_locked(&mut st)
-                        };
-                        if let Some(cb) = obs {
-                            notify_list.push(cb);
+                    if let Some(s) = self.get_stream(f.id) {
+                        let mut st = s.inner.state.lock();
+                        st.unacked = st.unacked.saturating_sub(f.len);
+                        if f.fin {
+                            st.fin_acked = true;
                         }
                     }
                 }
                 StreamFrameType::Open => {
-                    if let Some(s) = self.stream_for(f.id) {
+                    if let Some(s) = self.get_stream(f.id) {
                         s.inner.state.lock().open_acked = true;
                     }
                 }
                 StreamFrameType::Reset => {
-                    if let Some(s) = self.stream_for(f.id) {
+                    if let Some(s) = self.get_stream(f.id) {
                         s.inner.state.lock().reset_acked = true;
                     }
                 }
@@ -1573,226 +2585,560 @@ impl StreamConnLoop {
         }
     }
 
-    fn detect_lost(&mut self, now: Instant) {
-        self.loss_time = None;
-        if !self.have_acked {
+    // MARK: - Stripe Sender (`stripe.go:399-756`)
+
+    fn stripe_for(&mut self, pn: u64, now: Instant) -> (Option<u64>, usize) {
+        if let Some(open_first) = self.open {
+            if let Some(idx) = self.find_stripe_idx(open_first) {
+                let len = self.stripes[idx].members.len();
+                if pn - open_first >= MAX_STRIPE_SPAN || len >= STRIPE_MAX {
+                    let conf = self.ahead_conf();
+                    self.stripe_close(open_first, now, conf);
+                    return (None, 0);
+                }
+                return (Some(open_first), len);
+            }
+            self.open = None;
+        }
+        (None, 0)
+    }
+
+    fn member_flags(frames: &[SentFrame]) -> (bool, bool) {
+        let mut is = false;
+        let mut must = false;
+        for f in frames {
+            if f.frame_type != StreamFrameType::Ping {
+                is = true;
+                must = must || f.frame_type != StreamFrameType::Datagram;
+            }
+        }
+        (is, must)
+    }
+
+    fn stripe_add(
+        &mut self,
+        of: Option<u64>,
+        pn: u64,
+        own_bytes: Vec<u8>,
+        frames: &[SentFrame],
+        must: bool,
+    ) {
+        let first = match of {
+            Some(f) => f,
+            None => {
+                self.stripes.push_back(Stripe::new(pn));
+                self.open = Some(pn);
+                self.live += 1;
+                pn
+            }
+        };
+        self.last_member = pn;
+        let ackables: Vec<AckableFrame> = frames
+            .iter()
+            .filter(|f| {
+                matches!(
+                    f.frame_type,
+                    StreamFrameType::Stream | StreamFrameType::Open | StreamFrameType::Reset
+                )
+            })
+            .map(|f| AckableFrame {
+                frame_type: f.frame_type as u8,
+                id: f.id,
+                len: f.len,
+                fin: f.fin,
+            })
+            .collect();
+        if let Some(idx) = self.find_stripe_idx(first) {
+            let s = &mut self.stripes[idx];
+            s.size += own_bytes.len();
+            s.members.push(StripeMember {
+                pn,
+                b: Some(own_bytes),
+                frames: ackables,
+                in_far: false,
+            });
+            s.k = s.members.len();
+            s.span = pn - s.first;
+            s.fly += 1;
+            if must {
+                s.must += 1;
+            }
+            if self.burst_left > 0 {
+                s.burst_rate = self.burst_rate;
+            }
+        }
+        self.quiet_due = None;
+        self.quiet_done = false;
+    }
+
+    #[inline]
+    fn stripe_size(&self) -> usize {
+        (self.cc.bdp(1.0) / self.cc.mss.max(1)).clamp(STRIPE_MIN, STRIPE_MAX)
+    }
+
+    fn stripe_full(&mut self, now: Instant) {
+        if let Some(open_first) = self.open {
+            if let Some(idx) = self.find_stripe_idx(open_first) {
+                let len = self.stripes[idx].members.len();
+                if len >= self.stripe_size() || (self.pn + 1 - open_first) >= MAX_STRIPE_SPAN {
+                    let conf = self.ahead_conf();
+                    self.stripe_close(open_first, now, conf);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn ahead_conf(&self) -> f64 {
+        if self.app_limited_until > 0 {
+            SURE
+        } else {
+            BULK
+        }
+    }
+
+    fn stripe_close(&mut self, first: u64, _now: Instant, conf: f64) {
+        let Some(idx) = self.find_stripe_idx(first) else {
+            return;
+        };
+        if self.stripes[idx].closed {
             return;
         }
-        let rtt = self.latest_rtt.max(self.srtt);
-        let delay_sec = (0.001_f64).max(rtt * 9.0 / 8.0 + self.reo.extra_seconds(self.min_rtt));
-        let delay_dur = Duration::from_secs_f64(delay_sec);
-        self.reo.decay(now, self.srtt);
-
-        let rebuilt_extra =
-            Duration::from_secs_f64((Self::REBUILT_REPEAT as f64) * self.copy_gap_seconds());
-        let count_rule_base = self.reo.count_rule();
-
-        let mut lost_pkts = Vec::new();
-        for slot in self.unacked.iter_mut() {
-            let Some(p) = slot.as_ref() else {
-                continue;
-            };
-            if p.pn > self.largest_acked {
-                break;
-            }
-            let mut ref_t = p.at;
-            let mut count_ok = count_rule_base;
-            if let Some(rep_at) = p.repaired_at {
-                ref_t = rep_at + rebuilt_extra;
-                count_ok = false;
-            }
-            if let Some(lca) = p.last_copy_at {
-                if lca > ref_t {
-                    ref_t = lca;
-                    count_ok = false;
-                }
-            }
-            let timed_out = now >= ref_t && now.duration_since(ref_t).as_secs_f64() >= delay_sec;
-            if (count_ok && self.largest_acked >= p.pn.wrapping_add(Self::PACKET_THRESH))
-                || timed_out
-            {
-                let pkt = slot.take().unwrap();
-                lost_pkts.push(pkt);
-                continue;
-            }
-            let due = ref_t + delay_dur;
-            if self.loss_time.is_none_or(|lt| due < lt) {
-                self.loss_time = Some(due);
-            }
-            if ref_t == p.at {
-                break;
-            }
+        self.stripes[idx].closed = true;
+        self.stripes_closed += 1;
+        self.stripe_packets += self.stripes[idx].members.len() as u64;
+        if self.open == Some(first) {
+            self.open = None;
         }
-
-        for p in lost_pkts {
-            self.inflight = self.inflight.saturating_sub(p.size);
-            self.cc.fate_of(p.phase, p.size, true);
-            if !p.copied {
-                self.tail_on_fate(true);
-            }
-            self.lost_count = self.lost_count.wrapping_add(1);
-            self.reo
-                .declared_meta(p.pn, p.repaired_at.is_some(), p.phase, p.size, p.copied);
-            self.on_lost(&p.frames);
+        if conf > 0.0 {
+            self.stripe_ahead(first, conf);
         }
+        self.touch(first);
     }
 
-    fn on_lost(&mut self, frames: &[SentFrame]) {
-        for f in frames {
-            match f.frame_type {
-                StreamFrameType::Stream => {
-                    if let Some(s) = self.stream_for(f.id) {
-                        let mut st = s.inner.state.lock();
-                        if st.reset_sent || st.reset_recv {
-                            continue;
-                        }
-                        st.retx.add(f.off, f.off.wrapping_add(f.len));
-                        st.retx_tries
-                            .insert(f.off, f.tries.wrapping_add(1).min(Self::MAX_COPIES));
-                        let sb = st.send_base;
-                        st.retx.trim_below(sb);
-                        let overlaps = st.acked.overlapping(f.off, f.off.wrapping_add(f.len));
-                        for a in overlaps {
-                            st.retx.remove(a.start, a.end);
-                        }
-                        if f.fin && !st.fin_acked {
-                            st.fin_sent = false;
-                        }
-                    }
-                }
-                StreamFrameType::Open => {
-                    if let Some(s) = self.stream_for(f.id) {
-                        let mut st = s.inner.state.lock();
-                        if !st.open_acked {
-                            st.open_sent = false;
-                        }
-                    }
-                }
-                StreamFrameType::MaxData | StreamFrameType::Reset => {
-                    self.ctrl.push_back(CtrlFrame {
-                        frame_type: f.frame_type,
-                        id: f.id,
-                        max: f.max,
-                        off: 0,
-                        code: f.code,
-                    });
-                }
-                StreamFrameType::AckFreq => {
-                    if f.id == self.af_seq {
-                        self.ctrl.push_back(CtrlFrame {
-                            frame_type: StreamFrameType::AckFreq,
-                            id: f.id,
-                            max: f.max,
-                            off: f.off,
-                            code: 0,
-                        });
-                    }
-                }
-                _ => {}
-            }
+    fn stripe_ahead(&mut self, first: u64, conf: f64) {
+        if !self.cfg.tail_repair {
+            return;
         }
-    }
-
-    fn compact_unacked(&mut self) {
-        while matches!(self.unacked.front(), Some(None)) {
-            self.unacked.pop_front();
-        }
-    }
-
-    // MARK: - Timers & 0 Hz Deadline Scheduling
-
-    fn pto_from(&self) -> Option<Instant> {
-        let le = self.last_eliciting?;
-        if let Some(ts) = self.tail_sent_at {
-            if ts > le {
-                return Some(ts);
-            }
-        }
-        Some(le)
-    }
-
-    fn pto_seconds(&self) -> f64 {
-        let s = if self.srtt > 0.0 {
-            self.srtt
-        } else {
-            self.cfg.initial_rtt_s
+        let Some(idx) = self.find_stripe_idx(first) else {
+            return;
         };
-        let mut v = if self.srtt > 0.0 {
-            self.rttvar
-        } else {
-            self.cfg.initial_rtt_s / 2.0
-        };
-        if 4.0 * v < 0.001 {
-            v = 0.00025;
+        if self.stripes[idx].done || self.stripes[idx].got == self.stripes[idx].k {
+            return;
         }
-        let scale = (1u64 << self.pto_count.min(10)) as f64;
-        (s + 4.0 * v + self.cfg.max_ack_delay_s) * scale
+        self.stripe_aim(first, conf, true);
+    }
+
+    fn stripe_aim(&mut self, first: u64, conf: f64, ahead: bool) {
+        let Some(idx) = self.find_stripe_idx(first) else {
+            return;
+        };
+        let s = &mut self.stripes[idx];
+        if conf > s.aim {
+            s.aim = conf;
+            s.ahead = s.ahead || ahead;
+        } else if !ahead || s.ahead {
+            return;
+        } else {
+            s.ahead = true;
+        }
+        self.stripe_queue(first);
+    }
+
+    fn stripe_queue(&mut self, first: u64) {
+        let Some(idx) = self.find_stripe_idx(first) else {
+            return;
+        };
+        if self.stripes[idx].queued || self.stripes[idx].done {
+            return;
+        }
+        self.stripes[idx].queued = true;
+        let pos = self.supply.partition_point(|&f| f < first);
+        self.supply.insert(pos, first);
+    }
+
+    fn stripe_wants(&mut self, first: u64) -> bool {
+        let Some(idx) = self.find_stripe_idx(first) else {
+            return false;
+        };
+        if self.stripes[idx].done {
+            return false;
+        }
+        if self.stripes[idx].poke > 0 {
+            return true;
+        }
+        let (aim, ahead, fly, rep_fly, members_len, tail, size, need) = {
+            let s = &self.stripes[idx];
+            (
+                s.aim,
+                s.ahead,
+                s.fly,
+                s.rep_fly,
+                s.members.len(),
+                s.tail,
+                s.size,
+                s.need(),
+            )
+        };
+        if aim > 0.0 && rep_fly < 4 * members_len + 8 {
+            let srcs = if ahead { fly } else { 0 };
+            let mut p = self
+                .sizing()
+                .sized(tail || size <= crate::stream::stripe::SMALL_STRIPE_BYTES);
+            if aim < SURE && self.cc.fate_runs > 0 {
+                p = p.min(self.cc.loss_down);
+            }
+            if covered(p, need, srcs, rep_fly) < aim {
+                return true;
+            }
+        }
+        if let Some(i2) = self.find_stripe_idx(first) {
+            self.stripes[i2].aim = 0.0;
+            self.stripes[i2].ahead = false;
+        }
+        false
+    }
+
+    fn stripes_review(&mut self, now: Instant) {
+        let mut i = 0usize;
+        while i < self.touched.len() {
+            let first = self.touched[i];
+            i += 1;
+            if let Some(idx) = self.find_stripe_idx(first) {
+                self.stripes[idx].touched = false;
+                self.stripe_review(first, now);
+            }
+        }
+        self.touched.clear();
+    }
+
+    fn stripe_review(&mut self, first: u64, now: Instant) {
+        let Some(idx) = self.find_stripe_idx(first) else {
+            return;
+        };
+        if self.stripes[idx].done {
+            return;
+        }
+        if self.stripes[idx].settled() {
+            self.stripe_done(first);
+            if self.live == 0 && self.peer_mark <= self.last_member {
+                self.mark_due = Some(now + MARK_DELAY);
+            }
+            return;
+        }
+        if self.stripes[idx].must == 0 || self.stripes[idx].missing() == 0 {
+            return;
+        }
+        if !self.stripes[idx].closed {
+            self.stripe_close(first, now, 0.0);
+        }
+        let Some(idx2) = self.find_stripe_idx(first) else {
+            return;
+        };
+        let need = self.stripes[idx2].need();
+        if need <= 0 {
+            let s = &mut self.stripes[idx2];
+            if s.rep_fly == 0 && s.fly == 0 && s.aim == 0.0 && s.poke == 0 {
+                s.poke = 1;
+                self.stripe_queue(first);
+            }
+            return;
+        }
+        let conf = self.stripes[idx2].sure_conf();
+        let aim = self.stripes[idx2].aim;
+        let rep_fly = self.stripes[idx2].rep_fly;
+        let p = self.sizing().sized(false);
+        if aim < conf && covered(p, need, 0, rep_fly) < 1.0 - conf {
+            self.stripe_aim(first, conf, false);
+        }
+    }
+
+    fn stripe_done(&mut self, first: u64) {
+        let mut to_ack = Vec::new();
+        if let Some(idx) = self.find_stripe_idx(first) {
+            let s = &mut self.stripes[idx];
+            if !s.done {
+                if s.closed && s.missing() == 0 {
+                    for m in &mut s.members {
+                        if !m.in_far {
+                            m.in_far = true;
+                            to_ack.extend_from_slice(&m.frames);
+                        }
+                    }
+                }
+                s.done = true;
+                self.live = self.live.saturating_sub(1);
+                s.aim = 0.0;
+                s.poke = 0;
+                s.members.clear();
+                s.reps.clear();
+                s.block = None;
+            }
+        }
+        for af in to_ack {
+            self.on_frame_acked(af);
+        }
+    }
+
+    fn stripe_owing(&mut self) -> Option<u64> {
+        while let Some(&first) = self.supply.first() {
+            if self.stripe_wants(first) {
+                return Some(first);
+            }
+            self.supply.remove(0);
+            if let Some(idx) = self.find_stripe_idx(first) {
+                self.stripes[idx].queued = false;
+            }
+            self.touch(first);
+        }
+        None
+    }
+
+    fn stripe_probe(&mut self, now: Instant) -> Option<u64> {
+        let mut target_first = None;
+        for s in &self.stripes {
+            if s.done || s.must == 0 || s.got == s.k {
+                continue;
+            }
+            target_first = Some(s.first);
+            break;
+        }
+        let first = target_first?;
+        let closed = self
+            .find_stripe_idx(first)
+            .is_some_and(|i| self.stripes[i].closed);
+        if !closed {
+            self.stripe_close(first, now, 0.0);
+        }
+        let p = self.sizing().sized(true);
+        if let Some(idx) = self.find_stripe_idx(first) {
+            let s = &mut self.stripes[idx];
+            if s.poke == 0 {
+                let sure_c = s.sure_conf();
+                s.poke = 4;
+                while s.poke < 16 && covered(p, 2, 0, s.poke) < sure_c {
+                    s.poke += 1;
+                }
+            }
+        }
+        self.stripe_queue(first);
+        Some(first)
+    }
+
+    fn stripe_repair(&mut self, first: u64) -> Option<(u64, u64, usize, f64, u32, Vec<u8>)> {
+        let idx = self.find_stripe_idx(first)?;
+        let mut newly_built = false;
+        {
+            let s = &mut self.stripes[idx];
+            if s.block.is_none() {
+                let mut halves: Vec<Vec<u8>> = Vec::with_capacity(2 * s.members.len());
+                for m in &mut s.members {
+                    let raw = m.b.take().unwrap_or_default();
+                    let h = raw.len().div_ceil(2);
+                    halves.push(raw[..h].to_vec());
+                    halves.push(raw[h..].to_vec());
+                }
+                s.block = Some(FECBlock::new(&halves));
+                newly_built = true;
+            }
+        }
+        if newly_built {
+            self.repaired += 1;
+        }
+        let s = &mut self.stripes[idx];
+        let (seed, sym) = s.block.as_ref()?.repair(s.next_r);
+        s.next_r += 1;
+        Some((s.first, s.span, s.k, s.burst_rate, seed, sym))
+    }
+
+    fn quiet(&mut self, now: Instant, held: bool) {
+        if self.quiet_done || self.stripes.is_empty() {
+            return;
+        }
+        if self.quiet_due.is_none() {
+            self.quiet_due = Some(now + STRIPE_QUIET);
+            self.quiet_held = held;
+        } else if !held {
+            self.quiet_held = false;
+        }
+    }
+
+    fn quiet_timer(&mut self, now: Instant) {
+        let Some(due) = self.quiet_due else {
+            return;
+        };
+        if now < due {
+            return;
+        }
+        self.quiet_due = None;
+        self.quiet_done = true;
+        let open_first = self.open;
+        if let Some(of) = open_first {
+            self.stripe_close(of, now, 0.0);
+        }
+        if self.quiet_held {
+            if let Some(of) = open_first {
+                let conf = self.ahead_conf();
+                self.stripe_ahead(of, conf);
+                if let Some(idx) = self.find_stripe_idx(of) {
+                    self.stripes[idx].tail = true;
+                }
+            }
+            return;
+        }
+        let closed_list: Vec<(u64, f64)> = self
+            .stripes
+            .iter()
+            .filter(|s| !s.done && s.closed)
+            .map(|s| (s.first, s.sure_conf()))
+            .collect();
+        for (first, conf) in closed_list {
+            self.stripe_ahead(first, conf);
+            if let Some(idx) = self.find_stripe_idx(first) {
+                self.stripes[idx].tail = true;
+            }
+            self.touch(first);
+        }
+    }
+
+    // MARK: - RTT, AckFreq, PTO & Timers (`conn.go:931-1119`)
+
+    fn update_rtt(&mut self, sample: Duration, mut ack_delay: Duration) {
+        if sample.is_zero() {
+            return;
+        }
+        self.latest_rtt = sample;
+        if self.min_rtt.is_zero() || sample < self.min_rtt {
+            self.min_rtt = sample;
+        }
+        let max_ack_d = Duration::from_secs_f64(self.cfg.max_ack_delay_s.max(0.001));
+        if ack_delay > max_ack_d {
+            ack_delay = max_ack_d;
+        }
+        let adj = if sample >= self.min_rtt + ack_delay {
+            sample - ack_delay
+        } else {
+            sample
+        };
+        if self.srtt.is_zero() {
+            self.srtt = adj;
+            self.rttvar = adj / 2;
+            return;
+        }
+        let diff = self.srtt.abs_diff(adj);
+        self.rttvar = (3 * self.rttvar + diff) / 4;
+        self.srtt = (7 * self.srtt + adj) / 8;
+    }
+
+    fn queue_ack_frequency(&mut self) {
+        if self.srtt.is_zero() {
+            return;
+        }
+        let mp = (self.cfg.max_packet)().max(256);
+        let every = (self.cc.cwnd() / (4 * mp)).clamp(1, Self::ACK_EVERY);
+        let max_ack_d = Duration::from_secs_f64(self.cfg.max_ack_delay_s.max(0.001));
+        let delay = (self.srtt / 4).clamp(Duration::from_millis(1), max_ack_d);
+        if every == self.af_thresh
+            && delay > (self.af_delay * 3) / 4
+            && delay < (self.af_delay * 5) / 4
+        {
+            return;
+        }
+        self.af_seq += 1;
+        self.af_thresh = every;
+        self.af_delay = delay;
+        self.ctrl.push_back(CtrlFrame {
+            frame_type: StreamFrameType::AckFreq,
+            id: self.af_seq,
+            max: every as u64,
+            off: delay.as_micros() as u64,
+            code: 0,
+        });
+    }
+
+    fn pto(&self) -> Duration {
+        let (srtt, mut v) = if self.srtt.is_zero() {
+            let init = Duration::from_secs_f64(self.cfg.initial_rtt_s.max(0.020));
+            (init, init / 2)
+        } else {
+            (self.srtt, self.rttvar)
+        };
+        if 4 * v < Duration::from_millis(1) {
+            v = Duration::from_micros(250);
+        }
+        let max_ack_d = Duration::from_secs_f64(self.cfg.max_ack_delay_s.max(0.001));
+        let base = srtt + 4 * v + max_ack_d;
+        base.saturating_mul(1u32 << self.pto_count.min(10))
     }
 
     fn keeps_alive(&self) -> bool {
-        self.cfg.keepalive_s > 0.0 && self.inflight == 0 && self.open_stream_count() > 0
+        if self.cfg.keepalive_s <= 0.0 || self.inflight != 0 {
+            return false;
+        }
+        !self.shared.lock().streams.is_empty()
     }
 
-    /// Returns `true` if connection was closed by idle timeout.
-    fn on_timers(&mut self, now: Instant) -> bool {
+    fn on_timers(&mut self, now: Instant) {
         if self.cfg.idle_timeout_s > 0.0
-            && now.saturating_duration_since(self.last_recv).as_secs_f64() > self.cfg.idle_timeout_s
+            && now.saturating_duration_since(self.last_recv)
+                > Duration::from_secs_f64(self.cfg.idle_timeout_s)
         {
-            if let Some(ref log) = self.cfg.log {
-                log(format!(
-                    "stream: idle for {}s -> closing",
-                    self.cfg.idle_timeout_s as u64
-                ));
-            }
+            self.log_msg(format!(
+                "stream: idle timeout ({:.0}s) exceeded; closing",
+                self.cfg.idle_timeout_s
+            ));
             self.close_conn();
-            return true;
+            return;
         }
         if self.keeps_alive()
             && !self.ping_due
-            && now.saturating_duration_since(self.last_send_at).as_secs_f64()
-                >= self.cfg.keepalive_s
+            && now.saturating_duration_since(self.last_send_at)
+                >= Duration::from_secs_f64(self.cfg.keepalive_s)
         {
             self.ping_due = true;
         }
-        if self.loss_time.is_some_and(|lt| now >= lt) {
-            self.detect_lost(now);
-            self.compact_unacked();
-        }
         if self.inflight > 0 {
-            if let Some(from) = self.pto_from() {
-                if now.saturating_duration_since(from).as_secs_f64() >= self.pto_seconds() {
+            if let Some(le) = self.last_eliciting {
+                if now >= le + self.pto() {
                     self.pto_count = (self.pto_count + 1).min(10);
-                    self.pto_total = self.pto_total.wrapping_add(1);
+                    self.pto_total += 1;
                     self.probes_due = Self::MAX_PTO_PROBES;
                     self.last_eliciting = Some(now);
                 }
             }
         }
-        if self.ack_due.is_some_and(|ad| now >= ad) {
-            self.ack_now = true;
+        if let Some(due) = self.ack_due {
+            if now >= due {
+                self.ack_now = true;
+            }
         }
-        let mp = (self.cfg.max_packet)();
-        if mp >= Self::MIN_PACKET_BYTES {
-            self.tail_on_timer(now, mp);
+        if let Some(due) = self.arr.settle_due() {
+            if now >= due && self.arr.settle(now) {
+                self.ack_now = true;
+            }
         }
-        false
+        self.quiet_timer(now);
+        self.mark_timer(now);
     }
 
-    fn next_deadline(&self, now: Instant) -> Option<Instant> {
-        let mut next: Option<Instant> = None;
-        let mut consider = |t: Option<Instant>| {
-            if let Some(t) = t {
-                if next.is_none_or(|n| t < n) {
-                    next = Some(t);
-                }
+    fn next_deadline(&self, now: Instant) -> Option<Duration> {
+        let mut earliest: Option<Instant> = None;
+        let mut consider = |opt: Option<Instant>| {
+            if let Some(t) = opt {
+                earliest = Some(match earliest {
+                    Some(cur) if cur <= t => cur,
+                    _ => t,
+                });
             }
         };
 
         consider(self.ack_due);
-        consider(self.loss_time);
+        consider(self.arr.settle_due());
         if self.cfg.idle_timeout_s > 0.0 {
             consider(Some(
-                self.last_recv + Duration::from_secs_f64(self.cfg.idle_timeout_s + 0.005),
+                self.last_recv
+                    + Duration::from_secs_f64(self.cfg.idle_timeout_s)
+                    + Duration::from_millis(1),
             ));
         }
         if self.keeps_alive() {
@@ -1800,39 +3146,57 @@ impl StreamConnLoop {
                 self.last_send_at + Duration::from_secs_f64(self.cfg.keepalive_s),
             ));
         }
-        consider(self.tail_due);
-        if let Some(first_copy) = self.later_copies.first() {
-            consider(Some(first_copy.at));
-        }
+        consider(self.quiet_due);
+        consider(self.mark_due);
         if self.inflight > 0 {
-            if let Some(from) = self.pto_from() {
-                consider(Some(from + Duration::from_secs_f64(self.pto_seconds())));
+            if let Some(le) = self.last_eliciting {
+                consider(Some(le + self.pto()));
             }
         }
         let mp = (self.cfg.max_packet)();
-        if self.want_send() && self.inflight + mp <= self.cc.cwnd() {
-            let pq = Duration::from_secs_f64(Self::PACING_QUANTUM_SEC);
-            let target = self.next_send.checked_sub(pq).unwrap_or(self.next_send);
-            consider(Some(target));
+        if self.want_send() && self.window_open(mp) {
+            consider(Some(self.pace_wake()));
         }
-        if let Some(target) = next {
-            let d = target.saturating_duration_since(now);
+
+        earliest.map(|t| {
+            let mut d = t.saturating_duration_since(now);
             if mp < Self::MIN_PACKET_BYTES && d < Self::NO_PACKET_POLL {
-                return Some(now + Self::NO_PACKET_POLL);
+                d = Self::NO_PACKET_POLL;
             }
-        }
-        next
+            d
+        })
     }
 
-    // MARK: - Sending, Pacing & Dynamic ACKFREQ / MAXDATA
+    // MARK: - Sending, Pacing Quantum & Batching (`conn.go:1120-1660`)
+
+    fn window_open(&self, size: usize) -> bool {
+        let mut w = self.cc.cwnd();
+        if let Some(&sup_first) = self.supply.first() {
+            if self.cc.mode != BbrMode::ProbeRtt
+                && self
+                    .find_stripe_idx(sup_first)
+                    .is_some_and(|i| self.stripes[i].tail)
+            {
+                w = w.saturating_mul(2);
+            }
+        }
+        self.inflight + size <= w
+    }
 
     fn has_unsent(&self) -> bool {
-        for s in self.all_streams_snapshot() {
+        if !self.supply.is_empty() {
+            return true;
+        }
+        let streams: Vec<TsubasaStream> = {
+            let sh = self.shared.lock();
+            if !sh.dg_out.is_empty() {
+                return true;
+            }
+            sh.streams.values().cloned().collect()
+        };
+        for s in streams {
             let st = s.inner.state.lock();
-            if !st.reset_sent
-                && !st.reset_recv
-                && (st.send_next < st.fin_off() || !st.retx.is_empty())
-            {
+            if !st.reset_sent && !st.reset_recv && st.send_next < st.fin_off() {
                 return true;
             }
         }
@@ -1840,11 +3204,22 @@ impl StreamConnLoop {
     }
 
     fn want_send(&self) -> bool {
-        if !self.ctrl.is_empty() || self.probes_due > 0 || self.ping_due {
+        if !self.ctrl.is_empty()
+            || self.probes_due > 0
+            || self.ping_due
+            || !self.supply.is_empty()
+        {
             return true;
         }
+        let streams: Vec<TsubasaStream> = {
+            let sh = self.shared.lock();
+            if !sh.dg_out.is_empty() {
+                return true;
+            }
+            sh.streams.values().cloned().collect()
+        };
         let conn_credit = self.conn_peer_max > self.conn_sent;
-        for s in self.all_streams_snapshot() {
+        for s in streams {
             let st = s.inner.state.lock();
             if st.has_sendable(s.inner.local, conn_credit) {
                 return true;
@@ -1853,65 +3228,442 @@ impl StreamConnLoop {
         false
     }
 
-    fn queue_ack_frequency(&mut self) {
-        if self.srtt <= 0.0 {
-            return;
-        }
-        let mp = Self::MIN_PACKET_BYTES.max((self.cfg.max_packet)());
-        let every = (self.cc.cwnd() / (4 * mp)).clamp(1, Self::ACK_EVERY);
-        let delay = (self.srtt / 4.0).clamp(0.001, self.cfg.max_ack_delay_s);
-        if every == self.af_thresh && delay > self.af_delay * 0.75 && delay < self.af_delay * 1.25 {
-            return;
-        }
-        self.af_seq = self.af_seq.wrapping_add(1);
-        self.af_thresh = every;
-        self.af_delay = delay;
-        self.ctrl.push_back(CtrlFrame {
-            frame_type: StreamFrameType::AckFreq,
-            id: self.af_seq,
-            max: every as u64,
-            off: (delay * 1_000_000.0) as u64,
-            code: 0,
-        });
+    #[inline]
+    fn pace_may_send(&self, now: Instant) -> bool {
+        self.next_send <= now + 2 * Self::PACING_QUANTUM
     }
 
-    fn queue_window_updates(&mut self) {
+    #[inline]
+    fn pace_wake(&self) -> Instant {
+        self.next_send
+            .checked_sub(Self::PACING_QUANTUM)
+            .unwrap_or(self.next_send)
+    }
+
+    fn send_all(&mut self, mut now: Instant) {
+        self.queue_window_updates(now);
+        self.queue_ack_frequency();
+        self.cr_check(now);
+        self.stripes_review(now);
+
+        if self.backlog == 0 && self.inflight > 0 {
+            self.quiet(now, false);
+        }
+        if self.inflight == 0
+            && self.backlog > 0
+            && self.backlog <= Self::MAX_SHORT_BURST
+            && self.burst_left <= 0
+        {
+            let srtt_s = if self.srtt.is_zero() {
+                self.cfg.initial_rtt_s.max(0.020)
+            } else {
+                self.srtt.as_secs_f64()
+            };
+            self.burst_left = self.backlog as isize;
+            self.burst_rate = (self.backlog as f64) / (srtt_s / 4.0).max(0.000_250);
+        }
+
+        let mp_init = (self.cfg.max_packet)();
+        let waiting = self
+            .backlog
+            .saturating_add((self.supply.len() as u64).saturating_mul(mp_init as u64));
+        let bdp = self.cc.bdp(1.0);
+        if (self.cc.bandwidth() > 0.0 && (self.inflight as u64) + waiting < (bdp as u64))
+            || (self.cc.bandwidth() <= 0.0
+                && waiting < (mp_init as u64)
+                && self.inflight < self.cc.cwnd())
+        {
+            let target = self.delivered + (self.inflight as u64) + waiting + 1;
+            if target > self.app_limited_until {
+                self.app_limited_until = target;
+            }
+        }
+
+        for _ in 0..1024 {
+            let mp = (self.cfg.max_packet)();
+            if mp < Self::MIN_PACKET_BYTES {
+                break;
+            }
+            let probe = self.probes_due > 0;
+            let cwnd_ok = self.window_open(mp);
+            if !probe && !(cwnd_ok && self.pace_may_send(now)) {
+                if self.ack_now {
+                    self.send_packet(now, mp, false);
+                }
+                if !self.want_send() {
+                    self.quiet(now, false);
+                } else if !cwnd_ok {
+                    self.quiet(now, true);
+                }
+                break;
+            }
+            let (sent, eliciting) = self.send_packet(now, mp, true);
+            if !sent {
+                if cwnd_ok && !self.has_unsent() {
+                    self.app_limited_until = self.delivered + (self.inflight as u64) + 1;
+                    self.quiet(now, false);
+                }
+                break;
+            }
+            if probe && eliciting {
+                self.probes_due = self.probes_due.saturating_sub(1);
+            }
+            if !eliciting {
+                break;
+            }
+            now = Instant::now();
+        }
+
+        self.flush(now);
+        self.wake_writers();
+    }
+
+    fn datagram_head(&self) -> usize {
+        let sh = self.shared.lock();
+        let Some(d) = sh.dg_out.front() else {
+            return 0;
+        };
+        1 + StreamWireCodec::uv_len(d.stream_id)
+            + StreamWireCodec::uv_len(d.data.len() as u64)
+            + d.data.len()
+    }
+
+    fn send_packet(&mut self, now: Instant, max_packet: usize, mut with_data: bool) -> (bool, bool) {
+        self.stripe_full(now);
+        self.pn += 1;
+        let pn = self.pn;
+        self.new_data = false;
+        let mark = self.watermark(pn);
+        self.head_len = StreamWireCodec::uv_len(pn) + StreamWireCodec::uv_len(pn - mark);
+
+        let mut rep_info: Option<(u64, u64, usize, f64, u32, Vec<u8>)> = None;
+        if with_data {
+            let mut rep_first = self.stripe_owing();
+            if rep_first.is_none() && self.probes_due > 0 {
+                rep_first = self.stripe_probe(now);
+            }
+            if let Some(rf) = rep_first {
+                rep_info = self.stripe_repair(rf);
+            }
+        }
+
+        let need = if with_data && rep_info.is_none() {
+            self.datagram_head()
+        } else {
+            0
+        };
+
+        let head_len = self.head_len;
+        let before = |n: usize| -> usize { 1 + StreamWireCodec::uv_len(n as u64) + n + head_len };
+
+        let mut reports = Vec::new();
+        let mut has_ack = false;
+        let ack_rides = !self.ack_now;
+        if (self.ack_now || (self.ack_due.is_some() && with_data)) && self.arr.top_at.is_some() {
+            let mut ack = Vec::with_capacity(64);
+            self.append_report(&mut ack, now);
+            self.append_seen(&mut ack);
+            let n = before(ack.len());
+            let rep_overflow = rep_info
+                .as_ref()
+                .is_some_and(|(_, _, _, _, _, sym)| n + REPAIR_HEADER + sym.len() > max_packet);
+            let dg_overflow = need > 0 && n + need > max_packet.saturating_sub(MEMBER_ROOM);
+            if rep_overflow || dg_overflow {
+                if self.ack_now {
+                    // Notice: if we already generated a repair symbol above (`s.next_r += 1`),
+                    // wind back `next_r` so the next packet sends that exact repair index!
+                    if let Some((rf, _, _, _, _, _)) = rep_info.take() {
+                        if let Some(idx) = self.find_stripe_idx(rf) {
+                            self.stripes[idx].next_r = self.stripes[idx].next_r.saturating_sub(1);
+                        }
+                    }
+                    with_data = false;
+                    reports = ack;
+                    has_ack = true;
+                }
+            } else {
+                reports = ack;
+                has_ack = true;
+            }
+        }
+
+        let mut saw = has_ack;
+        let seen_before = before(SEEN_ROOM);
+        let rep_fits_seen = rep_info
+            .as_ref()
+            .map_or(true, |(_, _, _, _, _, sym)| seen_before + REPAIR_HEADER + sym.len() <= max_packet);
+        let dg_fits_seen = need == 0 || seen_before + need <= max_packet.saturating_sub(MEMBER_ROOM);
+        if !has_ack
+            && (self.seen_said >= SEEN_EVERY || !self.seen_once)
+            && rep_fits_seen
+            && dg_fits_seen
+        {
+            self.append_seen(&mut reports);
+            saw = !reports.is_empty();
+        }
+
+        let mut b = Vec::with_capacity(max_packet);
+        StreamWireCodec::report_part(&mut b, &reports);
+        let own = b.len();
+        StreamWireCodec::append_uvarint(&mut b, pn);
+        StreamWireCodec::append_uvarint(&mut b, pn - mark);
+
+        let mut frames = Vec::new();
+        let mut of_stripe: Option<u64> = None;
+        let mut is_member = false;
+        let mut must = false;
+
+        if let Some((r_first, r_span, r_k, _, seed, ref sym)) = rep_info {
+            StreamWireCodec::append_repair(&mut b, r_first, r_span, r_k, seed, sym);
+            frames.push(SentFrame::new(StreamFrameType::Repair));
+        } else if with_data {
+            let fill_cap = max_packet.saturating_sub(MEMBER_ROOM);
+            self.fill(&mut b, fill_cap, &mut frames);
+            if frames.is_empty() && (self.ping_due || self.probes_due > 0) {
+                StreamWireCodec::append_ping(&mut b);
+                frames.push(SentFrame::new(StreamFrameType::Ping));
+            }
+            let (im, m) = Self::member_flags(&frames);
+            is_member = im;
+            must = m;
+            if is_member {
+                let (of, index) = self.stripe_for(pn, now);
+                of_stripe = of;
+                let first = of.unwrap_or(pn);
+                StreamWireCodec::append_member(&mut b, index, pn - first);
+            }
+        }
+
+        if frames.is_empty() && (!has_ack || ack_rides) {
+            self.pn -= 1;
+            return (false, false);
+        }
+        if has_ack {
+            self.ack_now = false;
+            self.ack_due = None;
+            self.elicited_no_ack = 0;
+            self.reports_sent(now);
+        }
+        if saw {
+            self.seen_said = 0;
+            self.seen_once = true;
+        }
+        if frames.is_empty() {
+            // Report-only packet: unnumbered, not counted in flight, not part of any stripe.
+            self.pn -= 1;
+            b.truncate(own);
+            self.emit(now, b);
+            return (true, false);
+        }
+
+        let pkt_len = b.len();
+        let own_bytes = if is_member && rep_info.is_none() {
+            Some(b[own..].to_vec())
+        } else {
+            None
+        };
+        self.emit(now, b);
+
+        self.ping_due = false;
+        self.last_send_at = now;
+        if self.inflight == 0 {
+            self.first_sent_at = now;
+            self.delivered_at = now;
+        }
+
+        let carries = rep_info.is_some()
+            || frames.iter().any(|f| {
+                matches!(
+                    f.frame_type,
+                    StreamFrameType::Stream | StreamFrameType::Datagram
+                )
+            });
+        let limited = self.app_limited_until > 0 || !carries || self.cc.mode == BbrMode::ProbeRtt;
+        let phase = self.cr_phase_now(limited);
+        let cycle = self.cc.cycle_id(limited);
+
+        let sp = SentPacket {
+            pn,
+            at: now,
+            size: pkt_len,
+            delivered: self.delivered,
+            delivered_at: self.delivered_at,
+            first_sent_at: self.first_sent_at,
+            app_limited: limited,
+            phase,
+            cycle,
+            mark,
+        };
+
+        let mut rep_burst_rate = 0.0;
+        if let Some((r_first, _, _, r_br, _, _)) = rep_info {
+            rep_burst_rate = r_br;
+            if let Some(idx) = self.find_stripe_idx(r_first) {
+                let s = &mut self.stripes[idx];
+                s.reps.push(pn);
+                s.poke = s.poke.saturating_sub(1);
+                s.rep_fly += 1;
+            }
+            self.repairs_sent += 1;
+        } else if let Some(ob) = own_bytes {
+            self.stripe_add(of_stripe, pn, ob, &frames, must);
+        }
+
+        if phase == StreamBBR::CR_PHASE {
+            self.cr.sent += pkt_len as f64;
+        }
+        self.unacked.push_back(sp);
+        self.listed += pkt_len;
+        self.inflight += pkt_len;
+        self.last_eliciting = Some(now);
+
+        let srtt_s = if self.srtt.is_zero() {
+            self.cfg.initial_rtt_s.max(0.020)
+        } else {
+            self.srtt.as_secs_f64()
+        };
+        let mut rate = self.cc.pacing_rate(srtt_s);
+        if self.burst_left > 0 {
+            rate = rate.max(self.burst_rate);
+            self.burst_left -= pkt_len as isize;
+        } else if rep_burst_rate > 0.0 {
+            rate = rate.max(rep_burst_rate);
+        }
+        if rate > 0.0 {
+            let gap = Duration::from_secs_f64((pkt_len as f64) / rate);
+            if let Some(floor) = now.checked_sub(Duration::from_millis(2)) {
+                if self.next_send < floor {
+                    self.next_send = floor;
+                }
+            }
+            self.next_send += gap;
+        }
+        (true, true)
+    }
+
+    fn emit(&mut self, now: Instant, pkt: Vec<u8>) {
+        self.sent_bytes = self.sent_bytes.wrapping_add(pkt.len() as u64);
+        self.sent_packets = self.sent_packets.wrapping_add(1);
+        self.outq.push(pkt);
+        if self.outq.len() >= Self::MAX_BATCH {
+            self.flush(now);
+        }
+    }
+
+    fn flush(&mut self, now: Instant) {
+        if self.outq.is_empty() {
+            return;
+        }
+        self.flushes = self.flushes.wrapping_add(1);
+        if let Some(ref batch_fn) = self.cfg.send_batch {
+            if !batch_fn(&self.outq) {
+                self.note_send_failed(now, self.outq.len());
+            }
+        } else {
+            let mut failed = 0usize;
+            for pkt in &self.outq {
+                if !(self.cfg.send)(pkt) {
+                    failed += 1;
+                }
+            }
+            if failed > 0 {
+                self.note_send_failed(now, failed);
+            }
+        }
+        self.outq.clear();
+    }
+
+    fn note_send_failed(&mut self, now: Instant, n: usize) {
+        self.send_err_count += n;
+        let should_log = self
+            .send_err_at
+            .map_or(true, |at| now.saturating_duration_since(at) >= Duration::from_secs(10));
+        if should_log {
+            self.log_msg(format!(
+                "stream: {} send(s) failed over last 10s",
+                self.send_err_count
+            ));
+            self.send_err_at = Some(now);
+            self.send_err_count = 0;
+        }
+    }
+
+    fn wake_writers(&mut self) {
+        let mut observers = Vec::new();
+        for s in self.fed.drain(..) {
+            let obs = {
+                let mut st = s.inner.state.lock();
+                st.fed = false;
+                s.inner.cond.notify_all();
+                s.inner.write_notify.notify_waiters();
+                st.observer.clone()
+            };
+            if let Some(cb) = obs {
+                observers.push(cb);
+            }
+        }
+        for cb in observers {
+            cb();
+        }
+    }
+
+    fn queue_window_updates(&mut self, now: Instant) {
         self.backlog = 0;
-        let ss = self.all_streams_snapshot();
-        let mut consumed_sum = 0u64;
-        let mut resets: Vec<(TsubasaStream, u8)> = Vec::new();
-        for s in &ss {
+        let rtt = if self.srtt.is_zero() {
+            Duration::from_secs_f64(self.cfg.initial_rtt_s.max(0.020))
+        } else {
+            self.srtt
+        };
+        let mp = (self.cfg.max_packet)().max(1200);
+        let streams: Vec<TsubasaStream> = {
+            let sh = self.shared.lock();
+            sh.streams.values().cloned().collect()
+        };
+        let mut consumed = 0u64;
+        let mut resets = Vec::new();
+        for s in streams {
             let mut st = s.inner.state.lock();
             if st.want_reset && !st.reset_sent {
                 resets.push((s.clone(), st.reset_code));
             }
-            consumed_sum = consumed_sum.wrapping_add(st.consumed_total());
+            consumed = consumed.wrapping_add(st.consumed_total());
             if !st.reset_sent && !st.reset_recv {
-                self.backlog = self
-                    .backlog
-                    .wrapping_add(st.fin_off().wrapping_sub(st.send_next))
-                    .wrapping_add(st.retx.total_size());
+                self.backlog = self.backlog.saturating_add(st.fin_off() - st.send_next);
             }
-            if !st.fin_recv && !st.reset_recv && !st.reset_sent {
-                let c = st.consumed_total();
-                if st.recv_max.wrapping_sub(c) < self.cfg.stream_window / 2 {
-                    st.recv_max = c.wrapping_add(self.cfg.stream_window);
-                    self.ctrl.push_back(CtrlFrame {
-                        frame_type: StreamFrameType::MaxData,
-                        id: s.inner.id,
-                        max: st.recv_max,
-                        off: 0,
-                        code: 0,
-                    });
-                }
+            st.reader_pace(now, rtt, self.cfg.stream_window);
+            let win = st.window(self.cfg.stream_window, mp);
+            let limit = st.recv_limit(self.cfg.stream_window, mp);
+            if !st.fin_recv
+                && !st.reset_recv
+                && !st.reset_sent
+                && limit >= st.recv_max.saturating_add(win / WINDOW_STEP)
+            {
+                st.recv_max = limit;
+                self.ctrl.push_back(CtrlFrame {
+                    frame_type: StreamFrameType::MaxData,
+                    id: s.inner.id,
+                    max: limit,
+                    off: 0,
+                    code: 0,
+                });
             }
         }
         for (s, code) in resets {
             self.reset_stream(&s, code);
         }
-        self.conn_consumed = self.conn_consumed_base.wrapping_add(consumed_sum);
-        if self.conn_recv_max.wrapping_sub(self.conn_consumed) < self.cfg.conn_window / 2 {
-            self.conn_recv_max = self.conn_consumed.wrapping_add(self.cfg.conn_window);
+        {
+            let sh = self.shared.lock();
+            for d in &sh.dg_out {
+                self.backlog = self.backlog.saturating_add(d.data.len() as u64);
+            }
+        }
+        self.conn_consumed = self.conn_consumed_base.wrapping_add(consumed);
+        if self.conn_consumed.saturating_add(self.cfg.conn_window)
+            >= self
+                .conn_recv_max
+                .saturating_add(self.cfg.conn_window / WINDOW_STEP)
+        {
+            self.conn_recv_max = self.conn_consumed.saturating_add(self.cfg.conn_window);
             self.ctrl.push_back(CtrlFrame {
                 frame_type: StreamFrameType::MaxData,
                 id: 0,
@@ -1922,263 +3674,96 @@ impl StreamConnLoop {
         }
     }
 
-    fn send_all(&mut self, initial_now: Instant) {
-        let mut now = initial_now;
-        self.send_copies(now);
-        self.queue_window_updates();
-        self.queue_ack_frequency();
-
-        if self.backlog == 0 && self.inflight > 0 {
-            self.tail_on_idle(now);
-        }
-        if self.inflight == 0
-            && self.backlog > 0
-            && self.backlog <= Self::MAX_SHORT_BURST
-            && self.burst_left <= 0
-        {
-            let rtt = if self.srtt > 0.0 {
-                self.srtt
-            } else {
-                self.cfg.initial_rtt_s
-            };
-            self.burst_left = self.backlog as isize;
-            self.burst_rate = (self.backlog as f64) / (0.001_f64).max(rtt / 4.0);
-        }
-        let bdp = self.cc.bdp(1.0) as u64;
-        if (self.cc.bandwidth() > 0.0
-            && (self.inflight as u64).wrapping_add(self.backlog) < bdp)
-            || (self.cc.bandwidth() == 0.0
-                && self.backlog < (self.cfg.max_packet)() as u64
-                && self.inflight < self.cc.cwnd())
-        {
-            let lim = self
-                .delivered
-                .wrapping_add(self.inflight as u64)
-                .wrapping_add(self.backlog)
-                .wrapping_add(1);
-            if lim > self.app_limited_until {
-                self.app_limited_until = lim;
-            }
-        }
-
-        for _ in 0..1024 {
-            let mp = (self.cfg.max_packet)();
-            if mp < Self::MIN_PACKET_BYTES {
-                return;
-            }
-            let probe = self.probes_due > 0;
-            let cwnd_ok = self.inflight + mp <= self.cc.cwnd();
-            let pacing_ok =
-                self.next_send.saturating_duration_since(now).as_secs_f64() <= Self::PACING_QUANTUM_SEC;
-            if !probe && !(cwnd_ok && pacing_ok) {
-                if self.ack_now {
-                    let _ = self.send_packet(now, mp, false);
-                }
-                if !self.want_send() {
-                    self.tail_on_idle(now);
-                }
-                return;
-            }
-            let (sent, eliciting) = self.send_packet(now, mp, true);
-            if !sent {
-                if cwnd_ok && !self.has_unsent() {
-                    self.app_limited_until = self
-                        .delivered
-                        .wrapping_add(self.inflight as u64)
-                        .wrapping_add(1);
-                    self.tail_on_idle(now);
-                }
-                return;
-            }
-            if probe && eliciting {
-                self.probes_due -= 1;
-            }
-            if !eliciting {
-                return;
-            }
-            now = Instant::now();
-        }
-    }
-
-    fn send_packet(&mut self, now: Instant, max_packet: usize, with_data: bool) -> (bool, bool) {
-        self.pn = self.pn.wrapping_add(1);
-        let cur_pn = self.pn;
-        self.new_data = false;
-
-        let mut b = Vec::with_capacity(max_packet);
-        StreamWireCodec::append_uvarint(&mut b, cur_pn);
-
-        let mut has_ack = false;
-        let ack_rides = !self.ack_now;
-        if self.ack_now || (self.ack_due.is_some() && with_data) {
-            let ranges = self.recvd.ack_ranges(Self::MAX_ACK_RANGES);
-            if !ranges.is_empty() {
-                // Rebuilt reports MUST precede ACK so peer marks packets rebuilt before processing ACK
-                for r in &self.rebuilt_reports {
-                    StreamWireCodec::append_rebuilt(&mut b, r.first, r.bitmap);
-                }
-                let delay_us = self
-                    .largest_at
-                    .map(|la| now.saturating_duration_since(la).as_micros() as u64)
-                    .unwrap_or(0);
-                StreamWireCodec::append_ack(&mut b, &ranges, delay_us);
-                has_ack = true;
-            }
-        }
-
-        let mut frames = Vec::new();
-        if with_data {
-            self.fill(&mut b, max_packet, &mut frames);
-            if frames.is_empty() && self.ping_due && self.probes_due == 0 {
-                b.push(StreamFrameType::Ping as u8);
-                frames.push(SentFrame::new(StreamFrameType::Ping));
-            }
-            if frames.is_empty() && self.probes_due > 0 && !self.probe_data(&mut b, max_packet, &mut frames) {
-                b.push(StreamFrameType::Ping as u8);
-                frames.push(SentFrame::new(StreamFrameType::Ping));
-            }
-        }
-
-        if frames.is_empty() && (!has_ack || ack_rides) {
-            self.pn = self.pn.wrapping_sub(1);
-            return (false, false);
-        }
-
-        if has_ack {
-            self.ack_now = false;
-            self.ack_due = None;
-            self.elicited_no_ack = 0;
-            self.last_gap_ack = Some(now);
-            self.rebuilt_sent();
-            if !self.rebuilt_reports.is_empty() {
-                self.ack_due = Some(now + Duration::from_secs_f64(self.copy_gap_seconds()));
-            }
-        }
-
-        let carries_data = frames
-            .iter()
-            .any(|f| f.frame_type == StreamFrameType::Stream || f.frame_type == StreamFrameType::Datagram);
-        let pkt_len = b.len();
-        let _ = (self.cfg.send)(&b);
-
-        let copies = self.copies_for(&frames, pkt_len);
-        if copies > 0 {
-            let gap = self.copy_gap_seconds();
-            for i in 1..=copies {
-                let lc = LaterCopy {
-                    at: now + Duration::from_secs_f64((i as f64) * gap),
-                    bytes: b.clone(),
-                };
-                let idx = self
-                    .later_copies
-                    .iter()
-                    .position(|x| x.at > lc.at)
-                    .unwrap_or(self.later_copies.len());
-                self.later_copies.insert(idx, lc);
-            }
-        }
-        let fresh = self.new_data;
-        self.tail_on_sent(cur_pn, b, carries_data, fresh, now);
-
-        if frames.is_empty() {
-            return (true, false);
-        }
-
-        self.ping_due = false;
-        self.last_send_at = now;
-        if self.inflight == 0 {
-            self.first_sent_at = now;
-            self.delivered_at = now;
-        }
-        let limited = self.app_limited_until > 0 || !carries_data || self.cc.mode == BbrMode::ProbeRtt;
-        let phase = if copies > 0 {
-            StreamBBR::PHASE_UNCOUNTED
-        } else {
-            self.cc.phase(limited)
-        };
-        let last_copy_at = if copies > 0 {
-            Some(now + Duration::from_secs_f64((copies as f64) * self.copy_gap_seconds()))
-        } else {
-            None
-        };
-        self.unacked.push_back(Some(SentPacket {
-            pn: cur_pn,
-            at: now,
-            size: pkt_len,
-            frames,
-            delivered: self.delivered,
-            delivered_at: self.delivered_at,
-            first_sent_at: self.first_sent_at,
-            app_limited: limited,
-            phase,
-            gap_seen: false,
-            rebuilt: false,
-            copied: copies > 0,
-            last_copy_at,
-            repaired_at: None,
-        }));
-        self.inflight += pkt_len;
-        self.last_eliciting = Some(now);
-
-        let rtt = if self.srtt > 0.0 {
-            self.srtt
-        } else {
-            self.cfg.initial_rtt_s
-        };
-        let mut rate = self.cc.pacing_rate(rtt);
-        if self.burst_left > 0 {
-            rate = rate.max(self.burst_rate);
-            self.burst_left -= pkt_len as isize;
-        }
-        if rate > 0.0 {
-            let gap = (pkt_len as f64) / rate;
-            let floor = now.checked_sub(Duration::from_millis(2)).unwrap_or(now);
-            if self.next_send < floor {
-                self.next_send = floor;
-            }
-            self.next_send += Duration::from_secs_f64(gap);
-        }
-        (true, true)
-    }
-
     fn fill(&mut self, b: &mut Vec<u8>, max_packet: usize, frames: &mut Vec<SentFrame>) {
+        if self.windows_due {
+            let saved = b.len();
+            StreamWireCodec::append_windows(b, self.cfg.stream_window, self.cfg.conn_window);
+            if b.len() <= max_packet {
+                frames.push(SentFrame::new(StreamFrameType::Windows));
+                self.windows_due = false;
+            } else {
+                b.truncate(saved);
+            }
+        }
+
         while let Some(&f) = self.ctrl.front() {
-            let start_len = b.len();
+            let saved = b.len();
             match f.frame_type {
-                StreamFrameType::MaxData => StreamWireCodec::append_max_data(b, f.id, f.max),
-                StreamFrameType::Reset => StreamWireCodec::append_reset(b, f.id, f.code),
+                StreamFrameType::MaxData => {
+                    StreamWireCodec::append_max_data(b, f.id, f.max);
+                }
+                StreamFrameType::Reset => {
+                    StreamWireCodec::append_reset(b, f.id, f.code);
+                }
                 StreamFrameType::AckFreq => {
-                    StreamWireCodec::append_ack_freq(b, f.id, f.max, f.off)
+                    StreamWireCodec::append_ack_freq(b, f.id, f.max, f.off);
                 }
                 _ => {}
             }
             if b.len() > max_packet {
-                b.truncate(start_len);
+                b.truncate(saved);
                 break;
             }
             let mut sf = SentFrame::new(f.frame_type);
             sf.id = f.id;
-            sf.off = f.off;
             sf.max = f.max;
+            sf.off = f.off;
             sf.code = f.code;
             frames.push(sf);
             self.ctrl.pop_front();
         }
 
-        let ss = self.all_streams_snapshot();
-        if ss.is_empty() {
+        self.fill_datagrams(b, max_packet, frames);
+
+        let mut streams: Vec<TsubasaStream> = {
+            let sh = self.shared.lock();
+            sh.streams.values().cloned().collect()
+        };
+        if streams.is_empty() {
             return;
         }
-        let n = ss.len();
-        for pass in 0..2 {
-            let retx_pass = pass == 0;
-            for k in 0..n {
-                let s = &ss[((self.pn as usize).wrapping_add(k)) % n];
-                if max_packet.saturating_sub(b.len()) <= STREAM_FRAME_OVERHEAD {
-                    return;
-                }
-                self.fill_stream(s, b, max_packet, frames, retx_pass);
+        streams.sort_unstable_by_key(|s| s.inner.id);
+        let n = streams.len();
+        for k in 0..n {
+            if b.len() + STREAM_FRAME_OVERHEAD >= max_packet {
+                return;
             }
+            let s = &streams[((self.pn as usize) + k) % n];
+            self.fill_stream(s, b, max_packet, frames);
+        }
+    }
+
+    fn fill_datagrams(&mut self, b: &mut Vec<u8>, max_packet: usize, frames: &mut Vec<SentFrame>) {
+        let mut sh = self.shared.lock();
+        if sh.dg_out.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        while let Some(front) = sh.dg_out.front() {
+            if now.saturating_duration_since(front.at) > DATAGRAM_MAX_AGE {
+                sh.dg_out.pop_front();
+                sh.dg_dropped += 1;
+                continue;
+            }
+            let saved = b.len();
+            StreamWireCodec::append_datagram(b, front.stream_id, &front.data);
+            if b.len() > max_packet {
+                let frame_len = b.len() - saved;
+                b.truncate(saved);
+                if self.head_len + frame_len > max_packet {
+                    sh.dg_out.pop_front();
+                    sh.dg_dropped += 1;
+                    continue;
+                }
+                break;
+            }
+            let sid = front.stream_id;
+            sh.dg_out.pop_front();
+            sh.dg_sent += 1;
+            let mut sf = SentFrame::new(StreamFrameType::Datagram);
+            sf.id = sid;
+            frames.push(sf);
+            self.new_data = true;
         }
     }
 
@@ -2188,109 +3773,75 @@ impl StreamConnLoop {
         b: &mut Vec<u8>,
         max_packet: usize,
         frames: &mut Vec<SentFrame>,
-        retx: bool,
     ) {
         let mut st = s.inner.state.lock();
         if st.reset_sent || st.reset_recv {
             return;
         }
         if s.inner.local && !st.open_sent {
-            let start_len = b.len();
-            StreamWireCodec::append_open(b, s.inner.id, &s.inner.addr);
+            let saved = b.len();
+            StreamWireCodec::append_open(b, s.inner.id, &st.addr);
             if b.len() + STREAM_FRAME_OVERHEAD < max_packet {
                 let mut sf = SentFrame::new(StreamFrameType::Open);
                 sf.id = s.inner.id;
                 frames.push(sf);
                 st.open_sent = true;
             } else {
-                b.truncate(start_len);
+                b.truncate(saved);
                 return;
             }
         }
-
         loop {
-            let room = max_packet.saturating_sub(b.len() + STREAM_FRAME_OVERHEAD);
-            if room == 0 {
+            if b.len() + STREAM_FRAME_OVERHEAD >= max_packet {
                 return;
             }
-            let off: u64;
-            let n: u64;
-            let mut tries = 0u8;
-            let mut fin = false;
-            let fo = st.fin_off();
+            let room = max_packet - b.len() - STREAM_FRAME_OVERHEAD;
+            let mut end = st.fin_off();
+            let mut limit = st.peer_max;
+            if self.conn_peer_max > self.conn_sent {
+                let cl = st.send_next.saturating_add(self.conn_peer_max - self.conn_sent);
+                if cl < limit {
+                    limit = cl;
+                }
+            } else {
+                limit = st.send_next;
+            }
+            if end > limit {
+                end = limit;
+            }
 
-            if retx {
-                if let Some(r) = st.retx.first() {
-                    off = r.start;
-                    let mut len = r.end - r.start;
-                    tries = st.retx_tries.remove(&off).unwrap_or(0);
-                    if len > room as u64 {
-                        len = room as u64;
-                        if tries > 0 {
-                            st.retx_tries.insert(off.wrapping_add(len), tries);
-                        }
-                    }
-                    n = len;
-                    st.retx.remove(off, off.wrapping_add(n));
-                } else if st.write_closed
-                    && !st.fin_sent
-                    && st.send_next == fo
-                    && st.acked.covers(st.send_base, fo)
-                {
-                    off = fo;
-                    n = 0;
-                    fin = true;
+            let (off, n, mut fin) = if st.send_next >= end {
+                if st.write_closed && !st.fin_sent && st.send_next == st.fin_off() {
+                    (st.send_next, 0u64, true)
                 } else {
                     return;
                 }
             } else {
-                let mut end = fo;
-                let mut limit = st.peer_max;
-                if self.conn_peer_max > self.conn_sent {
-                    let cl = st.send_next.wrapping_add(self.conn_peer_max - self.conn_sent);
-                    if cl < limit {
-                        limit = cl;
-                    }
-                } else {
-                    limit = st.send_next;
-                }
-                if end > limit {
-                    end = limit;
-                }
-                if st.send_next >= end {
-                    if st.write_closed && !st.fin_sent && st.send_next == fo {
-                        off = st.send_next;
-                        n = 0;
-                        fin = true;
-                    } else {
-                        return;
-                    }
-                } else {
-                    off = st.send_next;
-                    n = (end - st.send_next).min(room as u64);
-                    st.send_next = st.send_next.wrapping_add(n);
-                    self.conn_sent = self.conn_sent.wrapping_add(n);
-                    self.new_data = true;
-                }
-            }
-
-            if st.write_closed && off.wrapping_add(n) == fo && !st.fin_acked {
+                let take = (end - st.send_next).min(room as u64);
+                self.conn_sent = self.conn_sent.wrapping_add(take);
+                self.new_data = true;
+                (st.send_next, take, false)
+            };
+            if st.write_closed && off + n == st.fin_off() {
                 fin = true;
             }
-            if !st.has(off, n) {
-                continue;
-            }
+
             StreamWireCodec::append_stream_header(b, s.inner.id, off, n, fin);
             if n > 0 {
-                let base = st.send_base;
-                st.send_q.append_at(b, (off - base) as usize, n as usize);
+                st.send_q.append_at(b, 0, n as usize);
+                st.send_q.discard(n as usize);
+                st.send_next = st.send_next.wrapping_add(n);
+                st.unacked = st.unacked.wrapping_add(n);
+                if !st.fed {
+                    st.fed = true;
+                    self.fed.push(s.clone());
+                }
             }
             let mut sf = SentFrame::new(StreamFrameType::Stream);
             sf.id = s.inner.id;
             sf.off = off;
             sf.len = n;
             sf.fin = fin;
-            sf.tries = tries;
             frames.push(sf);
             if fin {
                 st.fin_sent = true;
@@ -2301,57 +3852,12 @@ impl StreamConnLoop {
         }
     }
 
-    fn probe_data(&self, b: &mut Vec<u8>, max_packet: usize, frames: &mut Vec<SentFrame>) -> bool {
-        for slot in &self.unacked {
-            let Some(p) = slot.as_ref() else {
-                continue;
-            };
-            let mut added = false;
-            for &orig_f in &p.frames {
-                if orig_f.frame_type != StreamFrameType::Stream {
-                    continue;
-                }
-                let Some(s) = self.stream_for(orig_f.id) else {
-                    continue;
-                };
-                let mut f = orig_f;
-                let st = s.inner.state.lock();
-                let mut ok = st.has(f.off, f.len)
-                    && !st.acked.covers(f.off, f.off.wrapping_add(f.len));
-                if !ok && f.fin && !st.fin_acked {
-                    f.off = f.off.wrapping_add(f.len);
-                    f.len = 0;
-                    ok = true;
-                }
-                if ok
-                    && !st.reset_sent
-                    && !st.reset_recv
-                    && b.len() + STREAM_FRAME_OVERHEAD + (f.len as usize) <= max_packet
-                {
-                    StreamWireCodec::append_stream_header(b, f.id, f.off, f.len, f.fin);
-                    if f.len > 0 {
-                        let base = st.send_base;
-                        st.send_q
-                            .append_at(b, (f.off - base) as usize, f.len as usize);
-                    }
-                    f.tries = f.tries.wrapping_add(1).min(Self::MAX_COPIES);
-                    frames.push(f);
-                    added = true;
-                }
-            }
-            if added {
-                return true;
-            }
-        }
-        false
-    }
-
     fn reset_stream(&mut self, s: &TsubasaStream, code: u8) {
         let already = {
             let mut st = s.inner.state.lock();
-            let prev = st.reset_sent;
+            let was = st.reset_sent;
             st.reset_sent = true;
-            prev
+            was
         };
         if !already {
             self.ctrl.push_back(CtrlFrame {
@@ -2365,909 +3871,331 @@ impl StreamConnLoop {
         s.fail(StreamError::Reset(code));
     }
 
-    fn reap(&mut self) {
-        let reaped_consumed = {
-            let mut shared = self.shared.lock();
-            let mut delta = 0u64;
-            let mut to_remove = Vec::new();
-            for (&id, s) in &shared.streams {
-                let st = s.inner.state.lock();
-                if st.finished() {
-                    delta = delta.wrapping_add(st.consumed_total());
-                    to_remove.push(id);
-                }
+    fn reap(&mut self, now: Instant) {
+        let mut sh = self.shared.lock();
+        let mut to_remove = Vec::new();
+        for (&id, s) in &sh.streams {
+            let st = s.inner.state.lock();
+            if st.finished() {
+                to_remove.push((id, s.inner.local, st.consumed_total()));
             }
-            for id in to_remove {
-                shared.streams.remove(&id);
+        }
+        for (id, local, consumed) in to_remove {
+            self.conn_consumed_base = self.conn_consumed_base.wrapping_add(consumed);
+            sh.streams.remove(&id);
+            if !local {
+                self.closed_peer.insert(id, now);
             }
-            delta
-        };
-        self.conn_consumed_base = self.conn_consumed_base.wrapping_add(reaped_consumed);
+        }
+        if self.closed_peer.len() > 1024 {
+            let max_age = Duration::from_secs(60);
+            self.closed_peer
+                .retain(|_, &mut at| now.saturating_duration_since(at) <= max_age);
+        }
     }
 
     fn publish(&self) {
-        let mut st = self.shared.lock();
-        st.stats = StreamStats {
-            srtt_ms: self.srtt * 1000.0,
-            min_rtt_ms: self.min_rtt * 1000.0,
+        let srtt_s = if self.srtt.is_zero() {
+            self.cfg.initial_rtt_s.max(0.020)
+        } else {
+            self.srtt.as_secs_f64()
+        };
+        let loss_rate = if self.cc.fate_runs > 0 {
+            self.cc.loss_down
+        } else {
+            -1.0
+        };
+        self.loss_permille
+            .store((self.loss.share * 1000.0) as u32, Ordering::Relaxed);
+
+        let mut sh = self.shared.lock();
+        sh.stats = StreamStats {
+            srtt_ms: self.srtt.as_secs_f64() * 1000.0,
+            min_rtt_ms: self.min_rtt.as_secs_f64() * 1000.0,
             bandwidth_bps: self.cc.bandwidth(),
             cwnd: self.cc.cwnd(),
             inflight: self.inflight,
-            streams: st.streams.len(),
-            tail_repairs: self.tail_repairs_sent,
-            tail_rebuilt: self.tail_rebuilt,
+            streams: sh.streams.len(),
+            tail_repairs: self.repairs_sent,
+            tail_rebuilt: self.rebuilt,
+            repairs: self.repairs_sent,
+            repaired: self.repaired,
+            rebuilt: self.rebuilt,
+            stripes: self.stripes_closed,
+            stripe_packets: self.stripe_packets,
+            repairs_in: self.repairs_in,
+            repairs_late: self.repairs_late,
+            repairs_over: self.repairs_over,
             lost: self.lost_count,
             ptos: self.pto_total,
-            loss_rate: if self.cc.fate_runs > 0 {
-                self.cc.loss_down
-            } else {
-                -1.0
-            },
+            spurious: self.spurious,
+            loss_rate,
+            packet_loss: self.loss.share,
+            pacing_rate_bps: self.cc.pacing_rate(srtt_s),
+            loss_factor: self.cc.loss_factor(),
+            knee_bps: self.cc.knee,
+            overdriven: self.cc.congested,
+            filled: self.cc.filled,
+            flushes: self.flushes,
+            sent_bytes: self.sent_bytes,
+            sent_packets: self.sent_packets,
+            lost_bytes: self.lost_bytes,
+            delivered_bytes: self.delivered,
+            datagrams_sent: sh.dg_sent,
+            datagrams_dropped: sh.dg_dropped,
+            datagrams_recv: self.dg_recv,
+            datagrams_overrun: self.dg_overrun,
         };
-    }
-
-    // MARK: - Multi-Copy Retransmit Helpers
-
-    fn copy_gap_seconds(&self) -> f64 {
-        let rtt = if self.srtt > 0.0 {
-            self.srtt
-        } else {
-            self.cfg.initial_rtt_s
-        };
-        (rtt / 16.0).clamp(0.002, 0.020)
-    }
-
-    fn send_copies(&mut self, now: Instant) {
-        let mut n = 0usize;
-        for lc in &self.later_copies {
-            if lc.at > now {
-                break;
-            }
-            let _ = (self.cfg.send)(&lc.bytes);
-            n += 1;
-        }
-        if n > 0 {
-            self.later_copies.drain(0..n);
-        }
-    }
-
-    fn copies_for(&mut self, frames: &[SentFrame], size: usize) -> usize {
-        self.copy_credit = (self.copy_credit + size / Self::COPY_SHARE).min(Self::COPY_CREDIT_MAX);
-        let want = Self::packet_copies(frames);
-        let mut got = 0usize;
-        while got < want && self.copy_credit >= size {
-            self.copy_credit -= size;
-            got += 1;
-        }
-        got
-    }
-
-    fn packet_copies(frames: &[SentFrame]) -> usize {
-        let mut most = 0u8;
-        for f in frames {
-            if f.frame_type == StreamFrameType::Stream && f.tries > most {
-                most = f.tries;
-            }
-        }
-        (most as usize).saturating_sub(1)
-    }
-
-    // MARK: - Tail-FEC (bit-exact with `internal/stream/tail.go`)
-
-    fn tail_on_sent(&mut self, pn: u64, bytes: Vec<u8>, data: bool, fresh: bool, now: Instant) {
-        if !data {
-            return;
-        }
-        let blen = bytes.len() as f64;
-        self.tail_ring[(pn % (Self::TAIL_RING_SIZE as u64)) as usize] = SentRecord {
-            pn,
-            bytes: Some(bytes),
-        };
-        self.tail_pns.push_back(pn);
-        while self.tail_pns.len() > Self::TAIL_MAX
-            || self
-                .tail_pns
-                .front()
-                .is_some_and(|&f| pn.wrapping_sub(f) >= Self::TAIL_SPAN)
-        {
-            self.tail_pns.pop_front();
-        }
-        self.tail_budget = (self.tail_budget + Self::TAIL_BUDGET_SHARE * blen).min(64.0 * blen);
-        if !fresh {
-            return;
-        }
-        self.tail_due = None;
-        if let Some(sent_at) = self.tail_sent_at {
-            let quarter = (self.srtt / 4.0).max(0.002);
-            if now.saturating_duration_since(sent_at).as_secs_f64() < quarter {
-                self.tail_tau = (2.0 * self.tail_tau).min(quarter);
-            }
-            self.tail_sent_at = None;
-        }
-    }
-
-    fn tail_on_fate(&mut self, lost: bool) {
-        let x = if lost { 1.0 } else { 0.0 };
-        if self.tail_loss_seen < Self::LOSS_SPAN {
-            self.tail_loss_seen += 1;
-        }
-        self.tail_loss_ewma += (x - self.tail_loss_ewma) / (self.tail_loss_seen as f64);
-    }
-
-    fn tail_undo_lost(&mut self) {
-        if self.tail_loss_seen > 0 {
-            self.tail_loss_ewma =
-                (self.tail_loss_ewma - 1.0 / (self.tail_loss_seen as f64)).max(0.0);
-        }
-    }
-
-    fn tail_on_idle(&mut self, now: Instant) {
-        if self.cfg.tail_repair && !self.tail_pns.is_empty() && self.tail_due.is_none() {
-            self.tail_due = Some(now + Duration::from_secs_f64(self.tail_tau));
-        }
-    }
-
-    fn tail_on_timer(&mut self, now: Instant, max_packet: usize) {
-        let Some(due) = self.tail_due else {
-            return;
-        };
-        if now < due {
-            return;
-        }
-        self.tail_due = None;
-        if self.tail_sent_at.is_some() {
-            self.tail_tau = (self.tail_tau / 2.0).max(Self::TAIL_TAU_MIN_SEC);
-        }
-        let mut pns: Vec<u64> = self.tail_pns.drain(..).collect();
-        if self.tail_loss_ewma < Self::TAIL_MIN_LOSS || pns.is_empty() {
-            return;
-        }
-
-        let p = self.tail_loss_ewma;
-        let mut e = 0usize;
-        for &num in &pns {
-            let r = &self.tail_ring[(num % (Self::TAIL_RING_SIZE as u64)) as usize];
-            let Some(ref b) = r.bytes else {
-                return;
-            };
-            if r.pn != num {
-                return;
-            }
-            e = e.max(b.len().div_ceil(2) + SYM_OVERHEAD);
-        }
-
-        self.tail_small = (self.tail_small
-            + now.saturating_duration_since(self.tail_small_at).as_secs_f64() * Self::SMALL_PER_SEC)
-            .min(Self::SMALL_PER_SEC);
-        self.tail_small_at = now;
-
-        let mut k = pns.len();
-        let mut n = Self::tail_repairs_for(p, k);
-        if k == 1 && 2 * e <= Self::SMALL_PACKET_BYTES && self.tail_small >= 1.0 {
-            self.tail_small -= 1.0;
-        } else {
-            let denom = (2 * (e + REPAIR_HEADER)) as f64;
-            let afford = if self.tail_budget > 0.0 && denom > 0.0 {
-                (self.tail_budget / denom) as usize
-            } else {
-                0
-            };
-            if n > afford {
-                let mut lo = 0usize;
-                let mut hi = k - 1;
-                while lo < hi {
-                    let mid = (lo + hi).div_ceil(2);
-                    if Self::tail_repairs_for(p, mid) <= afford {
-                        lo = mid;
-                    } else {
-                        hi = mid - 1;
-                    }
-                }
-                k = lo;
-            }
-            if k == 0 {
-                return;
-            }
-            if k < pns.len() {
-                pns = pns[pns.len() - k..].to_vec();
-            }
-            n = Self::tail_repairs_for(p, k);
-        }
-
-        let first = pns[0];
-        let mut bitmap = 0u64;
-        let mut enc = FECEncoder::new();
-        enc.mixed = true;
-        for &num in &pns {
-            let idx = (num % (Self::TAIL_RING_SIZE as u64)) as usize;
-            let Some(ref b) = self.tail_ring[idx].bytes else {
-                return;
-            };
-            self.reo.covered(num);
-            bitmap |= 1u64 << num.wrapping_sub(first);
-            let h = b.len().div_ceil(2);
-            enc.add_source(b[..h].to_vec());
-            enc.add_source(b[h..].to_vec());
-        }
-        for slot in self.unacked.iter_mut().rev() {
-            let Some(p) = slot.as_mut() else {
-                continue;
-            };
-            if p.pn < first {
-                break;
-            }
-            if p.pn < first.wrapping_add(Self::TAIL_SPAN)
-                && (bitmap & (1u64 << p.pn.wrapping_sub(first))) != 0
-            {
-                p.repaired_at = Some(now);
-            }
-        }
-        let (metas, coded) = enc.seal(2 * n);
-        for (m, c) in metas.into_iter().zip(coded.into_iter()) {
-            self.pn = self.pn.wrapping_add(1);
-            let mut buf = Vec::with_capacity(max_packet);
-            StreamWireCodec::append_uvarint(&mut buf, self.pn);
-            StreamWireCodec::append_repair(&mut buf, first, bitmap, m.seed, &c);
-            if buf.len() > max_packet {
-                continue;
-            }
-            self.tail_budget -= buf.len() as f64;
-            self.tail_repairs_sent = self.tail_repairs_sent.wrapping_add(1);
-            let _ = (self.cfg.send)(&buf);
-        }
-        self.tail_sent_at = Some(now);
-    }
-
-    fn tail_on_repair(&mut self, f: &StreamWireFrame, now: Instant) {
-        let k = f.max.count_ones() as usize;
-        if k == 0 || k > Self::TAIL_MAX || f.data.is_empty() || (f.max & 1) == 0 {
-            return;
-        }
-        let uid = if let Some(existing) = self
-            .tail_sets
-            .iter_mut()
-            .find(|s| s.first == f.off && s.bitmap == f.max)
-        {
-            if f.data.len() != existing.e || existing.repairs.len() >= 2 * k {
-                return;
-            }
-            existing.repairs.push(TailRepair {
-                seed: f.seed,
-                coded: f.data.clone(),
-            });
-            existing.uid
-        } else {
-            if self.tail_sets.len() >= Self::MAX_TAIL_SETS {
-                self.tail_sets.remove(0);
-            }
-            let uid = self.next_tail_uid;
-            self.next_tail_uid = self.next_tail_uid.wrapping_add(1);
-            let mut created = TailSet {
-                uid,
-                first: f.off,
-                bitmap: f.max,
-                e: f.data.len(),
-                repairs: Vec::new(),
-            };
-            created.repairs.push(TailRepair {
-                seed: f.seed,
-                coded: f.data.clone(),
-            });
-            self.tail_sets.push(created);
-            uid
-        };
-        self.tail_decode(uid, now);
-    }
-
-    fn tail_on_data(&mut self, pn: u64, now: Instant) {
-        let matching_uids: Vec<u64> = self
-            .tail_sets
-            .iter()
-            .filter(|s| {
-                !s.repairs.is_empty()
-                    && pn >= s.first
-                    && pn < s.first.wrapping_add(Self::TAIL_SPAN)
-                    && (s.bitmap & (1u64 << pn.wrapping_sub(s.first))) != 0
-            })
-            .map(|s| s.uid)
-            .collect();
-        for uid in matching_uids {
-            self.tail_decode(uid, now);
-        }
-    }
-
-    fn tail_decode(&mut self, uid: u64, now: Instant) {
-        let Some(pos) = self.tail_sets.iter().position(|s| s.uid == uid) else {
-            return;
-        };
-        let pns = self.tail_sets[pos].covered();
-        let mut missing = 0usize;
-        for &num in &pns {
-            if !self.recvd.contains(num) {
-                missing += 1;
-            } else {
-                let r = &self.recv_ring[(num % (Self::RECV_RING_SIZE as u64)) as usize];
-                if r.pn != num || r.bytes.is_none() {
-                    self.tail_sets.remove(pos);
-                    return;
-                }
-            }
-        }
-        if missing == 0 {
-            self.tail_sets.remove(pos);
-            return;
-        }
-        if self.tail_sets[pos].repairs.len() < 2 * missing {
-            return;
-        }
-
-        let set_e = self.tail_sets[pos].e;
-        let mut dec = FECDecoder::new(1, 0);
-        for (i, &num) in pns.iter().enumerate() {
-            if !self.recvd.contains(num) {
-                continue;
-            }
-            let Some(ref b) = self.recv_ring[(num % (Self::RECV_RING_SIZE as u64)) as usize].bytes
-            else {
-                continue;
-            };
-            let h = b.len().div_ceil(2);
-            let _ = dec.add_source(0, 2 * i, &b[..h]);
-            let _ = dec.add_source(0, 2 * i + 1, &b[h..]);
-        }
-
-        let mut halves: HashMap<usize, (Option<Vec<u8>>, Option<Vec<u8>>)> = HashMap::new();
-        for r in &self.tail_sets[pos].repairs {
-            let meta = RepairMeta {
-                gen: 0,
-                k: (2 * pns.len()) as u16,
-                e: set_e as u16,
-                seed: r.seed,
-                mixed: true,
-            };
-            for got in dec.add_repair(meta, &r.coded) {
-                if !got.reconstructed {
-                    continue;
-                }
-                let pair = halves.entry(got.idx / 2).or_insert((None, None));
-                if got.idx % 2 == 0 {
-                    pair.0 = Some(got.payload);
-                } else {
-                    pair.1 = Some(got.payload);
-                }
-            }
-        }
-
-        let rebuilt_count = halves
-            .values()
-            .filter(|(a, b)| a.is_some() && b.is_some())
-            .count();
-        if rebuilt_count == missing {
-            self.tail_sets.remove(pos);
-        }
-        for (i, (h0, h1)) in halves {
-            let (Some(h0), Some(h1)) = (h0, h1) else {
-                continue;
-            };
-            self.tail_rebuilt = self.tail_rebuilt.wrapping_add(1);
-            self.add_rebuilt_report(pns[i]);
-            let mut full = Vec::with_capacity(h0.len() + h1.len());
-            full.extend_from_slice(&h0);
-            full.extend_from_slice(&h1);
-            self.on_packet(full, now);
-        }
-    }
-
-    fn add_rebuilt_report(&mut self, pn: u64) {
-        for r in &mut self.rebuilt_reports {
-            if pn >= r.first && pn < r.first.wrapping_add(64) {
-                r.bitmap |= 1u64 << pn.wrapping_sub(r.first);
-                r.left = Self::REBUILT_REPEAT;
-                return;
-            }
-        }
-        if self.rebuilt_reports.len() >= Self::MAX_REBUILT_REPS {
-            self.rebuilt_reports.remove(0);
-        }
-        self.rebuilt_reports.push(RebuiltReport {
-            first: pn,
-            bitmap: 1,
-            left: Self::REBUILT_REPEAT,
-        });
-    }
-
-    fn rebuilt_sent(&mut self) {
-        for r in &mut self.rebuilt_reports {
-            r.left = r.left.saturating_sub(1);
-        }
-        self.rebuilt_reports.retain(|r| r.left > 0);
-    }
-
-    fn on_rebuilt(&mut self, first: u64, bitmap: u64) {
-        for slot in self.unacked.iter_mut() {
-            let Some(p) = slot.as_mut() else {
-                continue;
-            };
-            if p.pn < first {
-                continue;
-            }
-            if p.pn >= first.wrapping_add(64) {
-                break;
-            }
-            if (bitmap & (1u64 << p.pn.wrapping_sub(first))) != 0 {
-                p.rebuilt = true;
-            }
-        }
-    }
-
-    fn tail_repairs_for(p: f64, k: usize) -> usize {
-        if k <= 1 || p >= 1.0 {
-            return k.max(1);
-        }
-        if p <= 0.0 {
-            return 1;
-        }
-        let lost_of_k = Self::binom_row(k, p);
-        let mut lo = 1usize;
-        let mut hi = k;
-        while lo < hi {
-            let r = (lo + hi) / 2;
-            if Self::round_fails_of(&lost_of_k, p, r) <= Self::TAIL_FAIL {
-                hi = r;
-            } else {
-                lo = r + 1;
-            }
-        }
-        lo
-    }
-
-    fn round_fails_of(lost_of_k: &[f64], p: f64, r: usize) -> f64 {
-        let row = Self::binom_row(2 * r, p);
-        let mut more = vec![0.0; 2 * r + 1];
-        let mut sum = 0.0;
-        for m in (0..=2 * r).rev() {
-            more[m] = sum;
-            sum += row[m];
-        }
-        let mut fail = 0.0;
-        for (d, &pd) in lost_of_k.iter().enumerate().skip(1) {
-            if pd < 1e-12 {
-                continue;
-            }
-            let two_r = 2 * r;
-            let two_d = 2 * d;
-            if two_r < two_d {
-                fail += pd;
-            } else {
-                fail += pd * more[two_r - two_d];
-            }
-        }
-        fail
-    }
-
-    fn binom_row(n: usize, raw_p: f64) -> Vec<f64> {
-        let p = raw_p.clamp(1e-12, 1.0 - 1e-12);
-        let mut row = vec![0.0; n + 1];
-        let step = p.ln() - (-p).ln_1p();
-        let mut lg = (n as f64) * (-p).ln_1p();
-        row[0] = lg.exp();
-        for i in 0..n {
-            lg += ((n - i) as f64 / (i + 1) as f64).ln() + step;
-            row[i + 1] = lg.exp();
-        }
-        row
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::stream::wire::StreamAckRange;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    fn make_test_loop(
-        sent: Arc<Mutex<Vec<Vec<u8>>>>,
-        max_pkt: Arc<AtomicUsize>,
-    ) -> (StreamConnLoop, Arc<Mutex<SharedState>>) {
-        let s_cb = Arc::clone(&sent);
-        let mp_cb = Arc::clone(&max_pkt);
-        let mut cfg = StreamConfig::new(
-            Arc::new(move |p: &[u8]| {
-                s_cb.lock().push(p.to_vec());
-                true
-            }),
-            Arc::new(move || mp_cb.load(Ordering::Relaxed)),
-        );
-        cfg.idle_timeout_s = 0.0;
-        cfg.keepalive_s = 0.0;
-        let shared = Arc::new(Mutex::new(SharedState {
-            streams: HashMap::new(),
-            next_id: 1,
-            closed: false,
-            stats: StreamStats::default(),
-            inbound: VecDeque::new(),
-            ping_pending: false,
-        }));
-        let wake = Arc::new(Notify::new());
-        let drv = StreamConnLoop::new(Arc::new(cfg), Arc::clone(&shared), wake);
-        (drv, shared)
-    }
-
-    fn open_test_stream(shared: &Arc<Mutex<SharedState>>, wake: &Arc<Notify>) -> TsubasaStream {
-        let mut st = shared.lock();
-        let id = st.next_id;
-        st.next_id += 2;
-        let s = TsubasaStream::new(
-            Arc::clone(wake),
-            id,
-            "example.org:443".to_string(),
-            true,
-            4 << 20,
-            StreamConfig::PROTOCOL_INITIAL_STREAM_WINDOW,
-        );
-        st.streams.insert(id, s.clone());
-        s
-    }
+    use std::sync::atomic::AtomicU64;
 
     #[test]
-    fn tail_repaired_at_tracks_beyond_128_packets() {
-        let sent = Arc::new(Mutex::new(Vec::new()));
-        let mp = Arc::new(AtomicUsize::new(1280));
-        let (mut drv, _shared) = make_test_loop(Arc::clone(&sent), mp);
+    fn stripe_recovery_under_25_percent_loss_and_zero_hz_idle_sleep() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
 
-        let t0 = Instant::now();
-        drv.srtt = 0.040;
-        drv.latest_rtt = 0.040;
-        drv.min_rtt = 0.040;
-        drv.tail_loss_ewma = 0.10;
-        drv.tail_loss_seen = 100;
+        rt.block_on(async {
+            let (c2s_tx, mut c2s_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+            let (s2c_tx, mut s2c_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
 
-        // Enqueue 160 unacked data packets (> TAIL_RING_SIZE = 128), so pn=1 is evicted from tail_ring.
-        for pn in 1..=160u64 {
-            let mut raw = Vec::new();
-            StreamWireCodec::append_uvarint(&mut raw, pn);
-            StreamWireCodec::append_stream_header(&mut raw, 1, (pn - 1) * 100, 100, false);
-            raw.extend_from_slice(&vec![0xAB; 100]);
-            let pkt_len = raw.len();
-            drv.tail_on_sent(pn, raw, true, true, t0);
-            drv.unacked.push_back(Some(SentPacket {
-                pn,
-                at: t0,
-                size: pkt_len,
-                frames: vec![],
-                delivered: 0,
-                delivered_at: t0,
-                first_sent_at: t0,
-                app_limited: false,
-                phase: 1,
-                gap_seen: false,
-                rebuilt: false,
-                copied: false,
-                last_copy_at: None,
-                repaired_at: None,
-            }));
-            drv.inflight += pkt_len;
-        }
-        drv.pn = 160;
+            let tx_count = Arc::new(AtomicU64::new(0));
+            let rx_count = Arc::new(AtomicU64::new(0));
+            let loss_active = Arc::new(std::sync::atomic::AtomicBool::new(true));
 
-        // Verify pn=1 was evicted from the 128-slot tail_ring (slot now holds pn=129).
-        assert_eq!(drv.tail_ring[1].pn, 129);
-
-        // Pre-mark pn=159 as declared lost before tail_on_timer fires so we also test reo.covered().
-        drv.reo.declared(159, false);
-
-        // Fire tail_on_timer: covers the newest tail packets (e.g. up to pn=160), marking SentPacket.repaired_at.
-        drv.tail_due = Some(t0);
-        let repair_t = t0 + Duration::from_millis(5);
-        drv.tail_on_timer(repair_t, 1280);
-        assert!(drv.tail_repairs_sent > 0);
-
-        // Check pn=1 still has repaired_at == None, while pn=160 has repaired_at == Some(repair_t).
-        let p1 = drv.unacked.front().unwrap().as_ref().unwrap();
-        assert_eq!(p1.pn, 1);
-        assert!(p1.repaired_at.is_none());
-        let p160 = drv.unacked.back().unwrap().as_ref().unwrap();
-        assert_eq!(p160.pn, 160);
-        assert_eq!(p160.repaired_at, Some(repair_t));
-
-        // Because tail_on_timer called reo.covered(159), a late ACK for 159 must NOT widen reorder tolerance.
-        assert_eq!(
-            drv.reo.acked(&[StreamAckRange { lo: 159, hi: 159 }], repair_t),
-            0
-        );
-        assert!(drv.reo.count_rule());
-
-        // Now ACK pn=4 (3 packets ahead of pn=1): detect_lost declares pn=1 lost.
-        // Crucially, because p1.repaired_at is None (not falsely true from tail_ring eviction!),
-        // reo.declared(1, false) records pn=1 so a subsequent ACK for pn=1 DOES detect reordering!
-        drv.have_acked = true;
-        drv.largest_acked = 4;
-        drv.detect_lost(repair_t);
-        assert!(drv.unacked[0].is_none(), "pn=1 must be declared lost");
-
-        // Late ACK for pn=1 arrives -> reorder tracker must catch it and disable count_rule!
-        let spurious = drv.reo.acked(&[StreamAckRange { lo: 1, hi: 1 }], repair_t);
-        assert_eq!(spurious, 1, "unrepaired packet >128 old must trigger reordering");
-        assert!(!drv.reo.count_rule());
-
-        // Meanwhile, pn=160 has repaired_at == Some(repair_t), so even with largest_acked = 165
-        // right at repair_t, count rule must NOT prematurely declare pn=160 lost.
-        drv.reo = StreamReorderTracker::new(repair_t); // reset count_rule = true
-        drv.largest_acked = 165;
-        drv.detect_lost(repair_t);
-        let p160_still_there = drv
-            .unacked
-            .iter()
-            .any(|slot| slot.as_ref().is_some_and(|p| p.pn == 160));
-        assert!(
-            p160_still_there,
-            "tail-repaired packet must wait for repair RTT rather than count threshold"
-        );
-    }
-
-    #[test]
-    fn pto_probe_sends_lost_pure_fin_and_acked_data_fin() {
-        let cases = [
-            ("pure FIN (0 bytes)", 0u64, false, true),
-            ("acked-data FIN (4 bytes)", 4u64, false, true),
-            ("already-acked FIN", 0u64, true, false),
-        ];
-        for (name, bytes, fin_acked, want_fin_probe) in cases {
-            let sent = Arc::new(Mutex::new(Vec::new()));
-            let mp = Arc::new(AtomicUsize::new(1200));
-            let (mut drv, shared) = make_test_loop(Arc::clone(&sent), mp);
-            let s = open_test_stream(&shared, &drv.wake);
-            let end = 100 + bytes;
-            {
-                let mut st = s.inner.state.lock();
-                st.open_sent = true;
-                st.open_acked = true;
-                st.write_closed = true;
-                st.fin_sent = true;
-                st.fin_acked = fin_acked;
-                st.send_base = end;
-                st.send_next = end;
-            }
-            let now = Instant::now();
-            let mut sf = SentFrame::new(StreamFrameType::Stream);
-            sf.id = s.id();
-            sf.off = 100;
-            sf.len = bytes;
-            sf.fin = true;
-            drv.unacked.push_back(Some(SentPacket {
-                pn: 5,
-                at: now,
-                size: 16,
-                frames: vec![sf],
-                delivered: 0,
-                delivered_at: now,
-                first_sent_at: now,
-                app_limited: false,
-                phase: StreamBBR::PHASE_UNCOUNTED,
-                gap_seen: false,
-                rebuilt: false,
-                copied: false,
-                last_copy_at: None,
-                repaired_at: None,
-            }));
-            drv.inflight = 16;
-            drv.probes_due = 1;
-
-            let (did_send, eliciting) = drv.send_packet(now, 1200, true);
-            assert!(did_send && eliciting, "{name}: probe must send");
-
-            let pkts = sent.lock();
-            assert_eq!(pkts.len(), 1);
-            let (_, frames) = StreamWireCodec::parse_packet(&pkts[0]).expect("parse probe");
-            let has_zero_len_fin = frames.iter().any(|f| {
-                f.frame_type == StreamFrameType::Stream
-                    && f.fin
-                    && f.off == end
-                    && f.data.is_empty()
-            });
-            assert_eq!(
-                has_zero_len_fin, want_fin_probe,
-                "{name}: expected zero-len FIN probe={want_fin_probe}, got frames={frames:?}"
+            let tx_c = Arc::clone(&tx_count);
+            let mut cl_cfg = StreamConfig::new(
+                Arc::new(move |pkt: &[u8]| {
+                    tx_c.fetch_add(1, Ordering::Relaxed);
+                    c2s_tx.send(pkt.to_vec()).is_ok()
+                }),
+                Arc::new(|| 1300),
             );
-        }
+            cl_cfg.initial_rtt_s = 0.020;
+            cl_cfg.keepalive_s = 20.0;
+
+            let rx_c = Arc::clone(&rx_count);
+            let mut sv_cfg = StreamConfig::new(
+                Arc::new(move |pkt: &[u8]| {
+                    rx_c.fetch_add(1, Ordering::Relaxed);
+                    s2c_tx.send(pkt.to_vec()).is_ok()
+                }),
+                Arc::new(|| 1300),
+            );
+            sv_cfg.client = false;
+            sv_cfg.initial_rtt_s = 0.020;
+            sv_cfg.keepalive_s = 20.0;
+            // Custom server windows to exercise fWindows first-packet negotiation!
+            sv_cfg.stream_window = 4 << 20;
+            sv_cfg.conn_window = 16 << 20;
+
+            let cl = StreamConn::new(cl_cfg, &tokio::runtime::Handle::current());
+            let sv = StreamConn::new(sv_cfg, &tokio::runtime::Handle::current());
+
+            // Deterministic ~25% bidirectional packet loss forwarders (every 4th packet dropped)
+            let sv_in = Arc::clone(&sv);
+            let la1 = Arc::clone(&loss_active);
+            tokio::spawn(async move {
+                let mut seq = 0u64;
+                while let Some(pkt) = c2s_rx.recv().await {
+                    seq += 1;
+                    if la1.load(Ordering::Relaxed) && seq % 4 == 0 {
+                        continue;
+                    }
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                    sv_in.receive(pkt);
+                }
+            });
+
+            let cl_in = Arc::clone(&cl);
+            let la2 = Arc::clone(&loss_active);
+            tokio::spawn(async move {
+                let mut seq = 0u64;
+                while let Some(pkt) = s2c_rx.recv().await {
+                    seq += 1;
+                    if la2.load(Ordering::Relaxed) && seq % 4 == 3 {
+                        continue;
+                    }
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                    cl_in.receive(pkt);
+                }
+            });
+
+            let payload: Vec<u8> = (0..(256 * 1024))
+                .map(|i| ((i * 73 + 19) & 0xFF) as u8)
+                .collect();
+            let payload_sv = payload.clone();
+
+            let sv_handle = Arc::clone(&sv);
+            let server_task = tokio::spawn(async move {
+                let s = sv_handle
+                    .accept(Some(Duration::from_secs(5)))
+                    .await
+                    .expect("accept");
+                assert_eq!(s.addr(), "echo.rc3:443");
+                let mut got = Vec::with_capacity(payload_sv.len());
+                while got.len() < payload_sv.len() {
+                    let chunk = s
+                        .read(65536, Some(Duration::from_secs(5)))
+                        .await
+                        .expect("sv read");
+                    if chunk.is_empty() {
+                        break;
+                    }
+                    got.extend_from_slice(&chunk);
+                }
+                assert_eq!(got, payload_sv);
+                s.write(&got).await.expect("sv echo write");
+                s.close_write();
+                // Wait for client FIN then close
+                let eof = s
+                    .read(16, Some(Duration::from_secs(5)))
+                    .await
+                    .expect("sv eof");
+                assert!(eof.is_empty());
+                s.close();
+            });
+
+            let cs = cl.open("echo.rc3:443").expect("open");
+            cs.write(&payload).await.expect("cl write");
+            cs.close_write();
+
+            let mut echoed = Vec::with_capacity(payload.len());
+            loop {
+                let chunk = cs
+                    .read(65536, Some(Duration::from_secs(5)))
+                    .await
+                    .expect("cl read");
+                if chunk.is_empty() {
+                    break;
+                }
+                echoed.extend_from_slice(&chunk);
+            }
+            assert_eq!(echoed, payload);
+            cs.close();
+            server_task.await.unwrap();
+
+            assert!(
+                sv.stats().rebuilt > 0 && cl.stats().rebuilt > 0,
+                "both ends must rebuild lost packets via rc.3 2-half stripe repairs (sv={}, cl={})",
+                sv.stats().rebuilt,
+                cl.stats().rebuilt
+            );
+
+            // Disable loss so the final 1s markDelay watermark ping + report settle cleanly,
+            // then verify strict 0 Hz idle (tx=0, rx=0).
+            loss_active.store(false, Ordering::Relaxed);
+            tokio::time::sleep(Duration::from_millis(1400)).await;
+            assert_eq!(cl.stats().streams, 0);
+            assert_eq!(sv.stats().streams, 0);
+
+            let tx_before = tx_count.load(Ordering::Relaxed);
+            let rx_before = rx_count.load(Ordering::Relaxed);
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert_eq!(tx_count.load(Ordering::Relaxed), tx_before, "client must be 0 Hz idle");
+            assert_eq!(rx_count.load(Ordering::Relaxed), rx_before, "server must be 0 Hz idle");
+
+            cl.close();
+            sv.close();
+        });
     }
 
     #[test]
-    fn tail_loss_cold_start_running_mean_and_ewma() {
-        let sent = Arc::new(Mutex::new(Vec::new()));
-        let mp = Arc::new(AtomicUsize::new(1200));
-        let (mut drv, _) = make_test_loop(Arc::clone(&sent), mp);
+    fn custom_windows_with_zero_max_packet_and_zero_streams_never_polls_20ms() {
+        let max_pkt = Arc::new(AtomicU32::new(0));
+        let sent_pkts = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
 
-        // 50 packets with 10% loss -> running mean is exactly 0.10.
-        for i in 0..50 {
-            drv.tail_on_fate(i % 10 == 9);
-        }
-        assert!(
-            (drv.tail_loss_ewma - 0.10).abs() < 1e-9,
-            "expected ~0.10 after 50 packets, got {}",
-            drv.tail_loss_ewma
-        );
-
-        // After 5000 clean packets (past LOSS_SPAN=512), 600 packets at 20% loss tracks the new regime.
-        let (mut drv2, _) = make_test_loop(sent, Arc::new(AtomicUsize::new(1200)));
-        for _ in 0..5000 {
-            drv2.tail_on_fate(false);
-        }
-        for i in 0..600 {
-            drv2.tail_on_fate(i % 5 == 4);
-        }
-        assert!(
-            drv2.tail_loss_ewma > 0.12 && drv2.tail_loss_ewma < 0.20,
-            "expected ~0.14 EWMA after regime shift, got {}",
-            drv2.tail_loss_ewma
-        );
-    }
-
-    #[test]
-    fn copy_credit_bucket_caps_extra_copies() {
-        let sent = Arc::new(Mutex::new(Vec::new()));
-        let mp = Arc::new(AtomicUsize::new(1200));
-        let (mut drv, _) = make_test_loop(sent, mp);
-
-        let fresh = [SentFrame::new(StreamFrameType::Stream)];
-        for _ in 0..16 {
-            assert_eq!(drv.copies_for(&fresh, 1200), 0);
-        }
-        // 16 * (1200 / 8) = 2400 bytes accrued.
-        assert_eq!(drv.copy_credit, 2400);
-
-        let mut retx3 = SentFrame::new(StreamFrameType::Stream);
-        retx3.tries = 3; // wants 2 extra copies
-        // Accrues +150 -> 2550, spends 2 * 1200 = 2400 -> 150 left.
-        assert_eq!(drv.copies_for(&[retx3], 1200), 2);
-        assert_eq!(drv.copy_credit, 150);
-
-        // Next heavy retx immediately after: 150 + 150 = 300 < 1200 -> 0 extra copies!
-        assert_eq!(drv.copies_for(&[retx3], 1200), 0);
-
-        // Credit caps at COPY_CREDIT_MAX (65536).
-        for _ in 0..1000 {
-            drv.copies_for(&fresh, 1200);
-        }
-        assert_eq!(drv.copy_credit, StreamConnLoop::COPY_CREDIT_MAX);
-    }
-
-    #[test]
-    fn idle_keeps_alive_and_no_packet_poll_clamp() {
-        let sent = Arc::new(Mutex::new(Vec::new()));
-        let mp = Arc::new(AtomicUsize::new(1280));
-        let s_cb = Arc::clone(&sent);
-        let mp_cb = Arc::clone(&mp);
+        let mp_cb = Arc::clone(&max_pkt);
+        let sp_cb = Arc::clone(&sent_pkts);
         let mut cfg = StreamConfig::new(
-            Arc::new(move |p: &[u8]| {
-                s_cb.lock().push(p.to_vec());
+            Arc::new(move |pkt: &[u8]| {
+                sp_cb.lock().push(pkt.to_vec());
                 true
             }),
-            Arc::new(move || mp_cb.load(Ordering::Relaxed)),
+            Arc::new(move || mp_cb.load(Ordering::Relaxed) as usize),
         );
+        // Non-default windows so `windows_due == true` on startup.
+        cfg.stream_window = 4 << 20;
+        cfg.conn_window = 6 << 20;
         cfg.idle_timeout_s = 0.0;
-        cfg.keepalive_s = 0.020;
 
+        let cfg_arc = Arc::new(cfg);
         let shared = Arc::new(Mutex::new(SharedState {
             streams: HashMap::new(),
             next_id: 1,
+            peer_window: StreamConfig::PROTOCOL_INITIAL_STREAM_WINDOW,
             closed: false,
             stats: StreamStats::default(),
             inbound: VecDeque::new(),
+            accept_q: VecDeque::new(),
+            dg_out: VecDeque::new(),
+            dg_sent: 0,
+            dg_dropped: 0,
             ping_pending: false,
         }));
-        let wake = Arc::new(Notify::new());
-        let mut drv = StreamConnLoop::new(Arc::new(cfg), Arc::clone(&shared), wake);
-
-        let now = drv.last_send_at + Duration::from_secs(1);
-        // No open streams -> keeps_alive() is false, no ping scheduled, no deadline (0 Hz idle!).
-        assert!(!drv.keeps_alive());
-        assert!(!drv.on_timers(now));
-        assert!(!drv.ping_due);
-        assert!(drv.next_deadline(now).is_none());
-
-        // Open a stream with mp == 0 (< MIN_PACKET_BYTES): must clamp deadline to now + 20ms,
-        // preventing both 100% CPU busy-loop and permanent park.
-        let _s = open_test_stream(&shared, &drv.wake);
-        assert!(drv.keeps_alive());
-        mp.store(0, Ordering::Relaxed);
-        let dl = drv.next_deadline(now).expect("must schedule poll deadline");
-        assert_eq!(dl.duration_since(now), StreamConnLoop::NO_PACKET_POLL);
-    }
-
-    #[test]
-    fn ooo_cap_gap_ack_throttle_and_spurious_loss_rollback() {
-        assert_eq!(crate::transport::TsubasaEngine::ENGINE_VERSION, "2.2.8-rust");
-
-        // 1. ooo_cap >= max(PROTOCOL_INITIAL_STREAM_WINDOW, stream_window)
-        let wake = Arc::new(Notify::new());
-        let big_win = 12u64 << 20;
-        let big_stream = TsubasaStream::new(
-            Arc::clone(&wake),
-            1,
-            "window.test:443".to_string(),
-            true,
-            4 << 20,
-            big_win,
+        let mut driver = StreamConnLoop::new(
+            Arc::clone(&cfg_arc),
+            Arc::clone(&shared),
+            Arc::new(Notify::new()),
+            Arc::new(Notify::new()),
+            Arc::new(AtomicU32::new(0)),
         );
+        assert!(driver.windows_due);
         assert!(
-            big_stream.inner.ooo_cap as u64 >= big_win,
-            "ooo_cap ({}) must be >= stream_window ({})",
-            big_stream.inner.ooo_cap,
-            big_win
+            !driver.want_send(),
+            "windows_due alone must not mark connection as wanting to send when 0 streams/data exist"
         );
 
-        // 2. Gap immediate ACK throttling under sub-millisecond jitter
-        let sent = Arc::new(Mutex::new(Vec::new()));
-        let mp = Arc::new(AtomicUsize::new(1280));
-        let (mut drv, _shared) = make_test_loop(Arc::clone(&sent), mp);
-
-        let make_ping = |pn: u64| {
-            let mut b = Vec::new();
-            StreamWireCodec::append_uvarint(&mut b, pn);
-            b.push(StreamFrameType::Ping as u8);
-            b
-        };
-        let mut t = Instant::now();
-        drv.on_packet(make_ping(1), t);
-        assert!(!drv.ack_now, "in-order packet 1 must not trigger immediate ACK");
-
-        let mut immediate_acks = 0usize;
-        for pn in [3u64, 2, 5, 4, 7, 6] {
-            t += Duration::from_micros(200);
-            drv.ack_now = false;
-            drv.on_packet(make_ping(pn), t);
-            if drv.ack_now {
-                immediate_acks += 1;
-            }
-        }
+        let now = Instant::now();
+        driver.on_timers(now);
+        driver.send_all(now);
         assert_eq!(
-            immediate_acks, 1,
-            "jitter gap/late packets within 2ms cooldown must fire at most 1 immediate ACK"
+            driver.next_deadline(now),
+            None,
+            "idle_timeout=0 + max_packet=0 + custom windows + 0 streams must disarm timer (None), never 20ms NO_PACKET_POLL"
         );
 
-        // 3. Spurious loss rollback restores tail_loss_ewma and lost_count
-        let t2 = t + Duration::from_millis(100);
-        drv.srtt = 0.050;
-        drv.min_rtt = 0.050;
-        drv.have_acked = true;
-        drv.unacked.clear();
-        drv.tail_loss_ewma = 0.0;
-        drv.tail_loss_seen = 0;
-        drv.lost_count = 0;
-        for pn in 1..=5u64 {
-            drv.unacked.push_back(Some(SentPacket {
-                pn,
-                at: t2,
-                size: 1200,
-                frames: vec![],
-                delivered: 0,
-                delivered_at: t2,
-                first_sent_at: t2,
-                app_limited: false,
-                phase: 1,
-                gap_seen: false,
-                rebuilt: false,
-                copied: false,
-                last_copy_at: None,
-                repaired_at: None,
-            }));
-            drv.inflight += 1200;
-        }
-        drv.largest_acked = 4; // 1 + PACKET_THRESH(3) => declares pn=1 lost
-        drv.detect_lost(t2 + Duration::from_millis(5));
-        assert!(drv.tail_loss_ewma > 0.5);
-        assert_eq!(drv.lost_count, 1);
-
-        let mut ack_pkt = Vec::new();
-        StreamWireCodec::append_uvarint(&mut ack_pkt, 100);
-        StreamWireCodec::append_ack(&mut ack_pkt, &[StreamAckRange { lo: 1, hi: 1 }], 0);
-        drv.on_packet(ack_pkt, t2 + Duration::from_millis(10));
+        // Also check with default 110s idle_timeout_s: deadline must be ~110s, never 20ms NO_PACKET_POLL.
+        let mp_cb2 = Arc::clone(&max_pkt);
+        let mut cfg_with_idle = StreamConfig::new(
+            Arc::new(|_| true),
+            Arc::new(move || mp_cb2.load(Ordering::Relaxed) as usize),
+        );
+        cfg_with_idle.stream_window = 4 << 20;
+        cfg_with_idle.conn_window = 6 << 20;
+        cfg_with_idle.idle_timeout_s = 110.0;
+        let driver2 = StreamConnLoop::new(
+            Arc::new(cfg_with_idle),
+            Arc::clone(&shared),
+            Arc::new(Notify::new()),
+            Arc::new(Notify::new()),
+            Arc::new(AtomicU32::new(0)),
+        );
+        let dl = driver2
+            .next_deadline(Instant::now())
+            .expect("110s idle deadline");
         assert!(
-            drv.tail_loss_ewma < 1e-9,
-            "expected tail_loss_ewma rolled back to 0.0, got {}",
-            drv.tail_loss_ewma
+            dl >= Duration::from_secs(109),
+            "expected ~110s idle sleep, got {:?} (must never clamp to 20ms NO_PACKET_POLL)",
+            dl
         );
-        assert_eq!(drv.lost_count, 0, "expected lost_count decremented on spurious loss");
+
+        // Once max_packet recovers to 1300, send_all immediately emits fWindows on the first packet.
+        max_pkt.store(1300, Ordering::Relaxed);
+        driver.send_all(Instant::now());
+        assert!(!driver.windows_due);
+        let emitted = sent_pkts.lock();
+        assert_eq!(emitted.len(), 1);
+        let (_, _, frames) = StreamWireCodec::parse_packet(&emitted[0]).expect("parse fWindows pkt");
+        assert!(frames
+            .iter()
+            .any(|f| f.frame_type == StreamFrameType::Windows && f.id == (4 << 20) && f.max == (6 << 20)));
     }
 }

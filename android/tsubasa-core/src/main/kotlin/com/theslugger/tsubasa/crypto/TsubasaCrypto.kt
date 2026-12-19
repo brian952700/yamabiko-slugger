@@ -27,15 +27,17 @@ sealed class TsubasaCryptoException(message: String) : Exception(message) {
 object TsubasaCrypto {
     const val OVERHEAD = 28 // sid(4) + counter(8) + GCM tag(16)
     const val HS_PAD_MIN = 128
-    const val HS_PAD_MAX = 276
+    const val HS_PAD_MAX = 280
     const val PSK_SIZE = 32
     const val MAX_PATHS = 16
     const val PROTOCOL_VERSION: Byte = 1
     const val MIN_PROTOCOL_VERSION: Byte = 1
 
     const val CAP_PQ: Long = 1L shl 0
-    const val CAP_STREAM: Long = 1L shl 1
-    const val CAP_DATAGRAM: Long = 1L shl 2
+    const val CAP_STREAM: Long = 1L shl 3
+    const val CAP_DATAGRAM: Long = 1L shl 4
+    const val CAP_CARRY: Long = 1L shl 5
+    const val CAP_OLD_STREAM: Long = (1L shl 1) or (1L shl 2)
 
     internal const val PUB_SIZE = 32
     internal const val NONCE_SIZE = 12
@@ -102,9 +104,27 @@ object TsubasaCrypto {
 
     internal fun randHandshakeLen(): Int {
         val span = HS_PAD_MAX - HS_PAD_MIN + 1
-        val rb = randomBytes(2)
-        val v = ((rb[0].toInt() and 0xFF) shl 8) or (rb[1].toInt() and 0xFF)
-        return HS_PAD_MIN + (v % span)
+        val limit = (65536 / span) * span
+        val rb = ByteArray(2)
+        while (true) {
+            rng.nextBytes(rb)
+            val v = ((rb[0].toInt() and 0xFF) shl 8) or (rb[1].toInt() and 0xFF)
+            if (v < limit) {
+                return HS_PAD_MIN + (v % span)
+            }
+        }
+    }
+
+    internal fun randSessionID(): Long {
+        val rb = ByteArray(4)
+        while (true) {
+            rng.nextBytes(rb)
+            val sid = ((rb[0].toLong() and 0xFFL) shl 24) or
+                ((rb[1].toLong() and 0xFFL) shl 16) or
+                ((rb[2].toLong() and 0xFFL) shl 8) or
+                (rb[3].toLong() and 0xFFL)
+            if (sid != 0L) return sid
+        }
     }
 
     internal fun putFields(buf: ByteArray, offset: Int, versions: ByteArray, caps: Long) {
@@ -185,12 +205,18 @@ class ReplayWindow {
     private var last = 0L
     private val ring = LongArray(RING_BLOCKS)
     private var initialized = false
+    internal var got: Long = 0L
+        private set
+
+    internal val isInit: Boolean get() = initialized
+    internal val lastCounter: Long get() = last
 
     fun admit(ctr: Long): Verdict {
         if (!initialized) {
             initialized = true
             last = ctr
             mark(ctr)
+            got += 1L
             return Verdict.ACCEPTED
         }
         if (ctr > last) {
@@ -205,6 +231,7 @@ class ReplayWindow {
             }
             last = ctr
             mark(ctr)
+            got += 1L
             return Verdict.ACCEPTED
         }
         if (last - ctr >= WINDOW_SIZE) {
@@ -216,6 +243,7 @@ class ReplayWindow {
             return Verdict.DUPLICATE
         }
         ring[idx] = ring[idx] or bit
+        got += 1L
         return Verdict.ACCEPTED
     }
 
@@ -233,7 +261,8 @@ class TsubasaSession internal constructor(
     val id: Long, // UInt32 stored in low 32 bits
     val isInitiator: Boolean,
     val version: Int,
-    val caps: Long
+    val caps: Long,
+    val peerCaps: Long = caps
 ) {
     private val sendKey: SecretKeySpec
     private val recvKey: SecretKeySpec
@@ -262,6 +291,24 @@ class TsubasaSession internal constructor(
     }
 
     fun hasCapability(cap: Long): Boolean = (caps and cap) == cap
+
+    fun peerAnnounced(cap: Long): Boolean = (peerCaps and cap) != 0L
+
+    /**
+     * Counts the peer's packets admitted across all paths, and how many numbers the peer
+     * had used up to the highest admitted packet on each path (`crypto.Session.Arrived`).
+     */
+    fun arrived(): Pair<Long, Long> = lock.withLock {
+        var got = 0L
+        var of = 0L
+        for (w in windows) {
+            if (w != null && w.isInit) {
+                got += w.got
+                of += (w.lastCounter + 1L)
+            }
+        }
+        got to of
+    }
 
     fun seal(path: Int = 0, plaintext: ByteArray): ByteArray {
         require(path in 0 until TsubasaCrypto.MAX_PATHS) { "crypto: path out of range" }
@@ -347,7 +394,7 @@ class TsubasaSession internal constructor(
 /** 1-RTT X25519 + PSK Handshake Initiator (Client). */
 class TsubasaInitiator(
     private val psk: ByteArray,
-    private val caps: Long = 0L
+    private val caps: Long = TsubasaCrypto.CAP_STREAM or TsubasaCrypto.CAP_DATAGRAM
 ) {
     private val privKey: ByteArray
     private val pubKey: ByteArray
@@ -447,7 +494,119 @@ class TsubasaInitiator(
             id = sid,
             isInitiator = true,
             version = negotiated,
-            caps = caps and parsed.caps
+            caps = caps and parsed.caps,
+            peerCaps = parsed.caps
         )
+    }
+}
+
+/** 1-RTT X25519 + PSK Handshake Responder (Server / Test Peer, matching Go `crypto.Responder`). */
+class TsubasaResponder(
+    private val psk: ByteArray,
+    private val caps: Long = TsubasaCrypto.CAP_STREAM or TsubasaCrypto.CAP_DATAGRAM
+) {
+    private val minVer: Int = TsubasaCrypto.MIN_PROTOCOL_VERSION.toInt() and 0xFF
+    private val maxVer: Int = TsubasaCrypto.PROTOCOL_VERSION.toInt() and 0xFF
+    private val lock = ReentrantLock()
+    private val seen = HashMap<String, Long>()
+
+    init {
+        if (psk.size != TsubasaCrypto.PSK_SIZE) {
+            throw TsubasaCryptoException.InvalidPSKLength()
+        }
+    }
+
+    data class AcceptResult(val response: ByteArray, val session: TsubasaSession)
+
+    fun accept(pkt: ByteArray, nowUnix: Long = System.currentTimeMillis() / 1000L): AcceptResult {
+        if (pkt.size < TsubasaCrypto.HS_INIT_MIN) throw TsubasaCryptoException.ShortPacket()
+        if (!TsubasaCrypto.isInit(pkt)) throw TsubasaCryptoException.NotInit()
+
+        val ephC = pkt.copyOfRange(4, 4 + TsubasaCrypto.PUB_SIZE)
+        val nonce = pkt.copyOfRange(4 + TsubasaCrypto.PUB_SIZE, TsubasaCrypto.HS_INIT_HEAD)
+        val key = TsubasaCrypto.handshakeKey(psk, ephC)
+
+        val pt = try {
+            val cipher = TsubasaCrypto.gcmCipherTL.get()
+            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, nonce))
+            cipher.updateAAD(ephC)
+            cipher.doFinal(pkt, TsubasaCrypto.HS_INIT_HEAD, pkt.size - TsubasaCrypto.HS_INIT_HEAD)
+        } catch (_: Exception) {
+            throw TsubasaCryptoException.AuthFailed()
+        }
+
+        if (pt.size < 8) throw TsubasaCryptoException.MalformedHandshake()
+        var ts = 0L
+        for (i in 0 until 8) {
+            ts = (ts shl 8) or (pt[i].toLong() and 0xFFL)
+        }
+        if (ts < 0 || ts < nowUnix - TsubasaCrypto.MAX_SKEW_SECONDS || ts > nowUnix + TsubasaCrypto.MAX_SKEW_SECONDS) {
+            throw TsubasaCryptoException.StaleTimestamp()
+        }
+        val parsed = TsubasaCrypto.parseFields(pt, 8, pt.size)
+        if (!parsed.ok || parsed.versions.size != 2) throw TsubasaCryptoException.MalformedHandshake()
+        val peerMin = parsed.versions[0].toInt() and 0xFF
+        val peerMax = parsed.versions[1].toInt() and 0xFF
+        if (peerMin > peerMax) throw TsubasaCryptoException.MalformedHandshake()
+
+        val ephHex = ephC.joinToString("") { "%02x".format(it.toInt() and 0xFF) }
+        lock.withLock {
+            val it = seen.entries.iterator()
+            while (it.hasNext()) {
+                if (nowUnix - it.next().value > 2 * TsubasaCrypto.MAX_SKEW_SECONDS) it.remove()
+            }
+            if (seen.containsKey(ephHex)) throw TsubasaCryptoException.ReplayDuplicate()
+            seen[ephHex] = nowUnix
+        }
+
+        val version = minOf(peerMax, maxVer)
+        if (version < peerMin || version < minVer) {
+            throw TsubasaCryptoException.UnsupportedVersion(peerMin, peerMax)
+        }
+
+        val privS = X25519.generatePrivateKey()
+        val ephS = X25519.publicFromPrivate(privS)
+        val dh = X25519.sharedSecret(privS, ephC)
+        val sid = TsubasaCrypto.randSessionID()
+
+        val session = TsubasaSession(
+            psk = psk,
+            dh = dh,
+            ephC = ephC,
+            ephS = ephS,
+            id = sid,
+            isInitiator = false,
+            version = version,
+            caps = caps and parsed.caps,
+            peerCaps = parsed.caps
+        )
+
+        val respNonce = TsubasaCrypto.randomBytes(TsubasaCrypto.NONCE_SIZE)
+        val targetLen = TsubasaCrypto.randHandshakeLen()
+        val respPt = ByteArray(targetLen - TsubasaCrypto.HS_RESP_HEAD - TsubasaCrypto.TAG_SIZE)
+        for (i in 0 until 8) {
+            respPt[i] = (nowUnix ushr ((7 - i) * 8)).toByte()
+        }
+        respPt[8] = (sid ushr 24).toByte()
+        respPt[9] = (sid ushr 16).toByte()
+        respPt[10] = (sid ushr 8).toByte()
+        respPt[11] = sid.toByte()
+        TsubasaCrypto.putFields(respPt, 12, byteArrayOf(version.toByte()), caps)
+
+        val bind = ByteArray(ephC.size + ephS.size)
+        System.arraycopy(ephC, 0, bind, 0, ephC.size)
+        System.arraycopy(ephS, 0, bind, ephC.size, ephS.size)
+        val respKey = TsubasaCrypto.handshakeKey(psk, bind)
+
+        val cipher = TsubasaCrypto.gcmCipherTL.get()
+        cipher.init(Cipher.ENCRYPT_MODE, respKey, GCMParameterSpec(128, respNonce))
+        cipher.updateAAD(ephS)
+        val ctAndTag = cipher.doFinal(respPt)
+
+        val resp = ByteArray(targetLen)
+        System.arraycopy(ephS, 0, resp, 0, TsubasaCrypto.PUB_SIZE)
+        System.arraycopy(respNonce, 0, resp, TsubasaCrypto.PUB_SIZE, TsubasaCrypto.NONCE_SIZE)
+        System.arraycopy(ctAndTag, 0, resp, TsubasaCrypto.HS_RESP_HEAD, ctAndTag.size)
+        return AcceptResult(resp, session)
     }
 }

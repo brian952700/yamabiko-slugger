@@ -1,0 +1,41 @@
+name: mac-adapter
+
+# The adapter on macOS, on the system itself: the utun device, the address
+# and the routes, the resolvers. A Mac is the one machine these are not tried
+# on before a push, so they run here: when the adapter's packages have
+# changed, or when asked for.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [master, main]
+    paths:
+      - "internal/tun/**"
+      - "internal/netcfg/**"
+      - "tun/**"
+      - "netcfg/**"
+      - ".github/workflows/mac-adapter.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  adapter:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      # The tests need root: built as the runner, run as root, each package
+      # even when one before it has failed.
+      - name: the adapter's tests, as root
+        shell: bash
+        run: |
+          pkgs=$(go list ./... | grep -E '/(tun|netcfg)$')
+          failed=0
+          for pkg in $pkgs; do
+            go test -c -o "$RUNNER_TEMP/adapter.test" "$pkg"
+            sudo "$RUNNER_TEMP/adapter.test" -test.v -test.count=1 -test.run 'Utun|OnMacOS' || failed=1
+          done
+          exit $failed

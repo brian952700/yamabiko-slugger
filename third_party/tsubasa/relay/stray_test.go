@@ -149,7 +149,7 @@ func TestStrayDatagramsDoNotResetAMiddlesSegment(t *testing.T) {
 		}
 	}
 	time.Sleep(300 * time.Millisecond)
-	if ups := strings.Count(logs.String(), "segment up"); ups != 1 {
+	if ups := strings.Count(logs.String(), "tunnel up"); ups != 1 {
 		t.Fatalf("the segment came up %d times, want once:\n%s", ups, logs.String())
 	}
 }

@@ -18,6 +18,7 @@ the programs named; "both ends" means the two ends must agree.
 - [Several servers](#several-servers)
 - [Tuning itself](#tuning-itself)
 - [Obfuscation](#obfuscation)
+- [The QUIC look](#the-quic-look)
 - [The VPN](#the-vpn)
 - [Streams](#streams)
 - [When UDP does not get through](#when-udp-does-not-get-through)
@@ -91,7 +92,11 @@ retried within seconds. Against a synthetic path losing 20 % of everything,
 this, 200 of the 240 that reported had an edge wrong.
 
 Probes are cheap (a few dozen small datagrams at start-up, a coarse re-check every
-few minutes) and ride the live session. Turn it off with `-calibrate=false` and
+few minutes) and ride the live session. They are not one pattern repeated: each
+run moves every coarse size by a few bytes, the sizes are asked for and sent back
+in a shuffled order, and runs come five minutes apart give or take a minute,
+where the same staircase of lengths on the same beat would mark the flow every
+time it re-checked. Turn it off with `-calibrate=false` and
 pin `-window` manually. This is the main thing tsubasa does that other UDP
 tunnels don't: adapt to the path instead of assuming a fixed packet size.
 
@@ -278,6 +283,24 @@ Datagrams that took different paths arrive out of order, so `-paths` turns
 resequencing on at the receiver (see above). It is for the UDP transport;
 with `-v` each end logs how its paths stand.
 
+*Option: `-listen HOST:FIRST-LAST` on the server.*
+
+A server on a range of ports (64 at most) tells its clients so, and each
+client keeps, beside the flows that carry its traffic, one more on trial, to a
+port drawn from the range; each end moves its traffic to a flow that proves
+clearly better for its own direction. The ports matter a second way. A censor
+that has judged a flow blocks, for some minutes, everything from the client to
+that one port of the server (the client's address, the server's address and
+port), and may close a port for good. A session then goes on over the flows
+to the other ports, and a new session -- after the server restarted, the
+network changed, or the session was left for a new one -- is made on a port
+that answers: one whose flow carried the traffic when every flow to the first
+had died, or, when a handshake goes unanswered, the server's next port. A port
+whose flow died takes no trial while there are ports that have not been seen
+to. Fake-TCP takes a range too (`-transport faketcp` or `auto`): it tries no
+flows over it, having one, but its next session goes to a port that answers
+in the same way.
+
 ## Measuring as it runs
 
 *Option: `-report <interval>` on the client.*
@@ -347,7 +370,10 @@ line is best served by the low-latency default; turn it on for a contended path.
 
 ## Relaying through other hosts
 
-*Program: `tsubasa-middle`, with `-next`, `-up-password`, `-status`.*
+*Program: `tsubasa-middle`, with `-next`, `-up-password`, `-status`; toward the
+client side `-listen` and `-transport`, as on `tsubasa-server`; toward the next
+hop `-up-transport`, `-paths`, `-keepalive`, `-failover` and `-hop`, as on
+`tsubasa-client`.*
 
 A real deployment is often a chain — e.g. a host near the client, one at the
 near end of a leased line, and an exit at the far end. `tsubasa-middle` is a
@@ -365,6 +391,25 @@ segment is *unreliable* (pace + FEC, never retransmit), nesting them cannot
 meltdown the way nested reliable tunnels do — the chain just inherits the slowest
 segment's pacing.
 
+A relay is a server to the hop before it and a client of the hop after it: the
+server and the client the other programs run, joined by the packets they carry.
+So each hop is set for the path it crosses. Toward the client side a relay
+listens as `tsubasa-server` does, on one port or a range, over UDP or under TCP
+headers (`-transport`). Toward `-next` it does what `tsubasa-client` does:
+
+- it takes several addresses, and goes to the next when the one in use falls
+  silent while it is sending (`-next a,b`, `-failover`);
+- to a next hop that listens on several ports it finds the flows that lose
+  least, each way, and it may open several paths (`-paths`);
+- it says it is there when it has nothing to send (`-keepalive`, every 15 s),
+  so that a chain that sits idle keeps its sessions;
+- it goes over to the wire under TCP headers when UDP stops getting through
+  (`-up-transport auto`), and leaves a session for a fresh one after a while
+  (`-hop`).
+
+What a client sends before the relay's next hop has answered waits for the
+answer, some hundreds of datagrams at most.
+
 Crucially the chain is **link-aware**: each node measures its upstream segment and
 emits a `STATUS` frame downstream; middles forward the statuses they receive one
 hop closer to the origin, which assembles a per-hop picture and folds it into the
@@ -380,6 +425,73 @@ scorecard:
 So from the origin you can see which hop is the weak link — including the window
 each hop discovered. Segments may use different PSKs (`-up-password` /
 `TSUBASA_UP_PASSWORD` on a middle) so each link is independently keyed.
+
+### A session of the two ends' own, carried by the chain
+
+*Options: `-via` and `-via-password` on a `tsubasa-tun` client, or `via=` in a
+node's link in yamabiko; `-carry-listen` and `-carry-password` on a
+`tsubasa-tun` server.*
+
+A chain as above seals each hop with that hop's keys. A relay therefore opens
+what it carries, the server at the end is given the last relay's password and
+not each client's, and streams, which belong to a client and its server, stop
+at the first relay.
+
+With `-via` the client and the server keep a session of their own, and the
+chain carries that session's datagrams as it carries any application's:
+
+```
+tsubasa-tun client ══ its session with the server, under its own password ══ tsubasa-tun server
+        │                                                                        ▲
+        └─▶ first relay ─▶ … ─▶ last relay ─▶ the server's -carry-listen ────────┘
+             each hop under the chain's password, with its own error correction, sizes and look
+```
+
+- **The relays carry bytes they cannot read**, and none of them holds a key
+  the server takes: the server knows such a client by its own password, and
+  what it allows a password (`-peers`, the inner addresses) holds through the
+  chain. The chain has a password of its own (`-via-password`,
+  `-carry-password`), which the server refuses to share with its clients'.
+- **Streams go end to end.** The server opens the connections, and the
+  stream layer measures the whole path, as without a chain.
+- **What the path needs is each hop's.** The session inside sets no error
+  correction, no sizes to keep clear of, no look and no pacing of its own:
+  what is given for those on the client is for its hop to the first relay.
+- **A channel is two bytes.** Each datagram of a carried session goes behind
+  the number of its channel: the client takes a new one for each handshake,
+  as it would a new source port, and nothing opens or closes one, so nothing
+  of it can be lost. With the session's own 35 bytes that is 37 bytes less
+  for each packet than over a single hop, and the TUN of a `-via` client is
+  set for it unless `-tun-mtu` says otherwise: 1343 at the default `-mtu`,
+  less with a smaller one. Each end sizes what it sends by its own hop's
+  `-mtu`; a hop further on with a smaller one splits what does not fit.
+- **Stream packets go bare.** The stream layer repairs and orders its own
+  packets, so a session sends them outside the link's error correction, and
+  a carried session asks the same of every hop: such a packet is passed on
+  as it came, where every other is repaired and put in order by each hop. A
+  hop that repaired them would spend on them twice, and one that put them in
+  order would hold back what came after each lost one. A relay of a build
+  before this takes them as datagrams.
+
+In an emulated chain of two hops, each of 50 Mbit/s and 40 ms round trip, a
+download of 24 MB as a stream of a carried session, against the same session
+straight over one path with the two hops' delay and loss (Mbit/s; one or two
+runs each, on one machine that ran every end;
+`CARRIED_GRID=1 go test ./relay -run TestCarriedGrid -v` runs it):
+
+| loss on each hop | straight | carried, stream packets as any payload | carried, stream packets bare |
+|---|---|---|---|
+| 0 % | 41 | 35 | 41 to 43 |
+| 5 % | 37 | 30 | 37 |
+| 10 % | 33 | 23 to 26 | 33 |
+| 20 % | 25 | 21 to 22 | 19 to 25 |
+
+Over real paths, with yamabiko in adapter mode in a network namespace on one
+host, a relay 160 ms round trip from it and the server back on the first
+host (each request about 320 ms round trip), one run each: a
+download carried this way ran at 45.2 Mbit/s and a 64 kB response took
+328 ms, about one round trip; through the same relay with the session cut
+there, as a chain was before, 27.1 Mbit/s and 1464 ms.
 
 ## Several servers
 
@@ -434,7 +546,7 @@ traffic with no recognisable header differently from the rest. `-obfs-prefix tls
 makes each datagram begin like a TLS application-data record (`\x17\x03\x03` +
 length) instead.
 
-The prefix is **adaptive**. The obfs framing has constant overhead (13 bytes)
+The prefix is **adaptive**. The obfs framing has constant overhead (17 bytes)
 regardless of mode, and the receiver decodes *mode-agnostically* — it always
 strips the same header whether the prefix was random or TLS-shaped. So the sender
 can switch shaping at runtime with no re-negotiation, no auto-detection, and no
@@ -444,7 +556,81 @@ shaping scores it lower, and the tuner switches to the other.
 
 Because decode is mode-agnostic, **only `-obfs` (on/off) and the password need to
 match across ends** — each end's `-obfs-prefix` just shapes its own egress.
-Enable `-obfs` on both ends; leave the prefix to `-autotune`, or pin it.
+Enable `-obfs` on both ends; leave the prefix to `-autotune`, or pin it. An end
+that runs the wire without it, to anywhere but its own machine, says so in a
+warning when it starts.
+
+What obfuscation hides is the bytes; what it cannot hide is lengths and timing,
+so tsubasa avoids making those regular where it can. The two handshake
+datagrams and the post-quantum exchange's are each of a length drawn from 128
+to 280 bytes, the exchange sends a drawn number of spare pieces, keepalives come
+at intervals drawn within 30 % of the configured one, and calibration varies as
+described above. What is left is the shape of a session's first round trips --
+about fifty short datagrams within a round trip of the first -- and the volume
+and timing of what the tunnel carries.
+
+## The QUIC look
+
+*Options: `-look quic` (both ends), `-look-name NAME` (client), `-look-site HOST:PORT` (server). In yamabiko: `look`, `look-name`; in a share link, `look=quic&sni=NAME`.*
+
+Obfuscation makes the wire look like nothing. The QUIC look makes it look like
+the commonest thing on UDP port 443: a browser opening an HTTP/3 connection to
+a site. It stands in the obfuscation's place (a tunnel has one or the other),
+and it is for the UDP transport.
+
+**The handshake.** The client's first flight is a browser's, byte for byte in
+its shape: a TLS ClientHello taken from a capture of Chrome, in QUIC Initial
+packets, two datagrams of 1250 bytes, asking for the site named by
+`-look-name`. Two of its fields are large and random-looking in a browser too,
+and those carry tsubasa's handshake: the post-quantum key share holds the
+client's X25519 and ML-KEM-768 keys, and the placeholder a browser sends for
+Encrypted Client Hello holds the part sealed under the password. The server
+answers with a ServerHello carrying its keys and one more packet carrying its
+sealed part.
+
+Because the ML-KEM key crosses in the first flight, the session has its
+post-quantum keys **after one round trip**. Without the look they take a
+second (the handshake, then the exchange of some fifty datagrams). On a path
+of 213 ms that was 214 ms against 428 ms before the first data packet.
+
+**Over loss.** The flight is four datagrams where the plain handshake is two,
+and all four must arrive. It is carried the way QUIC carries a handshake over
+loss, which is also what it looks like: a client that is not answered in
+300 ms sends its flight again, then waits twice as long each time; a server
+that sees a flight again sends its answer again; each end takes the datagrams
+in any order. In tests at 20 % loss a handshake took 1.9 flights on average
+and at most 6; at 40 %, 3.5 and at most 11. On a real path of 220 ms that was
+losing 1 to 14 % of datagrams, 200 of 200 handshakes completed, the median in
+227 ms (the plain handshake's was 223 ms) and the slowest in 1.1 s.
+
+**Data.** Every packet after the handshake has the form of a QUIC
+short-header packet: one byte, a connection ID in the client's direction, and
+then bytes that look random. The connection ID is constant along one route of
+a session, as a connection's is, and differs between the routes of one
+session, so two routes cannot be tied together by it. This costs 9 bytes a
+packet from the client and 1 from the server, where obfuscation costs 17 each
+way, and calibration, error correction, several routes and roaming work under
+it as before: on the real path, the same load cost 1.18 bytes on the wire per
+byte carried against 1.20 with obfuscation, and a download through yamabiko
+ran at the same speed either way.
+
+**To anyone else, the server is the site.** A server with the look is given a
+real site that speaks HTTP/3 (`-look-site`). A first flight that is not a
+handshake under one of the server's passwords -- a browser's, a scanner's, a
+recorded flight played again -- is carried to that site and the site's answers
+are carried back, so whoever sent it completes a handshake with the site and
+is shown the site's certificate. Fetching a 94 kB page that way with an
+HTTP/3 client, over the real path, completed 20 times of 20, in 1.3 s on
+average. Like a QUIC server, the tsubasa server sends an address it has not
+validated at most three times what that address sent, so it is no better an
+amplifier than the site itself.
+
+Choose a site that the server reaches quickly, that serves HTTP/3, and that a
+client on your network might plausibly ask this server's address for; give
+the client the same name. The name is visible to anyone on the path, exactly
+as a browser's is.
+
+What the look does not do is listed under [Limitations](#limitations).
 
 ## The VPN
 
@@ -519,8 +705,8 @@ the same TUN, which is the fallback for a path that blocks UDP outright.
 
 ## Streams
 
-*Options: `-streams` and `-tail-repair` on a `tsubasa-tun` server; `[streams]`
-in yamabiko's config.*
+*Options: `-streams`, `-tail-repair` and `-max-rate` on a `tsubasa-tun`
+server; `[streams]` and `max-rate` in yamabiko's config.*
 
 Everything above carries packets and leaves reliability to what is inside
 them. For a TCP connection that makes two layers doing parts of one job: the
@@ -542,7 +728,12 @@ does the retransmitting, and it is the one that measures the path:
   rebuilt on arrival instead of found by a timer a round trip later;
 - a path it has used before is taken up again at the rate it had, also by a
   client that comes back from another address of the same network;
-- data lost twice is sent in copies.
+- data lost twice is sent in copies;
+- given the speed a host's port is sold at (`-max-rate 100M` on the server,
+  shared by its clients; yamabiko's `max-rate` for uploads), it never
+  sends above it, counted on the wire with IP and UDP headers. Below it the
+  rate is found as before; above it a port's limit drops what it cannot
+  pass, and looking there costs repairs.
 
 A stream's request travels with its opening, so a small request takes one
 round trip where a TCP connection inside the tunnel takes two.
@@ -582,15 +773,53 @@ Datagram relays (`tsubasa-client`, `tsubasa-server`, `tsubasa-tun`) also accept
 `-transport udp|faketcp|auto`. `faketcp` rewrites the UDP-style wire as a fake
 TCP flow for UDP-scrubbing paths; `auto` starts on UDP and switches to fake-TCP
 after probing. Server-side `auto` listens on both UDP and fake-TCP. The raw
-fake-TCP wire is Linux/root-only (CAP_NET_RAW + CAP_NET_ADMIN for the temporary
-RST-drop rule, which is comment-tagged, scoped to the one port, and removed on
-exit). It is live-validated on a real international path with the client behind
+fake-TCP wire serves on Linux, and dials from Linux and from Windows. On Linux
+it needs root (CAP_NET_RAW + CAP_NET_ADMIN for the temporary RST-drop rule,
+which is comment-tagged, scoped to the one port, and removed on exit). On
+Windows it needs an administrator and WinDivert's driver beside the executable
+(see `deploy/yamabiko-windows.md`): the driver takes the server's segments for
+the one flow off the inbound path before the system's TCP sees them, so the
+system answers them with nothing and no rule is needed, and puts ours on the
+outbound path whole. Each segment is a system call of its own where UDP sends
+a batch: between two network namespaces of a one-core host, where the CPU is
+what runs out, fake-TCP carried 67 to 74 Mbit/s and UDP 133 to 140.
+It is live-validated on a real international path with the client behind
 a cloud NAT: the wire came up in ~1 s and carried 800/1200-byte datagrams at
 100 %, and with UDP scrubbed mid-session `auto` detected it in 4 s and converged
 onto fake-TCP in ~12 s with traffic fully restored. One caveat worth knowing:
 `auto` only switches while the application keeps sending — the signature is
 "actively sending yet hearing nothing", so an app that stalls when the tunnel
 dies can keep it from ever firing.
+
+Give fake-TCP a look. A censor is known to block a TCP flow whose first data
+looks random, letting through those that begin as TLS or HTTP do, and the
+obfuscation alone opens a fake-TCP flow with random-looking bytes: a client
+warns of it at start. Under TCP headers the look opens the flow as a
+browser's TLS handshake (`look = "tls"` in yamabiko, `-look quic` on the
+commands); the TLS prefix of the obfuscation (`-obfs-prefix tls`) at least
+begins each segment as a TLS record does.
+
+Under a look the server answers only its clients' SYNs. A client makes its
+flow's initial sequence number a token, 16 random bits and 16 keyed by its
+password and the minute, which look as random as any stack's; the server
+answers a SYN with a token under one of its passwords, within two minutes
+either way, and not one already seen from another address. Any other SYN is
+a stranger's. With `-look-site` the stranger's connection is answered by a
+userspace TCP stack (gVisor's) and carried to the site's TCP port of the same
+number, so a prober talks to the site; the stack's packets go out with a
+Linux server's marks where its own differ ("don't fragment", a SYN-ACK window
+of 65160 with timestamps and 64240 without, IP identification 0 on the
+SYN-ACK and counting up after it), and its window scale is a default Linux
+server's, 7. Without a site the port is closed to a stranger, where it took
+the connection and then never spoke.
+
+A reset ends a fake-TCP flow only as it ends a real one since RFC 5961: at
+the very byte expected next. One elsewhere in the window is answered with an
+acknowledgement, and one outside it is dropped. Resets with numbers drawn at
+random do arrive: on a real path, during a heavy download, a server was sent
+them with times to live from 34 to 225. Taken as they came, one ended the
+flow at the end that got it, and the client went on sending into it,
+hearing nothing, until it gave the path up and made a new flow.
 
 `yamabiko` additionally has `transport = "tcp"` and `"auto"` for the real
 TCP/TLS stream fallback; use `faketcp-auto` when you mean UDP first, then
@@ -629,11 +858,12 @@ break.** Right after the handshake the two ends run ML-KEM-768 (FIPS 203,
 from the Go standard library) inside the session and derive new keys from its
 secret and the handshake's. Nothing but that exchange crosses under the first
 keys, and no application data before the second keys exist. An ML-KEM key is
-1184 bytes and its ciphertext 1088, far more than the 128-byte handshake
-datagrams -- which are that small so as to pass a path that drops by size
-before anything is known about it -- so each is cut into pieces that make
-datagrams of exactly the handshake's size, sent with as many repair pieces, so
-that any half of a flight rebuilds it. It costs one more round trip before
+1184 bytes and its ciphertext 1088, far more than a handshake datagram (128 to
+280 bytes, the length drawn for each) -- which is that small so as to pass a
+path that drops by size before anything is known about it -- so each is cut into
+pieces that make datagrams of a handshake's size, each of a length drawn in that
+range, sent with as many repair pieces or a few more, so that any half of a
+flight rebuilds it. It costs one more round trip before
 data flows: on the real paths, 224-268 ms more on the longer and 55-103 ms more on
 the shorter, in every one of 55 tunnels opened, none needing a resend.
 
@@ -660,10 +890,11 @@ handshake, swap it for `flynn/noise`; the data plane stays as-is.
 
 ## Building and running
 
-Go 1.27.3+ (the module enforces this patch level). The dependencies are two:
-`golang.org/x/sys` for the Linux and Windows system calls and
-`golang.org/x/crypto` for Argon2id. (`yamabiko` adds a userspace TCP/IP stack
-for its proxy mode.)
+Go 1.27.3+ (the module enforces this patch level). The dependencies are
+`golang.org/x/sys` for the Linux and Windows system calls,
+`golang.org/x/crypto` for Argon2id, and gVisor's userspace TCP/IP stack, with
+which a fake-TCP server answers a stranger as its look's site (`yamabiko`
+uses it too, for its proxy mode).
 
 ```sh
 go build ./cmd/tsubasa-server
@@ -714,11 +945,13 @@ Useful flags (all binaries): `-window auto|LO-HI|none` (LO-HI in IP total length
 `-mtu` (wire UDP payload ceiling, default 1452), `-policy auto|padup|split`, `-fec`
 (+`-fec-gen`/`-fec-min`/`-fec-target`/`-harq`), `-cc` (Copa pacing, both ends), `-cc-compete` (compete
 with buffer-fillers), `-obfs` (outer obfuscation, both ends) + `-obfs-prefix
-none|tls` (the obfuscation prefix), `-v` (verbose). Client/middle: `-calibrate`
+none|tls` (the obfuscation prefix), `-look quic` (the QUIC look in its place,
+both ends; `-look-name` on a client, `-look-site` on a server), `-v` (verbose). Client/middle: `-calibrate`
 (default on), `-pmtu` (path-MTU discovery, default on). Client: `-server a,b,...`
 (multi-route), `-failover`, `-report <dur>` (scorecard), `-autotune <dur>`
-(empirically tune CC/FEC/obfs, then keep adapting), `-keepalive`. Middle: `-next`,
-`-up-password`, `-status`. Server/middle: `-idle`, `-workers N` (Linux multi-core
+(empirically tune CC/FEC/obfs, then keep adapting), `-keepalive`. Middle: `-next a,b,...`,
+`-up-password`, `-status`, `-transport` for its listening and `-up-transport`,
+`-paths`, `-keepalive`, `-failover`, `-hop` toward `-next`. Server/middle: `-idle`, `-workers N` (Linux multi-core
 receive via SO_REUSEPORT). `tsubasa-tun` (VPN mode): `-mode
 client|server`, `-tun`/`-tun-addr`, `-gateway`, `-multi`, `-peers FILE` (server),
 `-routes` (client).
@@ -767,8 +1000,9 @@ UDP. Internally:
 | `link`  | fuses them into Encode (1 app datagram → N wire) / Decode; per-hop `STATUS` |
 | `internal/calib` | self-calibration: window sweep + byte-exact edges + path-MTU discovery |
 | `internal/obfs`  | optional outer obfuscation: PSK-keyed keystream XOR + an adaptive prefix (random or TLS-record) |
+| `internal/mimic` | the QUIC look: a browser's first flight carrying the handshake, data packets in QUIC's form, and the relay of everything else to a real site |
 | `internal/reorder`| resequences the received inner stream so a reordering path doesn't trip the inner TCP |
-| `internal/faketcp`| the raw fake-TCP wire: fake handshake, BPF filter, scoped RST suppression |
+| `internal/faketcp`| the raw fake-TCP wire: fake handshake, BPF filter, scoped RST suppression; WinDivert on Windows |
 | `streamconn`| length-framed TCP/TLS stream transport (the UDP-blocked fallback) |
 | `tun`   | the TUN device for full-IP VPN mode (Linux `/dev/net/tun`, Windows Wintun) |
 | `relay` | the Server / Client / Middle relays, control plane, multi-route failover, and `-autotune` |
@@ -781,14 +1015,33 @@ UDP. Internally:
   and entropy patterns; neither imitates a protocol.** Without `-obfs`, tsubasa
   makes your traffic the right *size* but not a particular *shape* —
   uniform-random ciphertext of a legal length, with a cleartext session/counter
-  prefix and a fixed 128-byte handshake, is itself a signature to a real protocol
-  classifier. `-obfs` removes that cleartext fingerprint and resists active
+  prefix and a handshake that begins with four zero bytes, is itself a signature
+  to a real protocol classifier. `-obfs` removes that cleartext fingerprint and resists active
   probing, and `-obfs-prefix tls` (auto-selected under `-autotune`) gives each
   datagram a TLS record header. What it does **not** do is imitate a real
   protocol end to end (which the literature shows is fragile) or borrow a genuine
   TLS handshake: a middlebox doing deep stateful TLS analysis could still tell the
   difference. Treat `-obfs` as a step up from a stateless length filter, not as
   a protocol imitation.
+- **The QUIC look imitates the opening of a connection and the form of its
+  packets, not a browser's behaviour.** After the first flight a browser sends
+  Handshake packets of its own and a site sends its certificate in several;
+  under the look the client sends none and the server one. The sizes and
+  timing of what follows are the tunnel's, not a page load's. The flight is a
+  capture of one browser version and ages with it. It needs a path that
+  carries datagrams of 1250 bytes: one whose size-dependent drops cover that
+  length cannot open a session under the look, and the obfuscated wire, whose
+  handshake is at most 297 bytes, is the one for it. And the reply's fields
+  (not the session's keys) can be read by anyone who holds the password and
+  watched the handshake.
+- **A relay reads what it carries, unless that is a session of the two
+  ends' own.** A chain seals each hop with its own keys: a relay opens what
+  it carries, the server at the end is given the relay's password and not
+  each client's, and streams stop at the first relay (yamabiko through one
+  keeps TCP in packets). A client that names the chain (`-via` on
+  `tsubasa-tun`, `via=` in a node's link in yamabiko) keeps a session with
+  its server that the chain only carries, and none of that holds for it. A
+  relay has no TLS-over-TCP transport either way.
 - **One contiguous window.** The sizing engine and the calibrator model a single
   `[lo,hi]` window. Multiple disjoint windows or a dynamic/stateful filter are out
   of scope (and against a stateful filter your legitimate traffic should pass

@@ -182,7 +182,7 @@ func TestUpgradeKeysDependOnTheFirstHandshake(t *testing.T) {
 	psk := bytes.Repeat([]byte{7}, PSKSize)
 	ephC, ephS := bytes.Repeat([]byte{1}, pubSize), bytes.Repeat([]byte{2}, pubSize)
 	mk := func(dh byte, initiator bool) *Session {
-		s, err := newSession(psk, bytes.Repeat([]byte{dh}, 32), ephC, ephS, 42, initiator, Version, CapPQ)
+		s, err := newSession(psk, bytes.Repeat([]byte{dh}, 32), ephC, ephS, 42, initiator, Version, CapPQ, CapPQ)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -1,6 +1,7 @@
 {
   "ssh_options": ["-o", "BatchMode=yes", "-o", "ConnectTimeout=12", "-o", "StrictHostKeyChecking=yes"],
-  "client": {"ssh": ["root@client.example"], "dir": "/root/tsu-pathbench"},
-  "server": {"ssh": ["root@server.example"], "dir": "/root/tsu-pathbench", "address": "203.0.113.7"},
-  "base_port": 39300
+  "client": {"ssh": ["root@client.example"], "dir": "/opt/pathbench"},
+  "server": {"ssh": ["root@server.example"], "dir": "/opt/pathbench", "address": "203.0.113.7"},
+  "base_port": 39300,
+  "look": {"name": "www.example.org", "site": "www.example.org:443"}
 }

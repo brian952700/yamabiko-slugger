@@ -9,6 +9,7 @@ public enum StreamError: Error, LocalizedError, Equatable, Sendable {
     case reset(code: UInt8)
     case timeout
     case addressTooLong
+    case datagramTooLarge
     case unavailable
 
     public var errorDescription: String? {
@@ -17,6 +18,7 @@ public enum StreamError: Error, LocalizedError, Equatable, Sendable {
         case .reset(let c): return "stream: reset (code=\(c))"
         case .timeout: return "stream: read deadline exceeded"
         case .addressTooLong: return "stream: address exceeds 255 bytes"
+        case .datagramTooLarge: return "stream: datagram too large for a packet"
         case .unavailable: return "stream: server does not support streams"
         }
     }
@@ -31,23 +33,51 @@ public struct StreamStats: Sendable, Equatable {
     public var streams: Int = 0
     public var tailRepairs: UInt64 = 0
     public var tailRebuilt: UInt64 = 0
+    public var repairs: UInt64 = 0
+    public var repairedStripes: UInt64 = 0
+    public var rebuilt: UInt64 = 0
+    public var stripes: UInt64 = 0
+    public var stripePackets: UInt64 = 0
+    public var repairsIn: UInt64 = 0
+    public var repairsLate: UInt64 = 0
+    public var repairsOver: UInt64 = 0
     public var lost: UInt64 = 0
     public var ptos: UInt64 = 0
+    public var spurious: UInt64 = 0
+    public var sentBytes: UInt64 = 0
+    public var sentPackets: UInt64 = 0
+    public var lostBytes: UInt64 = 0
+    public var deliveredBytes: UInt64 = 0
+    public var packetTurns: UInt64 = 0
+    public var timerTurns: UInt64 = 0
+    public var signalTurns: UInt64 = 0
+    public var flushes: UInt64 = 0
+    public var mode: String = "startup"
+    public var pacingRateBps: Double = 0
+    public var lossFactor: Double = 1.0
+    public var kneeBps: Double = 0
+    public var packetLoss: Double = 0
     public var lossRate: Double = -1
 
     public init() {}
 }
 
 public struct StreamConfig: Sendable {
-    /// Protocol-assumed initial receive windows (must match Go `internal/stream/conn.go` defaults).
+    /// Protocol-assumed initial receive windows (`tsubasa/internal/stream/conn.go` `defaultStreamWindow` / `defaultConnWindow`).
     public static let protocolInitialStreamWindow: UInt64 = 8 << 20
     public static let protocolInitialConnWindow: UInt64 = 32 << 20
 
+    public var client: Bool
     public var send: @Sendable (Data) -> Bool
+    public var sendBatch: (@Sendable ([Data]) -> Bool)?
     public var maxPacket: @Sendable () -> Int
+    public var arrived: (@Sendable () -> (got: UInt64, of: UInt64))?
     public var streamWindow: UInt64
     public var connWindow: UInt64
     public var sendBuffer: Int
+    public var maxRecvSpan: Int
+    public var maxRecvSets: Int
+    public var maxStreams: Int
     public var maxAckDelaySeconds: Double
     public var initialRTTSeconds: Double
     public var initialMSS: Int
@@ -57,31 +87,48 @@ public struct StreamConfig: Sendable {
     public var log: (@Sendable (String) -> Void)?
 
     public init(
+        client: Bool = true,
         send: @escaping @Sendable (Data) -> Bool,
+        sendBatch: (@Sendable ([Data]) -> Bool)? = nil,
         maxPacket: @escaping @Sendable () -> Int,
+        arrived: (@Sendable () -> (got: UInt64, of: UInt64))? = nil,
+        streamWindow: UInt64? = nil,
+        connWindow: UInt64? = nil,
+        sendBuffer: Int? = nil,
+        maxRecvSpan: Int? = nil,
+        maxRecvSets: Int? = nil,
+        maxStreams: Int = 1024,
         initialRTTSeconds: Double = 0.250,
         initialMSS: Int = 1200,
         tailRepair: Bool = true,
-        idleTimeoutSeconds: Double = 110.0,
+        idleTimeoutSeconds: Double = 0.0,
         keepaliveSeconds: Double? = nil,
         log: (@Sendable (String) -> Void)? = nil
     ) {
+        self.client = client
         self.send = send
+        self.sendBatch = sendBatch
         self.maxPacket = maxPacket
+        self.arrived = arrived
         #if os(iOS)
-        // Flow-control & OOO ceilings strictly obey `oooCap >= streamWindow` to prevent
-        // silent-drop deadlocks while keeping up to 4 concurrent shards safely within
-        // iOS's 50 MiB NEPacketTunnelProvider Jetsam limit (4 * 6 MiB = 24 MiB max).
-        self.streamWindow = 4 << 20
-        self.connWindow = 6 << 20
-        self.sendBuffer = 2 << 20
+        // Strict iOS 50 MiB NEPacketTunnelProvider Jetsam safety envelope:
+        // First outbound packet announces `fWindows(4 MiB, 6 MiB)` so the rc.3 server never
+        // sends >6 MiB across a shard, keeping 4-shard peak RSS strictly < 38 MiB.
+        self.streamWindow = streamWindow ?? (4 << 20)
+        self.connWindow = connWindow ?? (6 << 20)
+        self.sendBuffer = sendBuffer ?? (2 << 20)
+        self.maxRecvSpan = maxRecvSpan ?? 16384
+        self.maxRecvSets = maxRecvSets ?? 64
         self.keepaliveSeconds = keepaliveSeconds ?? 25.0
         #else
-        self.streamWindow = 8 << 20
-        self.connWindow = 32 << 20
-        self.sendBuffer = 4 << 20
+        self.streamWindow = streamWindow ?? (8 << 20)
+        self.connWindow = connWindow ?? (32 << 20)
+        self.sendBuffer = sendBuffer ?? (4 << 20)
+        self.maxRecvSpan = maxRecvSpan ?? (1 << 18)
+        self.maxRecvSets = maxRecvSets ?? (1 << 12)
         self.keepaliveSeconds = keepaliveSeconds ?? 20.0
         #endif
+        self.maxStreams = max(1, maxStreams)
         self.maxAckDelaySeconds = 0.005
         self.initialRTTSeconds = initialRTTSeconds > 0 ? initialRTTSeconds : 0.250
         self.initialMSS = max(1200, initialMSS)
@@ -91,7 +138,7 @@ public struct StreamConfig: Sendable {
     }
 }
 
-// MARK: - TsubasaStream (Reliable Ordered Bidirectional Stream)
+// MARK: - TsubasaStream (Reliable Ordered Bidirectional Stream + Unreliable Datagrams)
 
 public final class TsubasaStream: @unchecked Sendable {
     public enum NonBlockingReadResult: Sendable {
@@ -113,25 +160,31 @@ public final class TsubasaStream: @unchecked Sendable {
     }
 
     public let id: UInt64
-    public let addr: String
     let local: Bool
 
     private weak var conn: StreamConn?
     private let cond = NSCondition()
     private let sendBufferLimit: Int
-    private let refillWindow: UInt64
+    private let streamWindowLimit: UInt64
+    private let initialMSS: Int
 
-    // Sending state (guarded by `cond`)
+    var remoteAddr: String
+    var accepted: Bool = false
+
+    // Sending state (guarded by `cond`):
+    // In `rc.3`, `sendQ` holds ONLY unsent bytes from `sendNext` onwards. Once bytes are
+    // placed into a packet via `takeBytesLocked`, they are discarded from `sendQ` immediately
+    // (their stripe's `FECBlock` retains the coded packet until whole).
     private var sendQ = StreamByteQueue()
-    var sendBase: UInt64 = 0
     var sendNext: UInt64 = 0
+    var unackedBytes: UInt64 = 0
     var writeClosed: Bool = false
     var finSent: Bool = false
     var finAcked: Bool = false
-    var retx = StreamRangeSet()
-    var retxTries: [UInt64: UInt8] = [:]
-    var acked = StreamRangeSet()
+    var fed: Bool = false
+    var writeBackpressured: Bool = false
     var peerMax: UInt64
+    var peerTold: Bool = false
     var openSent: Bool = false
     var openAcked: Bool = false
 
@@ -142,10 +195,14 @@ public final class TsubasaStream: @unchecked Sendable {
     var recvNext: UInt64 = 0
     var recvHigh: UInt64 = 0
     var recvMax: UInt64
+    private var pace: UInt64 = 0
+    private var took: UInt64 = 0
+    private var tookAt: ContinuousClock.Instant? = nil
     private var segs: [OutOfOrderSegment] = []
     private var segBytes: Int = 0
     var finRecv: Bool = false
     var recvFinOff: UInt64 = 0
+    private var datagramsIn: [Data] = []
 
     // Terminal state (guarded by `cond`)
     var resetSent: Bool = false
@@ -157,25 +214,36 @@ public final class TsubasaStream: @unchecked Sendable {
 
     // Optional non-blocking event observer (for LocalTCPBridge)
     private var observer: (@Sendable () -> Void)?
-    // Tracks threads actively blocked in `cond.wait()` so event-driven LocalTCPBridge
-    // pays zero `pthread_cond_broadcast` kernel syscalls on every inbound packet.
     private var waiterCount: Int = 0
     let oooCapBytes: Int
 
-    init(conn: StreamConn, id: UInt64, addr: String, local: Bool) {
+    public var addr: String {
+        cond.lock()
+        defer { cond.unlock() }
+        return remoteAddr
+    }
+
+    public var debugStateSummary: String {
+        cond.lock()
+        defer { cond.unlock() }
+        return "id=\(id) recvNext=\(recvNext) recvHigh=\(recvHigh) finRecv=\(finRecv) finOff=\(recvFinOff) readQ=\(readQ.count) segs=\(segs.count) resetRecv=\(resetRecv) resetSent=\(resetSent) err=\(String(describing: streamErr)) finAcked=\(finAcked) unacked=\(unackedBytes) connClosed=\(conn?.isClosed ?? true)"
+    }
+
+    init(conn: StreamConn, id: UInt64, addr: String, local: Bool, initialPeerWindow: UInt64) {
         self.conn = conn
         self.id = id
-        self.addr = addr
+        self.remoteAddr = addr
         self.local = local
         self.sendBufferLimit = conn.cfg.sendBuffer
-        self.refillWindow = conn.cfg.streamWindow
+        self.streamWindowLimit = conn.cfg.streamWindow
+        self.initialMSS = conn.cfg.initialMSS
         #if os(iOS)
         self.oooCapBytes = max(Int(conn.cfg.streamWindow), 4 << 20)
         #else
         self.oooCapBytes = max(Int(conn.cfg.streamWindow), Int(StreamConfig.protocolInitialStreamWindow))
         #endif
-        self.peerMax = StreamConfig.protocolInitialStreamWindow
-        self.recvMax = StreamConfig.protocolInitialStreamWindow
+        self.peerMax = initialPeerWindow
+        self.recvMax = conn.cfg.streamWindow
     }
 
     @inline(__always)
@@ -205,6 +273,7 @@ public final class TsubasaStream: @unchecked Sendable {
         let total = data.count
         while offset < total {
             var targetConn: StreamConn?
+            var shouldSignal = false
             cond.lock()
             while streamErr == nil && !writeClosed && sendQ.count >= sendBufferLimit {
                 waiterCount += 1
@@ -219,20 +288,23 @@ public final class TsubasaStream: @unchecked Sendable {
                 cond.unlock()
                 throw StreamError.closed
             }
+            targetConn = conn
+            guard targetConn != nil else {
+                cond.unlock()
+                throw StreamError.closed
+            }
             let room = max(0, sendBufferLimit - sendQ.count)
             let take = min(room, total - offset)
             if take > 0 {
+                let had = sendQ.count
                 let start = data.startIndex.advanced(by: offset)
                 sendQ.push(Data(data[start..<start.advanced(by: take)]))
                 offset += take
-                targetConn = conn
+                shouldSignal = (had == 0)
             }
             cond.unlock()
-            if take > 0 {
-                guard let c = targetConn else {
-                    throw StreamError.closed
-                }
-                c.signal()
+            if shouldSignal {
+                targetConn?.signal()
             }
         }
     }
@@ -242,6 +314,7 @@ public final class TsubasaStream: @unchecked Sendable {
     public func read(maxBytes: Int = 65536, timeoutSeconds: Double? = nil) throws -> Data {
         let deadline: Date? = timeoutSeconds.map { Date().addingTimeInterval($0) }
         var needSignal = false
+        var mayFinish = false
         var outData = Data()
         var targetConn: StreamConn?
         cond.lock()
@@ -249,14 +322,21 @@ public final class TsubasaStream: @unchecked Sendable {
             if readQ.count > 0 {
                 outData = readQ.read(maxBytes: maxBytes)
                 consumed &+= UInt64(outData.count)
-                if recvMax &- consumed < refillWindow / 2 {
+                let win = windowLocked(maxPacket: initialMSS)
+                if recvLimitLocked(maxPacket: initialMSS) >= recvMax &+ win / StreamConn.windowStep {
                     needSignal = true
+                    targetConn = conn
+                }
+                if readQ.count == 0 && finRecv && recvNext >= recvFinOff {
+                    mayFinish = true
                     targetConn = conn
                 }
                 break
             }
             if finRecv && recvNext >= recvFinOff {
                 outData = Data()
+                mayFinish = true
+                targetConn = conn
                 break
             }
             if let err = streamErr {
@@ -284,10 +364,65 @@ public final class TsubasaStream: @unchecked Sendable {
             }
         }
         cond.unlock()
-        if needSignal {
+        if mayFinish {
+            targetConn?.noteStreamMayFinish()
+        } else if needSignal {
             targetConn?.signal()
         }
         return outData
+    }
+
+    // MARK: - Datagram API (RFC 9221 / `datagram.go`)
+
+    public func sendDatagram(_ data: Data) throws {
+        guard let c = conn else { throw StreamError.closed }
+        if data.count > c.maxDatagram {
+            throw StreamError.datagramTooLarge
+        }
+        cond.lock()
+        let err = streamErr
+        let gone = resetSent || resetRecv || writeClosed
+        cond.unlock()
+        if let err { throw err }
+        if gone { throw StreamError.closed }
+        try c.enqueueDatagram(stream: self, payload: data)
+    }
+
+    public func readDatagram(timeoutSeconds: Double? = nil) throws -> Data {
+        let deadline: Date? = timeoutSeconds.map { Date().addingTimeInterval($0) }
+        cond.lock()
+        while true {
+            if !datagramsIn.isEmpty {
+                let d = datagramsIn.removeFirst()
+                cond.unlock()
+                return d
+            }
+            if finRecv {
+                cond.unlock()
+                return Data()
+            }
+            if let err = streamErr {
+                cond.unlock()
+                throw err
+            }
+            if readClosed {
+                cond.unlock()
+                throw StreamError.closed
+            }
+            if let deadline {
+                waiterCount += 1
+                let signaled = cond.wait(until: deadline)
+                waiterCount -= 1
+                if !signaled && datagramsIn.isEmpty && !finRecv && streamErr == nil && !readClosed {
+                    cond.unlock()
+                    throw StreamError.timeout
+                }
+            } else {
+                waiterCount += 1
+                cond.wait()
+                waiterCount -= 1
+            }
+        }
     }
 
     // MARK: - Non-Blocking API (for Event-Driven LocalTCPBridge)
@@ -296,7 +431,11 @@ public final class TsubasaStream: @unchecked Sendable {
         cond.lock()
         defer { cond.unlock() }
         if streamErr != nil || writeClosed { return 0 }
-        return max(0, sendBufferLimit - sendQ.count)
+        let cap = max(0, sendBufferLimit - sendQ.count)
+        if cap == 0 {
+            writeBackpressured = true
+        }
+        return cap
     }
 
     public var bufferedReadBytes: Int {
@@ -308,6 +447,8 @@ public final class TsubasaStream: @unchecked Sendable {
     /// Queues as many bytes as fit into the send buffer without blocking. Returns bytes accepted, or -1 on error/closed.
     public func writeNonBlocking(_ data: Data) -> Int {
         guard !data.isEmpty else { return 0 }
+        var shouldSignal = false
+        var targetConn: StreamConn?
         cond.lock()
         if streamErr != nil || writeClosed || conn == nil {
             cond.unlock()
@@ -315,17 +456,25 @@ public final class TsubasaStream: @unchecked Sendable {
         }
         let room = max(0, sendBufferLimit - sendQ.count)
         let take = min(room, data.count)
+        if take < data.count || sendQ.count + take >= sendBufferLimit {
+            writeBackpressured = true
+        }
         if take > 0 {
+            let had = sendQ.count
             if take == data.count {
                 sendQ.push(data)
             } else {
                 let s = data.startIndex
                 sendQ.push(Data(data[s..<s.advanced(by: take)]))
             }
+            if had == 0 {
+                shouldSignal = true
+                targetConn = conn
+            }
         }
         cond.unlock()
-        if take > 0 {
-            conn?.signal()
+        if shouldSignal {
+            targetConn?.signal()
         }
         return take
     }
@@ -338,19 +487,31 @@ public final class TsubasaStream: @unchecked Sendable {
     /// available write capacity under a single lock acquisition (cuts LocalTCPBridge locks 3x).
     public func readChunkAndState(maxBytes: Int = 32768) -> ReadAndStateResult {
         var needSignal = false
+        var mayFinish = false
+        var targetConn: StreamConn?
         cond.lock()
         let result: NonBlockingReadResult
         if readQ.count > 0 {
             let prev = consumed
             let out = readQ.read(maxBytes: maxBytes)
             consumed &+= UInt64(out.count)
-            // Signal connection when stream window reaches refill point OR every 256 KiB consumed
+            let win = windowLocked(maxPacket: initialMSS)
+            // Signal connection when stream window advances by 1/8 (`windowStep = 8`) OR every 256 KiB consumed
             // so aggregate multi-stream `connRecvMax` refills never stall waiting on another packet.
-            if recvMax &- consumed < refillWindow / 2 || (prev >> 18) != (consumed >> 18) {
+            if recvLimitLocked(maxPacket: initialMSS) >= recvMax &+ win / StreamConn.windowStep
+                || (prev >> 18) != (consumed >> 18)
+            {
                 needSignal = true
+                targetConn = conn
+            }
+            if readQ.count == 0 && finRecv && recvNext >= recvFinOff {
+                mayFinish = true
+                targetConn = conn
             }
             result = .data(out)
         } else if finRecv && recvNext >= recvFinOff {
+            mayFinish = true
+            targetConn = conn
             result = .eof
         } else if let err = streamErr {
             result = .error(err)
@@ -361,9 +522,14 @@ public final class TsubasaStream: @unchecked Sendable {
         }
         let remRead = readQ.count
         let writeCap = (streamErr != nil || writeClosed) ? 0 : max(0, sendBufferLimit - sendQ.count)
+        if writeCap == 0 && streamErr == nil && !writeClosed {
+            writeBackpressured = true
+        }
         cond.unlock()
-        if needSignal {
-            conn?.signal()
+        if mayFinish {
+            targetConn?.noteStreamMayFinish()
+        } else if needSignal {
+            targetConn?.signal()
         }
         return ReadAndStateResult(result: result, remainingReadBytes: remRead, availableWriteCapacity: writeCap)
     }
@@ -372,8 +538,9 @@ public final class TsubasaStream: @unchecked Sendable {
         cond.lock()
         writeClosed = true
         signalWaitersLocked()
+        let targetConn = conn
         cond.unlock()
-        conn?.signal()
+        targetConn?.noteStreamMayFinish()
     }
 
     public func close() {
@@ -384,10 +551,12 @@ public final class TsubasaStream: @unchecked Sendable {
         readQ.reset()
         segs.removeAll(keepingCapacity: false)
         segBytes = 0
+        datagramsIn.removeAll(keepingCapacity: false)
         observer = nil
         signalWaitersLocked()
+        let targetConn = conn
         cond.unlock()
-        conn?.signal()
+        targetConn?.noteStreamMayFinish()
     }
 
     public func reset(code: UInt8 = 0) {
@@ -400,13 +569,14 @@ public final class TsubasaStream: @unchecked Sendable {
             streamErr = .reset(code: code)
         }
         let obs = observer
+        let targetConn = conn
         signalWaitersLocked()
         cond.unlock()
-        conn?.signal()
+        targetConn?.signal()
         obs?()
     }
 
-    // MARK: - Internal Helpers (Called by StreamConn on connQueue)
+    // MARK: - Internal Helpers (Called by StreamConn on `connQueue`)
 
     func fail(_ err: StreamError) {
         cond.lock()
@@ -425,57 +595,133 @@ public final class TsubasaStream: @unchecked Sendable {
         return body()
     }
 
+    func announceOpenIfNeeded(addr newAddr: String) -> Bool {
+        cond.lock()
+        defer { cond.unlock() }
+        let announce = remoteAddr.isEmpty && !accepted
+        remoteAddr = newAddr
+        accepted = accepted || announce
+        return announce
+    }
+
+    func pushDatagram(_ payload: Data) -> (overrun: Bool, notify: (@Sendable () -> Void)?) {
+        cond.lock()
+        var overrun = false
+        var notify: (@Sendable () -> Void)?
+        if !resetRecv && !resetSent && !readClosed {
+            if datagramsIn.count >= StreamWireConstants.maxDatagramsIn {
+                datagramsIn.removeFirst()
+                overrun = true
+            }
+            datagramsIn.append(payload)
+            signalWaitersLocked()
+            notify = observer
+        }
+        cond.unlock()
+        return (overrun, notify)
+    }
+
     func finOffLocked() -> UInt64 {
-        sendBase &+ UInt64(sendQ.count)
+        sendNext &+ UInt64(sendQ.count)
     }
 
     func hasSendableLocked(connCredit: Bool) -> Bool {
         if resetSent || resetRecv { return false }
         if local && !openSent { return true }
-        if !retx.isEmpty { return true }
         let fo = finOffLocked()
         if sendNext < fo && sendNext < peerMax && connCredit { return true }
         return writeClosed && !finSent && sendNext == fo
     }
 
-    func hasLocked(off: UInt64, length: UInt64) -> Bool {
-        off >= sendBase && off &+ length <= finOffLocked()
+    func takeBytesLocked(into out: inout [UInt8], length: UInt64) -> Bool {
+        let n = Int(length)
+        if n > 0 {
+            sendQ.appendAt(into: &out, offset: 0, length: n)
+            sendQ.discard(n)
+            sendNext &+= length
+            unackedBytes &+= length
+        }
+        if !fed {
+            fed = true
+            return true
+        }
+        return false
     }
 
-    func appendBytesLocked(into out: inout [UInt8], off: UInt64, length: UInt64) {
-        sendQ.appendAt(into: &out, offset: Int(off - sendBase), length: Int(length))
-    }
-
-    /// Releases acknowledged prefix from `sendQ`. Returns observer if buffer freed space.
-    func releaseAckedLocked() -> (@Sendable () -> Void)? {
-        let end = min(acked.prefixEnd(sendBase), finOffLocked())
-        guard end > sendBase else { return nil }
-        let wasFull = sendQ.count >= sendBufferLimit
-        sendQ.discard(Int(end - sendBase))
-        sendBase = end
-        acked.trimBelow(sendBase)
+    func wakeWriterAfterTurn() -> (@Sendable () -> Void)? {
+        cond.lock()
+        fed = false
         signalWaitersLocked()
-        return (wasFull || sendQ.count < sendBufferLimit / 2) ? observer : nil
+        var obs: (@Sendable () -> Void)? = nil
+        if writeBackpressured && sendQ.count < sendBufferLimit {
+            writeBackpressured = false
+            obs = observer
+        }
+        cond.unlock()
+        return obs
     }
 
     func consumedTotalLocked() -> UInt64 {
-        readClosed ? recvHigh : consumed
+        consumed
+    }
+
+    func windowLocked(maxPacket: Int) -> UInt64 {
+        guard tookAt != nil else {
+            return streamWindowLimit
+        }
+        var w = 4 &* pace
+        w &+= w / (StreamConn.windowStep - 1)
+        let floor = UInt64(StreamBBR.initCwndPackets * max(1200, maxPacket))
+        return min(max(w, floor), streamWindowLimit)
+    }
+
+    func recvLimitLocked(maxPacket: Int) -> UInt64 {
+        let aheadOfHole = recvHigh > recvNext ? (recvHigh - recvNext) : 0
+        return consumed &+ windowLocked(maxPacket: maxPacket) &+ aheadOfHole
+    }
+
+    func readerPaceLocked(now: ContinuousClock.Instant, rttSeconds: Double) {
+        guard rttSeconds > 0 else { return }
+        guard let prevAt = tookAt else {
+            pace = streamWindowLimit
+            took = consumed
+            tookAt = now
+            return
+        }
+        let elapsed = durationSeconds(now - prevAt)
+        guard elapsed >= rttSeconds else { return }
+        let trips = UInt64(elapsed / rttSeconds)
+        guard trips > 0 else { return }
+        let readPerTrip = (consumed >= took ? (consumed - took) : 0) / trips
+        let decayed = trips >= 63 ? 0 : (pace >> trips)
+        pace = max(readPerTrip, decayed)
+        took = consumed
+        tookAt = now
     }
 
     func finishedLocked() -> Bool {
-        if resetRecv {
+        if resetRecv || (resetSent && resetAcked) {
             return true
         }
-        if resetSent {
-            return resetAcked
-        }
-        let sendDone = writeClosed && finAcked && sendQ.count == 0
-        let recvDone = (finRecv && recvNext >= recvFinOff && readQ.count == 0) || (readClosed && finRecv)
+        let sendDone = writeClosed && finAcked && sendQ.count == 0 && unackedBytes == 0
+        let recvDone = finRecv && recvNext >= recvFinOff && (readClosed || readQ.count == 0)
         return sendDone && recvDone
     }
 
-    /// Ingests received STREAM frame bytes. Returns (newConnHighDelta, needResetCode, observerToNotify, accepted).
-    /// When `accepted == false`, the out-of-order cap rejected the segment and the caller MUST NOT ACK this packet.
+    /// Pre-checks whether an inbound STREAM frame would fit inside `oooCapBytes` without dropping bytes silently.
+    func canAcceptSegment(off: UInt64, length: Int) -> Bool {
+        guard length > 0 else { return true }
+        cond.lock()
+        defer { cond.unlock() }
+        if resetRecv || resetSent { return true }
+        let end = off &+ UInt64(length)
+        if end <= recvNext || off <= recvNext {
+            return true
+        }
+        return canFitOutOfOrderLocked(off: off, length: length)
+    }
+
+    /// Ingests received STREAM frame bytes. Returns `(deltaHigh, resetCode, notify, accepted)`.
     func ingestData(off: UInt64, data: Data, fin: Bool) -> (deltaHigh: UInt64, resetCode: UInt8?, notify: (@Sendable () -> Void)?, accepted: Bool) {
         let end = off &+ UInt64(data.count)
         cond.lock()
@@ -483,13 +729,16 @@ public final class TsubasaStream: @unchecked Sendable {
             cond.unlock()
             return (0, nil, nil, true)
         }
-        if end > recvMax {
+        // A peer that has not yet heard our `fWindows` assumes `protocolInitialStreamWindow`:
+        // allow that initial grace margin without falsely resetting flow control.
+        let grace = max(StreamConfig.protocolInitialStreamWindow, streamWindowLimit) - streamWindowLimit
+        if end > recvMax &+ grace {
             cond.unlock()
-            return (0, 2, nil, true) // Peer violated flow control
+            return (0, 2, nil, true)
         }
         if readClosed && end > recvNext && !data.isEmpty {
             cond.unlock()
-            return (0, 4, nil, true) // resetStopped: local side closed read while peer still sends
+            return (0, 4, nil, true) // resetStopped
         }
         var delivered = false
         if end > recvNext && !data.isEmpty {
@@ -542,6 +791,46 @@ public final class TsubasaStream: @unchecked Sendable {
         recvNext &+= UInt64(chunk.count)
     }
 
+    private func canFitOutOfOrderLocked(off: UInt64, length: Int) -> Bool {
+        let newEnd = off &+ UInt64(length)
+        var lo = 0
+        var hi = segs.count
+        while lo < hi {
+            let mid = (lo + hi) >> 1
+            if segs[mid].off < off {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        if lo > 0 {
+            let prev = segs[lo - 1]
+            if prev.off &+ UInt64(prev.data.count) >= newEnd {
+                return true
+            }
+        }
+        if lo < segs.count && segs[lo].off == off {
+            if length <= segs[lo].data.count {
+                return true
+            }
+            let delta = length - segs[lo].data.count
+            var swallowEnd = lo + 1
+            var swallowedBytes = 0
+            while swallowEnd < segs.count && (segs[swallowEnd].off &+ UInt64(segs[swallowEnd].data.count)) <= newEnd {
+                swallowedBytes += segs[swallowEnd].data.count
+                swallowEnd += 1
+            }
+            return segBytes + delta - swallowedBytes <= oooCapBytes
+        }
+        var swallowEnd = lo
+        var swallowedBytes = 0
+        while swallowEnd < segs.count && (segs[swallowEnd].off &+ UInt64(segs[swallowEnd].data.count)) <= newEnd {
+            swallowedBytes += segs[swallowEnd].data.count
+            swallowEnd += 1
+        }
+        return segBytes + length - swallowedBytes <= oooCapBytes
+    }
+
     private func keepSegmentLocked(off: UInt64, data: Data) -> Bool {
         let newEnd = off &+ UInt64(data.count)
         var lo = 0
@@ -554,20 +843,17 @@ public final class TsubasaStream: @unchecked Sendable {
                 hi = mid
             }
         }
-        // Already completely covered by the preceding out-of-order segment.
         if lo > 0 {
             let prev = segs[lo - 1]
             if prev.off &+ UInt64(prev.data.count) >= newEnd {
                 return true
             }
         }
-        // Exact offset duplicate (e.g. multi-copy retransmit or Tail-FEC rebuild): keep the longer copy without double-counting segBytes.
         if lo < segs.count && segs[lo].off == off {
             if data.count <= segs[lo].data.count {
                 return true
             }
             let delta = data.count - segs[lo].data.count
-            // Count any subsequent segments completely swallowed by the longer replacement.
             var swallowEnd = lo + 1
             var swallowedBytes = 0
             while swallowEnd < segs.count && (segs[swallowEnd].off &+ UInt64(segs[swallowEnd].data.count)) <= newEnd {
@@ -584,7 +870,6 @@ public final class TsubasaStream: @unchecked Sendable {
             segBytes += delta - swallowedBytes
             return true
         }
-        // New offset: check net byte delta after dropping any smaller segments fully contained inside [off, newEnd).
         var swallowEnd = lo
         var swallowedBytes = 0
         while swallowEnd < segs.count && (segs[swallowEnd].off &+ UInt64(segs[swallowEnd].data.count)) <= newEnd {
@@ -603,39 +888,17 @@ public final class TsubasaStream: @unchecked Sendable {
     }
 }
 
-// MARK: - StreamConn (BBR + RFC 9002 + SACK + Tail-FEC + 0 Hz Idle Timer)
+// MARK: - StreamConn (`rc.3` Stripe-Streams + BBR + Tally + fWindows + 0 Hz Idle)
 
 public final class StreamConn: @unchecked Sendable {
+    static let windowStep: UInt64 = 8
     private static let ackEvery = 8
-    private static let maxAckRanges = 32
-    private static let maxRecvRanges = 64
-    private static let packetThresh: UInt64 = 3
     private static let maxPTOProbes = 2
     private static let maxShortBurst = 256 << 10
-    private static let pacingQuantumSec = 0.001
+    private static let maxBatch = 64
+    private static let pacingQuantumSec: Double = 0.001
     private static let minPacketBytes = 256
-    private static let noPacketPollSec = 0.020
-    private static let maxCopies: UInt8 = 3
-    private static let copyShare = 8
-    private static let copyCreditMax = 64 << 10
-    private static let lossSpan = 512
-
-    // Tail-FEC constants (matching `internal/stream/tail.go`)
-    private static let tailMax = 64
-    private static let tailSpan: UInt64 = 64
-    private static let tailRingSize = 128
-    private static let recvRingSize = 256
-    private static let tailMinLoss = 0.003
-    private static let tailFail = 0.03
-    private static let tailBudgetShare = 0.50
-    private static let tailStartPackets = 16.0
-    private static let tailTauMinSec = 0.001
-    private static let tailTauStartSec = 0.002
-    private static let maxTailSets = 16
-    private static let smallPacketBytes = 512
-    private static let smallPerSec = 50.0
-    private static let rebuiltRepeat = 3
-    private static let maxRebuiltReps = 8
+    private static let noPacketPollSec: Double = 0.020
 
     private struct CtrlFrame {
         let type: StreamFrameType
@@ -653,7 +916,6 @@ public final class StreamConn: @unchecked Sendable {
         var fin: Bool = false
         var max: UInt64 = 0
         var code: UInt8 = 0
-        var tries: UInt8 = 0
     }
 
     private final class SentPacket {
@@ -666,11 +928,14 @@ public final class StreamConn: @unchecked Sendable {
         let firstSentAt: ContinuousClock.Instant
         let appLimited: Bool
         let phase: UInt8
-        var gapSeen: Bool = false
-        var rebuilt: Bool = false
-        let copied: Bool
-        let lastCopyAt: ContinuousClock.Instant?
-        var repairedAt: ContinuousClock.Instant? = nil
+        let cycle: UInt8
+        let mark: UInt64
+
+        weak var stripe: SenderStripe? = nil
+        var isRepair: Bool = false
+        var ownBytes: Data? = nil
+        var must: Bool = false
+        var isIn: Bool = false
 
         init(
             pn: UInt64,
@@ -682,8 +947,8 @@ public final class StreamConn: @unchecked Sendable {
             firstSentAt: ContinuousClock.Instant,
             appLimited: Bool,
             phase: UInt8,
-            copied: Bool,
-            lastCopyAt: ContinuousClock.Instant?
+            cycle: UInt8,
+            mark: UInt64
         ) {
             self.pn = pn
             self.at = at
@@ -694,83 +959,140 @@ public final class StreamConn: @unchecked Sendable {
             self.firstSentAt = firstSentAt
             self.appLimited = appLimited
             self.phase = phase
-            self.copied = copied
-            self.lastCopyAt = lastCopyAt
+            self.cycle = cycle
+            self.mark = mark
         }
     }
 
-    private struct SentRecord {
-        var pn: UInt64 = 0
-        var bytes: Data? = nil
-        var sent: SentPacket? = nil
-    }
-
-    private struct TailRepair {
-        let seed: UInt32
-        let coded: Data
-    }
-
-    private final class TailSet {
+    private final class SenderStripe {
         let first: UInt64
-        let bitmap: UInt64
-        let e: Int
-        var repairs: [TailRepair] = []
+        var span: UInt64 = 0
+        var k: Int = 0
+        var members: [SentPacket] = []
+        var size: Int = 0
+        var reps: [SentPacket] = []
+        var heard: Int = 0
+        var closed: Bool = false
+        var done: Bool = false
+        var touched: Bool = false
 
-        init(first: UInt64, bitmap: UInt64, e: Int) {
+        var block: FECBlock? = nil
+        var nextR: Int = 0
+
+        var fly: Int = 0
+        var must: Int = 0
+        var repFly: Int = 0
+        var got: Int = 0
+        var repGot: Int = 0
+
+        var aim: Double = 0
+        var ahead: Bool = false
+        var poke: Int = 0
+        var queued: Bool = false
+        var tail: Bool = false
+        var burstRate: Double = 0
+
+        init(first: UInt64) {
             self.first = first
-            self.bitmap = bitmap
-            self.e = e
         }
 
-        func covered() -> [UInt64] {
-            var out: [UInt64] = []
-            for i: UInt64 in 0..<StreamConn.tailSpan {
-                if (bitmap & (1 << i)) != 0 {
-                    out.append(first &+ i)
-                }
+        @inline(__always)
+        func missing() -> Int {
+            max(k - fly - got, 0)
+        }
+
+        @inline(__always)
+        func need() -> Int {
+            2 * missing() - repGot
+        }
+
+        @inline(__always)
+        func settled() -> Bool {
+            if !closed || fly > 0 {
+                return false
             }
-            return out
+            if missing() == 0 {
+                return true
+            }
+            return must == 0 && repFly == 0 && aim == 0 && poke == 0
+        }
+
+        @inline(__always)
+        func sureConfidence() -> Double {
+            size <= StreamStripeConstants.smallBytes ? StreamStripeConstants.certain : StreamStripeConstants.sure
         }
     }
 
-    private struct RebuiltReport {
-        var first: UInt64
-        var bitmap: UInt64
-        var left: Int
+    private struct OutDatagram {
+        let stream: TsubasaStream
+        let payload: Data
+        let at: ContinuousClock.Instant
     }
 
-    private struct LaterCopy {
-        let at: ContinuousClock.Instant
-        let bytes: Data
+    private enum CarefulState {
+        case off
+        case recon
+        case unvalidated
+        case validating
+        case done
+    }
+
+    private struct CarefulResume {
+        var state: CarefulState = .off
+        var hint = StreamBBR.ResumeHint(bandwidth: 0, minRTTSeconds: 0)
+        var until: ContinuousClock.Instant = .now
+        var lastPN: UInt64 = 0
+        var sent: Double = 0
+        var fate = StreamBBR.PhaseFate()
+        var maxRTT: Double = 0
+        var jumpedAt: ContinuousClock.Instant = .now
     }
 
     private struct SharedState {
         var streams: [UInt64: TsubasaStream] = [:]
-        var nextID: UInt64 = 1 // client uses odd stream IDs 1, 3, 5...
+        var nextID: UInt64
+        var peerWindow: UInt64 = StreamConfig.protocolInitialStreamWindow
         var closed: Bool = false
         var stats = StreamStats()
         var wakePending: Bool = false
         var pingPending: Bool = false
+        var reapPending: Bool = false
+        var dgOut: [OutDatagram] = []
+        var dgSent: UInt64 = 0
+        var dgDropped: UInt64 = 0
+        var lossPermille: UInt32 = 0
+        var timerDisarmed: Bool = true
+        var lastActivityAt: ContinuousClock.Instant = .now
+    }
+
+    private enum TurnKind {
+        case packet
+        case timer
+        case signal
     }
 
     let cfg: StreamConfig
-    private let sharedLock = OSAllocatedUnfairLock(initialState: SharedState())
+    private let sharedLock: OSAllocatedUnfairLock<SharedState>
     private let connQueue = DispatchQueue(label: "com.yamabiko.stream.conn", qos: .userInitiated)
     private var deadlineTimer: DispatchSourceTimer?
 
+    // Server-side `accept` queue (guarded by `acceptCond`)
+    private let acceptCond = NSCondition()
+    private var acceptQueue: [TsubasaStream] = []
+    private var acceptClosed: Bool = false
+
     // Everything below is owned strictly by `connQueue`.
     private var pn: UInt64 = 0
-    private var unacked: [SentPacket?] = []
+    private var unacked: [SentPacket] = []
     private var unackedHead: Int = 0
+    private var listed: Int = 0
+    private var settledBytes: UInt64 = 0
     private var inflight: Int = 0
 
-    private var largestAcked: UInt64 = 0
-    private var haveAcked: Bool = false
     private var srtt: Double = 0
     private var rttvar: Double = 0
     private var latestRTT: Double = 0
     private var minRTT: Double = 0
-    private var lossTime: ContinuousClock.Instant?
     private var ptoCount: Int = 0
     private var lastEliciting: ContinuousClock.Instant?
     private var probesDue: Int = 0
@@ -781,11 +1103,7 @@ public final class StreamConn: @unchecked Sendable {
     private let cc: StreamBBR
     private var nextSend: ContinuousClock.Instant = .now
 
-    private var recvd = StreamRangeSet()
-    private var largestRecv: UInt64 = 0
-    private var largestAt: ContinuousClock.Instant?
     private var elicitedNoAck: Int = 0
-    private var gapAckAt: UInt64 = 0
     private var ackThresh: Int = ackEvery
     private var ackDelay: Double
     private var peerAfSeq: UInt64 = 0
@@ -794,16 +1112,12 @@ public final class StreamConn: @unchecked Sendable {
     private var afDelay: Double = 0
     private var ackDue: ContinuousClock.Instant?
     private var ackNow: Bool = false
-    private var lastGapAckAt: ContinuousClock.Instant?
-    private var armedTimerTarget: ContinuousClock.Instant?
-    private var armedTimerDisarmed: Bool = true
-    private var lastPublishAt: ContinuousClock.Instant?
-    private var lastReapAt: ContinuousClock.Instant?
-    private var needReap: Bool = false
 
     private var connPeerMax: UInt64 = StreamConfig.protocolInitialConnWindow
+    private var connTold: Bool = false
+    private var windowsDue: Bool
     private var connSent: UInt64 = 0
-    private var connRecvMax: UInt64 = StreamConfig.protocolInitialConnWindow
+    private var connRecvMax: UInt64
     private var connRecvd: UInt64 = 0
     private var connConsumed: UInt64 = 0
     private var connConsumedBase: UInt64 = 0
@@ -812,28 +1126,34 @@ public final class StreamConn: @unchecked Sendable {
     private var lastRecv: ContinuousClock.Instant = .now
     private var lastSendAt: ContinuousClock.Instant = .now
     private var pingDue: Bool = false
+    private var armedTimerTarget: ContinuousClock.Instant?
+    private var armedTimerDisarmed: Bool = true
+    private var lastPublishAt: ContinuousClock.Instant?
+    private var lastReapAt: ContinuousClock.Instant?
+    private var needReap: Bool = false
 
-    // Tail-FEC sender & receiver state
-    private var tailRing = [SentRecord](repeating: SentRecord(), count: tailRingSize)
-    private var tailPNs: [UInt64] = []
-    private var tailDue: ContinuousClock.Instant?
-    private var tailTau: Double = tailTauStartSec
-    private var tailSentAt: ContinuousClock.Instant?
-    private var tailBudget: Double = 0
-    private var tailLossEWMA: Double = 0
-    private var tailLossSeen: Int = 0
-    private var tailRepairsSent: UInt64 = 0
-    private var tailSmall: Double = 0
-    private var tailSmallAt: ContinuousClock.Instant = .now
+    private var sentBytes: UInt64 = 0
+    private var sentPackets: UInt64 = 0
+    private var packetTurns: UInt64 = 0
+    private var timerTurns: UInt64 = 0
+    private var signalTurns: UInt64 = 0
+    private var flushes: UInt64 = 0
+    private var fedStreams: [TsubasaStream] = []
+    private var lostBytes: UInt64 = 0
+    private var outq: [Data] = []
+    private var headLen: Int = 0
 
-    private var tailSets: [TailSet] = []
-    private var recvRing = [SentRecord](repeating: SentRecord(), count: recvRingSize)
-    private var tailRebuilt: UInt64 = 0
-    private var rebuiltReports: [RebuiltReport] = []
-
-    private var reo = StreamReorderTracker()
-    private var laterCopies: [LaterCopy] = []
-    private var copyCredit: Int = 0
+    // Loss estimation & tunnel `fSeen` stand-in (`stripe.go:232-238`)
+    private var loss = StreamLossShare()
+    private var seenSaid: Int = 0
+    private var seenOnce: Bool = false
+    private var told = StreamLossShare()
+    private var tunnelMarks: [(got: UInt64, of: UInt64)] = [(0, 0), (0, 0)]
+    private var standIn = StreamLossShare()
+    private var cr = CarefulResume()
+    private var spurious: UInt64 = 0
+    private var dgRecv: UInt64 = 0
+    private var dgOverrun: UInt64 = 0
     private var newData: Bool = false
     private var backlog: UInt64 = 0
     private var burstLeft: Int = 0
@@ -841,12 +1161,48 @@ public final class StreamConn: @unchecked Sendable {
     private var lostCount: UInt64 = 0
     private var ptoTotal: UInt64 = 0
 
+    // Sender stripes (`stripe.go`)
+    private var stripes: [SenderStripe] = []
+    private var live: Int = 0
+    private var openStripe: SenderStripe? = nil
+    private var touchedStripes: [SenderStripe] = []
+    private var supply: [SenderStripe] = []
+    private var quietDue: ContinuousClock.Instant? = nil
+    private var quietHeld: Bool = false
+    private var quietDone: Bool = false
+    private var lastMember: UInt64 = 0
+    private var peerMark: UInt64 = 0
+    private var markPingedMember: UInt64 = 0
+    private var markDue: ContinuousClock.Instant? = nil
+    private var repairsSent: UInt64 = 0
+    private var repairedStripes: UInt64 = 0
+    private var stripesClosed: UInt64 = 0
+    private var stripePackets: UInt64 = 0
+
+    // Receiver stripes & account (`stripe.go` & `tally.go`)
+    private var store: StreamRecvStore
+    private var sets: [StreamRecvSet] = []
+    private var arr = StreamArrivals()
+    private var far = StreamFarState()
+    private var tellWhole: Int = 0
+    private var rebuiltCount: UInt64 = 0
+    private var repairsIn: UInt64 = 0
+    private var repairsLate: UInt64 = 0
+    private var repairsOver: UInt64 = 0
+    private var closedPeer: [UInt64: ContinuousClock.Instant] = [:]
+
     public init(config: StreamConfig) {
         self.cfg = config
         self.ackDelay = config.maxAckDelaySeconds
+        self.windowsDue = (config.streamWindow != StreamConfig.protocolInitialStreamWindow)
+            || (config.connWindow != StreamConfig.protocolInitialConnWindow)
+        self.connRecvMax = config.connWindow
+        self.store = StreamRecvStore(maxSpan: config.maxRecvSpan)
         let mss = max(1200, config.initialMSS)
         self.cc = StreamBBR(mss: mss)
-        self.tailBudget = Self.tailStartPackets * Double(mss)
+        self.sharedLock = OSAllocatedUnfairLock(
+            initialState: SharedState(nextID: config.client ? 1 : 2)
+        )
 
         let timer = DispatchSource.makeTimerSource(queue: connQueue)
         timer.schedule(deadline: .distantFuture)
@@ -860,7 +1216,8 @@ public final class StreamConn: @unchecked Sendable {
     private func onDeadlineTimerFired() {
         armedTimerDisarmed = true
         armedTimerTarget = nil
-        step(inbound: [])
+        sharedLock.withLock { $0.timerDisarmed = true }
+        step(inbound: [], kind: .timer)
     }
 
     public var isClosed: Bool {
@@ -875,8 +1232,33 @@ public final class StreamConn: @unchecked Sendable {
         sharedLock.withLock { $0.stats }
     }
 
-    /// Opens a new client stream to `addr` (`"host:port"`). Returns immediately (1-RTT: `OPEN`
-    /// rides in the very first packet alongside initial application data).
+    public var packetLoss: Double {
+        let permille = sharedLock.withLock { $0.lossPermille }
+        return Double(permille) / 1000.0
+    }
+
+    public var isTimerDisarmed: Bool {
+        sharedLock.withLock { $0.timerDisarmed }
+    }
+
+    public func dumpState() -> String {
+        connQueue.sync {
+            let streamsDesc = allStreamsSnapshot().map(\.debugStateSummary).joined(separator: "; ")
+            return "pn=\(pn) inflight=\(inflight) listed=\(listed) live=\(live) stripes=\(stripes.count) supply=\(supply.count) ackDue=\(!ackDue.isNil) settleDue=\(!arr.settleDue().isNil) quietDue=\(!quietDue.isNil) markDue=\(!markDue.isNil) keepsAlive=\(keepsAlive()) disarmed=\(armedTimerDisarmed) streams=[\(streamsDesc)]"
+        }
+    }
+
+    public var idleDurationSeconds: Double {
+        let last = sharedLock.withLock { $0.lastActivityAt }
+        return max(0.0, durationSeconds(.now - last))
+    }
+
+    public var maxDatagram: Int {
+        cfg.maxPacket() - StreamWireConstants.datagramOverhead
+    }
+
+    /// Opens a new stream to `addr` (`"host:port"`). Returns immediately (1-RTT: `OPEN`
+    /// rides in the first packet alongside `fWindows` and initial application data).
     public func open(addr: String) throws -> TsubasaStream {
         guard addr.utf8.count <= 255 else {
             throw StreamError.addressTooLong
@@ -885,7 +1267,8 @@ public final class StreamConn: @unchecked Sendable {
             guard !st.closed else { throw StreamError.closed }
             let id = st.nextID
             st.nextID &+= 2
-            let stream = TsubasaStream(conn: self, id: id, addr: addr, local: true)
+            st.lastActivityAt = .now
+            let stream = TsubasaStream(conn: self, id: id, addr: addr, local: true, initialPeerWindow: st.peerWindow)
             st.streams[id] = stream
             return stream
         }
@@ -893,11 +1276,51 @@ public final class StreamConn: @unchecked Sendable {
         return s
     }
 
+    /// Waits for a stream opened by the peer (`client == false`).
+    public func accept(timeoutSeconds: Double? = nil) throws -> TsubasaStream {
+        let deadline: Date? = timeoutSeconds.map { Date().addingTimeInterval($0) }
+        acceptCond.lock()
+        while true {
+            if !acceptQueue.isEmpty {
+                let s = acceptQueue.removeFirst()
+                acceptCond.unlock()
+                return s
+            }
+            if acceptClosed {
+                acceptCond.unlock()
+                throw StreamError.closed
+            }
+            if let deadline {
+                let signaled = acceptCond.wait(until: deadline)
+                if !signaled && acceptQueue.isEmpty && !acceptClosed {
+                    acceptCond.unlock()
+                    throw StreamError.timeout
+                }
+            } else {
+                acceptCond.wait()
+            }
+        }
+    }
+
+    func enqueueDatagram(stream: TsubasaStream, payload: Data) throws {
+        let now: ContinuousClock.Instant = .now
+        try sharedLock.withLock { st in
+            guard !st.closed else { throw StreamError.closed }
+            if st.dgOut.count >= StreamWireConstants.maxDatagramsOut {
+                st.dgOut.removeFirst()
+                st.dgDropped &+= 1
+            }
+            st.dgOut.append(OutDatagram(stream: stream, payload: payload, at: now))
+            st.lastActivityAt = now
+        }
+        signal()
+    }
+
     /// Hands a batch of inbound stream-layer packets to this connection.
     public func receiveBatch(_ packets: [Data]) {
         guard !packets.isEmpty, !isClosed else { return }
         connQueue.async { [weak self] in
-            self?.step(inbound: packets)
+            self?.step(inbound: packets, kind: .packet)
         }
     }
 
@@ -906,18 +1329,19 @@ public final class StreamConn: @unchecked Sendable {
         receiveBatch([packet])
     }
 
-    /// Sends a PING so the server rebinds this `StreamConn` token to a newly-rehandshaked UDP session.
+    /// Requests an ack-eliciting `PING` packet (e.g. after underlying session re-handshake).
     public func ping() {
         let shouldDispatch = sharedLock.withLock { st -> Bool in
             guard !st.closed else { return false }
             st.pingPending = true
+            st.lastActivityAt = .now
             if st.wakePending { return false }
             st.wakePending = true
             return true
         }
         if shouldDispatch {
             connQueue.async { [weak self] in
-                self?.step(inbound: [])
+                self?.step(inbound: [], kind: .signal)
             }
         }
     }
@@ -925,13 +1349,30 @@ public final class StreamConn: @unchecked Sendable {
     func signal() {
         let shouldDispatch = sharedLock.withLock { st -> Bool in
             guard !st.closed else { return false }
+            st.lastActivityAt = .now
             if st.wakePending { return false }
             st.wakePending = true
             return true
         }
         if shouldDispatch {
             connQueue.async { [weak self] in
-                self?.step(inbound: [])
+                self?.step(inbound: [], kind: .signal)
+            }
+        }
+    }
+
+    func noteStreamMayFinish() {
+        let shouldDispatch = sharedLock.withLock { st -> Bool in
+            guard !st.closed else { return false }
+            st.reapPending = true
+            st.lastActivityAt = .now
+            if st.wakePending { return false }
+            st.wakePending = true
+            return true
+        }
+        if shouldDispatch {
+            connQueue.async { [weak self] in
+                self?.step(inbound: [], kind: .signal)
             }
         }
     }
@@ -940,11 +1381,26 @@ public final class StreamConn: @unchecked Sendable {
         let streams: [TsubasaStream] = sharedLock.withLock { st in
             guard !st.closed else { return [] }
             st.closed = true
+            st.timerDisarmed = true
+            st.dgOut.removeAll()
             let list = Array(st.streams.values)
             st.streams.removeAll()
             return list
         }
+        acceptCond.lock()
+        let wasAcceptOpen = !acceptClosed
+        acceptClosed = true
+        let pendingAccepted = acceptQueue
+        acceptQueue.removeAll()
+        if wasAcceptOpen {
+            acceptCond.broadcast()
+        }
+        acceptCond.unlock()
+
         for s in streams {
+            s.fail(.closed)
+        }
+        for s in pendingAccepted {
             s.fail(.closed)
         }
         connQueue.async { [weak self] in
@@ -955,14 +1411,33 @@ public final class StreamConn: @unchecked Sendable {
         }
     }
 
+    private func gone() {
+        cfg.log?("stream: peer reported packets this connection never sent; sending GONE and closing")
+        let pkt = StreamWireCodec.reportPart([StreamFrameType.gone.rawValue])
+        if let sb = cfg.sendBatch {
+            _ = sb([pkt])
+        } else {
+            _ = cfg.send(pkt)
+        }
+        close()
+    }
+
     // MARK: - Event Loop Turn (Runs exclusively on `connQueue`)
 
-    private func step(inbound: [Data]) {
-        let (closed, gotPing) = sharedLock.withLock { st -> (Bool, Bool) in
-            st.wakePending = false
+    private func step(inbound: [Data], kind: TurnKind) {
+        let now: ContinuousClock.Instant = .now
+        let (closed, gotPing, gotReap) = sharedLock.withLock { st -> (Bool, Bool, Bool) in
+            if kind != .packet {
+                st.wakePending = false
+            }
+            if !inbound.isEmpty {
+                st.lastActivityAt = now
+            }
             let p = st.pingPending
             st.pingPending = false
-            return (st.closed, p)
+            let rp = st.reapPending
+            st.reapPending = false
+            return (st.closed, p, rp)
         }
         if closed {
             deadlineTimer?.cancel()
@@ -971,16 +1446,23 @@ public final class StreamConn: @unchecked Sendable {
             armedTimerTarget = nil
             return
         }
+        switch kind {
+        case .packet: packetTurns &+= 1
+        case .timer: timerTurns &+= 1
+        case .signal: signalTurns &+= 1
+        }
         if gotPing {
             pingDue = true
         }
-        let now: ContinuousClock.Instant = .now
+        if gotReap {
+            needReap = true
+        }
+
         var notifyByStream: [UInt64: @Sendable () -> Void] = [:]
         let midBatchAckEvery = max(ackThresh * 2, 16)
         for pkt in inbound {
             onPacket(pkt, now: now, notifyByStream: &notifyByStream)
-            // For large inbound bursts (e.g. 64-128 pkts), flush an ACK mid-batch every ~16
-            // eliciting packets so losing 1 ACK on lossy cellular links never starves server BBR.
+            if isClosed { return }
             if inbound.count > 24 && ackNow && elicitedNoAck >= midBatchAckEvery {
                 let mp = cfg.maxPacket()
                 if mp >= Self.minPacketBytes {
@@ -988,66 +1470,253 @@ public final class StreamConn: @unchecked Sendable {
                 }
             }
         }
-        // Fire each touched stream's observer ONCE per inbound batch (not 64× per batch),
-        // slashing iOS LocalTCPBridge dispatch & NEPacketTunnelFlow.writePackets XPC overhead.
         for cb in notifyByStream.values {
             cb()
         }
+
         let turnNow: ContinuousClock.Instant = .now
         onTimers(now: turnNow)
         if isClosed { return }
         sendAll(now: turnNow)
         let reapedAny = reapIfNeeded(now: turnNow)
-        publishIfNeeded(now: turnNow, force: reapedAny)
+        publishIfNeeded(now: turnNow, force: reapedAny || kind == .timer)
         rescheduleTimer(now: .now)
     }
 
-    // MARK: - Inbound Packet Handling
+    // MARK: - Inbound Packet, Report & Stripe Rebuild Handling
 
-    private func canEmitGapAck(now: ContinuousClock.Instant) -> Bool {
-        guard let last = lastGapAckAt else { return true }
-        let minGap = max(0.001, min(srtt > 0 ? srtt / 8.0 : 0.002, 0.004))
-        return durationSeconds(now - last) >= minGap
+    private func recvCap() -> Int {
+        #if os(iOS)
+        return Int(cfg.connWindow) + (2 << 20)
+        #else
+        return Int(2 * cfg.connWindow) + (4 << 20)
+        #endif
     }
 
-    private func onPacket(_ packet: Data, now: ContinuousClock.Instant, notifyByStream: inout [UInt64: @Sendable () -> Void]) {
-        guard let (rxPN, frames) = StreamWireCodec.parsePacket(packet) else { return }
+    private func recvNext() -> UInt64 {
+        if arr.next < store.base {
+            arr.next = store.base
+        }
+        if arr.next == 0 {
+            arr.next = 1
+        }
+        while arr.next <= arr.top && store.got(arr.next) {
+            arr.next &+= 1
+        }
+        return arr.next
+    }
+
+    private func recvAdvance(_ w: UInt64) {
+        guard w > store.base else { return }
+        store.advance(w)
+        var drop = 0
+        while drop < sets.count && sets[drop].first < w {
+            drop += 1
+        }
+        if drop > 0 {
+            sets.removeFirst(drop)
+        }
+    }
+
+    private func setsBelow(_ next: UInt64) {
+        var drop = 0
+        while drop + 1 < sets.count && sets[drop + 1].first <= next {
+            drop += 1
+        }
+        if drop > 0 {
+            sets.removeFirst(drop)
+        }
+    }
+
+    private func findSet(_ first: UInt64) -> (index: Int, found: Bool) {
+        var lo = 0
+        var hi = sets.count
+        while lo < hi {
+            let mid = (lo + hi) >> 1
+            if sets[mid].first < first {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        return (lo, lo < sets.count && sets[lo].first == first)
+    }
+
+    private func setFits(_ first: UInt64) -> Bool {
+        if findSet(first).found {
+            return true
+        }
+        return sets.count < cfg.maxRecvSets
+    }
+
+    private func setOf(_ first: UInt64) -> StreamRecvSet {
+        let (idx, found) = findSet(first)
+        if found {
+            return sets[idx]
+        }
+        let created = StreamRecvSet(first: first)
+        sets.insert(created, at: idx)
+        return created
+    }
+
+    private static func memberOf(pn: UInt64, frames: ArraySlice<StreamWireFrame>) -> (first: UInt64, index: Int) {
+        for f in frames where f.type == .member && f.off < pn && f.id < UInt64(StreamStripeConstants.stripeMax) {
+            return (pn - f.off, Int(f.id))
+        }
+        return (0, 0)
+    }
+
+    private func onPacket(
+        _ packet: Data,
+        now: ContinuousClock.Instant,
+        notifyByStream: inout [UInt64: @Sendable () -> Void]
+    ) {
+        guard let (rxPN, below, frames) = StreamWireCodec.parsePacket(packet), below <= rxPN else {
+            return
+        }
         lastRecv = now
-        let dup = recvd.contains(rxPN)
+
+        var nr = 0
+        while nr < frames.count && frames[nr].type.isReport {
+            nr += 1
+        }
+        if nr > 0 {
+            onFrames(frames[0..<nr], now: now, notifyByStream: &notifyByStream)
+            if isClosed { return }
+        }
+        if rxPN == 0 {
+            return // unnumbered report-only packet
+        }
+
+        let body = frames[nr..<frames.count]
+        recvAdvance(rxPN - below)
 
         var eliciting = false
-        for f in frames {
-            if f.type != .ack && f.type != .repair && f.type != .rebuilt {
+        var repairFrame: StreamWireFrame? = nil
+        let (of, memberIndex) = Self.memberOf(pn: rxPN, frames: body)
+        for f in body {
+            switch f.type {
+            case .tally, .member, .seen:
+                break
+            case .repair:
+                eliciting = true
+                repairFrame = f
+            default:
                 eliciting = true
             }
         }
-        if dup {
-            if eliciting {
-                if canEmitGapAck(now: now) {
-                    ackNow = true
-                } else if ackDue == nil {
-                    ackDue = now + durationFromSeconds(ackDelay)
+        let isMember = (of != 0)
+        let dup = store.got(rxPN)
+
+        if !dup {
+            if (isMember && (store.held > recvCap() || !setFits(of)))
+                || (repairFrame != nil && !setFits(repairFrame!.off))
+            {
+                return
+            }
+            // Pre-check per-stream OOO capacity so a packet rejected by OOO cap is dropped
+            // unacknowledged (never falsely counted as stored).
+            for f in body where f.type == .stream {
+                if let s = existingStream(for: f.id), !s.canAcceptSegment(off: f.off, length: f.data.count) {
+                    if !arr.topAt.isNil {
+                        ackNow = true
+                    }
+                    return
                 }
             }
-            return
+            var keep: Data? = nil
+            if isMember {
+                guard let own = StreamWireCodec.ownPart(packet), !own.isEmpty else {
+                    return
+                }
+                keep = own
+            }
+            if !store.put(pn: rxPN, bytes: keep, first: of, index: memberIndex) {
+                return
+            }
+            if isMember {
+                setOf(of).got += 1
+            }
         }
 
-        // Process stream frames first so an OOO-cap rejection never ACKs dropped bytes
-        // (guarantees zero silent-drop deadlock on iOS).
-        var allAccepted = true
+        let prevTop = arr.top
+        let prevSettled = arr.settled
+        arr.add(pn: rxPN, size: packet.count, now: now, fresh: !dup)
+        seenSaid += 1
+        if rxPN > prevTop {
+            if arr.settle(now: now) {
+                ackNow = true
+            }
+        } else if eliciting && rxPN < prevSettled {
+            ackNow = true
+        }
+        if eliciting {
+            elicitedNoAck += 1
+            if elicitedNoAck >= ackThresh {
+                ackNow = true
+            } else if ackDue == nil {
+                ackDue = now + streamDurationFromSeconds(ackDelay)
+            }
+        }
+        if dup {
+            return
+        }
+        onFrames(body, now: now, notifyByStream: &notifyByStream)
+        if isMember && !sets.isEmpty {
+            setsOnData(first: of, now: now, notifyByStream: &notifyByStream)
+        }
+    }
+
+    private func onRebuilt(
+        _ ownBytes: Data,
+        now: ContinuousClock.Instant,
+        notifyByStream: inout [UInt64: @Sendable () -> Void]
+    ) {
+        guard let (rPN, _, frames) = StreamWireCodec.parsePacket(ownBytes), rPN > 0 else {
+            return
+        }
+        if store.got(rPN) || !store.put(pn: rPN, bytes: nil, first: 0, index: 0) {
+            return
+        }
+        rebuiltCount &+= 1
+        onFrames(frames[0..<frames.count], now: now, notifyByStream: &notifyByStream)
+    }
+
+    private func onFrames(
+        _ frames: ArraySlice<StreamWireFrame>,
+        now: ContinuousClock.Instant,
+        notifyByStream: inout [UInt64: @Sendable () -> Void]
+    ) {
         for f in frames {
             switch f.type {
-            case .ack:
-                onAck(f, now: now, notifyByStream: &notifyByStream)
+            case .tally:
+                if let t = f.tally {
+                    onTally(t, now: now)
+                }
+
+            case .gone:
+                cfg.log?("stream: peer has no matching connection (GONE); closing")
+                close()
+                return
+
+            case .seen:
+                if f.max > 0 {
+                    told = StreamLossShare(
+                        share: Double(f.off) / Double(f.max),
+                        seen: Int(min(f.max, UInt64(StreamStripeConstants.lossSpan)))
+                    )
+                }
 
             case .repair:
-                if elicitedNoAck > 0 {
-                    ackNow = true
-                }
-                tailOnRepair(f, now: now, notifyByStream: &notifyByStream)
+                onRepair(f, now: now, notifyByStream: &notifyByStream)
 
-            case .rebuilt:
-                onRebuilt(first: f.off, bitmap: f.max)
+            case .datagram:
+                if let s = peerStream(for: f.id, now: now) {
+                    let (overrun, notify) = s.pushDatagram(f.data)
+                    if overrun { dgOverrun &+= 1 }
+                    dgRecv &+= 1
+                    if let notify { notifyByStream[f.id] = notify }
+                }
 
             case .ackFreq:
                 if f.id > peerAfSeq {
@@ -1057,12 +1726,8 @@ public final class StreamConn: @unchecked Sendable {
                 }
 
             case .stream:
-                if let s = stream(for: f.id) {
-                    let (deltaHigh, resetCode, notify, accepted) = s.ingestData(off: f.off, data: f.data, fin: f.fin)
-                    if !accepted {
-                        allAccepted = false
-                        continue
-                    }
+                if let s = peerStream(for: f.id, now: now) {
+                    let (deltaHigh, resetCode, notify, _) = s.ingestData(off: f.off, data: f.data, fin: f.fin)
                     connRecvd &+= deltaHigh
                     if f.fin {
                         needReap = true
@@ -1075,21 +1740,56 @@ public final class StreamConn: @unchecked Sendable {
                     }
                 }
 
-            case .maxData:
-                if f.id == 0 {
-                    if f.max > connPeerMax {
-                        connPeerMax = f.max
-                    }
-                } else if let s = stream(for: f.id) {
-                    s.withLock {
-                        if f.max > s.peerMax {
-                            s.peerMax = f.max
+            case .open:
+                if let s = peerStream(for: f.id, now: now) {
+                    if s.announceOpenIfNeeded(addr: f.addr) {
+                        acceptCond.lock()
+                        let canAccept = !acceptClosed && acceptQueue.count < 64
+                        if canAccept {
+                            acceptQueue.append(s)
+                            acceptCond.signal()
+                        }
+                        acceptCond.unlock()
+                        if !canAccept {
+                            resetStream(s, code: 1)
                         }
                     }
                 }
 
+            case .windows:
+                if !connTold {
+                    connPeerMax = f.max
+                }
+                let newPeerWin = f.id
+                let snapshot: [TsubasaStream] = sharedLock.withLock { st in
+                    st.peerWindow = newPeerWin
+                    return Array(st.streams.values)
+                }
+                for s in snapshot {
+                    s.withLock {
+                        if !s.peerTold {
+                            s.peerMax = newPeerWin
+                        }
+                    }
+                }
+
+            case .maxData:
+                if f.id == 0 {
+                    connTold = true
+                    if f.max > connPeerMax {
+                        connPeerMax = f.max
+                    }
+                } else if let s = existingStream(for: f.id) {
+                    s.withLock {
+                        if f.max > s.peerMax || !s.peerTold {
+                            s.peerMax = f.max
+                        }
+                        s.peerTold = true
+                    }
+                }
+
             case .reset:
-                if let s = stream(for: f.id) {
+                if let s = existingStream(for: f.id) {
                     s.withLock {
                         s.resetRecv = true
                     }
@@ -1097,149 +1797,897 @@ public final class StreamConn: @unchecked Sendable {
                     s.fail(.reset(code: f.code))
                 }
 
-            case .open, .ping, .datagram:
+            case .ping, .member:
                 break
             }
         }
-
-        if !allAccepted {
-            // Do NOT record rxPN in `recvd` (never ACK unstored OOO data), but prompt an ACK
-            // of what we HAVE received so the peer quickly fills the missing head segment.
-            if canEmitGapAck(now: now) {
-                ackNow = true
-            } else if ackDue == nil {
-                ackDue = now + durationFromSeconds(ackDelay)
-            }
-            return
-        }
-
-        recvRing[Int(rxPN % UInt64(Self.recvRingSize))] = SentRecord(pn: rxPN, bytes: packet)
-        recvd.add(rxPN, rxPN &+ 1)
-        recvd.keepNewest(Self.maxRecvRanges)
-
-        if largestAt == nil || rxPN > largestRecv {
-            if largestAt != nil && rxPN != largestRecv &+ 1 {
-                if canEmitGapAck(now: now) {
-                    ackNow = true
-                }
-                let missing = largestRecv &+ 1
-                if rxPN < missing &+ Self.packetThresh {
-                    gapAckAt = missing &+ Self.packetThresh
-                }
-            } else if gapAckAt != 0 && rxPN >= gapAckAt {
-                if canEmitGapAck(now: now) {
-                    ackNow = true
-                }
-                gapAckAt = 0
-            }
-            largestRecv = rxPN
-            largestAt = now
-        } else if eliciting {
-            if canEmitGapAck(now: now) {
-                ackNow = true
-            }
-        }
-        if eliciting {
-            elicitedNoAck += 1
-            if elicitedNoAck >= ackThresh {
-                ackNow = true
-            } else if ackDue == nil {
-                ackDue = now + durationFromSeconds(ackDelay)
-            }
-        }
-
-        if !tailSets.isEmpty {
-            tailOnData(pn: rxPN, now: now, notifyByStream: &notifyByStream)
-        }
     }
 
-    private func stream(for id: UInt64) -> TsubasaStream? {
+    private func existingStream(for id: UInt64) -> TsubasaStream? {
         sharedLock.withLock { $0.streams[id] }
+    }
+
+    private func peerStream(for id: UInt64, now: ContinuousClock.Instant) -> TsubasaStream? {
+        if closedPeer[id] != nil {
+            let peerOdd = !cfg.client
+            if id != 0 && ((id & 1) == 1) == peerOdd {
+                return nil
+            }
+        }
+        let maxStreams = cfg.maxStreams
+        let peerOdd = !cfg.client
+        return sharedLock.withLock { st -> TsubasaStream? in
+            if let existing = st.streams[id] {
+                return existing
+            }
+            if id == 0 || ((id & 1) == 1) != peerOdd || st.closed {
+                return nil
+            }
+            var peerOpenCount = 0
+            for sid in st.streams.keys where ((sid & 1) == 1) == peerOdd {
+                peerOpenCount += 1
+            }
+            if peerOpenCount >= maxStreams {
+                return nil
+            }
+            let created = TsubasaStream(conn: self, id: id, addr: "", local: false, initialPeerWindow: st.peerWindow)
+            st.streams[id] = created
+            return created
+        }
     }
 
     private func allStreamsSnapshot() -> [TsubasaStream] {
         sharedLock.withLock { Array($0.streams.values) }
     }
 
-    // MARK: - ACK, RTT & RFC 9002 Loss Detection
+    // MARK: - Receiver Stripe Repair & Rebuild (`stripe.go:975-1119`)
 
-    private func onAck(_ f: StreamWireFrame, now: ContinuousClock.Instant, notifyByStream: inout [UInt64: @Sendable () -> Void]) {
-        guard !f.ranges.isEmpty else { return }
-        let largest = f.ranges[0].hi
-        let lowest = f.ranges[f.ranges.count - 1].lo
-        _ = reo.acked(ranges: f.ranges, now: now) { phase, bytes, copied in
-            self.cc.rollbackSpuriousLoss(phase: phase, bytes: bytes)
-            if !copied {
-                self.tailOnSpuriousLoss()
-            }
-            if self.lostCount > 0 {
-                self.lostCount &-= 1
-            }
+    private func onRepair(
+        _ f: StreamWireFrame,
+        now: ContinuousClock.Instant,
+        notifyByStream: inout [UInt64: @Sendable () -> Void]
+    ) {
+        let first = f.off
+        let span = f.max
+        let k = Int(f.id)
+        repairsIn &+= 1
+        if first != 0 && first < store.base {
+            repairsLate &+= 1
         }
+        if k < 1
+            || k > StreamStripeConstants.stripeMax
+            || span >= StreamStripeConstants.maxStripeSpan
+            || UInt64(k) > span &+ 1
+            || f.data.isEmpty
+            || first < store.base
+            || first == 0
+            || first > arr.top
+        {
+            return
+        }
+        let (idx, found) = findSet(first)
+        if (!found && first < recvNext()) || (found && sets[idx].whole) {
+            repairsLate &+= 1
+            reportWhole()
+            return
+        }
+        if !found && sets.count >= cfg.maxRecvSets {
+            return
+        }
+        let set = setOf(first)
+        if set.k == 0 {
+            set.span = span
+            set.k = k
+            set.e = f.data.count
+        }
+        if set.span != span || set.k != k || f.data.count != set.e || set.repairs.count >= 2 * k + 8 {
+            return
+        }
+        set.repairs.append(StreamRecvRepair(seed: f.seed, coded: f.data))
+        setTry(set, now: now, notifyByStream: &notifyByStream)
+    }
 
-        var newestAcked: SentPacket?
-        var ackedAny = false
-
-        var idx = unackedHead
-        while idx < unacked.count {
-            defer { idx += 1 }
-            guard let p = unacked[idx] else { continue }
-            if p.pn > largest { break }
-            if !StreamWireCodec.inRanges(f.ranges, pn: p.pn) {
-                if p.pn >= lowest {
-                    p.gapSeen = true
+    private func gather(_ set: StreamRecvSet) -> (have: [Data?]?, missing: Int) {
+        var have = [Data?](repeating: nil, count: set.k)
+        var missing = set.k
+        let endPN = set.first &+ set.span
+        var pn = set.first
+        while pn <= endPN {
+            if let sl = store.slot(pn), sl.got, sl.first == set.first, sl.index >= 0, sl.index < set.k, have[sl.index] == nil {
+                guard let b = sl.bytes else {
+                    return (nil, -1)
                 }
-                continue
+                have[sl.index] = b
+                missing -= 1
             }
-            unacked[idx] = nil
-            ackedAny = true
-            cc.fateOf(phase: p.phase, bytes: p.size, lost: false)
-            if !p.copied {
-                tailOnFate(lost: (p.gapSeen && p.repairedAt != nil) || p.rebuilt)
+            pn &+= 1
+        }
+        return (have, missing)
+    }
+
+    private func setsOnData(
+        first: UInt64,
+        now: ContinuousClock.Instant,
+        notifyByStream: inout [UInt64: @Sendable () -> Void]
+    ) {
+        let (idx, found) = findSet(first)
+        if found {
+            setTry(sets[idx], now: now, notifyByStream: &notifyByStream)
+        }
+    }
+
+    private func setTry(
+        _ set: StreamRecvSet,
+        now: ContinuousClock.Instant,
+        notifyByStream: inout [UInt64: @Sendable () -> Void]
+    ) {
+        guard set.k > 0, !set.whole else { return }
+        let (maybeHave, missing) = gather(set)
+        guard let have = maybeHave, missing >= 0 else { return }
+        if missing == 0 {
+            repairsOver &+= UInt64(set.repairs.count)
+            setWhole(set)
+            return
+        }
+        if set.repairs.count < 2 * missing {
+            return
+        }
+        var halves = [Data?](repeating: nil, count: 2 * set.k)
+        for (i, maybeBytes) in have.enumerated() {
+            if let b = maybeBytes {
+                let h = (b.count + 1) / 2
+                let s = b.startIndex
+                halves[2 * i] = Data(b[s..<s.advanced(by: h)])
+                halves[2 * i + 1] = Data(b[s.advanced(by: h)...])
             }
-            inflight -= p.size
-            delivered &+= UInt64(p.size)
+        }
+        var reps: [FECRepair] = []
+        reps.reserveCapacity(set.repairs.count)
+        for r in set.repairs {
+            reps.append(FECRepair(seed: r.seed, coded: r.coded))
+        }
+        guard let got = FECBlock.rebuild(have: halves, repairs: reps, e: set.e) else {
+            return
+        }
+        var rebuiltPackets: [Data] = []
+        rebuiltPackets.reserveCapacity(missing)
+        for i in 0..<set.k where have[i] == nil {
+            guard let h0 = got[2 * i], let h1 = got[2 * i + 1] else { return }
+            var full = Data(capacity: h0.count + h1.count)
+            full.append(h0)
+            full.append(h1)
+            rebuiltPackets.append(full)
+        }
+        repairsOver &+= UInt64(set.repairs.count - 2 * missing)
+        setWhole(set)
+        for pkt in rebuiltPackets {
+            onRebuilt(pkt, now: now, notifyByStream: &notifyByStream)
+        }
+    }
+
+    private func setWhole(_ set: StreamRecvSet) {
+        store.releaseStripeBytes(first: set.first, span: set.span)
+        set.whole = true
+        set.repairs.removeAll(keepingCapacity: false)
+        reportWhole()
+    }
+
+    private func reportWhole() {
+        tellWhole = StreamStripeConstants.reportRepeat
+        ackNow = true
+    }
+
+    private func reportsSent(now: ContinuousClock.Instant) {
+        guard tellWhole > 0 else { return }
+        tellWhole -= 1
+        if tellWhole > 0 && ackDue == nil {
+            ackDue = now + streamDurationFromSeconds(reportGapSeconds())
+        }
+    }
+
+    private func reportGapSeconds() -> Double {
+        let rtt = srtt > 0 ? srtt : cfg.initialRTTSeconds
+        return min(max(rtt / 16.0, 0.002), 0.020)
+    }
+
+    private func appendReport(into out: inout [UInt8], now: ContinuousClock.Instant) {
+        guard let topAt = arr.topAt, arr.top > 0 else { return }
+        _ = arr.settle(now: now)
+        let next = recvNext()
+        let delayUs = UInt64(max(0.0, durationSeconds(now - topAt) * 1_000_000.0))
+        setsBelow(next)
+
+        var named: [StreamHeldStripe] = []
+        var more = false
+        for set in sets where set.first <= arr.top {
+            if named.count >= StreamTallyConstants.maxStripesNamed {
+                more = true
+                break
+            }
+            named.append(
+                StreamHeldStripe(
+                    first: set.first,
+                    whole: set.whole,
+                    packets: set.got,
+                    repairs: set.repairs.count
+                )
+            )
+        }
+        let t = StreamTally(
+            largest: arr.top,
+            delay: delayUs,
+            settled: arr.settled,
+            next: min(next, arr.top &+ 1),
+            missing: arr.missing,
+            bytes: arr.bytes,
+            ahead: arr.ahead,
+            stripes: named,
+            more: more
+        )
+        StreamTallyCodec.appendTally(&out, t)
+    }
+
+    private func appendSeenIfAvailable(into out: inout [UInt8]) {
+        guard let arrivedFn = cfg.arrived else { return }
+        let (got, n) = arrivedFn()
+        if n < tunnelMarks[1].of || got < tunnelMarks[1].got {
+            tunnelMarks[0] = (0, 0)
+            tunnelMarks[1] = (0, 0)
+        } else if n - tunnelMarks[1].of >= UInt64(StreamStripeConstants.lossSpan) {
+            tunnelMarks[0] = tunnelMarks[1]
+            tunnelMarks[1] = (got, n)
+        }
+        let dn = n - tunnelMarks[0].of
+        let dg = got - tunnelMarks[0].got
+        if dn == 0 || dg > dn {
+            return
+        }
+        let m = min(dn, UInt64(StreamStripeConstants.lossSpan))
+        let lost = UInt64((Double(dn - dg) / Double(dn)) * Double(m) + 0.5)
+        StreamWireCodec.appendSeen(&out, lost: min(lost, m), of: m)
+    }
+
+    // MARK: - Sender Tally Settlement & Stripe Supply (`tally.go:320-513`, `stripe.go:284-757`)
+
+    private func sent(_ targetPN: UInt64) -> SentPacket? {
+        guard unackedHead < unacked.count else { return nil }
+        let firstPN = unacked[unackedHead].pn
+        guard targetPN >= firstPN else { return nil }
+        let off = targetPN - firstPN
+        let avail = UInt64(unacked.count - unackedHead)
+        guard off < avail else { return nil }
+        return unacked[unackedHead + Int(off)]
+    }
+
+    private func onTally(_ t: StreamTally, now: ContinuousClock.Instant) {
+        if t.largest > pn {
+            gone()
+            return
+        }
+        let was = far
+        if t.bytes < was.bytes || t.settled < was.settled || t.next < was.next || t.largest < was.largest {
+            return
+        }
+        far = StreamFarState(
+            largest: t.largest,
+            settled: t.settled,
+            next: t.next,
+            bytes: t.bytes,
+            ahead: t.ahead,
+            missing: t.missing
+        )
+        if t.bytes > was.bytes {
+            delivered = t.bytes
             deliveredAt = now
-            if newestAcked == nil || p.pn > newestAcked!.pn {
-                newestAcked = p
-            }
-            onFramesAcked(p, notifyByStream: &notifyByStream)
+            ptoCount = 0
         }
-        guard ackedAny else { return }
-
-        if !haveAcked || largest > largestAcked {
-            largestAcked = largest
-            haveAcked = true
-        }
-
         var rs = StreamBBR.RateSample()
-        if let newest = newestAcked {
-            if newest.pn == largest {
-                let rawSample = durationSeconds(now - newest.at)
-                let sample = rawSample > 0 ? rawSample : 0.000_001
-                updateRTT(sample: sample, ackDelay: Double(f.ackDelay) / 1_000_000.0)
-                rs.rtt = latestRTT
-            }
-            firstSentAt = newest.at
-            let sendInt = durationSeconds(newest.at - newest.firstSentAt)
-            let ackInt = durationSeconds(now - newest.deliveredAt)
+        if let p = sent(t.largest), t.largest > was.largest {
+            markHeard(p.mark)
+            let rawSample = durationSeconds(now - p.at)
+            let sample = rawSample > 0 ? rawSample : 0.000_001
+            updateRTT(sample: sample, ackDelay: Double(t.delay) / 1_000_000.0)
+            crRTT(sample)
+            rs.rtt = latestRTT
+            firstSentAt = p.at
+            let sendInt = durationSeconds(p.at - p.firstSentAt)
+            let ackInt = durationSeconds(now - p.deliveredAt)
             let interval = max(sendInt, ackInt)
             let floor = minRTT > 0 ? minRTT : 0.001
-            if interval >= floor / 2.0 && interval > 0 {
-                rs.rate = Double(delivered &- newest.delivered) / interval
+            if interval >= floor / 2.0 && interval > 0 && delivered > p.delivered {
+                rs.rate = Double(delivered - p.delivered) / interval
             }
-            rs.priorDelivered = newest.delivered
-            rs.appLimited = newest.appLimited
+            rs.priorDelivered = p.delivered
+            rs.appLimited = p.appLimited
         }
-
         if appLimitedUntil > 0 && delivered > appLimitedUntil {
             appLimitedUntil = 0
         }
-        ptoCount = 0
-        detectLost(now: now)
-        cc.onAck(now: now, delivered: delivered, rs: rs, inflight: inflight)
+        settle(t, was: was)
+        let aheadBytes = Int(min(t.ahead, UInt64(Int.max)))
+        inflight = max(listed - aheadBytes, 0)
+        stripesHeld(t, now: now)
+        if t.bytes > was.bytes || t.settled > was.settled {
+            cc.onAck(now: now, delivered: delivered, rs: rs, inflight: inflight)
+        }
+    }
+
+    private func settle(_ t: StreamTally, was: StreamFarState) {
+        var n = 0
+        var sentSum = 0
+        while unackedHead + n < unacked.count && unacked[unackedHead + n].pn < t.settled {
+            sentSum += unacked[unackedHead + n].size
+            n += 1
+        }
+        let missingDelta: Int64
+        if t.missing >= was.missing {
+            missingDelta = Int64(min(t.missing - was.missing, UInt64(Int64.max)))
+        } else {
+            spurious &+= (was.missing - t.missing)
+            missingDelta = 0
+        }
+        lostCount = t.missing
+        guard n > 0 else { return }
+
+        let nowSettled = t.bytes >= t.ahead ? (t.bytes - t.ahead) : 0
+        let wasSettled = was.bytes >= was.ahead ? (was.bytes - was.ahead) : 0
+        let arrived = Double(nowSettled) - Double(wasSettled)
+        let share = min(max(arrived / Double(max(sentSum, 1)), 0.0), 1.0)
+        for k in 0..<n {
+            let p = unacked[unackedHead + k]
+            let got = Double(p.size) * share
+            let lost = Double(p.size) - got
+            cc.fateOf(phase: p.phase, delivered: got, lost: lost)
+            cc.cycleFateOf(id: p.cycle, phase: p.phase, delivered: got, lost: lost)
+            crFate(p, delivered: got, lost: lost)
+        }
+        loss.fates(n: n, lost: Int(min(missingDelta, Int64(n))))
+        unackedHead += n
+        listed -= sentSum
+        settledBytes &+= UInt64(sentSum)
+        lostBytes = settledBytes - min(settledBytes, nowSettled)
         compactUnacked()
     }
+
+    private func compactUnacked() {
+        if unackedHead == unacked.count {
+            unacked.removeAll(keepingCapacity: true)
+            unackedHead = 0
+        } else if unackedHead >= 512 && unackedHead >= unacked.count - unackedHead {
+            unacked.removeFirst(unackedHead)
+            unackedHead = 0
+        }
+    }
+
+    private func stripesHeld(_ t: StreamTally, now: ContinuousClock.Instant) {
+        let named = t.stripes
+        var namedIdx = 0
+        let lastNamed = named.last?.first ?? 0
+        let limit = max(t.settled, t.next)
+
+        for s in stripes {
+            if s.first >= limit && s.first > lastNamed {
+                break
+            }
+            if s.done {
+                continue
+            }
+            while namedIdx < named.count && named[namedIdx].first < s.first {
+                namedIdx += 1
+            }
+            while s.heard < s.members.count && s.members[s.heard].pn < t.next {
+                memberIn(s.members[s.heard])
+                s.heard += 1
+            }
+            if s.closed && s.first &+ s.span < t.next {
+                stripeWhole(s)
+            } else if namedIdx < named.count && named[namedIdx].first == s.first {
+                let entry = named[namedIdx]
+                if entry.whole {
+                    if s.closed {
+                        stripeWhole(s)
+                    }
+                } else {
+                    stripeCount(s, packets: entry.packets, repairs: entry.repairs, settled: t.settled)
+                }
+            } else if s.first < t.settled && (!t.more || s.first < lastNamed) {
+                var lo = 0
+                var hi = s.members.count
+                while lo < hi {
+                    let mid = (lo + hi) >> 1
+                    if s.members[mid].pn >= t.next {
+                        hi = mid
+                    } else {
+                        lo = mid + 1
+                    }
+                }
+                stripeCount(s, packets: lo, repairs: 0, settled: t.settled)
+            }
+        }
+
+        if t.more, let oldestNamed = t.stripes.first {
+            stripesReview(now: now)
+            if oldestNamed.first < watermark(pn: pn &+ 1) {
+                pingDue = true
+            }
+        }
+    }
+
+    private func stripeCount(_ s: SenderStripe, packets: Int, repairs: Int, settled: UInt64) {
+        s.got = min(packets, s.k)
+        s.repGot = repairs
+
+        var loM = 0
+        var hiM = s.members.count
+        while loM < hiM {
+            let mid = (loM + hiM) >> 1
+            if s.members[mid].pn >= settled {
+                hiM = mid
+            } else {
+                loM = mid + 1
+            }
+        }
+        s.fly = s.members.count - loM
+
+        var loR = 0
+        var hiR = s.reps.count
+        while loR < hiR {
+            let mid = (loR + hiR) >> 1
+            if s.reps[mid].pn >= settled {
+                hiR = mid
+            } else {
+                loR = mid + 1
+            }
+        }
+        s.repFly = s.reps.count - loR
+        touch(s)
+    }
+
+    private func stripeWhole(_ s: SenderStripe) {
+        for p in s.members {
+            memberIn(p)
+        }
+        s.got = s.k
+        s.fly = 0
+        touch(s)
+    }
+
+    private func memberIn(_ p: SentPacket) {
+        guard !p.isIn else { return }
+        p.isIn = true
+        onFramesAcked(p)
+    }
+
+    private func onFramesAcked(_ p: SentPacket) {
+        for f in p.frames {
+            switch f.type {
+            case .stream:
+                if let s = existingStream(for: f.id) {
+                    let doneNow = s.withLock { () -> Bool in
+                        s.unackedBytes = s.unackedBytes >= f.len ? (s.unackedBytes - f.len) : 0
+                        if f.fin {
+                            s.finAcked = true
+                        }
+                        return s.finAcked && s.unackedBytes == 0 && s.writeClosed
+                    }
+                    if doneNow { needReap = true }
+                }
+            case .open:
+                if let s = existingStream(for: f.id) {
+                    s.withLock { s.openAcked = true }
+                }
+            case .reset:
+                if let s = existingStream(for: f.id) {
+                    s.withLock { s.resetAcked = true }
+                    needReap = true
+                }
+            default:
+                break
+            }
+        }
+    }
+
+    private func sizing() -> StreamLossShare {
+        if told.seen > loss.seen {
+            return told
+        }
+        if loss.seen == 0, let arrivedFn = cfg.arrived {
+            let (got, n) = arrivedFn()
+            if n >= UInt64(StreamStripeConstants.lossRecent) && got < n {
+                standIn = StreamLossShare(
+                    share: Double(n - got) / Double(n),
+                    seen: StreamStripeConstants.lossHint
+                )
+                return standIn
+            }
+        }
+        return loss
+    }
+
+    private func watermark(pn nextPN: UInt64) -> UInt64 {
+        var drop = 0
+        while drop < stripes.count && stripes[drop].done {
+            drop += 1
+        }
+        if drop > 0 {
+            stripes.removeFirst(drop)
+        }
+        return stripes.first?.first ?? nextPN
+    }
+
+    private func markHeard(_ w: UInt64) {
+        if w > peerMark {
+            peerMark = w
+        }
+    }
+
+    private func markTimer(now: ContinuousClock.Instant) {
+        guard let due = markDue, now >= due else { return }
+        markDue = nil
+        // 0 Hz Idle Power Redline: emit at most ONE watermark PING per `lastMember` burst,
+        // after which `markDue` remains nil and the connection timer parks at `.distantFuture`.
+        if live == 0 && peerMark <= lastMember && markPingedMember < lastMember {
+            markPingedMember = lastMember
+            pingDue = true
+        }
+    }
+
+    private func stripeFor(pn curPN: UInt64, now: ContinuousClock.Instant) -> (stripe: SenderStripe?, index: Int) {
+        var s = openStripe
+        if let active = s, (curPN - active.first >= StreamStripeConstants.maxStripeSpan || active.members.count >= StreamStripeConstants.stripeMax) {
+            stripeClose(active, now: now, conf: aheadConf())
+            s = nil
+        }
+        guard let active = s else {
+            return (nil, 0)
+        }
+        return (active, active.members.count)
+    }
+
+    private static func memberInfo(_ frames: [SentFrame]) -> (isMember: Bool, must: Bool) {
+        var isM = false
+        var mustArrive = false
+        for f in frames where f.type != .ping {
+            isM = true
+            if f.type != .datagram {
+                mustArrive = true
+            }
+        }
+        return (isM, mustArrive)
+    }
+
+    private func stripeAdd(_ existing: SenderStripe?, packet p: SentPacket, ownBytes: Data, must: Bool) {
+        let s: SenderStripe
+        if let existing {
+            s = existing
+        } else {
+            let created = SenderStripe(first: p.pn)
+            stripes.append(created)
+            openStripe = created
+            live += 1
+            s = created
+        }
+        lastMember = p.pn
+        p.stripe = s
+        p.ownBytes = ownBytes
+        p.must = must
+        s.members.append(p)
+        s.k = s.members.count
+        s.span = p.pn - s.first
+        s.size += ownBytes.count
+        s.fly += 1
+        if must {
+            s.must += 1
+        }
+        if burstLeft > 0 {
+            s.burstRate = burstRate
+        }
+        quietDue = nil
+        quietDone = false
+    }
+
+    private func stripeSize() -> Int {
+        min(max(cc.bdp() / cc.mss, StreamStripeConstants.stripeMin), StreamStripeConstants.stripeMax)
+    }
+
+    private func stripeFull(now: ContinuousClock.Instant) {
+        if let s = openStripe, (s.members.count >= stripeSize() || (pn &+ 1) - s.first >= StreamStripeConstants.maxStripeSpan) {
+            stripeClose(s, now: now, conf: aheadConf())
+        }
+    }
+
+    private func aheadConf() -> Double {
+        appLimitedUntil > 0 ? StreamStripeConstants.sure : StreamStripeConstants.bulk
+    }
+
+    private func stripeClose(_ s: SenderStripe, now: ContinuousClock.Instant, conf: Double) {
+        guard !s.closed else { return }
+        s.closed = true
+        stripesClosed &+= 1
+        stripePackets &+= UInt64(s.members.count)
+        if openStripe === s {
+            openStripe = nil
+        }
+        if conf > 0 {
+            stripeAhead(s, conf: conf)
+        }
+        touch(s)
+    }
+
+    private func stripeAhead(_ s: SenderStripe, conf: Double) {
+        guard cfg.tailRepair, !s.done, s.got < s.k else { return }
+        stripeAim(s, conf: conf, ahead: true)
+    }
+
+    private func stripeAim(_ s: SenderStripe, conf: Double, ahead: Bool) {
+        if conf > s.aim {
+            s.aim = conf
+            s.ahead = s.ahead || ahead
+        } else if !ahead || s.ahead {
+            return
+        } else {
+            s.ahead = true
+        }
+        stripeQueue(s)
+    }
+
+    private func stripeQueue(_ s: SenderStripe) {
+        guard !s.queued, !s.done else { return }
+        s.queued = true
+        var lo = 0
+        var hi = supply.count
+        while lo < hi {
+            let mid = (lo + hi) >> 1
+            if supply[mid].first > s.first {
+                hi = mid
+            } else {
+                lo = mid + 1
+            }
+        }
+        supply.insert(s, at: lo)
+    }
+
+    private func stripeWants(_ s: SenderStripe) -> Bool {
+        if s.done {
+            return false
+        }
+        if s.poke > 0 {
+            return true
+        }
+        if s.aim > 0 && s.repFly < 4 * s.members.count + 8 {
+            let srcs = s.ahead ? s.fly : 0
+            var p = sizing().sized(margin: s.tail || s.size <= StreamStripeConstants.smallBytes)
+            if s.aim < StreamStripeConstants.sure && cc.fateRuns > 0 {
+                p = min(p, cc.lossDown)
+            }
+            if StreamStripeMath.covered(p: p, need: s.need(), srcs: srcs, reps: s.repFly) < s.aim {
+                return true
+            }
+        }
+        s.aim = 0
+        s.ahead = false
+        return false
+    }
+
+    private func touch(_ s: SenderStripe) {
+        if !s.touched && !s.done {
+            s.touched = true
+            touchedStripes.append(s)
+        }
+    }
+
+    private func stripesReview(now: ContinuousClock.Instant) {
+        var i = 0
+        while i < touchedStripes.count {
+            let s = touchedStripes[i]
+            s.touched = false
+            stripeReview(s, now: now)
+            i += 1
+        }
+        touchedStripes.removeAll(keepingCapacity: true)
+    }
+
+    private func stripeReview(_ s: SenderStripe, now: ContinuousClock.Instant) {
+        if s.done {
+            return
+        }
+        if s.settled() {
+            if s.missing() == 0 {
+                for p in s.members {
+                    memberIn(p)
+                }
+            }
+            stripeDone(s)
+            if live == 0 && peerMark <= lastMember && markPingedMember < lastMember {
+                markDue = now + streamDurationFromSeconds(StreamStripeConstants.markDelaySec)
+            }
+            return
+        }
+        if s.must == 0 || s.missing() == 0 {
+            return
+        }
+        if !s.closed {
+            stripeClose(s, now: now, conf: 0)
+        }
+        let need = s.need()
+        if need <= 0 {
+            if s.repFly == 0 && s.fly == 0 && s.aim == 0 && s.poke == 0 {
+                s.poke = 1
+                stripeQueue(s)
+            }
+            return
+        }
+        let conf = s.sureConfidence()
+        if s.aim < conf
+            && StreamStripeMath.covered(p: sizing().sized(margin: false), need: need, srcs: 0, reps: s.repFly) < (1.0 - conf)
+        {
+            stripeAim(s, conf: conf, ahead: false)
+        }
+    }
+
+    private func stripeDone(_ s: SenderStripe) {
+        s.done = true
+        live -= 1
+        s.aim = 0
+        s.poke = 0
+        for p in s.members {
+            p.ownBytes = nil
+        }
+        s.members.removeAll(keepingCapacity: false)
+        s.reps.removeAll(keepingCapacity: false)
+        s.block = nil
+    }
+
+    private func stripeOwing() -> SenderStripe? {
+        while let s = supply.first {
+            if stripeWants(s) {
+                return s
+            }
+            s.queued = false
+            supply.removeFirst()
+            touch(s)
+        }
+        return nil
+    }
+
+    private func stripeProbe(now: ContinuousClock.Instant) -> SenderStripe? {
+        for s in stripes {
+            if s.done || s.must == 0 || s.got == s.k {
+                continue
+            }
+            if !s.closed {
+                stripeClose(s, now: now, conf: 0)
+            }
+            if s.poke == 0 {
+                s.poke = 4
+                let p = sizing().sized(margin: true)
+                let target = s.sureConfidence()
+                while s.poke < 16 && StreamStripeMath.covered(p: p, need: 2, srcs: 0, reps: s.poke) < target {
+                    s.poke += 1
+                }
+            }
+            stripeQueue(s)
+            return s
+        }
+        return nil
+    }
+
+    private func stripeRepair(_ s: SenderStripe) -> (seed: UInt32, coded: Data) {
+        if s.block == nil {
+            var sources: [Data] = []
+            sources.reserveCapacity(2 * s.members.count)
+            for p in s.members {
+                let b = p.ownBytes ?? Data()
+                let h = (b.count + 1) / 2
+                let start = b.startIndex
+                sources.append(Data(b[start..<start.advanced(by: h)]))
+                sources.append(Data(b[start.advanced(by: h)...]))
+            }
+            s.block = FECBlock(sources: sources)
+            for p in s.members {
+                p.ownBytes = nil
+            }
+            repairedStripes &+= 1
+        }
+        let result = s.block!.repair(s.nextR)
+        s.nextR += 1
+        return result
+    }
+
+    private func quiet(now: ContinuousClock.Instant, held: Bool) {
+        if quietDone || stripes.isEmpty {
+            return
+        }
+        if quietDue == nil {
+            quietDue = now + streamDurationFromSeconds(StreamStripeConstants.stripeQuietSec)
+            quietHeld = held
+        } else if !held {
+            quietHeld = false
+        }
+    }
+
+    private func quietTimer(now: ContinuousClock.Instant) {
+        guard let due = quietDue, now >= due else { return }
+        quietDue = nil
+        quietDone = true
+        let wasOpen = openStripe
+        if let open = wasOpen {
+            stripeClose(open, now: now, conf: 0)
+        }
+        if quietHeld {
+            if let open = wasOpen {
+                stripeAhead(open, conf: aheadConf())
+                open.tail = true
+            }
+            return
+        }
+        for s in stripes where !s.done && s.closed {
+            stripeAhead(s, conf: s.sureConfidence())
+            s.tail = true
+            touch(s)
+        }
+    }
+
+    // MARK: - Careful Resume (`resume.go`)
+
+    private func crCheck(now: ContinuousClock.Instant) {
+        switch cr.state {
+        case .recon:
+            guard minRTT > 0,
+                  backlog > UInt64(cc.initCwnd),
+                  cr.hint.bandwidth > Double(cc.initCwnd) / minRTT else { return }
+            let lo = cr.hint.minRTTSeconds * 0.5
+            let hi = cr.hint.minRTTSeconds * 2.0
+            if minRTT < lo || minRTT > hi {
+                cr.state = .done
+                return
+            }
+            cc.jump(hint: cr.hint, rttSeconds: minRTT, now: now)
+            cr.state = .unvalidated
+            cr.until = now + streamDurationFromSeconds(minRTT)
+            cr.jumpedAt = now
+        case .unvalidated:
+            if now >= cr.until {
+                cr.state = .validating
+                cr.lastPN = pn
+            }
+        default:
+            break
+        }
+    }
+
+    private func crPhaseNow(limited: Bool) -> UInt8 {
+        if cr.state == .unvalidated {
+            return StreamBBR.crPhase
+        }
+        return cc.phase(appLimited: limited)
+    }
+
+    private func crFate(_ p: SentPacket, delivered: Double, lost: Double) {
+        guard p.phase == StreamBBR.crPhase else { return }
+        cr.fate.lost += lost
+        cr.fate.delivered += delivered
+        let total = cr.fate.lost + cr.fate.delivered
+        guard cr.state == .validating, total >= cr.sent - 0.5, total > 0 else { return }
+        let lossShare = cr.fate.lost / total
+        let queue = minRTT > 0 && cr.maxRTT > (minRTT * 1.5 + 0.010)
+        let usual = max(cr.hint.loss, cr.hint.seen)
+        if lossShare > usual + max(0.05, usual / 2.0) || queue {
+            let dur = max(durationSeconds(cr.until - cr.jumpedAt), minRTT, 0.001)
+            cc.retreat(rate: 0.5 * cr.fate.delivered / dur)
+        } else {
+            cc.resumeStartup(ceiling: 0)
+        }
+        cr.state = .done
+    }
+
+    private func crRTT(_ rtt: Double) {
+        if cr.state == .unvalidated || cr.state == .validating {
+            cr.maxRTT = max(cr.maxRTT, rtt)
+        }
+    }
+
+    // MARK: - RTT, PTO & Zero-Hz Sleep Scheduling
 
     private func updateRTT(sample: Double, ackDelay rawDelay: Double) {
         guard sample > 0 else { return }
@@ -1260,137 +2708,6 @@ public final class StreamConn: @unchecked Sendable {
         let diff = abs(srtt - adj)
         rttvar = (3.0 * rttvar + diff) / 4.0
         srtt = (7.0 * srtt + adj) / 8.0
-    }
-
-    private func onFramesAcked(_ p: SentPacket, notifyByStream: inout [UInt64: @Sendable () -> Void]) {
-        for f in p.frames {
-            switch f.type {
-            case .stream:
-                if let s = stream(for: f.id) {
-                    let obs = s.withLock { () -> (@Sendable () -> Void)? in
-                        s.acked.add(f.off, f.off &+ f.len)
-                        s.retx.remove(f.off, f.off &+ f.len)
-                        if f.fin {
-                            s.finAcked = true
-                        }
-                        return s.releaseAckedLocked()
-                    }
-                    if let obs { notifyByStream[f.id] = obs }
-                }
-            case .open:
-                if let s = stream(for: f.id) {
-                    s.withLock { s.openAcked = true }
-                }
-            case .reset:
-                if let s = stream(for: f.id) {
-                    s.withLock { s.resetAcked = true }
-                }
-            default:
-                break
-            }
-        }
-    }
-
-    private func detectLost(now: ContinuousClock.Instant) {
-        lossTime = nil
-        guard haveAcked else { return }
-        let rtt = max(latestRTT, srtt)
-        let delaySec = max(0.001, rtt * 9.0 / 8.0 + reo.extraSeconds(minRTT: minRTT))
-        reo.decay(now: now, srtt: srtt)
-
-        var idx = unackedHead
-        while idx < unacked.count {
-            defer { idx += 1 }
-            guard let p = unacked[idx] else { continue }
-            if p.pn > largestAcked { break }
-
-            var ref = p.at
-            var countOK = reo.countRule
-            if let repAt = p.repairedAt {
-                ref = repAt + durationFromSeconds(Double(Self.rebuiltRepeat) * copyGapSeconds())
-                countOK = false
-            }
-            if let lca = p.lastCopyAt, lca > ref {
-                ref = lca
-                countOK = false
-            }
-            let age = durationSeconds(now - ref)
-            if (countOK && largestAcked >= p.pn &+ Self.packetThresh) || age >= delaySec {
-                unacked[idx] = nil
-                inflight -= p.size
-                cc.fateOf(phase: p.phase, bytes: p.size, lost: true)
-                if !p.copied {
-                    tailOnFate(lost: true)
-                }
-                lostCount &+= 1
-                reo.declared(pn: p.pn, repairable: p.repairedAt != nil, phase: p.phase, bytes: p.size, copied: p.copied)
-                onLost(p)
-                continue
-            }
-            let due = ref + durationFromSeconds(delaySec)
-            if lossTime == nil || due < lossTime! {
-                lossTime = due
-            }
-            if ref == p.at {
-                break
-            }
-        }
-    }
-
-    private func onLost(_ p: SentPacket) {
-        for f in p.frames {
-            switch f.type {
-            case .stream:
-                if let s = stream(for: f.id) {
-                    s.withLock {
-                        guard !s.resetSent && !s.resetRecv else { return }
-                        s.retx.add(f.off, f.off &+ f.len)
-                        s.retxTries[f.off] = min(f.tries &+ 1, Self.maxCopies)
-                        s.retx.trimBelow(s.sendBase)
-                        for a in s.acked.overlapping(f.off, f.off &+ f.len) {
-                            s.retx.remove(a.start, a.end)
-                        }
-                        if f.fin && !s.finAcked {
-                            s.finSent = false
-                        }
-                    }
-                }
-            case .open:
-                if let s = stream(for: f.id) {
-                    s.withLock {
-                        if !s.openAcked {
-                            s.openSent = false
-                        }
-                    }
-                }
-            case .maxData, .reset:
-                ctrl.append(CtrlFrame(type: f.type, id: f.id, max: f.max, code: f.code))
-            case .ackFreq:
-                if f.id == afSeq {
-                    ctrl.append(CtrlFrame(type: .ackFreq, id: f.id, max: f.max, off: f.off))
-                }
-            default:
-                break
-            }
-        }
-    }
-
-    private func compactUnacked() {
-        while unackedHead < unacked.count && unacked[unackedHead] == nil {
-            unackedHead += 1
-        }
-        if unackedHead > 0 && unackedHead >= unacked.count - unackedHead {
-            unacked.removeFirst(unackedHead)
-            unackedHead = 0
-        }
-    }
-
-    // MARK: - Timers & Zero-Hz Sleep Scheduling
-
-    private func ptoFrom() -> ContinuousClock.Instant? {
-        guard let le = lastEliciting else { return nil }
-        if let ts = tailSentAt, ts > le { return ts }
-        return le
     }
 
     private func ptoSeconds() -> Double {
@@ -1416,11 +2733,7 @@ public final class StreamConn: @unchecked Sendable {
         if keepsAlive() && !pingDue && durationSeconds(now - lastSendAt) >= cfg.keepaliveSeconds {
             pingDue = true
         }
-        if let lt = lossTime, now >= lt {
-            detectLost(now: now)
-            compactUnacked()
-        }
-        if inflight > 0, let from = ptoFrom(), durationSeconds(now - from) >= ptoSeconds() {
+        if inflight > 0, let le = lastEliciting, durationSeconds(now - le) >= ptoSeconds() {
             ptoCount = min(ptoCount + 1, 10)
             ptoTotal &+= 1
             probesDue = Self.maxPTOProbes
@@ -1429,10 +2742,11 @@ public final class StreamConn: @unchecked Sendable {
         if let ad = ackDue, now >= ad {
             ackNow = true
         }
-        let mp = cfg.maxPacket()
-        if mp >= Self.minPacketBytes {
-            tailOnTimer(now: now, maxPacket: mp)
+        if let sd = arr.settleDue(), now >= sd, arr.settle(now: now) {
+            ackNow = true
         }
+        quietTimer(now: now)
+        markTimer(now: now)
     }
 
     private func rescheduleTimer(now: ContinuousClock.Instant) {
@@ -1445,64 +2759,87 @@ public final class StreamConn: @unchecked Sendable {
             }
         }
         consider(ackDue)
-        consider(lossTime)
+        consider(arr.settleDue())
         if cfg.idleTimeoutSeconds > 0 {
-            consider(lastRecv + durationFromSeconds(cfg.idleTimeoutSeconds + 0.005))
+            consider(lastRecv + streamDurationFromSeconds(cfg.idleTimeoutSeconds + 0.005))
         }
         if keepsAlive() {
-            consider(lastSendAt + durationFromSeconds(cfg.keepaliveSeconds))
+            consider(lastSendAt + streamDurationFromSeconds(cfg.keepaliveSeconds))
         }
-        consider(tailDue)
-        if let firstCopy = laterCopies.first {
-            consider(firstCopy.at)
-        }
-        if inflight > 0, let from = ptoFrom() {
-            consider(from + durationFromSeconds(ptoSeconds()))
+        consider(quietDue)
+        consider(markDue)
+        if inflight > 0, let le = lastEliciting {
+            consider(le + streamDurationFromSeconds(ptoSeconds()))
         }
         let mp = cfg.maxPacket()
-        if wantSend() && inflight + mp <= cc.cwnd() {
-            consider(nextSend - durationFromSeconds(Self.pacingQuantumSec))
+        if wantSend() && windowOpen(size: mp) {
+            consider(paceWake())
         }
 
         guard let target = next else {
-            // Truly 0 Hz when idle with no timeouts armed
+            // Truly 0 Hz (.distantFuture) once stripes are whole, markDelay completed, and no streams remain open.
             if !armedTimerDisarmed {
                 timer.schedule(deadline: .distantFuture)
                 armedTimerDisarmed = true
                 armedTimerTarget = nil
+                sharedLock.withLock { $0.timerDisarmed = true }
             }
             return
         }
         var waitSec = max(0.0, durationSeconds(target - now))
         if mp < Self.minPacketBytes && waitSec < Self.noPacketPollSec {
-            // Underlying link is momentarily unavailable: poll gently at 20ms instead of busy-spinning.
             waitSec = Self.noPacketPollSec
         }
-        let effectiveTarget = now + durationFromSeconds(waitSec)
+        let effectiveTarget = now + streamDurationFromSeconds(waitSec)
         if !armedTimerDisarmed, let prev = armedTimerTarget {
             let delta = durationSeconds(effectiveTarget - prev)
             if waitSec > 1.0 {
                 if abs(delta) < 0.5 { return }
             } else {
-                // Skip redundant kevent timer reschedules when deadline hasn't moved significantly earlier
-                // and stays within 1ms of the already-armed wakeup.
                 if delta >= -0.0005 && delta <= 0.001 { return }
             }
         }
         let waitNs = Int(min(waitSec, 3600.0) * 1_000_000_000.0)
-        // Use tighter leeway for active RTT/pacing (<50ms), relaxed leeway for idle keepalive/timeout
         let leeway: DispatchTimeInterval = waitSec > 1.0 ? .milliseconds(250) : .microseconds(250)
         timer.schedule(deadline: .now() + .nanoseconds(waitNs), leeway: leeway)
+        if armedTimerDisarmed {
+            sharedLock.withLock { $0.timerDisarmed = false }
+        }
         armedTimerDisarmed = false
         armedTimerTarget = effectiveTarget
     }
 
-    // MARK: - Sending, Pacing & Dynamic ACKFREQ / MAXDATA
+    // MARK: - Sending, 1ms Pacing Quantum Batching & `windowStep = 8` Refills
+
+    @inline(__always)
+    private func paceMaySend(now: ContinuousClock.Instant) -> Bool {
+        durationSeconds(nextSend - now) <= 2.0 * Self.pacingQuantumSec
+    }
+
+    @inline(__always)
+    private func paceWake() -> ContinuousClock.Instant {
+        nextSend - streamDurationFromSeconds(Self.pacingQuantumSec)
+    }
+
+    private func windowOpen(size: Int) -> Bool {
+        var w = cc.cwnd()
+        if let first = supply.first, first.tail, cc.mode != .probeRTT {
+            w *= 2
+        }
+        return inflight + size <= w
+    }
 
     private func hasUnsent() -> Bool {
+        if !supply.isEmpty {
+            return true
+        }
+        let hasDg = sharedLock.withLock { !$0.dgOut.isEmpty }
+        if hasDg {
+            return true
+        }
         for s in allStreamsSnapshot() {
             let u = s.withLock {
-                !s.resetSent && !s.resetRecv && (s.sendNext < s.finOffLocked() || !s.retx.isEmpty)
+                !s.resetSent && !s.resetRecv && s.sendNext < s.finOffLocked()
             }
             if u { return true }
         }
@@ -1510,7 +2847,13 @@ public final class StreamConn: @unchecked Sendable {
     }
 
     private func wantSend() -> Bool {
-        if !ctrl.isEmpty || probesDue > 0 || pingDue { return true }
+        if !ctrl.isEmpty || probesDue > 0 || pingDue || !supply.isEmpty {
+            return true
+        }
+        let hasDg = sharedLock.withLock { !$0.dgOut.isEmpty }
+        if hasDg {
+            return true
+        }
         let connCredit = connPeerMax > connSent
         for s in allStreamsSnapshot() {
             let w = s.withLock { s.hasSendableLocked(connCredit: connCredit) }
@@ -1533,11 +2876,14 @@ public final class StreamConn: @unchecked Sendable {
         ctrl.append(CtrlFrame(type: .ackFreq, id: afSeq, max: UInt64(every), off: UInt64(delay * 1_000_000.0)))
     }
 
-    private func queueWindowUpdates() {
+    private func queueWindowUpdates(now: ContinuousClock.Instant) {
         backlog = 0
+        let rtt = srtt > 0 ? srtt : cfg.initialRTTSeconds
+        let mp = max(1200, cfg.maxPacket())
         let ss = allStreamsSnapshot()
         var consumedSum: UInt64 = 0
         var resets: [(TsubasaStream, UInt8)] = []
+
         for s in ss {
             s.withLock {
                 if s.wantReset && !s.resetSent {
@@ -1545,22 +2891,31 @@ public final class StreamConn: @unchecked Sendable {
                 }
                 consumedSum &+= s.consumedTotalLocked()
                 if !s.resetSent && !s.resetRecv {
-                    backlog &+= (s.finOffLocked() &- s.sendNext) &+ s.retx.totalSize
+                    backlog &+= (s.finOffLocked() &- s.sendNext)
                 }
-                if !s.finRecv && !s.resetRecv && !s.resetSent {
-                    let c = s.consumedTotalLocked()
-                    if s.recvMax &- c < cfg.streamWindow / 2 {
-                        s.recvMax = c &+ cfg.streamWindow
-                        ctrl.append(CtrlFrame(type: .maxData, id: s.id, max: s.recvMax))
-                    }
+                s.readerPaceLocked(now: now, rttSeconds: rtt)
+                let win = s.windowLocked(maxPacket: mp)
+                let limit = s.recvLimitLocked(maxPacket: mp)
+                if !s.finRecv && !s.resetRecv && !s.resetSent && limit >= s.recvMax &+ win / Self.windowStep {
+                    s.recvMax = limit
+                    ctrl.append(CtrlFrame(type: .maxData, id: s.id, max: s.recvMax))
                 }
             }
         }
         for (s, code) in resets {
             resetStream(s, code: code)
         }
+        let dgBytes: UInt64 = sharedLock.withLock { st in
+            var sum: UInt64 = 0
+            for d in st.dgOut {
+                sum &+= UInt64(d.payload.count)
+            }
+            return sum
+        }
+        backlog &+= dgBytes
+
         connConsumed = connConsumedBase &+ consumedSum
-        if connRecvMax &- connConsumed < cfg.connWindow / 2 {
+        if connConsumed &+ cfg.connWindow >= connRecvMax &+ cfg.connWindow / Self.windowStep {
             connRecvMax = connConsumed &+ cfg.connWindow
             ctrl.append(CtrlFrame(type: .maxData, id: 0, max: connRecvMax))
         }
@@ -1568,36 +2923,47 @@ public final class StreamConn: @unchecked Sendable {
 
     private func sendAll(now initialNow: ContinuousClock.Instant) {
         var now = initialNow
-        sendCopies(now: now)
-        queueWindowUpdates()
+        queueWindowUpdates(now: now)
         queueAckFrequency()
+        defer {
+            flushOutq()
+            wakeWriters()
+        }
+        crCheck(now: now)
+        stripesReview(now: now)
 
         if backlog == 0 && inflight > 0 {
-            tailOnIdle(now: now)
+            quiet(now: now, held: false)
         }
         if inflight == 0 && backlog > 0 && backlog <= UInt64(Self.maxShortBurst) && burstLeft <= 0 {
             let rtt = srtt > 0 ? srtt : cfg.initialRTTSeconds
             burstLeft = Int(backlog)
             burstRate = Double(backlog) / max(0.001, rtt / 4.0)
         }
+        let maxPkt = max(Self.minPacketBytes, cfg.maxPacket())
+        let waiting = backlog &+ UInt64(supply.count) &* UInt64(maxPkt)
         let bdp = cc.bdp()
-        if (cc.bandwidth > 0 && UInt64(inflight) &+ backlog < UInt64(bdp))
-            || (cc.bandwidth == 0 && backlog < UInt64(cfg.maxPacket()) && inflight < cc.cwnd())
+        if (cc.bandwidth > 0 && UInt64(inflight) &+ waiting < UInt64(bdp))
+            || (cc.bandwidth == 0 && waiting < UInt64(maxPkt) && inflight < cc.cwnd())
         {
-            appLimitedUntil = max(appLimitedUntil, delivered &+ UInt64(inflight) &+ backlog &+ 1)
+            appLimitedUntil = max(appLimitedUntil, delivered &+ UInt64(inflight) &+ waiting &+ 1)
         }
 
         for _ in 0..<1024 {
             let mp = cfg.maxPacket()
-            if mp < Self.minPacketBytes { return }
+            if mp < Self.minPacketBytes {
+                return
+            }
             let probe = probesDue > 0
-            let cwndOK = inflight + mp <= cc.cwnd()
-            if !probe && !(cwndOK && durationSeconds(nextSend - now) <= Self.pacingQuantumSec) {
+            let cwndOK = windowOpen(size: mp)
+            if !probe && !(cwndOK && paceMaySend(now: now)) {
                 if ackNow {
                     _ = sendPacket(now: now, maxPacket: mp, withData: false)
                 }
                 if !wantSend() {
-                    tailOnIdle(now: now)
+                    quiet(now: now, held: false)
+                } else if !cwndOK {
+                    quiet(now: now, held: true)
                 }
                 return
             }
@@ -1605,7 +2971,7 @@ public final class StreamConn: @unchecked Sendable {
             if !sent {
                 if cwndOK && !hasUnsent() {
                     appLimitedUntil = delivered &+ UInt64(inflight) &+ 1
-                    tailOnIdle(now: now)
+                    quiet(now: now, held: false)
                 }
                 return
             }
@@ -1619,47 +2985,106 @@ public final class StreamConn: @unchecked Sendable {
         }
     }
 
-    private func sendPacket(now: ContinuousClock.Instant, maxPacket: Int, withData: Bool) -> (sent: Bool, eliciting: Bool) {
+    private func datagramHead() -> Int {
+        sharedLock.withLock { st -> Int in
+            guard let first = st.dgOut.first else { return 0 }
+            return 1 + StreamWireCodec.uvLen(first.stream.id) + StreamWireCodec.uvLen(UInt64(first.payload.count)) + first.payload.count
+        }
+    }
+
+    private func sendPacket(
+        now: ContinuousClock.Instant,
+        maxPacket: Int,
+        withData initialWithData: Bool
+    ) -> (sent: Bool, eliciting: Bool) {
+        var withData = initialWithData
+        stripeFull(now: now)
         pn &+= 1
         let curPN = pn
         newData = false
+        let mark = watermark(pn: curPN)
+        headLen = StreamWireCodec.uvLen(curPN) + StreamWireCodec.uvLen(curPN - mark)
 
-        var b: [UInt8] = []
-        b.reserveCapacity(maxPacket)
-        StreamWireCodec.appendUvarint(&b, curPN)
+        var rep: SenderStripe? = nil
+        var seed: UInt32 = 0
+        var sym = Data()
+        if withData {
+            rep = stripeOwing()
+            if rep == nil && probesDue > 0 {
+                rep = stripeProbe(now: now)
+            }
+            if let r = rep {
+                (seed, sym) = stripeRepair(r)
+            }
+        }
 
+        let needDgRoom = (withData && rep == nil) ? datagramHead() : 0
+        func beforeLen(_ reportBytes: Int) -> Int {
+            1 + StreamWireCodec.uvLen(UInt64(reportBytes)) + reportBytes + headLen
+        }
+
+        var reports: [UInt8] = []
         var hasAck = false
         let ackRides = !ackNow
-        if ackNow || (ackDue != nil && withData) {
-            let ranges = recvd.ackRanges(maxCount: Self.maxAckRanges)
-            if !ranges.isEmpty {
-                // Rebuilt reports MUST precede ACK so peer marks packets rebuilt before processing ACK
-                for r in rebuiltReports {
-                    StreamWireCodec.appendRebuilt(&b, first: r.first, bitmap: r.bitmap)
+        if (ackNow || (ackDue != nil && withData)) && arr.topAt != nil {
+            var ackBuf: [UInt8] = []
+            ackBuf.reserveCapacity(64)
+            appendReport(into: &ackBuf, now: now)
+            appendSeenIfAvailable(into: &ackBuf)
+            let bLen = beforeLen(ackBuf.count)
+            let overflowsRepair = (rep != nil && bLen + StreamWireConstants.repairHeader + sym.count > maxPacket)
+            let overflowsDatagram = (needDgRoom > 0 && bLen + needDgRoom > maxPacket - StreamWireConstants.memberRoom)
+            if overflowsRepair || overflowsDatagram {
+                if ackNow {
+                    rep = nil
+                    withData = false
+                    reports = ackBuf
+                    hasAck = true
                 }
-                let delayUs: UInt64
-                if let la = largestAt {
-                    delayUs = UInt64(max(0.0, durationSeconds(now - la) * 1_000_000.0))
-                } else {
-                    delayUs = 0
-                }
-                StreamWireCodec.appendAck(&b, ranges: ranges, delayUs: delayUs)
+            } else {
+                reports = ackBuf
                 hasAck = true
             }
         }
 
+        var saw = hasAck
+        let seenOverhead = beforeLen(StreamWireConstants.seenRoom)
+        if !hasAck
+            && (seenSaid >= StreamStripeConstants.seenEvery || !seenOnce)
+            && (rep == nil || seenOverhead + StreamWireConstants.repairHeader + sym.count <= maxPacket)
+            && (needDgRoom == 0 || seenOverhead + needDgRoom <= maxPacket - StreamWireConstants.memberRoom)
+        {
+            appendSeenIfAvailable(into: &reports)
+            saw = !reports.isEmpty
+        }
+
+        var b: [UInt8] = []
+        b.reserveCapacity(maxPacket)
+        StreamWireCodec.appendReportPart(&b, reports: reports)
+        let ownOffset = b.count
+        StreamWireCodec.appendUvarint(&b, curPN)
+        StreamWireCodec.appendUvarint(&b, curPN - mark)
+
         var frames: [SentFrame] = []
-        if withData {
-            fill(into: &b, maxPacket: maxPacket, frames: &frames)
-            if frames.isEmpty && pingDue && probesDue == 0 {
+        var ofStripe: SenderStripe? = nil
+        var isMember = false
+        var must = false
+
+        if let r = rep {
+            StreamWireCodec.appendRepair(&b, first: r.first, span: r.span, k: r.k, seed: seed, coded: sym)
+            frames.append(SentFrame(type: .repair))
+        } else if withData {
+            fill(into: &b, maxPacket: maxPacket - StreamWireConstants.memberRoom, frames: &frames)
+            if frames.isEmpty && (pingDue || probesDue > 0) {
                 b.append(StreamFrameType.ping.rawValue)
                 frames.append(SentFrame(type: .ping))
             }
-            if frames.isEmpty && probesDue > 0 {
-                if !probeData(into: &b, maxPacket: maxPacket, frames: &frames) {
-                    b.append(StreamFrameType.ping.rawValue)
-                    frames.append(SentFrame(type: .ping))
-                }
+            (isMember, must) = Self.memberInfo(frames)
+            if isMember {
+                let (st, idx) = stripeFor(pn: curPN, now: now)
+                ofStripe = st
+                let firstPN = st?.first ?? curPN
+                StreamWireCodec.appendMember(&b, index: idx, off: curPN - firstPN)
             }
         }
 
@@ -1667,48 +3092,35 @@ public final class StreamConn: @unchecked Sendable {
             pn &-= 1
             return (false, false)
         }
-
         if hasAck {
             ackNow = false
             ackDue = nil
             elicitedNoAck = 0
-            lastGapAckAt = now
-            rebuiltSent()
-            if !rebuiltReports.isEmpty {
-                ackDue = now + durationFromSeconds(copyGapSeconds())
-            }
+            reportsSent(now: now)
         }
-
-        let carriesData = frames.contains { $0.type == .stream || $0.type == .datagram }
-        let pktData = Data(b)
-        _ = cfg.send(pktData)
-
-        let copies = copiesFor(frames, size: b.count)
-        if copies > 0 {
-            let gap = copyGapSeconds()
-            for i in 1...copies {
-                let lc = LaterCopy(at: now + durationFromSeconds(Double(i) * gap), bytes: pktData)
-                let idx = laterCopies.firstIndex { $0.at > lc.at } ?? laterCopies.count
-                laterCopies.insert(lc, at: idx)
-            }
+        if saw {
+            seenSaid = 0
+            seenOnce = true
         }
-
         if frames.isEmpty {
+            // Reports alone: emit unnumbered report prefix without consuming `curPN`.
+            pn &-= 1
+            emit(Data(b[0..<ownOffset]))
             return (true, false)
         }
 
+        let fullPkt = Data(b)
+        emit(fullPkt)
         pingDue = false
         lastSendAt = now
         if inflight == 0 {
             firstSentAt = now
             deliveredAt = now
         }
-        let limited = appLimitedUntil > 0 || !carriesData || cc.mode == .probeRTT
-        let phase = copies > 0 ? StreamBBR.phaseUncounted : cc.phase(appLimited: limited)
-        let lastCopyAt: ContinuousClock.Instant? = copies > 0
-            ? (now + durationFromSeconds(Double(copies) * copyGapSeconds()))
-            : nil
-        let sp = SentPacket(
+
+        let carries = (rep != nil) || frames.contains { $0.type == .stream || $0.type == .datagram }
+        let limited = appLimitedUntil > 0 || !carries || cc.mode == .probeRTT
+        let p = SentPacket(
             pn: curPN,
             at: now,
             size: b.count,
@@ -1717,22 +3129,36 @@ public final class StreamConn: @unchecked Sendable {
             deliveredAt: deliveredAt,
             firstSentAt: firstSentAt,
             appLimited: limited,
-            phase: phase,
-            copied: copies > 0,
-            lastCopyAt: lastCopyAt
+            phase: crPhaseNow(limited: limited),
+            cycle: cc.cycleID(appLimited: limited),
+            mark: mark
         )
-        unacked.append(sp)
+        if let r = rep {
+            p.stripe = r
+            p.isRepair = true
+            r.reps.append(p)
+            r.poke = max(r.poke - 1, 0)
+            r.repFly += 1
+            repairsSent &+= 1
+        } else if isMember {
+            let ownData = ownOffset == 0 ? fullPkt : Data(b[ownOffset..<b.count])
+            stripeAdd(ofStripe, packet: p, ownBytes: ownData, must: must)
+        }
+        if p.phase == StreamBBR.crPhase {
+            cr.sent += Double(p.size)
+        }
+        unacked.append(p)
+        listed += b.count
         inflight += b.count
         lastEliciting = now
-        if carriesData {
-            tailOnSent(packet: sp, bytes: pktData, fresh: newData, now: now)
-        }
 
         let rtt = srtt > 0 ? srtt : cfg.initialRTTSeconds
         var rate = cc.pacingRate(srtt: rtt)
         if burstLeft > 0 {
             rate = max(rate, burstRate)
             burstLeft -= b.count
+        } else if let r = rep {
+            rate = max(rate, r.burstRate)
         }
         if rate > 0 {
             let gap = Double(b.count) / rate
@@ -1740,14 +3166,65 @@ public final class StreamConn: @unchecked Sendable {
             if nextSend < floor {
                 nextSend = floor
             }
-            nextSend = nextSend + durationFromSeconds(gap)
+            nextSend = nextSend + streamDurationFromSeconds(gap)
         }
         return (true, true)
     }
 
+    private func emit(_ pkt: Data) {
+        sentBytes &+= UInt64(pkt.count)
+        sentPackets &+= 1
+        if cfg.sendBatch != nil {
+            outq.append(pkt)
+            if outq.count >= Self.maxBatch {
+                flushOutq()
+            }
+        } else {
+            _ = cfg.send(pkt)
+        }
+    }
+
+    private func flushOutq() {
+        guard !outq.isEmpty else { return }
+        flushes &+= 1
+        if let sb = cfg.sendBatch {
+            _ = sb(outq)
+        } else {
+            for p in outq {
+                _ = cfg.send(p)
+            }
+        }
+        outq.removeAll(keepingCapacity: true)
+    }
+
+    private func wakeWriters() {
+        guard !fedStreams.isEmpty else { return }
+        var observers: [@Sendable () -> Void] = []
+        for s in fedStreams {
+            if let obs = s.wakeWriterAfterTurn() {
+                observers.append(obs)
+            }
+        }
+        fedStreams.removeAll(keepingCapacity: true)
+        for obs in observers {
+            obs()
+        }
+    }
+
     private func fill(into b: inout [UInt8], maxPacket: Int, frames: inout [SentFrame]) {
+        if windowsDue {
+            let start = b.count
+            StreamWireCodec.appendWindows(&b, stream: cfg.streamWindow, conn: cfg.connWindow)
+            if b.count <= maxPacket {
+                frames.append(SentFrame(type: .windows))
+                windowsDue = false
+            } else {
+                b.removeSubrange(start..<b.count)
+            }
+        }
+
         while let f = ctrl.first {
-            let startCount = b.count
+            let start = b.count
             switch f.type {
             case .maxData:
                 StreamWireCodec.appendMaxData(&b, id: f.id, max: f.max)
@@ -1756,153 +3233,146 @@ public final class StreamConn: @unchecked Sendable {
             case .ackFreq:
                 StreamWireCodec.appendAckFreq(&b, seq: f.id, every: f.max, delayUs: f.off)
             default:
-                break
+                ctrl.removeFirst()
+                continue
             }
             if b.count > maxPacket {
-                b.removeSubrange(startCount..<b.count)
+                b.removeSubrange(start..<b.count)
                 break
             }
             frames.append(SentFrame(type: f.type, id: f.id, off: f.off, max: f.max, code: f.code))
             ctrl.removeFirst()
         }
 
+        fillDatagrams(into: &b, maxPacket: maxPacket, frames: &frames)
+
         let ss = allStreamsSnapshot()
-        guard !ss.isEmpty else { return }
         let n = ss.count
-        for pass in 0..<2 {
-            let retxPass = (pass == 0)
-            for k in 0..<n {
-                let s = ss[(Int(pn) + k) % n]
-                if maxPacket - b.count - StreamWireConstants.streamFrameOverhead <= 0 {
-                    return
-                }
-                fillStream(s, into: &b, maxPacket: maxPacket, frames: &frames, retx: retxPass)
+        guard n > 0 else { return }
+        let startIdx = Int(pn % UInt64(n))
+        for k in 0..<n {
+            let s = ss[(startIdx + k) % n]
+            let room = maxPacket - b.count - StreamWireConstants.streamFrameOverhead
+            if room <= 0 {
+                return
             }
+            fillStream(s, into: &b, maxPacket: maxPacket, frames: &frames)
         }
     }
 
-    private func fillStream(_ s: TsubasaStream, into b: inout [UInt8], maxPacket: Int, frames: inout [SentFrame], retx: Bool) {
+    private func fillDatagrams(into b: inout [UInt8], maxPacket: Int, frames: inout [SentFrame]) {
+        let curHeadLen = headLen
+        let initialCount = b.count
+        let taken: [(id: UInt64, payload: Data)] = sharedLock.withLock { st in
+            guard !st.dgOut.isEmpty else { return [] }
+            let now: ContinuousClock.Instant = .now
+            var curLen = initialCount
+            var selected: [(id: UInt64, payload: Data)] = []
+            while let d = st.dgOut.first {
+                if durationSeconds(now - d.at) > StreamWireConstants.datagramMaxAgeSec {
+                    st.dgOut.removeFirst()
+                    st.dgDropped &+= 1
+                    continue
+                }
+                let frameLen = 1
+                    + StreamWireCodec.uvLen(d.stream.id)
+                    + StreamWireCodec.uvLen(UInt64(d.payload.count))
+                    + d.payload.count
+                if curLen + frameLen > maxPacket {
+                    if curHeadLen + frameLen > maxPacket {
+                        st.dgOut.removeFirst()
+                        st.dgDropped &+= 1
+                        continue
+                    }
+                    break
+                }
+                curLen += frameLen
+                selected.append((d.stream.id, d.payload))
+                st.dgOut.removeFirst()
+                st.dgSent &+= 1
+            }
+            return selected
+        }
+        guard !taken.isEmpty else { return }
+        for item in taken {
+            StreamWireCodec.appendDatagram(&b, id: item.id, payload: item.payload)
+            frames.append(SentFrame(type: .datagram, id: item.id))
+        }
+        newData = true
+    }
+
+    private func fillStream(_ s: TsubasaStream, into b: inout [UInt8], maxPacket: Int, frames: inout [SentFrame]) {
+        var newlyFed = false
         s.withLock {
-            guard !s.resetSent && !s.resetRecv else { return }
+            if s.resetSent || s.resetRecv {
+                return
+            }
             if s.local && !s.openSent {
-                let startLen = b.count
-                StreamWireCodec.appendOpen(&b, id: s.id, addr: s.addr)
+                let start = b.count
+                StreamWireCodec.appendOpen(&b, id: s.id, addr: s.remoteAddr)
                 if b.count + StreamWireConstants.streamFrameOverhead < maxPacket {
                     frames.append(SentFrame(type: .open, id: s.id))
                     s.openSent = true
                 } else {
-                    b.removeSubrange(startLen..<b.count)
+                    b.removeSubrange(start..<b.count)
                     return
                 }
             }
             while true {
                 let room = maxPacket - b.count - StreamWireConstants.streamFrameOverhead
-                if room <= 0 { return }
-
+                if room <= 0 {
+                    return
+                }
                 var off: UInt64 = 0
-                var n: UInt64 = 0
-                var tries: UInt8 = 0
+                var takeLen: UInt64 = 0
                 var fin = false
                 let fo = s.finOffLocked()
-
-                if retx {
-                    if let r = s.retx.first {
-                        off = r.start
-                        n = r.end - r.start
-                        tries = s.retxTries.removeValue(forKey: off) ?? 0
-                        if n > UInt64(room) {
-                            n = UInt64(room)
-                            if tries > 0 {
-                                s.retxTries[off &+ n] = tries
-                            }
-                        }
-                        s.retx.remove(off, off &+ n)
-                    } else if s.writeClosed && !s.finSent && s.sendNext == fo && s.acked.covers(s.sendBase, fo) {
-                        off = fo
-                        n = 0
+                var end = fo
+                var limit = s.peerMax
+                if connPeerMax > connSent {
+                    let cl = s.sendNext &+ (connPeerMax - connSent)
+                    if cl < limit {
+                        limit = cl
+                    }
+                } else {
+                    limit = s.sendNext
+                }
+                if end > limit {
+                    end = limit
+                }
+                if s.sendNext >= end {
+                    if s.writeClosed && !s.finSent && s.sendNext == fo {
+                        off = s.sendNext
+                        takeLen = 0
                         fin = true
                     } else {
                         return
                     }
                 } else {
-                    var end = fo
-                    var limit = s.peerMax
-                    if connPeerMax > connSent {
-                        let cl = s.sendNext &+ (connPeerMax - connSent)
-                        if cl < limit { limit = cl }
-                    } else {
-                        limit = s.sendNext
-                    }
-                    if end > limit { end = limit }
-                    if s.sendNext >= end {
-                        if s.writeClosed && !s.finSent && s.sendNext == fo {
-                            off = s.sendNext
-                            n = 0
-                            fin = true
-                        } else {
-                            return
-                        }
-                    } else {
-                        off = s.sendNext
-                        n = min(end - s.sendNext, UInt64(room))
-                        s.sendNext &+= n
-                        connSent &+= n
-                        newData = true
-                    }
+                    off = s.sendNext
+                    takeLen = min(end - s.sendNext, UInt64(room))
+                    connSent &+= takeLen
+                    newData = true
                 }
-
-                if s.writeClosed && off &+ n == fo && !s.finAcked {
+                if s.writeClosed && off &+ takeLen == fo {
                     fin = true
                 }
-                if !s.hasLocked(off: off, length: n) {
-                    continue
+                StreamWireCodec.appendStreamHeader(&b, id: s.id, off: off, length: takeLen, fin: fin)
+                if s.takeBytesLocked(into: &b, length: takeLen) {
+                    newlyFed = true
                 }
-                StreamWireCodec.appendStreamHeader(&b, id: s.id, off: off, length: n, fin: fin)
-                if n > 0 {
-                    s.appendBytesLocked(into: &b, off: off, length: n)
-                }
-                frames.append(SentFrame(type: .stream, id: s.id, off: off, len: n, fin: fin, tries: tries))
+                frames.append(SentFrame(type: .stream, id: s.id, off: off, len: takeLen, fin: fin))
                 if fin {
                     s.finSent = true
                 }
-                if n == 0 { return }
-            }
-        }
-    }
-
-    private func probeData(into b: inout [UInt8], maxPacket: Int, frames: inout [SentFrame]) -> Bool {
-        var idx = unackedHead
-        while idx < unacked.count {
-            defer { idx += 1 }
-            guard let p = unacked[idx] else { continue }
-            var added = false
-            for var f in p.frames where f.type == .stream {
-                guard let s = stream(for: f.id) else { continue }
-                s.withLock {
-                    var ok = s.hasLocked(off: f.off, length: f.len) && !s.acked.covers(f.off, f.off &+ f.len)
-                    if !ok && f.fin && !s.finAcked {
-                        // Pure FIN or acked-data FIN: re-probe the FIN itself instead of falling back to PING.
-                        f.off = f.off &+ f.len
-                        f.len = 0
-                        ok = true
-                    }
-                    if ok
-                        && !s.resetSent && !s.resetRecv
-                        && b.count + StreamWireConstants.streamFrameOverhead + Int(f.len) <= maxPacket
-                    {
-                        StreamWireCodec.appendStreamHeader(&b, id: f.id, off: f.off, length: f.len, fin: f.fin)
-                        if f.len > 0 {
-                            s.appendBytesLocked(into: &b, off: f.off, length: f.len)
-                        }
-                        f.tries = min(f.tries &+ 1, Self.maxCopies)
-                        frames.append(f)
-                        added = true
-                    }
+                if takeLen == 0 {
+                    return
                 }
             }
-            if added { return true }
         }
-        return false
+        if newlyFed {
+            fedStreams.append(s)
+        }
     }
 
     private func resetStream(_ s: TsubasaStream, code: UInt8) {
@@ -1919,7 +3389,7 @@ public final class StreamConn: @unchecked Sendable {
     }
 
     private func reapIfNeeded(now: ContinuousClock.Instant) -> Bool {
-        if !needReap, let last = lastReapAt, durationSeconds(now - last) < 0.050 {
+        if !needReap && inflight > 0, let last = lastReapAt, durationSeconds(now - last) < 0.050 {
             return false
         }
         needReap = false
@@ -1927,25 +3397,30 @@ public final class StreamConn: @unchecked Sendable {
         let snapshot = allStreamsSnapshot()
         guard !snapshot.isEmpty else { return false }
         var delta: UInt64 = 0
-        var toRemove: [UInt64] = []
+        var toRemove: [(id: UInt64, isPeer: Bool)] = []
         for s in snapshot {
             let (done, c) = s.withLock { (s.finishedLocked(), s.consumedTotalLocked()) }
             if done {
                 delta &+= c
-                toRemove.append(s.id)
+                toRemove.append((s.id, !s.local))
             }
         }
-        if !toRemove.isEmpty {
-            let ids = toRemove
-            sharedLock.withLock { st in
-                for id in ids {
-                    st.streams.removeValue(forKey: id)
-                }
+        guard !toRemove.isEmpty else { return false }
+        let removed = toRemove
+        sharedLock.withLock { st in
+            for item in removed {
+                st.streams.removeValue(forKey: item.id)
             }
-            connConsumedBase &+= delta
-            return true
         }
-        return false
+        for item in removed where item.isPeer {
+            closedPeer[item.id] = now
+        }
+        if closedPeer.count > 1024 {
+            let cutoff = now - .seconds(60)
+            closedPeer = closedPeer.filter { $0.value >= cutoff }
+        }
+        connConsumedBase &+= delta
+        return true
     }
 
     private func publishIfNeeded(now: ContinuousClock.Instant, force: Bool) {
@@ -1963,355 +3438,46 @@ public final class StreamConn: @unchecked Sendable {
         base.bandwidthBps = cc.bandwidth
         base.cwnd = cc.cwnd()
         base.inflight = inflight
-        base.tailRepairs = tailRepairsSent
-        base.tailRebuilt = tailRebuilt
+        base.tailRepairs = repairsSent
+        base.tailRebuilt = rebuiltCount
+        base.repairs = repairsSent
+        base.repairedStripes = repairedStripes
+        base.rebuilt = rebuiltCount
+        base.stripes = stripesClosed
+        base.stripePackets = stripePackets
+        base.repairsIn = repairsIn
+        base.repairsLate = repairsLate
+        base.repairsOver = repairsOver
         base.lost = lostCount
         base.ptos = ptoTotal
+        base.spurious = spurious
+        base.sentBytes = sentBytes
+        base.sentPackets = sentPackets
+        base.lostBytes = lostBytes
+        base.deliveredBytes = delivered
+        base.packetTurns = packetTurns
+        base.timerTurns = timerTurns
+        base.signalTurns = signalTurns
+        base.flushes = flushes
+        base.mode = cc.mode.description
+        base.pacingRateBps = cc.pacingRate(srtt: srtt)
+        base.lossFactor = cc.lossFactor()
+        base.kneeBps = cc.knee
+        base.packetLoss = loss.share
         base.lossRate = cc.fateRuns > 0 ? cc.lossDown : -1
+
+        let permille = UInt32(min(max(loss.share * 1000.0, 0.0), 1000.0))
         let snapshot = base
         sharedLock.withLock { s in
             var updated = snapshot
             updated.streams = s.streams.count
+            s.lossPermille = permille
             s.stats = updated
         }
     }
+}
 
-    // MARK: - Multi-Copy Retransmit Helpers
-
-    private func copyGapSeconds() -> Double {
-        let rtt = srtt > 0 ? srtt : cfg.initialRTTSeconds
-        return min(max(rtt / 16.0, 0.002), 0.020)
-    }
-
-    private func sendCopies(now: ContinuousClock.Instant) {
-        var n = 0
-        for lc in laterCopies {
-            if lc.at > now { break }
-            _ = cfg.send(lc.bytes)
-            n += 1
-        }
-        if n > 0 {
-            laterCopies.removeFirst(n)
-        }
-    }
-
-    private func copiesFor(_ frames: [SentFrame], size: Int) -> Int {
-        copyCredit = min(copyCredit + size / Self.copyShare, Self.copyCreditMax)
-        let want = packetCopies(frames)
-        var got = 0
-        while got < want && copyCredit >= size {
-            copyCredit -= size
-            got += 1
-        }
-        return got
-    }
-
-    private func packetCopies(_ frames: [SentFrame]) -> Int {
-        var most: UInt8 = 0
-        for f in frames where f.type == .stream {
-            if f.tries > most { most = f.tries }
-        }
-        return max(Int(most) - 1, 0)
-    }
-
-    // MARK: - Tail-FEC (bit-exact with `internal/stream/tail.go` rc.2.5)
-
-    private func tailOnSent(packet: SentPacket, bytes: Data, fresh: Bool, now: ContinuousClock.Instant) {
-        let pn = packet.pn
-        tailRing[Int(pn % UInt64(Self.tailRingSize))] = SentRecord(pn: pn, bytes: bytes, sent: packet)
-        tailPNs.append(pn)
-        while tailPNs.count > Self.tailMax || (pn &- tailPNs[0]) >= Self.tailSpan {
-            tailPNs.removeFirst()
-        }
-        tailBudget = min(tailBudget + Self.tailBudgetShare * Double(bytes.count), 64.0 * Double(bytes.count))
-        guard fresh else { return }
-        tailDue = nil
-        if let sentAt = tailSentAt {
-            let quarter = max(srtt / 4.0, 0.002)
-            if durationSeconds(now - sentAt) < quarter {
-                tailTau = min(2.0 * tailTau, quarter)
-            }
-            tailSentAt = nil
-        }
-    }
-
-    private func tailOnFate(lost: Bool) {
-        let x = lost ? 1.0 : 0.0
-        if tailLossSeen < Self.lossSpan {
-            tailLossSeen += 1
-        }
-        tailLossEWMA += (x - tailLossEWMA) / Double(tailLossSeen)
-    }
-
-    private func tailOnSpuriousLoss() {
-        guard tailLossSeen > 0 else { return }
-        tailLossEWMA = max(0.0, tailLossEWMA - 1.0 / Double(tailLossSeen))
-    }
-
-    private func tailOnIdle(now: ContinuousClock.Instant) {
-        if cfg.tailRepair && !tailPNs.isEmpty && tailDue == nil {
-            tailDue = now + durationFromSeconds(tailTau)
-        }
-    }
-
-    private func tailOnTimer(now: ContinuousClock.Instant, maxPacket: Int) {
-        guard let due = tailDue, now >= due else { return }
-        tailDue = nil
-        if tailSentAt != nil {
-            tailTau = max(tailTau / 2.0, Self.tailTauMinSec)
-        }
-        var pns = tailPNs
-        tailPNs.removeAll(keepingCapacity: true)
-        guard tailLossEWMA >= Self.tailMinLoss, !pns.isEmpty else { return }
-
-        let p = tailLossEWMA
-        var e = 0
-        for num in pns {
-            let r = tailRing[Int(num % UInt64(Self.tailRingSize))]
-            guard r.pn == num, let b = r.bytes else { return }
-            e = max(e, (b.count + 1) / 2 + FECConstants.symOverhead)
-        }
-
-        tailSmall = min(tailSmall + durationSeconds(now - tailSmallAt) * Self.smallPerSec, Self.smallPerSec)
-        tailSmallAt = now
-
-        var k = pns.count
-        var n = Self.tailRepairsFor(p: p, k: k)
-        if k == 1 && 2 * e <= Self.smallPacketBytes && tailSmall >= 1.0 {
-            tailSmall -= 1.0
-        } else {
-            let afford = Int(tailBudget / Double(2 * (e + StreamWireConstants.repairHeader)))
-            if n > afford {
-                var lo = 0
-                var hi = k - 1
-                while lo < hi {
-                    let mid = (lo + hi + 1) / 2
-                    if Self.tailRepairsFor(p: p, k: mid) <= afford {
-                        lo = mid
-                    } else {
-                        hi = mid - 1
-                    }
-                }
-                k = lo
-            }
-            guard k > 0 else { return }
-            if k < pns.count {
-                pns = Array(pns.suffix(k))
-            }
-            n = Self.tailRepairsFor(p: p, k: k)
-        }
-
-        let first = pns[0]
-        var bitmap: UInt64 = 0
-        let enc = FECEncoder()
-        enc.mixed = true
-        for num in pns {
-            let idx = Int(num % UInt64(Self.tailRingSize))
-            tailRing[idx].sent?.repairedAt = now
-            reo.covered(pn: num)
-            guard let b = tailRing[idx].bytes else { return }
-            bitmap |= 1 << (num &- first)
-            let h = (b.count + 1) / 2
-            let s = b.startIndex
-            _ = enc.addSource(Data(b[s..<s.advanced(by: h)]))
-            _ = enc.addSource(Data(b[s.advanced(by: h)...]))
-        }
-        let (metas, coded) = enc.seal(repairs: 2 * n)
-        for i in 0..<metas.count {
-            pn &+= 1
-            var buf: [UInt8] = []
-            buf.reserveCapacity(maxPacket)
-            StreamWireCodec.appendUvarint(&buf, pn)
-            StreamWireCodec.appendRepair(&buf, first: first, covered: bitmap, seed: metas[i].seed, coded: Array(coded[i]))
-            if buf.count > maxPacket { continue }
-            tailBudget -= Double(buf.count)
-            tailRepairsSent &+= 1
-            _ = cfg.send(Data(buf))
-        }
-        tailSentAt = now
-    }
-
-    private func tailOnRepair(_ f: StreamWireFrame, now: ContinuousClock.Instant, notifyByStream: inout [UInt64: @Sendable () -> Void]) {
-        let k = f.max.nonzeroBitCount
-        guard k > 0, k <= Self.tailMax, !f.data.isEmpty, (f.max & 1) != 0 else { return }
-        var set = tailSets.first { $0.first == f.off && $0.bitmap == f.max }
-        if set == nil {
-            if tailSets.count >= Self.maxTailSets {
-                tailSets.removeFirst()
-            }
-            let created = TailSet(first: f.off, bitmap: f.max, e: f.data.count)
-            tailSets.append(created)
-            set = created
-        }
-        guard let activeSet = set, f.data.count == activeSet.e, activeSet.repairs.count < 2 * k else { return }
-        activeSet.repairs.append(TailRepair(seed: f.seed, coded: f.data))
-        tailDecode(activeSet, now: now, notifyByStream: &notifyByStream)
-    }
-
-    private func tailOnData(pn: UInt64, now: ContinuousClock.Instant, notifyByStream: inout [UInt64: @Sendable () -> Void]) {
-        let snapshot = tailSets
-        for s in snapshot {
-            if !s.repairs.isEmpty && pn >= s.first && pn < s.first &+ Self.tailSpan && (s.bitmap & (1 << (pn &- s.first))) != 0 {
-                tailDecode(s, now: now, notifyByStream: &notifyByStream)
-            }
-        }
-    }
-
-    private func tailDecode(_ set: TailSet, now: ContinuousClock.Instant, notifyByStream: inout [UInt64: @Sendable () -> Void]) {
-        let pns = set.covered()
-        var missing = 0
-        for num in pns {
-            if !recvd.contains(num) {
-                missing += 1
-            } else {
-                let r = recvRing[Int(num % UInt64(Self.recvRingSize))]
-                if r.pn != num || r.bytes == nil {
-                    dropTailSet(set)
-                    return
-                }
-            }
-        }
-        if missing == 0 {
-            dropTailSet(set)
-            return
-        }
-        if set.repairs.count < 2 * missing {
-            return
-        }
-
-        let dec = FECDecoder(maxGens: 1, maxBytes: 0)
-        for (i, num) in pns.enumerated() {
-            guard recvd.contains(num), let b = recvRing[Int(num % UInt64(Self.recvRingSize))].bytes else { continue }
-            let h = (b.count + 1) / 2
-            let s = b.startIndex
-            _ = dec.addSource(gen: 0, idx: 2 * i, payload: Data(b[s..<s.advanced(by: h)]))
-            _ = dec.addSource(gen: 0, idx: 2 * i + 1, payload: Data(b[s.advanced(by: h)...]))
-        }
-
-        var halves: [Int: (Data?, Data?)] = [:]
-        for r in set.repairs {
-            let meta = RepairMeta(gen: 0, k: UInt16(2 * pns.count), e: UInt16(set.e), seed: r.seed, mixed: true)
-            for got in dec.addRepair(meta, coded: r.coded) where got.reconstructed {
-                var pair = halves[got.idx / 2] ?? (nil, nil)
-                if got.idx % 2 == 0 { pair.0 = got.payload } else { pair.1 = got.payload }
-                halves[got.idx / 2] = pair
-            }
-        }
-
-        var rebuiltCount = 0
-        for (_, h) in halves where h.0 != nil && h.1 != nil {
-            rebuiltCount += 1
-        }
-        if rebuiltCount == missing {
-            dropTailSet(set)
-        }
-        for (i, h) in halves {
-            guard let h0 = h.0, let h1 = h.1 else { continue }
-            tailRebuilt &+= 1
-            addRebuiltReport(pn: pns[i])
-            var full = Data(capacity: h0.count + h1.count)
-            full.append(h0)
-            full.append(h1)
-            onPacket(full, now: now, notifyByStream: &notifyByStream)
-        }
-    }
-
-    private func dropTailSet(_ set: TailSet) {
-        if let idx = tailSets.firstIndex(where: { $0 === set }) {
-            tailSets.remove(at: idx)
-        }
-    }
-
-    private func addRebuiltReport(pn: UInt64) {
-        for i in 0..<rebuiltReports.count {
-            if pn >= rebuiltReports[i].first && pn < rebuiltReports[i].first &+ 64 {
-                rebuiltReports[i].bitmap |= 1 << (pn &- rebuiltReports[i].first)
-                rebuiltReports[i].left = Self.rebuiltRepeat
-                return
-            }
-        }
-        if rebuiltReports.count >= Self.maxRebuiltReps {
-            rebuiltReports.removeFirst()
-        }
-        rebuiltReports.append(RebuiltReport(first: pn, bitmap: 1, left: Self.rebuiltRepeat))
-    }
-
-    private func rebuiltSent() {
-        var keep: [RebuiltReport] = []
-        keep.reserveCapacity(rebuiltReports.count)
-        for var r in rebuiltReports {
-            r.left -= 1
-            if r.left > 0 { keep.append(r) }
-        }
-        rebuiltReports = keep
-    }
-
-    private func onRebuilt(first: UInt64, bitmap: UInt64) {
-        var idx = unackedHead
-        while idx < unacked.count {
-            defer { idx += 1 }
-            guard let p = unacked[idx] else { continue }
-            if p.pn < first { continue }
-            if p.pn >= first &+ 64 { break }
-            if (bitmap & (1 << (p.pn &- first))) != 0 {
-                p.rebuilt = true
-            }
-        }
-    }
-
-    private static func tailRepairsFor(p: Double, k: Int) -> Int {
-        if k <= 1 || p >= 1.0 { return max(1, k) }
-        if p <= 0.0 { return 1 }
-        let lostOfK = binomRow(n: k, p: p)
-        var lo = 1
-        var hi = k
-        while lo < hi {
-            let r = (lo + hi) / 2
-            if roundFailsOf(lostOfK: lostOfK, p: p, r: r) <= tailFail {
-                hi = r
-            } else {
-                lo = r + 1
-            }
-        }
-        return lo
-    }
-
-    private static func roundFailsOf(lostOfK: [Double], p: Double, r: Int) -> Double {
-        let row = binomRow(n: 2 * r, p: p)
-        var more = [Double](repeating: 0, count: 2 * r + 1)
-        var sum = 0.0
-        for m in stride(from: 2 * r, through: 0, by: -1) {
-            more[m] = sum
-            sum += row[m]
-        }
-        var fail = 0.0
-        for d in 1..<lostOfK.count {
-            let pd = lostOfK[d]
-            if pd < 1e-12 { continue }
-            let m = 2 * r - 2 * d
-            if m < 0 {
-                fail += pd
-            } else {
-                fail += pd * more[m]
-            }
-        }
-        return fail
-    }
-
-    private static func binomRow(n: Int, p: Double) -> [Double] {
-        var row = [Double](repeating: 0, count: n + 1)
-        let step = log(p) - log1p(-p)
-        var lg = Double(n) * log1p(-p)
-        row[0] = exp(lg)
-        for i in 0..<n {
-            lg += log(Double(n - i) / Double(i + 1)) + step
-            row[i + 1] = exp(lg)
-        }
-        return row
-    }
-
-    private func durationFromSeconds(_ s: Double) -> Duration {
-        let ns = Int64(max(0.0, s) * 1_000_000_000.0)
-        return .nanoseconds(ns)
-    }
+private extension Optional {
+    @inline(__always)
+    var isNil: Bool { self == nil }
 }

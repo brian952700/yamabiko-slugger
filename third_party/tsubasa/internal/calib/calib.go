@@ -25,6 +25,8 @@ import (
 	"context"
 	"log"
 	"math"
+	mrand "math/rand/v2"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -35,10 +37,10 @@ import (
 
 // Settings tunes a Calibrator. Zero fields take sane defaults.
 type Settings struct {
-	Sizes        []int         // coarse sweep wire sizes (ascending)
+	Sizes        []int         // coarse sweep wire sizes (ascending); each run moves each a little (coarse)
 	Repeat       int           // probes per size; >=1 arrival means "passes"
 	RoundTimeout time.Duration // wait for arrivals per round
-	Interval     time.Duration // gap between full re-calibrations
+	Interval     time.Duration // gap between full re-calibrations, give or take intervalSpread
 	MinWire      int           // smallest size the bisection will probe
 	MaxWire      int           // largest legal wire size (PMTU cap / ceiling)
 	DiscoverMTU  bool          // also probe for the largest non-fragmenting wire size
@@ -66,6 +68,14 @@ const (
 	// retryAfter is how soon an inconclusive run is tried again, doubling up to
 	// the regular interval.
 	retryAfter = 15 * time.Second
+
+	// A run moves each coarse size by up to a quarter of the gap to its nearer
+	// neighbour, and at most coarseJitter bytes; and runs come Interval apart give
+	// or take intervalSpread of it. The same sizes at the same beat every few
+	// minutes would be a signature of the flow; the edges are bisected to the
+	// byte whatever sizes the coarse sweep started from.
+	coarseJitter   = 16
+	intervalSpread = 0.2
 )
 
 func (s Settings) withDefaults() Settings {
@@ -136,6 +146,26 @@ type Calibrator struct {
 	pending map[uint32]map[int]int // gen -> (probe size -> arrivals)
 
 	canary int // a size known to pass, asked for beside every question (0: none yet)
+
+	// rng draws the sizes' offsets and the order of a request. nil is the
+	// process's own; a test sets one with a seed, so that a run on a lossy path
+	// is the same run every time.
+	rng *mrand.Rand
+}
+
+func (c *Calibrator) intN(n int) int {
+	if c.rng != nil {
+		return c.rng.IntN(n)
+	}
+	return mrand.IntN(n)
+}
+
+func (c *Calibrator) shuffle(n int, swap func(i, j int)) {
+	if c.rng != nil {
+		c.rng.Shuffle(n, swap)
+		return
+	}
+	mrand.Shuffle(n, swap)
 }
 
 // New builds a Calibrator. sendReq must transmit a PROBEREQ to the peer;
@@ -170,7 +200,7 @@ func (c *Calibrator) OnProbe(gen uint32, size int) {
 func (c *Calibrator) Run(ctx context.Context) {
 	retry := retryAfter
 	for {
-		wait := c.s.Interval
+		wait := c.nextInterval()
 		if c.runOnce(ctx) {
 			retry = retryAfter
 		} else {
@@ -185,6 +215,12 @@ func (c *Calibrator) Run(ctx context.Context) {
 		case <-time.After(wait):
 		}
 	}
+}
+
+// nextInterval draws the wait until the next regular run: Interval, give or
+// take intervalSpread of it.
+func (c *Calibrator) nextInterval() time.Duration {
+	return time.Duration(float64(c.s.Interval) * (1 - intervalSpread + 2*intervalSpread*mrand.Float64()))
 }
 
 // runOnce measures the window and, if asked, the path MTU, and hands them on only
@@ -253,14 +289,15 @@ func (c *Calibrator) discoverMTU(ctx context.Context, win sizing.Window) (maxWir
 // unanswered.
 func (c *Calibrator) Calibrate(ctx context.Context) (sizing.Window, bool) {
 	c.canary = 0 // every run finds its own: the window may have moved onto the last one
-	passed := make(map[int]bool, len(c.s.Sizes))
+	sizes := c.coarse()
+	passed := make(map[int]bool, len(sizes))
 	anyPass := false
 	for attempt := 0; attempt < askAttempts && !anyPass; attempt++ {
-		counts, ok := c.round(ctx, c.s.Sizes)
+		counts, ok := c.round(ctx, sizes)
 		if !ok {
 			return sizing.Window{}, false
 		}
-		for _, sz := range c.s.Sizes {
+		for _, sz := range sizes {
 			if counts[sz] > 0 {
 				passed[sz], anyPass = true, true
 			}
@@ -270,7 +307,7 @@ func (c *Calibrator) Calibrate(ctx context.Context) (sizing.Window, bool) {
 		c.logf("calibrate: no size passed; path unusable or peer not responding")
 		return sizing.Window{}, false
 	}
-	for _, sz := range c.s.Sizes { // ascending: the smallest that passed
+	for _, sz := range sizes { // ascending: the smallest that passed
 		if passed[sz] {
 			c.canary = sz
 			break
@@ -278,7 +315,7 @@ func (c *Calibrator) Calibrate(ctx context.Context) (sizing.Window, bool) {
 	}
 	// A coarse size with no arrivals may only have lost its probes: ask again,
 	// with the canary to show the request got through.
-	for _, sz := range c.s.Sizes {
+	for _, sz := range sizes {
 		if passed[sz] {
 			continue
 		}
@@ -290,7 +327,7 @@ func (c *Calibrator) Calibrate(ctx context.Context) (sizing.Window, bool) {
 		passed[sz] = !drop
 	}
 
-	win, found, ok := c.detect(ctx, passed)
+	win, found, ok := c.detect(ctx, sizes, passed)
 	if !ok {
 		c.logf("calibrate: window edges got no answer; keeping the previous shaping")
 		return sizing.Window{}, false
@@ -307,8 +344,7 @@ func (c *Calibrator) Calibrate(ctx context.Context) (sizing.Window, bool) {
 // detect finds the window from coarse results and refines both edges to the byte.
 // found is false when nothing is dropped; ok is false when a question went
 // unanswered.
-func (c *Calibrator) detect(ctx context.Context, passed map[int]bool) (win sizing.Window, found, ok bool) {
-	sizes := c.s.Sizes
+func (c *Calibrator) detect(ctx context.Context, sizes []int, passed map[int]bool) (win sizing.Window, found, ok bool) {
 	n := len(sizes)
 
 	loIdx := -1 // pass -> drop transition
@@ -433,8 +469,34 @@ func (c *Calibrator) dropped(ctx context.Context, size int) (drop, ok bool) {
 	return false, false
 }
 
+// coarse is this run's coarse sweep: each configured size moved by up to a
+// quarter of the gap to its nearer neighbour (and at most coarseJitter bytes),
+// kept within [MinWire, MaxWire], ascending and without repeats. A quarter of
+// the gap each way keeps every size between its neighbours' moved positions, so
+// the sweep covers the range as evenly as the configured one does.
+func (c *Calibrator) coarse() []int {
+	base := c.s.Sizes
+	out := make([]int, 0, len(base))
+	for i, sz := range base {
+		gap := coarseJitter * 4
+		if i > 0 {
+			gap = min(gap, sz-base[i-1])
+		}
+		if i+1 < len(base) {
+			gap = min(gap, base[i+1]-sz)
+		}
+		if j := gap / 4; j > 0 {
+			sz += c.intN(2*j+1) - j
+		}
+		out = append(out, max(c.s.MinWire, min(c.s.MaxWire, sz)))
+	}
+	sort.Ints(out)
+	return slices.Compact(out)
+}
+
 // round sends one PROBEREQ for sizes (and the canary, once there is one) and
-// tallies arrivals after RoundTimeout. ok is false if cancelled.
+// tallies arrivals after RoundTimeout. ok is false if cancelled. The sizes go in
+// a shuffled order, so that requests are not one staircase every time.
 func (c *Calibrator) round(ctx context.Context, sizes []int) (map[int]int, bool) {
 	specs := make([]frame.ProbeSpec, 0, len(sizes)+1)
 	asked := false
@@ -459,6 +521,7 @@ func (c *Calibrator) ask(ctx context.Context, size, count int) (map[int]int, boo
 
 // request sends specs as one PROBEREQ and tallies what arrives.
 func (c *Calibrator) request(ctx context.Context, specs []frame.ProbeSpec) (map[int]int, bool) {
+	c.shuffle(len(specs), func(i, j int) { specs[i], specs[j] = specs[j], specs[i] })
 	c.mu.Lock()
 	c.gen++
 	gen := c.gen

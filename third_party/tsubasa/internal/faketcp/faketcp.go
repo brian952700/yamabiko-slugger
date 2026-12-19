@@ -31,7 +31,7 @@ const (
 
 const (
 	ipv4HdrLen = 20
-	tcpHdrLen  = 20 // no options
+	tcpHdrLen  = 20 // of a data segment: options go with the SYNs alone
 	// HdrOverhead is the per-datagram wire cost of the IPv4+TCP framing vs the
 	// bare payload; callers reduce their MTU budget by this (vs UDP's 8 over IP,
 	// TCP's 20 costs 12 more — matching phantun's accounting).
@@ -56,11 +56,19 @@ type segment struct {
 	seq, ack         uint32
 	flags            uint8
 	payload          []byte
+	// What a stack sets beside: the options (a multiple of four bytes), the
+	// window as the field has it, the IP header's identification and time to
+	// live.
+	options []byte
+	window  uint16
+	id      uint16
+	ttl     uint8
 }
 
-// buildPacket marshals a full IPv4+TCP packet (no options) with both checksums.
+// buildPacket marshals a full IPv4+TCP packet with both checksums.
 func buildPacket(s segment) []byte {
-	total := ipv4HdrLen + tcpHdrLen + len(s.payload)
+	hdr := tcpHdrLen + len(s.options)
+	total := ipv4HdrLen + hdr + len(s.payload)
 	if total > 0xFFFF {
 		return nil // payload would overflow the IPv4 total-length field; caller must cap
 	}
@@ -69,9 +77,10 @@ func buildPacket(s segment) []byte {
 	// IPv4 header.
 	b[0] = 0x45 // version 4, IHL 5
 	binary.BigEndian.PutUint16(b[2:4], uint16(total))
+	binary.BigEndian.PutUint16(b[4:6], s.id)
 	b[6] = 0x40 // don't fragment
-	b[8] = 64   // TTL
-	b[9] = 6    // protocol = TCP
+	b[8] = s.ttl
+	b[9] = 6 // protocol = TCP
 	copy(b[12:16], s.srcIP[:])
 	copy(b[16:20], s.dstIP[:])
 	binary.BigEndian.PutUint16(b[10:12], checksum(b[:ipv4HdrLen]))
@@ -82,11 +91,12 @@ func buildPacket(s segment) []byte {
 	binary.BigEndian.PutUint16(t[2:4], s.dstPort)
 	binary.BigEndian.PutUint32(t[4:8], s.seq)
 	binary.BigEndian.PutUint32(t[8:12], s.ack)
-	t[12] = 5 << 4 // data offset = 5 words, no options
+	t[12] = byte(hdr/4) << 4 // data offset, in words
 	t[13] = s.flags
-	binary.BigEndian.PutUint16(t[14:16], 0xFFFF) // advertised window (large, static)
-	copy(b[ipv4HdrLen+tcpHdrLen:], s.payload)
-	binary.BigEndian.PutUint16(t[16:18], tcpChecksum(s.srcIP, s.dstIP, t[:tcpHdrLen], s.payload))
+	binary.BigEndian.PutUint16(t[14:16], s.window)
+	copy(t[tcpHdrLen:], s.options)
+	copy(t[hdr:], s.payload)
+	binary.BigEndian.PutUint16(t[16:18], tcpChecksum(s.srcIP, s.dstIP, t[:hdr], s.payload))
 	return b
 }
 
@@ -119,6 +129,9 @@ func parsePacket(b []byte) (segment, error) {
 	s.seq = binary.BigEndian.Uint32(t[4:8])
 	s.ack = binary.BigEndian.Uint32(t[8:12])
 	s.flags = t[13]
+	s.window = binary.BigEndian.Uint16(t[14:16])
+	s.options = t[tcpHdrLen:dataOff]
+	s.id, s.ttl = binary.BigEndian.Uint16(b[4:6]), b[8]
 	s.payload = t[dataOff:]
 	if tcpChecksum(s.srcIP, s.dstIP, t, nil) != 0 {
 		return s, errChecksum

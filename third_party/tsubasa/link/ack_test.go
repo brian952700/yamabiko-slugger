@@ -69,6 +69,7 @@ func TestAcksReportWhatArrivedSinceTheLast(t *testing.T) {
 // other end: here 80 ms, on a path that takes none.
 func TestRoundTripLeavesOutTheTimeTheReportWasHeld(t *testing.T) {
 	a, b := pair(t)
+	a.EnableAcks() // both ends measure, as a relay sets them: an end that expects no reports keeps no record of its sends
 	b.EnableAcks()
 	wires, err := a.Encode([]byte("x"))
 	if err != nil {

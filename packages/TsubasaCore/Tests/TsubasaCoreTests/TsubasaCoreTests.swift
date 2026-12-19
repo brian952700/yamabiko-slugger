@@ -229,14 +229,60 @@ final class TsubasaCoreTests: XCTestCase {
         XCTAssertLessThan(bbr2.bandwidth, 5_000_000, "Policer overrun must reset inflated burst bandwidth down to delivered rate")
     }
 
-    func testReorderTrackerClearsCoveredPacket() {
-        var reo = StreamReorderTracker()
-        let now: ContinuousClock.Instant = .now
-        reo.declared(pn: 42, repairable: false)
-        reo.covered(pn: 42)
-        let widened = reo.acked(ranges: [StreamAckRange(lo: 40, hi: 45)], now: now)
-        XCTAssertEqual(widened, 0)
-        XCTAssertEqual(reo.widen, 0)
+    func testStreamTallyCodecAndLossShare3SigmaReset() {
+        let tally = StreamTally(
+            largest: 300,
+            delay: 1250,
+            settled: 295,
+            next: 240,
+            missing: 12,
+            bytes: 360_000,
+            ahead: 6_000,
+            stripes: [
+                StreamHeldStripe(first: 200, whole: false, packets: 58, repairs: 6),
+                StreamHeldStripe(first: 264, whole: true, packets: 0, repairs: 0),
+            ],
+            more: false
+        )
+        var repBuf: [UInt8] = []
+        StreamTallyCodec.appendTally(&repBuf, tally)
+        StreamWireCodec.appendSeen(&repBuf, lost: 14, of: 100)
+
+        var pkt: [UInt8] = []
+        StreamWireCodec.appendReportPart(&pkt, reports: repBuf)
+        StreamWireCodec.appendUvarint(&pkt, 42)
+        StreamWireCodec.appendUvarint(&pkt, 10)
+        StreamWireCodec.appendWindows(&pkt, stream: 4 << 20, conn: 6 << 20)
+        StreamWireCodec.appendMember(&pkt, index: 0, off: 0)
+
+        let parsed = StreamWireCodec.parsePacket(Data(pkt))
+        XCTAssertNotNil(parsed)
+        XCTAssertEqual(parsed?.pn, 42)
+        XCTAssertEqual(parsed?.below, 10)
+        XCTAssertEqual(parsed?.frames.count, 4)
+        XCTAssertEqual(parsed?.frames[0].tally, tally)
+        XCTAssertEqual(parsed?.frames[1].type, .seen)
+        XCTAssertEqual(parsed?.frames[1].off, 14)
+        XCTAssertEqual(parsed?.frames[1].max, 100)
+        XCTAssertEqual(parsed?.frames[2].type, .windows)
+        XCTAssertEqual(parsed?.frames[2].id, 4 << 20)
+        XCTAssertEqual(parsed?.frames[2].max, 6 << 20)
+
+        // Verify `ownPart` strips reports and keeps numbered content only
+        if let own = StreamWireCodec.ownPart(Data(pkt)), let ownParsed = StreamWireCodec.parsePacket(own) {
+            XCTAssertEqual(ownParsed.pn, 42)
+            XCTAssertEqual(ownParsed.frames.count, 2)
+        } else {
+            XCTFail("ownPart must strip 0x00 report prefix cleanly")
+        }
+
+        // Verify `StreamLossShare` 512/64 3-sigma step-change reset when path drops from 75% loss to 0%
+        var ls = StreamLossShare()
+        ls.fates(n: 256, lost: 192) // 75% burst loss
+        XCTAssertGreaterThan(ls.share, 0.70)
+        ls.fates(n: 64, lost: 0)    // 64 clean packets -> >3 sigma step change!
+        XCTAssertLessThan(ls.share, 0.05, "3-sigma step change over 64 packets must immediately reset stale loss share")
+        _ = tally
     }
 
     func testPathEstimatorLazyRingAllocation() {
@@ -275,7 +321,15 @@ final class TsubasaCoreTests: XCTestCase {
     }
 
     func testSinglePathCanaryProbeReqAndVersion() throws {
-        XCTAssertEqual(TsubasaEngine.engineVersion, "2.2.8-swift")
+        XCTAssertEqual(TsubasaEngine.engineVersion, "3.0.0-swift")
+
+        let psk = try XCTUnwrap(ConfigParsers.decodeHex("9f2ee840e09cbe2d00c6f3d6982347a83ef08ecc8e975dad3e9179977099a039"))
+        for _ in 0..<16 {
+            let initr = try TsubasaInitiator(psk: psk, caps: TsubasaCrypto.capStream | TsubasaCrypto.capDatagram)
+            let hello = try initr.makeHello()
+            XCTAssertGreaterThanOrEqual(hello.count, TsubasaCrypto.hsPadMin)
+            XCTAssertLessThanOrEqual(hello.count, TsubasaCrypto.hsPadMax)
+        }
 
         let req = try FrameCodec.buildProbeReq(gen: 0, specs: [ProbeSpec(size: 64, count: 2)])
         let parsedReq = try FrameCodec.parse(req)
@@ -452,7 +506,7 @@ final class TsubasaCoreTests: XCTestCase {
         XCTAssertNotEqual(ps.pickSteady(), 1, "Dead steady path must fail over immediately")
     }
 
-    func testStreamBBRBoundedProbeAndSpuriousLossRollback() {
+    func testStreamBBRUncappedLossCompensationAndProbeBounds() {
         let bbr = StreamBBR(mss: 1200)
         var t: ContinuousClock.Instant = .now
         var delivered: UInt64 = 0
@@ -469,7 +523,7 @@ final class TsubasaCoreTests: XCTestCase {
         bbr.onAck(now: t, delivered: delivered, rs: .init(rate: 4_000_000, priorDelivered: delivered - 50_000, appLimited: false, rtt: 0.050), inflight: 100_000)
         XCTAssertEqual(bbr.mode, .probeBW)
 
-        // Drive 15 probe cycles with rising bandwidth: pacingGain must NEVER reach 1.5x and cwndGain must stay <= 2.0x.
+        // Drive 15 probe cycles with rising bandwidth: pacingGain <= 1.25x and cwndGain <= 2.0x.
         var bw = 4_000_000.0
         for _ in 0..<15 {
             bw *= 1.25
@@ -477,17 +531,52 @@ final class TsubasaCoreTests: XCTestCase {
             delivered += 400_000
             let inflight = max(bbr.bdp(gain: 1.5), 400_000)
             bbr.onAck(now: t, delivered: delivered, rs: .init(rate: bw, priorDelivered: delivered - 200_000, appLimited: false, rtt: 0.050), inflight: inflight)
-            XCTAssertLessThanOrEqual(bbr.pacingGain, 1.25, "ProbeBW pacingGain must not overshoot to 1.5x")
-            XCTAssertLessThanOrEqual(bbr.cwndGain, 2.0, "ProbeBW cwndGain must not overshoot to 2.5x")
+            XCTAssertLessThanOrEqual(bbr.pacingGain, 1.25, "ProbeBW pacingGain must not overshoot 1.25x")
+            XCTAssertLessThanOrEqual(bbr.cwndGain, 2.0, "ProbeBW cwndGain must not overshoot 2.0x")
         }
 
-        // Spurious loss rollback must undo false loss spikes so jitter does not lock `congested = true`.
-        let bbr2 = StreamBBR(mss: 1200)
-        bbr2.fateOf(phase: 0, bytes: 100_000, lost: false) // 0% baseline lossDown
-        bbr2.fateOf(phase: 1, bytes: 40_000, lost: false)
-        bbr2.fateOf(phase: 1, bytes: 30_000, lost: true)   // spurious reordering bursts
-        bbr2.rollbackSpuriousLoss(phase: 1, bytes: 30_000)
-        XCTAssertFalse(bbr2.congested, "Rolling back spurious losses must clear false congestion state")
+        // Verify rc.3 uncapped random-loss compensation `1 / (1 - lossDown)` (e.g. 60% random loss -> 2.5x)
+        let bbrLoss = StreamBBR(mss: 1200)
+        bbrLoss.fateOf(phase: 0, delivered: 40_000, lost: 60_000) // 60% non-congestive drain loss (>= 64 KiB)
+        XCTAssertEqual(bbrLoss.lossFactor(), 2.5, accuracy: 0.01)
+
+        // When cruising loss markedly exceeds draining loss (policer / queue overflow), compensation turns off (`1.0`).
+        bbrLoss.fateOf(phase: 1, delivered: 5_000, lost: 95_000)
+        XCTAssertTrue(bbrLoss.congested)
+        XCTAssertEqual(bbrLoss.lossFactor(), 1.0)
+    }
+
+    func testNEONGF256Exhaustive256x256AndFECBlockMissingOnlyRebuild() {
+        #if arch(arm64)
+        XCTAssertTrue(GF256.kernelName.contains("neon"))
+        #endif
+        let allInputs = (0..<256).map { UInt8($0) }
+        for c in 0...255 {
+            let coef = UInt8(c)
+            var neonDst = [UInt8](repeating: 0x3C, count: 256)
+            var refDst = neonDst
+            GF256.addMul(dst: &neonDst, src: allInputs, c: coef)
+            GF256.addMulTableReference(dst: &refDst, src: allInputs, c: coef)
+            XCTAssertEqual(neonDst, refDst, "NEON GF256 mismatch at coef=\(coef)")
+        }
+
+        // 256-packet stripe (512 half-packet sources) missing-only `FECBlock.rebuild`
+        let sources = (0..<512).map { idx in
+            Data((0..<580).map { j in UInt8((idx &* 41 &+ j &* 7) & 0xFF) })
+        }
+        let block = FECBlock(sources: sources)
+        let missingIndices: Set<Int> = [0, 1, 34, 35, 128, 129, 256, 257, 400, 401, 510, 511]
+        let have: [Data?] = sources.enumerated().map { missingIndices.contains($0.offset) ? nil : $0.element }
+        var reps: [FECRepair] = []
+        for r in 0..<(missingIndices.count + 2) {
+            let (seed, coded) = block.repair(r)
+            reps.append(FECRepair(seed: seed, coded: coded))
+        }
+        let rebuilt = FECBlock.rebuild(have: have, repairs: reps, e: reps[0].coded.count)
+        XCTAssertNotNil(rebuilt)
+        for idx in missingIndices {
+            XCTAssertEqual(rebuilt?[idx], sources[idx])
+        }
     }
 
     func testStreamOOOCapInvariantAndNoSilentDropAck() throws {
@@ -740,5 +829,98 @@ final class TsubasaCoreTests: XCTestCase {
         Thread.sleep(forTimeInterval: 0.02)
         let partialSeqs = Set(delivered.withLock { Array($0.0.dropFirst(beforePartial)) }.map(\.seq))
         XCTAssertTrue(partialSeqs.contains(seg2.seq), "NewReno Partial ACK must immediately retransmit next unacked segment")
+    }
+
+    func testRC3StripeStreamsRebuildWindowsAndZeroHzDisarm() throws {
+        let sentWire = OSAllocatedUnfairLock<[Data]>(initialState: [])
+        let cfg = StreamConfig(
+            client: true,
+            send: { pkt in
+                sentWire.withLock { $0.append(pkt) }
+                return true
+            },
+            maxPacket: { 1280 },
+            streamWindow: 4 << 20,
+            connWindow: 6 << 20,
+            sendBuffer: 2 << 20,
+            maxRecvSpan: 16384,
+            maxRecvSets: 64,
+            initialRTTSeconds: 0.015,
+            initialMSS: 1200,
+            tailRepair: true,
+            idleTimeoutSeconds: 0.0,
+            keepaliveSeconds: 25.0
+        )
+        let conn = StreamConn(config: cfg)
+        defer { conn.close() }
+        let stream = try conn.open(addr: "stripe.test:443")
+        try stream.write(Data("ping".utf8))
+        stream.closeWrite()
+
+        // Build two inbound rc.3 stripe packets for `stream.id`, drop p2, and deliver p1 + 2 half-packet repairs!
+        var p1: [UInt8] = []
+        StreamWireCodec.appendUvarint(&p1, 1) // pn=1
+        StreamWireCodec.appendUvarint(&p1, 0) // below=0 (watermark=1)
+        StreamWireCodec.appendStream(&p1, id: stream.id, off: 0, data: Data("hello-".utf8), fin: false)
+        StreamWireCodec.appendMember(&p1, index: 0, off: 0)
+
+        var p2: [UInt8] = []
+        StreamWireCodec.appendUvarint(&p2, 2) // pn=2
+        StreamWireCodec.appendUvarint(&p2, 1) // below=1
+        StreamWireCodec.appendStream(&p2, id: stream.id, off: 6, data: Data("rc3-stripe!".utf8), fin: true)
+        StreamWireCodec.appendMember(&p2, index: 1, off: 1)
+
+        var halves: [Data] = []
+        for raw in [Data(p1), Data(p2)] {
+            let h = (raw.count + 1) / 2
+            halves.append(Data(raw[..<h]))
+            halves.append(Data(raw[h...]))
+        }
+        let blk = FECBlock(sources: halves)
+        var repPkts: [Data] = []
+        for r in 0..<2 {
+            let (seed, sym) = blk.repair(r)
+            var rp: [UInt8] = []
+            StreamWireCodec.appendUvarint(&rp, UInt64(3 + r))
+            StreamWireCodec.appendUvarint(&rp, UInt64(2 + r))
+            StreamWireCodec.appendRepair(&rp, first: 1, span: 1, k: 2, seed: seed, coded: sym)
+            repPkts.append(Data(rp))
+        }
+
+        conn.receiveBatch([Data(p1), repPkts[0], repPkts[1]])
+        var received = Data()
+        while true {
+            let c = try stream.read(maxBytes: 4096, timeoutSeconds: 2.0)
+            if c.isEmpty { break }
+            received.append(c)
+        }
+        XCTAssertEqual(received, Data("hello-rc3-stripe!".utf8))
+        stream.close()
+
+        // Acknowledge client's sent packets via rc.3 TALLY report so sender stripes settle and timer parks at 0 Hz!
+        Thread.sleep(forTimeInterval: 0.02)
+        let outPkts = sentWire.withLock { $0 }
+        let sawWindows = outPkts.contains { pkt in
+            StreamWireCodec.parsePacket(pkt)?.frames.contains(where: { $0.type == .windows && $0.id == (4 << 20) && $0.max == (6 << 20) }) ?? false
+        }
+        XCTAssertTrue(sawWindows, "First outbound packet must announce iOS-safe fWindows(4MiB, 6MiB)")
+        XCTAssertEqual(conn.stats.rebuilt, 1)
+
+        // Custom windows (`windowsDue == true`) + `maxPacket() == 0` + 0 streams must stay disarmed (no 20ms `noPacketPoll`)
+        let zeroMtuConn = StreamConn(config: StreamConfig(
+            client: true,
+            send: { _ in true },
+            maxPacket: { 0 },
+            streamWindow: 4 << 20,
+            connWindow: 6 << 20,
+            sendBuffer: 2 << 20,
+            idleTimeoutSeconds: 0.0,
+            keepaliveSeconds: 25.0
+        ))
+        defer { zeroMtuConn.close() }
+        zeroMtuConn.noteStreamMayFinish()
+        Thread.sleep(forTimeInterval: 0.10)
+        XCTAssertTrue(zeroMtuConn.isTimerDisarmed, "maxPacket()==0 with 0 streams must never enter 20ms noPacketPoll")
+        XCTAssertEqual(zeroMtuConn.stats.timerTurns, 0)
     }
 }

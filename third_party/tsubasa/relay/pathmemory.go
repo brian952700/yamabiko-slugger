@@ -102,8 +102,8 @@ func (s *Server) rememberPath(key *serverKey, a netip.Addr, st rstream.Stats, no
 	}
 	for i, k := range keys {
 		if prev, ok := s.pathMem[k]; ok {
-			// On shared CGNAT prefixes (/24, /16), never let a slower session
-			// overwrite a higher non-expired measurement.
+			// On shared CGNAT prefixes (/24, /16, IPv6 /48, /32), never let a
+			// slower session overwrite a higher non-expired measurement.
 			if i > 0 && now.Sub(prev.at) <= pathMemoryLife && st.Bandwidth < prev.r.Bandwidth {
 				continue
 			}

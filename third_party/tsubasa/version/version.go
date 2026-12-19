@@ -9,6 +9,7 @@ import (
 	"runtime"
 
 	"github.com/AFK-in-RL/tsubasa/crypto"
+	"github.com/AFK-in-RL/tsubasa/internal/fec"
 )
 
 // Version is the release, as a semantic version. A release build sets it:
@@ -18,11 +19,13 @@ import (
 // What two ends need in common is not this but the wire protocol version they
 // settle on in the handshake (crypto.Version): releases that speak the same one
 // work together whatever their own numbers.
-var Version = "1.2.8-yamabiko"
+var Version = "1.3.0-yamabiko"
 
-// String is the line a command prints for -version.
+// String is the line a command prints for -version. Its last item is what does
+// the error correction's arithmetic on this processor (gfni512, gfni, avx2,
+// neon-eor3, neon, or table when none of them is there).
 func String(command string) string {
-	return fmt.Sprintf("%s %s (wire protocol %d; %s %s/%s)", command, Version, crypto.Version, runtime.Version(), runtime.GOOS, runtime.GOARCH)
+	return fmt.Sprintf("%s %s (wire protocol %d; %s %s/%s; fec %s)", command, Version, crypto.Version, runtime.Version(), runtime.GOOS, runtime.GOARCH, fec.Kernel())
 }
 
 // Print writes String(command) to standard output.

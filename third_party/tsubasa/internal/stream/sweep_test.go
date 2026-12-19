@@ -76,7 +76,7 @@ func TestPathSweep(t *testing.T) {
 		down.mu.Unlock()
 		up.mu.Unlock()
 		st := cl.Stats()
-		t.Logf("%-14s %6.2f Mbit/s  up sent %d lost %d, back %d  found lost %d (%d arrived after all), %d copies  %s", p.name, float64(got)*8/time.Since(start).Seconds()/1e6, upSent, upLost, downSent, st.Lost, st.Spurious, st.Copies, firstLine(cl.Dump()))
+		t.Logf("%-14s %6.2f Mbit/s  up sent %d lost %d, back %d  found lost %d (%d arrived after all), %d repairs  %s", p.name, float64(got)*8/time.Since(start).Seconds()/1e6, upSent, upLost, downSent, st.Lost, st.Spurious, st.Repairs, firstLine(cl.Dump()))
 		cl.Close()
 		sv.Close()
 	}
@@ -170,7 +170,7 @@ func TestObjectSweep(t *testing.T) {
 					time.Sleep(20 * time.Millisecond)
 					b1, c1 := sv.Stats(), cl.Stats()
 					t.Logf("object %d: %v  server lost %d pto %d repairs %d | client rebuilt %d lost %d pto %d", i, time.Since(start).Round(time.Millisecond),
-						b1.Lost-b0.Lost, b1.PTOs-b0.PTOs, b1.TailRepairs-b0.TailRepairs, c1.TailRebuilt-c0.TailRebuilt, c1.Lost-c0.Lost, c1.PTOs-c0.PTOs)
+						b1.Lost-b0.Lost, b1.PTOs-b0.PTOs, b1.Repairs-b0.Repairs, c1.Rebuilt-c0.Rebuilt, c1.Lost-c0.Lost, c1.PTOs-c0.PTOs)
 				}
 				if os.Getenv("STREAM_SWEEP_SLOW") != "" && time.Since(start) > 2*time.Second {
 					t.Logf("object %d took %v\nserver: %s\nclient: %s", i, time.Since(start), sv.Dump(), cl.Dump())
@@ -180,8 +180,8 @@ func TestObjectSweep(t *testing.T) {
 
 			sort.Float64s(times)
 			st := sv.Stats()
-			t.Logf("repair %-5v %-14s 64 KB: median %4.0f p90 %4.0f max %4.0f ms; repairs sent %d in %d rounds (%d early), rebuilt %d; found lost %d, %d arrived after all, %d probe timeouts; sender's rate estimate %.0f, srtt %v", repair, p.name,
-				times[len(times)/2], times[len(times)*9/10], times[len(times)-1], st.TailRepairs, st.TailRounds, st.TailEarly, cl.Stats().TailRebuilt, st.Lost, st.Spurious, st.PTOs, st.Bandwidth, st.SRTT)
+			t.Logf("repair %-5v %-14s 64 KB: median %4.0f p90 %4.0f max %4.0f ms; repairs sent %d for %d stripes, rebuilt %d; found lost %d, %d arrived after all, %d probe timeouts; sender's rate estimate %.0f, srtt %v", repair, p.name,
+				times[len(times)/2], times[len(times)*9/10], times[len(times)-1], st.Repairs, st.Repaired, cl.Stats().Rebuilt, st.Lost, st.Spurious, st.PTOs, st.Bandwidth, st.SRTT)
 			t.Logf("times %v", times)
 
 			cl.Close()

@@ -14,7 +14,7 @@ android {
         minSdk = 26
         targetSdk = 35
         versionCode = (System.getenv("YAMABIKO_BUILD")?.toIntOrNull() ?: 1)
-        versionName = System.getenv("YAMABIKO_VERSION")?.takeIf { it.isNotBlank() } ?: "2.0.0"
+        versionName = System.getenv("YAMABIKO_VERSION")?.takeIf { it.isNotBlank() } ?: "3.0.0"
 
         vectorDrawables {
             useSupportLibrary = true

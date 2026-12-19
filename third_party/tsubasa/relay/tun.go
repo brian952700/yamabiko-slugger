@@ -126,6 +126,16 @@ func (a *routedApp) WritePacket(pkt []byte) error {
 
 func (a *routedApp) Close() error { return a.inner.Close() }
 
+// NewTunClientVia is NewTunClient for a client that reaches its server through
+// a chain of relays which carries its session (NewCarriedClientVia).
+func NewTunClientVia(dev *tun.Device, relays []*net.UDPAddr, hop, cfg Config, keepalive time.Duration) *Client {
+	var app appPort = newTunApp(dev, cfg)
+	if cfg.Router != nil {
+		app = &routedApp{inner: app.(*tunApp), r: cfg.Router}
+	}
+	return NewCarriedClientVia(app, relays, hop, cfg, keepalive)
+}
+
 // NewTunClient is a VPN-mode client: it reads/writes IP packets on dev (instead
 // of a local UDP socket) and tunnels them to the server(s). Handshake,
 // calibration, FEC, CC, multi-route failover and the scorecard are all identical
@@ -143,8 +153,9 @@ func NewTunClient(dev *tun.Device, servers []*net.UDPAddr, cfg Config, keepalive
 // and reply packets are read back. Close is a no-op -- the device is owned by the
 // caller for the server's lifetime.
 type tunUpstream struct {
-	dev *tun.Device
-	buf []byte
+	dev  *tun.Device
+	buf  []byte
+	left int // reads until the deadline is set again
 }
 
 func (t *tunUpstream) WriteApp(app []byte) error { _, err := t.dev.Write(app); return err }
@@ -153,9 +164,18 @@ func (t *tunUpstream) ReadApp() ([]byte, error) {
 	if t.buf == nil {
 		t.buf = make([]byte, maxDatagram)
 	}
-	_ = t.dev.SetReadDeadline(time.Now().Add(time.Second))
+	// The deadline lets the caller look up once a second when nothing comes.
+	// Set for every packet it was a clock read and a timer moved for each;
+	// set every so many, a slow trickle runs into the old one now and then,
+	// which costs the caller a turn of its loop.
+	if t.left == 0 {
+		_ = t.dev.SetReadDeadline(time.Now().Add(time.Second))
+		t.left = 64
+	}
+	t.left--
 	n, err := t.dev.Read(t.buf)
 	if err != nil {
+		t.left = 0
 		if isTimeout(err) {
 			return nil, errUpTimeout
 		}

@@ -1,4 +1,6 @@
-use crate::crypto::{TsubasaInitiator, TsubasaPacketHeader, TsubasaSession, CAP_STREAM};
+use crate::crypto::{
+    TsubasaInitiator, TsubasaPacketHeader, TsubasaSession, CAP_DATAGRAM, CAP_STREAM,
+};
 use crate::obfs::Obfuscator;
 use crate::transport::{RingLogger, ServerEndpoint, TsubasaEngineError};
 use parking_lot::Mutex;
@@ -81,7 +83,7 @@ impl UDPMultiPath {
         let base_ip = resolved.ip();
         let base_port = resolved.port();
 
-        let initiator = TsubasaInitiator::new(psk, CAP_STREAM)
+        let initiator = TsubasaInitiator::new(psk, CAP_STREAM | CAP_DATAGRAM)
             .map_err(|e| TsubasaEngineError::HandshakeFailed(e.to_string()))?;
         let hello = initiator
             .make_hello()

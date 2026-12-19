@@ -15,7 +15,8 @@ enum class FrameType(val code: Byte) {
     FEC_DATA_R(0x0C),
     NACK(0x0D),
     KEM(0x0E),
-    STREAM(0x0F);
+    STREAM(0x0F),
+    PORTS(0x10);
 
     companion object {
         private val byCode = entries.associateBy { it.code }
@@ -66,6 +67,9 @@ class ParsedFrame(val type: FrameType) {
     var ack: AckPayload? = null
 
     var token: Long = 0L // UInt32
+    var keep: Int = 0
+    var ports: IntArray? = null
+    var carry: Int = 0
 }
 
 object FrameCodec {
@@ -88,6 +92,13 @@ object FrameCodec {
     const val STREAM_HDR = 7
 
     const val FEC_CFG_HARQ = 1 shl 0
+    const val FEC_CFG_REST = 1 shl 1
+    const val FEC_CFG_KEEP = 1 shl 2
+    const val FEC_CFG_WIDE = 1 shl 3
+
+    const val KEEP_MOVED = 1
+    const val KEEP_IN_PLACE = 2
+    const val MAX_PORTS = 64
 
     fun buildData(data: ByteArray, seq: Long, padTo: Int = 0): ByteArray {
         if (data.size > 0xFFFF) throw FrameException("frame: out of bounds")
@@ -126,6 +137,38 @@ object FrameCodec {
     fun buildKeepalive(padTo: Int = 1): ByteArray {
         val out = ByteArray(maxOf(1, padTo))
         out[0] = FrameType.KEEPALIVE.code
+        return out
+    }
+
+    fun buildPortsAsk(carry: Int): ByteArray =
+        byteArrayOf(FrameType.PORTS.code, 0, (carry and 0xFF).toByte())
+
+    fun buildPorts(ports: IntArray): ByteArray {
+        val n = minOf(ports.size, MAX_PORTS)
+        val out = ByteArray(2 + 2 * n)
+        out[0] = FrameType.PORTS.code
+        out[1] = n.toByte()
+        for (i in 0 until n) {
+            putBE16(out, 2 + 2 * i, ports[i] and 0xFFFF)
+        }
+        return out
+    }
+
+    fun buildKeepMoved(sid: Long): ByteArray {
+        val out = ByteArray(6)
+        out[0] = FrameType.KEEPALIVE.code
+        out[1] = KEEP_MOVED.toByte()
+        putBE32(out, 2, sid)
+        return out
+    }
+
+    fun buildKeepInPlace(datagram: ByteArray): ByteArray {
+        if (datagram.size > 0xFFFF) throw FrameException("frame: out of bounds")
+        val out = ByteArray(4 + datagram.size)
+        out[0] = FrameType.KEEPALIVE.code
+        out[1] = KEEP_IN_PLACE.toByte()
+        putBE16(out, 2, datagram.size)
+        if (datagram.isNotEmpty()) System.arraycopy(datagram, 0, out, 4, datagram.size)
         return out
     }
 
@@ -296,7 +339,18 @@ object FrameCodec {
                     this.data = plain.copyOfRange(FRAG_HDR, FRAG_HDR + n)
                 }
             }
-            FrameType.KEEPALIVE -> ParsedFrame(FrameType.KEEPALIVE)
+            FrameType.KEEPALIVE -> ParsedFrame(FrameType.KEEPALIVE).apply {
+                if (count >= 6 && (plain[1].toInt() and 0xFF) == KEEP_MOVED) {
+                    keep = KEEP_MOVED
+                    token = readBE32(plain, 2)
+                } else if (count >= 4 && (plain[1].toInt() and 0xFF) == KEEP_IN_PLACE) {
+                    val n = readBE16(plain, 2)
+                    if (4 + n <= count) {
+                        keep = KEEP_IN_PLACE
+                        data = plain.copyOfRange(4, 4 + n)
+                    }
+                }
+            }
             FrameType.PROBE_REQ -> {
                 if (count < PROBE_REQ_HDR) throw FrameException("frame: truncated")
                 val gen = readBE32(plain, 1)
@@ -416,6 +470,21 @@ object FrameCodec {
                 ParsedFrame(FrameType.STREAM).apply {
                     token = readBE32(plain, 3)
                     data = plain.copyOfRange(STREAM_HDR, STREAM_HDR + n)
+                }
+            }
+            FrameType.PORTS -> {
+                if (count < 3) throw FrameException("frame: truncated")
+                val n = plain[1].toInt() and 0xFF
+                if (n == 0) {
+                    ParsedFrame(FrameType.PORTS).apply {
+                        carry = plain[2].toInt() and 0xFF
+                    }
+                } else {
+                    if (n > MAX_PORTS || 2 + 2 * n > count) throw FrameException("frame: out of bounds")
+                    val arr = IntArray(n) { i -> readBE16(plain, 2 + 2 * i) }
+                    ParsedFrame(FrameType.PORTS).apply {
+                        ports = arr
+                    }
                 }
             }
         }

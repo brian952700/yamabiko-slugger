@@ -1,4 +1,4 @@
-# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.10.0.schema.json
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.28.0.schema.json
 PackageIdentifier: AFK-in-RL.Tsubasa
 PackageVersion: {{VERSION}}
 PackageLocale: en-US
@@ -24,5 +24,6 @@ Tags:
 - vpn
 - fec
 ReleaseNotesUrl: https://github.com/AFK-in-RL/tsubasa/releases/tag/v{{VERSION}}
+InstallationNotes: tsubasa-tun, the VPN, needs Administrator and wintun.dll from https://www.wintun.net in its own folder. The other programs need neither.
 ManifestType: defaultLocale
-ManifestVersion: 1.10.0
+ManifestVersion: 1.28.0

@@ -5,6 +5,7 @@ package calib
 import (
 	"context"
 	"math/rand"
+	mrand "math/rand/v2"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -15,6 +16,8 @@ import (
 
 // lossyCalibrator is synthCalibrator on a path that also loses datagrams at
 // random: each probe request with probability loss, and each probe likewise.
+// Both the path's losses and the calibrator's own draws come from the seed, so
+// a run is the same run each time the test is.
 func lossyCalibrator(pass func(int) bool, loss float64, seed int64) *Calibrator {
 	rng := rand.New(rand.NewSource(seed))
 	s := Settings{RoundTimeout: time.Nanosecond, Repeat: 3, MinWire: 40, MaxWire: 1452}
@@ -33,6 +36,7 @@ func lossyCalibrator(pass func(int) bool, loss float64, seed int64) *Calibrator 
 		return nil
 	}
 	c = New(s, sendReq, func(sizing.Window, int) {})
+	c.rng = mrand.New(mrand.NewPCG(uint64(seed), 0x63616c6962))
 	return c
 }
 

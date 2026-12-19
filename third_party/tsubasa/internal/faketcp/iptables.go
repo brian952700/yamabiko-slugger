@@ -3,9 +3,11 @@
 package faketcp
 
 import (
+	"errors"
 	"fmt"
 	"os/exec"
 	"strconv"
+	"strings"
 )
 
 const rstDropComment = "tsubasa-faketcp-rst-drop"
@@ -14,11 +16,30 @@ var iptablesExec = func(args ...string) ([]byte, error) {
 	return exec.Command("iptables", args...).CombinedOutput()
 }
 
-func iptablesRSTArgs(op string, port uint16) []string {
+var nftExec = func(args ...string) ([]byte, error) {
+	return exec.Command("nft", args...).CombinedOutput()
+}
+
+// portRange is the ports a wire takes: one, or a range of them.
+type portRange struct{ first, last uint16 }
+
+func onePort(p uint16) portRange { return portRange{p, p} }
+
+func (r portRange) has(p uint16) bool { return p >= r.first && p <= r.last }
+
+// spelt is the range as a rule says it, with sep between first and last.
+func (r portRange) spelt(sep string) string {
+	if r.first == r.last {
+		return strconv.Itoa(int(r.first))
+	}
+	return strconv.Itoa(int(r.first)) + sep + strconv.Itoa(int(r.last))
+}
+
+func iptablesRSTArgs(op string, port portRange) []string {
 	return []string{
 		"-w", op, "OUTPUT",
 		"-p", "tcp",
-		"--sport", strconv.Itoa(int(port)),
+		"--sport", port.spelt(":"),
 		"--tcp-flags", "RST", "RST",
 		"-m", "comment", "--comment", rstDropComment,
 		"-j", "DROP",
@@ -32,9 +53,13 @@ func iptablesRSTArgs(op string, port uint16) []string {
 // port. Returns true only when this process inserted the tagged rule and should
 // remove it on Close; a pre-existing tagged rule may belong to another live
 // tsubasa process, so we leave it alone.
-func addRSTDrop(port uint16) (bool, error) {
-	if iptablesRST("-C", port) == nil {
+func addRSTDrop(port portRange) (bool, error) {
+	err := iptablesRST("-C", port)
+	if err == nil {
 		return false, nil
+	}
+	if errors.Is(err, exec.ErrNotFound) {
+		return addRSTDropNft(port)
 	}
 	if err := iptablesRST("-I", port); err != nil {
 		return false, err
@@ -42,11 +67,43 @@ func addRSTDrop(port uint16) (bool, error) {
 	return true, nil
 }
 
-func delRSTDrop(port uint16) error {
-	return iptablesRST("-D", port)
+func delRSTDrop(port portRange) error {
+	err := iptablesRST("-D", port)
+	if errors.Is(err, exec.ErrNotFound) {
+		_, err = nftExec("delete", "table", "inet", nftRSTTable(port))
+	}
+	return err
 }
 
-func iptablesRST(op string, port uint16) error {
+// nftRSTTable is the nft table the rule for a port, or a range, is in, on a
+// host without the iptables command (a current Debian installs only nft): a
+// table of its own for each wire, so that taking it away takes nothing else,
+// and its name is what the comment is to the iptables rule.
+func nftRSTTable(port portRange) string { return "tsubasa_faketcp_" + port.spelt("_") }
+
+// addRSTDropNft is addRSTDrop with nft. A table already there is another
+// process's of ours, and is left alone as a tagged iptables rule is.
+func addRSTDropNft(port portRange) (bool, error) {
+	t := nftRSTTable(port)
+	if _, err := nftExec("list", "table", "inet", t); err == nil {
+		return false, nil
+	} else if errors.Is(err, exec.ErrNotFound) {
+		return false, errors.New("faketcp: the kernel's RSTs for the port have to be dropped, and this host has neither iptables nor nft")
+	}
+	for _, a := range [][]string{
+		{"add", "table", "inet", t},
+		{"add", "chain", "inet", t, "out", "{ type filter hook output priority 0 ; }"},
+		{"add", "rule", "inet", t, "out", "tcp", "sport", port.spelt("-"), "tcp", "flags", "&", "rst", "==", "rst", "drop"},
+	} {
+		if out, err := nftExec(a...); err != nil {
+			_, _ = nftExec("delete", "table", "inet", t)
+			return false, fmt.Errorf("faketcp: nft %s (need CAP_NET_ADMIN/root): %v: %s", strings.Join(a, " "), err, strings.TrimSpace(string(out)))
+		}
+	}
+	return true, nil
+}
+
+func iptablesRST(op string, port portRange) error {
 	// -w takes the xtables lock so we don't race other iptables users.
 	out, err := iptablesExec(iptablesRSTArgs(op, port)...)
 	if err != nil && op == "-I" {

@@ -51,6 +51,26 @@ func (c Config) Validate() error {
 	if c.ObfsPrefix != "" && c.ObfsPrefix != "none" && c.ObfsPrefix != "tls" && c.ObfsPrefix != "quic" && c.ObfsPrefix != "dtls" {
 		return fmt.Errorf("relay config: invalid obfs prefix %q", c.ObfsPrefix)
 	}
+	switch c.Look {
+	case "":
+		if c.LookName != "" || c.LookTarget != "" {
+			return fmt.Errorf("relay config: a look's name or target without the look")
+		}
+	case "quic":
+		if c.Obfs {
+			return fmt.Errorf("relay config: the QUIC look takes the obfuscation's place; set one of them")
+		}
+		// Under TCP headers (faketcp, or auto when it has changed to them) the
+		// look takes the form a TCP flow opens with, a TLS handshake.
+	case "tls":
+		// Over a stream (TCP) either look is the TLS one. Named alone it is for an
+		// end that runs streams only: a datagram end refuses it when it starts.
+		if c.Obfs {
+			return fmt.Errorf("relay config: the TLS look takes the obfuscation's place; set one of them")
+		}
+	default:
+		return fmt.Errorf("relay config: invalid look %q", c.Look)
+	}
 	if c.CCCompete && !c.CC {
 		return fmt.Errorf("relay config: competitive CC requires CC enabled")
 	}

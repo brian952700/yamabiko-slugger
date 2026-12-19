@@ -457,7 +457,7 @@ final class UDPMultiPath: @unchecked Sendable {
                 }
             }
 
-            let initiator = try TsubasaInitiator(psk: psk, caps: TsubasaCrypto.capStream)
+            let initiator = try TsubasaInitiator(psk: psk, caps: TsubasaCrypto.capStream | TsubasaCrypto.capDatagram)
             let hello = try initiator.makeHello()
             let wireHello = obfuscator?.wrap(hello) ?? hello
             let sendFD = sockets[activeSockIdx].fd
@@ -577,6 +577,33 @@ final class UDPMultiPath: @unchecked Sendable {
         }
         guard let slot else { return false }
         return slot.send(sealed, obfuscator: obfuscator)
+    }
+
+    @discardableResult
+    func sendBatch(_ sealedBatch: [Data]) -> Bool {
+        guard !sealedBatch.isEmpty else { return true }
+        let slots: [UDPSocketSlot] = stateLock.withLock { st in
+            guard !st.closed else { return [] }
+            return st.slots
+        }
+        guard !slots.isEmpty else { return false }
+        var allOK = true
+        for sealed in sealedBatch {
+            var path = 0
+            if sealed.count >= 12 {
+                let base = sealed.startIndex
+                if (sealed[base] | sealed[base + 1] | sealed[base + 2] | sealed[base + 3]) != 0 {
+                    let p = Int(sealed[base + 4] & 0x7F)
+                    if p < slots.count {
+                        path = p
+                    }
+                }
+            }
+            if !slots[path].send(sealed, obfuscator: obfuscator) {
+                allOK = false
+            }
+        }
+        return allOK
     }
 
     func close() {

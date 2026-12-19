@@ -17,6 +17,10 @@ cc          = false
 cc-compete  = false
 obfs        = true
 obfs-prefix = "tls"
+# In the obfuscation's place (set obfs = false): look like a browser's HTTP/3
+# connection, and be the named site to anyone who is not a client of yours.
+# look        = "quic"
+# look-site   = "www.example.org:443"   # a real site that speaks HTTP/3
 workers     = 2
 idle        = "2m"
 policy      = "auto"

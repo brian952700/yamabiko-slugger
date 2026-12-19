@@ -3,6 +3,7 @@
 package cc
 
 import (
+	"math"
 	"testing"
 	"time"
 )
@@ -342,5 +343,104 @@ func BenchmarkEstimatorOnSend(b *testing.B) {
 	now := time.Unix(1000, 0)
 	for i := 0; i < b.N; i++ {
 		e.OnSend(uint64(i), 1200, now)
+	}
+}
+
+// Two paths of one session, their estimators made with one clock zero, can
+// be told apart by the way out alone: one that is 30 ms quicker out and 50 ms
+// slower back has the longer round trip and the shorter way out. Neither
+// figure is the delay itself: the two ends' clocks differ by hours here.
+func TestTheWaysOutOfOneSessionsPathsCanBeCompared(t *testing.T) {
+	zero := time.Unix(1000, 0)
+	a, b := newPath(), newPath()
+	a.e, b.e = NewAt(zero), NewAt(zero)
+	b.base = zero // b begins to send later: its estimator's zero is still the session's
+	if _, ok := a.e.Out(); ok {
+		t.Fatal("a way out measured before any report")
+	}
+	for i := 1; i <= 5; i++ {
+		at := time.Duration(i) * 10 * msec
+		a.send(uint64(i), 1000, at)
+		a.ack(uint64(i), 60*msec, 0, 20*msec)
+		b.send(uint64(i), 1000, at+3*time.Second)
+		b.ack(uint64(i), 30*msec, 0, 70*msec)
+	}
+	outA, okA := a.e.Out()
+	outB, okB := b.e.Out()
+	if !okA || !okB || outA-outB != 30*msec {
+		t.Fatalf("the ways out differ by %v (measured %v, %v), want 30ms", outA-outB, okA, okB)
+	}
+	if a.e.MinRTT() != 80*msec || b.e.MinRTT() != 100*msec {
+		t.Fatalf("round trips %v and %v, want 80ms and 100ms", a.e.MinRTT(), b.e.MinRTT())
+	}
+	b.e.Reset()
+	if _, ok := b.e.Out(); ok || b.e.MinRTT() != 0 {
+		t.Fatal("a path whose flow was exchanged still has the old one's measures")
+	}
+}
+
+// An end that counts both what the other had sent and what arrived has the
+// loss the other measures from its reports: over the last quarter minute or
+// so, and not from totals that went backwards.
+func TestTallyIsTheLossOfWhatWasCounted(t *testing.T) {
+	var tl Tally
+	now := time.Unix(1000, 0)
+	if _, _, ok := tl.Loss(); ok {
+		t.Fatal("a loss before anything was counted")
+	}
+	tl.Add(0, 0, now)
+	for i := 1; i <= 100; i++ { // a tenth lost
+		now = now.Add(10 * msec)
+		tl.Add(uint64(10*i), uint64(9*i), now)
+	}
+	loss, n, ok := tl.Loss()
+	if !ok || loss < 0.099 || loss > 0.101 || n < 900 {
+		t.Fatalf("a tenth lost of 1000 in a second: loss %.3f on %.0f packets (ok %v)", loss, n, ok)
+	}
+	tl.Add(5, 5, now) // another flow's totals, beginning again: not a loss, and not counted
+	if l2, _, _ := tl.Loss(); l2 < 0.099 || l2 > 0.101 {
+		t.Fatalf("totals that began again moved the loss to %.3f", l2)
+	}
+	tl.Reset()
+	if _, _, ok := tl.Loss(); ok {
+		t.Fatal("a loss after Reset")
+	}
+}
+
+// A path's loss can be had from a moment on, so that it can be set against
+// another path's over the same time: here a path loses a third until the
+// mark and nothing after it, and its loss since the mark is nothing while
+// its loss as a whole is still most of a third.
+func TestLossFromAMarkIsOfWhatWasSentAfterIt(t *testing.T) {
+	p := newPath()
+	at := time.Duration(0)
+	step := func(n int, arrives func(i int) bool) {
+		for i := 0; i < n; i++ {
+			at += msec
+			ctr := uint64(at / msec)
+			p.send(ctr, 1000, at)
+			if arrives(i) {
+				p.ack(ctr, 20*msec, 0, 20*msec)
+			}
+		}
+	}
+	step(600, func(i int) bool { return i%3 != 0 })
+	p.e.Mark(5)
+	if _, n := p.e.LossSince(5); n != 0 {
+		t.Fatalf("%.0f packets counted since a mark just made", n)
+	}
+	step(300, func(int) bool { return true })
+	since, n := p.e.LossSince(5)
+	whole, _ := p.e.Loss()
+	other, _ := p.e.LossSince(4) // a count never begun again is the whole
+	if since > 0.01 || n < 250 || n > 301 {
+		t.Errorf("since the mark: loss %.3f on %.0f packets, want none on about 300", since, n)
+	}
+	if whole < 0.15 || math.Abs(other-whole) > 1e-9 {
+		t.Errorf("as a whole the path lost %.3f, and %.3f by a count that was not begun again", whole, other)
+	}
+	p.e.Reset()
+	if _, n := p.e.LossSince(5); n != 0 {
+		t.Errorf("%.0f packets counted since a mark, after Reset", n)
 	}
 }

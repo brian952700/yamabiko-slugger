@@ -115,8 +115,9 @@ func pqEcho(t *testing.T, cliCfg, srvCfg Config, drop func(toClient bool, i int)
 }
 
 // A client and a server of this build run the exchange before anything else:
-// every datagram under the first keys is the size of a handshake datagram, and
-// the application's data crosses under the second keys only.
+// every datagram under the first keys is the size of a handshake datagram (from
+// HSPadTo to HSMax), and the application's data crosses under the second keys
+// only.
 func TestSessionsMoveToPostQuantumKeysBeforeCarryingData(t *testing.T) {
 	cfg := probeCfg()
 	log, echo, _ := pqEcho(t, cfg, cfg, nil)
@@ -128,8 +129,8 @@ func TestSessionsMoveToPostQuantumKeysBeforeCarryingData(t *testing.T) {
 		first, second := 0, 0
 		for i, pkt := range dir {
 			if i == 0 {
-				if len(pkt) < crypto.HSPadTo || len(pkt) > crypto.HSMaxPad {
-					t.Fatalf("%s: the handshake datagram is %d bytes, want [%d, %d]", name, len(pkt), crypto.HSPadTo, crypto.HSMaxPad)
+				if len(pkt) < crypto.HSPadTo || len(pkt) > crypto.HSMax {
+					t.Fatalf("%s: the handshake datagram is %d bytes", name, len(pkt))
 				}
 				continue
 			}
@@ -141,8 +142,8 @@ func TestSessionsMoveToPostQuantumKeysBeforeCarryingData(t *testing.T) {
 			if second > 0 && name == "client to server" {
 				t.Fatalf("%s: datagram %d is under the first keys after the client had moved to the second", name, i)
 			}
-			if len(pkt) < crypto.HSPadTo || len(pkt) > crypto.HSMaxPad {
-				t.Fatalf("%s: datagram %d under the first keys is %d bytes; want [%d, %d]", name, i, len(pkt), crypto.HSPadTo, crypto.HSMaxPad)
+			if len(pkt) < crypto.HSPadTo || len(pkt) > crypto.HSMax {
+				t.Fatalf("%s: datagram %d under the first keys is %d bytes; the exchange's are %d to %d", name, i, len(pkt), crypto.HSPadTo, crypto.HSMax)
 			}
 		}
 		if first < 13 || second == 0 {

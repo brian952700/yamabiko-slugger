@@ -1,32 +1,60 @@
 import Foundation
 
-// MARK: - Stream Wire Framing & Data Structures (bit-exact with `tsubasa/internal/stream/wire.go`)
+// MARK: - Stream Wire Framing & Data Structures (100% bit-exact with `tsubasa/internal/stream/wire.go` rc.3)
+//
+// Packet wire layout (`rc.3`):
+//   packet = [ 0x00 | n uv | report[n] ] [ pn uv | below uv | frame... ]
+//   report = TALLY (0x0D) | SEEN (0x0C) | GONE (0x0F)
+//
+// Reports carry no packet number, ask for no acknowledgement, and are excluded
+// from stripe FEC coding (`ownPart` strips the `0x00 | n | report[n]` prefix).
 
-enum StreamFrameType: UInt8 {
+enum StreamFrameType: UInt8, Sendable {
     case stream = 0x01
-    case ack = 0x02
     case maxData = 0x03
     case reset = 0x04
     case open = 0x05
     case ping = 0x06
     case repair = 0x07
-    case rebuilt = 0x08
     case ackFreq = 0x09
     case datagram = 0x0A
+    case member = 0x0B
+    case seen = 0x0C
+    case tally = 0x0D
+    case windows = 0x0E
+    case gone = 0x0F
+
+    @inline(__always)
+    var isReport: Bool {
+        self == .tally || self == .seen || self == .gone
+    }
 }
 
 enum StreamWireConstants {
     static let flagFIN: UInt8 = 0x01
     static let streamFrameOverhead = 1 + 1 + 10 + 10 + 10 // 32 bytes worst-case
-    static let repairHeader = 10 + 1 + 10 + 8 + 4 + 3     // 36 bytes worst-case
+    static let memberRoom = 1 + 2 + 3                     // 6 bytes worst-case (`fMember | index | off`)
+    static let repairHeader = 1 + 10 + 2 + 2 + 4 + 3      // 22 bytes (`fRepair | first | span | k | seed | len`)
+    static let seenRoom = 5                               // 5 bytes worst-case (`fSeen | lost | of`)
+    static let datagramOverhead = 64
+    static let maxDatagramsOut = 64
+    static let maxDatagramsIn = 64
+    static let datagramMaxAgeSec: Double = 0.050
 }
 
-struct StreamAckRange: Equatable {
-    var lo: UInt64
-    var hi: UInt64
+@inline(__always)
+func durationSeconds(_ d: Duration) -> Double {
+    let (s, a) = d.components
+    return Double(s) + Double(a) * 1e-18
 }
 
-struct StreamWireFrame {
+@inline(__always)
+func streamDurationFromSeconds(_ s: Double) -> Duration {
+    let ns = Int64(max(0.0, s) * 1_000_000_000.0)
+    return .nanoseconds(ns)
+}
+
+struct StreamWireFrame: Sendable {
     var type: StreamFrameType
     var id: UInt64 = 0
     var off: UInt64 = 0
@@ -35,12 +63,91 @@ struct StreamWireFrame {
     var max: UInt64 = 0
     var code: UInt8 = 0
     var addr: String = ""
-    var ranges: [StreamAckRange] = []
-    var ackDelay: UInt64 = 0
     var seed: UInt32 = 0
+    var tally: StreamTally? = nil
+}
+
+struct StreamWireReader {
+    let base: UnsafePointer<UInt8>
+    let count: Int
+    var idx: Int = 0
+    var failed: Bool = false
+
+    var remaining: Int { count - idx }
+
+    mutating func readUv() -> UInt64 {
+        if failed { return 0 }
+        var x: UInt64 = 0
+        var s: UInt64 = 0
+        var i = 0
+        while idx < count {
+            let b = base[idx]
+            idx += 1
+            if i == 9 && b > 1 {
+                failed = true
+                return 0
+            }
+            if b < 0x80 {
+                return x | (UInt64(b) << s)
+            }
+            x |= UInt64(b & 0x7F) << s
+            s += 7
+            i += 1
+            if i > 9 {
+                failed = true
+                return 0
+            }
+        }
+        failed = true
+        return 0
+    }
+
+    mutating func readByte() -> UInt8 {
+        guard !failed, idx < count else {
+            failed = true
+            return 0
+        }
+        let b = base[idx]
+        idx += 1
+        return b
+    }
+
+    mutating func readBytes(_ n: Int) -> Data? {
+        guard !failed, n >= 0, idx + n <= count else {
+            failed = true
+            return nil
+        }
+        let d = Data(bytes: base.advanced(by: idx), count: n)
+        idx += n
+        return d
+    }
+
+    mutating func readBE32() -> UInt32 {
+        guard !failed, idx + 4 <= count else {
+            failed = true
+            return 0
+        }
+        let v = (UInt32(base[idx]) << 24)
+            | (UInt32(base[idx + 1]) << 16)
+            | (UInt32(base[idx + 2]) << 8)
+            | UInt32(base[idx + 3])
+        idx += 4
+        return v
+    }
 }
 
 enum StreamWireCodec {
+    @inline(__always)
+    static func uvLen(_ value: UInt64) -> Int {
+        var v = value
+        var n = 1
+        while v >= 0x80 {
+            v >>= 7
+            n += 1
+        }
+        return n
+    }
+
     @inline(__always)
     static func appendUvarint(_ out: inout [UInt8], _ value: UInt64) {
         var v = value
@@ -52,11 +159,7 @@ enum StreamWireCodec {
     }
 
     @inline(__always)
-    static func appendBE64(_ out: inout [UInt8], _ v: UInt64) {
-        out.append(UInt8(truncatingIfNeeded: v >> 56))
-        out.append(UInt8(truncatingIfNeeded: v >> 48))
-        out.append(UInt8(truncatingIfNeeded: v >> 40))
-        out.append(UInt8(truncatingIfNeeded: v >> 32))
+    static func appendBE32(_ out: inout [UInt8], _ v: UInt32) {
         out.append(UInt8(truncatingIfNeeded: v >> 24))
         out.append(UInt8(truncatingIfNeeded: v >> 16))
         out.append(UInt8(truncatingIfNeeded: v >> 8))
@@ -64,11 +167,40 @@ enum StreamWireCodec {
     }
 
     @inline(__always)
-    static func appendBE32(_ out: inout [UInt8], _ v: UInt32) {
-        out.append(UInt8(truncatingIfNeeded: v >> 24))
-        out.append(UInt8(truncatingIfNeeded: v >> 16))
-        out.append(UInt8(truncatingIfNeeded: v >> 8))
-        out.append(UInt8(truncatingIfNeeded: v))
+    static func appendReportPart(_ out: inout [UInt8], reports: [UInt8]) {
+        guard !reports.isEmpty else { return }
+        out.append(0x00)
+        appendUvarint(&out, UInt64(reports.count))
+        out.append(contentsOf: reports)
+    }
+
+    static func reportPart(_ reports: [UInt8]) -> Data {
+        guard !reports.isEmpty else { return Data() }
+        var out: [UInt8] = []
+        out.reserveCapacity(1 + uvLen(UInt64(reports.count)) + reports.count)
+        appendReportPart(&out, reports: reports)
+        return Data(out)
+    }
+
+    /// Strips any leading `[0x00 | n uv | report[n]]` prefix and returns the numbered
+    /// `ownPart` of `packet` (empty `Data` for report-only packets, `nil` if malformed).
+    static func ownPart(_ packet: Data) -> Data? {
+        guard !packet.isEmpty else { return packet }
+        if packet[packet.startIndex] != 0 {
+            return packet
+        }
+        return packet.withUnsafeBytes { raw -> Data? in
+            guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return nil }
+            var r = StreamWireReader(base: base, count: raw.count, idx: 1, failed: false)
+            let n = r.readUv()
+            if r.failed || n > UInt64(r.remaining) {
+                return nil
+            }
+            let start = r.idx + Int(n)
+            let rem = raw.count - start
+            if rem == 0 { return Data() }
+            return Data(bytes: base.advanced(by: start), count: rem)
+        }
     }
 
     static func appendStreamHeader(_ out: inout [UInt8], id: UInt64, off: UInt64, length: UInt64, fin: Bool) {
@@ -77,6 +209,40 @@ enum StreamWireCodec {
         appendUvarint(&out, id)
         appendUvarint(&out, off)
         appendUvarint(&out, length)
+    }
+
+    static func appendStream(_ out: inout [UInt8], id: UInt64, off: UInt64, data: Data, fin: Bool) {
+        appendStreamHeader(&out, id: id, off: off, length: UInt64(data.count), fin: fin)
+        out.append(contentsOf: data)
+    }
+
+    static func appendRepair(_ out: inout [UInt8], first: UInt64, span: UInt64, k: Int, seed: UInt32, coded: Data) {
+        out.append(StreamFrameType.repair.rawValue)
+        appendUvarint(&out, first)
+        appendUvarint(&out, span)
+        appendUvarint(&out, UInt64(k))
+        appendBE32(&out, seed)
+        appendUvarint(&out, UInt64(coded.count))
+        out.append(contentsOf: coded)
+    }
+
+    static func appendSeen(_ out: inout [UInt8], lost: UInt64, of: UInt64) {
+        out.append(StreamFrameType.seen.rawValue)
+        appendUvarint(&out, lost)
+        appendUvarint(&out, of)
+    }
+
+    static func appendMember(_ out: inout [UInt8], index: Int, off: UInt64) {
+        out.append(StreamFrameType.member.rawValue)
+        appendUvarint(&out, UInt64(index))
+        appendUvarint(&out, off)
+    }
+
+    static func appendDatagram(_ out: inout [UInt8], id: UInt64, payload: Data) {
+        out.append(StreamFrameType.datagram.rawValue)
+        appendUvarint(&out, id)
+        appendUvarint(&out, UInt64(payload.count))
+        out.append(contentsOf: payload)
     }
 
     static func appendOpen(_ out: inout [UInt8], id: UInt64, addr: String) {
@@ -90,16 +256,16 @@ enum StreamWireCodec {
         }
     }
 
+    static func appendWindows(_ out: inout [UInt8], stream: UInt64, conn: UInt64) {
+        out.append(StreamFrameType.windows.rawValue)
+        appendUvarint(&out, stream)
+        appendUvarint(&out, conn)
+    }
+
     static func appendMaxData(_ out: inout [UInt8], id: UInt64, max: UInt64) {
         out.append(StreamFrameType.maxData.rawValue)
         appendUvarint(&out, id)
         appendUvarint(&out, max)
-    }
-
-    static func appendReset(_ out: inout [UInt8], id: UInt64, code: UInt8) {
-        out.append(StreamFrameType.reset.rawValue)
-        appendUvarint(&out, id)
-        out.append(code)
     }
 
     static func appendAckFreq(_ out: inout [UInt8], seq: UInt64, every: UInt64, delayUs: UInt64) {
@@ -109,365 +275,132 @@ enum StreamWireCodec {
         appendUvarint(&out, delayUs)
     }
 
-    static func appendRepair(_ out: inout [UInt8], first: UInt64, covered: UInt64, seed: UInt32, coded: [UInt8]) {
-        out.append(StreamFrameType.repair.rawValue)
-        appendUvarint(&out, first)
-        appendBE64(&out, covered)
-        appendBE32(&out, seed)
-        appendUvarint(&out, UInt64(coded.count))
-        out.append(contentsOf: coded)
+    static func appendReset(_ out: inout [UInt8], id: UInt64, code: UInt8) {
+        out.append(StreamFrameType.reset.rawValue)
+        appendUvarint(&out, id)
+        out.append(code)
     }
 
-    static func appendRebuilt(_ out: inout [UInt8], first: UInt64, bitmap: UInt64) {
-        out.append(StreamFrameType.rebuilt.rawValue)
-        appendUvarint(&out, first)
-        appendUvarint(&out, bitmap)
-    }
-
-    /// Encodes `ranges` (highest-first, disjoint, non-adjacent) matching Go's `appendAck`.
-    static func appendAck(_ out: inout [UInt8], ranges: [StreamAckRange], delayUs: UInt64) {
-        guard let first = ranges.first else { return }
-        out.append(StreamFrameType.ack.rawValue)
-        appendUvarint(&out, first.hi)
-        appendUvarint(&out, delayUs)
-        appendUvarint(&out, UInt64(ranges.count - 1))
-        appendUvarint(&out, first.hi - first.lo)
-        var prevLo = first.lo
-        for r in ranges.dropFirst() {
-            appendUvarint(&out, prevLo - r.hi - 2)
-            appendUvarint(&out, r.hi - r.lo)
-            prevLo = r.lo
-        }
-    }
-
-    static func parsePacket(_ packet: Data) -> (pn: UInt64, frames: [StreamWireFrame])? {
-        return packet.withUnsafeBytes { raw -> (UInt64, [StreamWireFrame])? in
+    static func parsePacket(_ packet: Data) -> (pn: UInt64, below: UInt64, frames: [StreamWireFrame])? {
+        guard !packet.isEmpty else { return nil }
+        return packet.withUnsafeBytes { raw -> (UInt64, UInt64, [StreamWireFrame])? in
             guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return nil }
             let count = raw.count
-            var idx = 0
+            var r = StreamWireReader(base: base, count: count, idx: 0, failed: false)
+            var out: [StreamWireFrame] = []
+            out.reserveCapacity(4)
 
-            func readUv() -> UInt64? {
-                var x: UInt64 = 0
-                var s: UInt64 = 0
-                var i = 0
-                while idx < count {
-                    let b = base[idx]
-                    idx += 1
-                    if i == 9 && b > 1 { return nil }
-                    if b < 0x80 {
-                        return x | (UInt64(b) << s)
-                    }
-                    x |= UInt64(b & 0x7F) << s
-                    s += 7
-                    i += 1
-                    if i > 9 { return nil }
-                }
-                return nil
-            }
-
-            func readByte() -> UInt8? {
-                guard idx < count else { return nil }
-                let b = base[idx]
-                idx += 1
-                return b
-            }
-
-            func readBytes(_ n: Int) -> Data? {
-                guard n >= 0, idx + n <= count else { return nil }
-                let d = Data(bytes: base.advanced(by: idx), count: n)
-                idx += n
-                return d
-            }
-
-            guard let pn = readUv() else { return nil }
-            var frames: [StreamWireFrame] = []
-            frames.reserveCapacity(4)
-
-            while idx < count {
-                guard let rawType = readByte(), let ft = StreamFrameType(rawValue: rawType) else {
+            if base[0] == 0 {
+                _ = r.readByte()
+                let n = r.readUv()
+                if r.failed || n > UInt64(r.remaining) {
                     return nil
                 }
-                var f = StreamWireFrame(type: ft)
-                switch ft {
-                case .stream:
-                    guard let flags = readByte(),
-                          let id = readUv(),
-                          let off = readUv(),
-                          let n = readUv(),
-                          n <= UInt64(count - idx),
-                          let payload = readBytes(Int(n)) else { return nil }
-                    f.fin = (flags & StreamWireConstants.flagFIN) != 0
-                    f.id = id
-                    f.off = off
-                    f.data = payload
-
-                case .ack:
-                    guard let largest = readUv(),
-                          let ackDelay = readUv(),
-                          let n = readUv(),
-                          let first = readUv(),
-                          first <= largest,
-                          n <= 256 else { return nil }
-                    f.ackDelay = ackDelay
-                    var lo = largest - first
-                    f.ranges.reserveCapacity(Int(n) + 1)
-                    f.ranges.append(StreamAckRange(lo: lo, hi: largest))
-                    for _ in 0..<n {
-                        guard let gap = readUv(), let ln = readUv() else { return nil }
-                        guard lo >= gap + 2, lo - gap - 2 >= ln else { return nil }
-                        let hi = lo - gap - 2
-                        lo = hi - ln
-                        f.ranges.append(StreamAckRange(lo: lo, hi: hi))
-                    }
-
-                case .maxData:
-                    guard let id = readUv(), let maxV = readUv() else { return nil }
-                    f.id = id
-                    f.max = maxV
-
-                case .reset:
-                    guard let id = readUv(), let code = readByte() else { return nil }
-                    f.id = id
-                    f.code = code
-
-                case .open:
-                    guard let id = readUv(),
-                          let n = readByte(),
-                          let rawAddr = readBytes(Int(n)) else { return nil }
-                    f.id = id
-                    f.addr = String(data: rawAddr, encoding: .utf8) ?? ""
-
-                case .ping:
-                    break
-
-                case .rebuilt:
-                    guard let first = readUv(), let bitmap = readUv() else { return nil }
-                    f.off = first
-                    f.max = bitmap
-
-                case .ackFreq:
-                    guard let seq = readUv(), let every = readUv(), let delayUs = readUv() else { return nil }
-                    f.id = seq
-                    f.max = every
-                    f.off = delayUs
-
-                case .datagram:
-                    guard let id = readUv(),
-                          let n = readUv(),
-                          n <= UInt64(count - idx),
-                          let payload = readBytes(Int(n)) else { return nil }
-                    f.id = id
-                    f.data = payload
-
-                case .repair:
-                    guard let first = readUv(), idx + 12 <= count else { return nil }
-                    var covered: UInt64 = 0
-                    for _ in 0..<8 {
-                        covered = (covered << 8) | UInt64(base[idx])
-                        idx += 1
-                    }
-                    var seed: UInt32 = 0
-                    for _ in 0..<4 {
-                        seed = (seed << 8) | UInt32(base[idx])
-                        idx += 1
-                    }
-                    guard let rawLen = readUv() else { return nil }
-                    let n = Int(min(rawLen, 1 << 16))
-                    guard let coded = readBytes(n) else { return nil }
-                    f.off = first
-                    f.max = covered
-                    f.seed = seed
-                    f.data = coded
+                var repReader = StreamWireReader(base: base.advanced(by: r.idx), count: Int(n), idx: 0, failed: false)
+                guard parseFrames(&repReader, into: &out, reports: true) else {
+                    return nil
                 }
-                frames.append(f)
+                r.idx += Int(n)
+                if r.remaining == 0 {
+                    return (0, 0, out)
+                }
             }
-            return (pn, frames)
-        }
-    }
 
-    @inline(__always)
-    static func inRanges(_ ranges: [StreamAckRange], pn: UInt64) -> Bool {
-        for r in ranges {
-            if pn >= r.lo && pn <= r.hi { return true }
-        }
-        return false
-    }
-}
-
-// MARK: - Sorted Disjoint Half-Open Interval Set `[start, end)`
-
-struct StreamRange: Equatable {
-    var start: UInt64
-    var end: UInt64
-}
-
-struct StreamRangeSet {
-    private(set) var ranges: [StreamRange] = []
-
-    var isEmpty: Bool { ranges.isEmpty }
-
-    var first: StreamRange? { ranges.first }
-
-    var totalSize: UInt64 {
-        var total: UInt64 = 0
-        for r in ranges {
-            total &+= (r.end - r.start)
-        }
-        return total
-    }
-
-    mutating func add(_ start: UInt64, _ end: UInt64) {
-        guard start < end else { return }
-        // Find first range whose end >= start
-        var lo = 0
-        var hi = ranges.count
-        while lo < hi {
-            let mid = (lo + hi) >> 1
-            if ranges[mid].end < start {
-                lo = mid + 1
-            } else {
-                hi = mid
+            let pn = r.readUv()
+            let below = r.readUv()
+            if r.failed || pn == 0 {
+                return nil
             }
-        }
-        var ns = start
-        var ne = end
-        var i = lo
-        while i < ranges.count && ranges[i].start <= ne {
-            if ranges[i].start < ns { ns = ranges[i].start }
-            if ranges[i].end > ne { ne = ranges[i].end }
-            i += 1
-        }
-        let merged = StreamRange(start: ns, end: ne)
-        if lo == i {
-            ranges.insert(merged, at: lo)
-        } else {
-            ranges[lo] = merged
-            if i > lo + 1 {
-                ranges.removeSubrange((lo + 1)..<i)
+            guard parseFrames(&r, into: &out, reports: false) else {
+                return nil
             }
+            return (pn, below, out)
         }
     }
 
-    mutating func remove(_ start: UInt64, _ end: UInt64) {
-        guard start < end, !ranges.isEmpty else { return }
-        var lo = 0
-        var hi = ranges.count
-        while lo < hi {
-            let mid = (lo + hi) >> 1
-            if ranges[mid].end <= start {
-                lo = mid + 1
-            } else {
-                hi = mid
+    private static func parseFrames(
+        _ r: inout StreamWireReader,
+        into out: inout [StreamWireFrame],
+        reports: Bool
+    ) -> Bool {
+        while r.remaining > 0 && !r.failed {
+            let rawType = r.readByte()
+            guard !r.failed, let ft = StreamFrameType(rawValue: rawType) else {
+                return false
             }
-        }
-        var idx = lo
-        while idx < ranges.count && ranges[idx].start < end {
-            let r = ranges[idx]
-            if r.start < start && r.end > end {
-                // Split in two
-                ranges[idx] = StreamRange(start: r.start, end: start)
-                ranges.insert(StreamRange(start: end, end: r.end), at: idx + 1)
-                return
-            } else if r.start < start {
-                ranges[idx] = StreamRange(start: r.start, end: start)
-                idx += 1
-            } else if r.end > end {
-                ranges[idx] = StreamRange(start: end, end: r.end)
-                return
-            } else {
-                ranges.remove(at: idx)
+            if ft.isReport != reports {
+                return false
             }
-        }
-    }
+            var f = StreamWireFrame(type: ft)
+            switch ft {
+            case .stream:
+                let flags = r.readByte()
+                f.fin = (flags & StreamWireConstants.flagFIN) != 0
+                f.id = r.readUv()
+                f.off = r.readUv()
+                let n = r.readUv()
+                if r.failed || n > UInt64(r.remaining) { return false }
+                guard let payload = r.readBytes(Int(n)) else { return false }
+                f.data = payload
 
-    func contains(_ x: UInt64) -> Bool {
-        var lo = 0
-        var hi = ranges.count
-        while lo < hi {
-            let mid = (lo + hi) >> 1
-            if ranges[mid].end <= x {
-                lo = mid + 1
-            } else {
-                hi = mid
+            case .maxData, .windows:
+                f.id = r.readUv()
+                f.max = r.readUv()
+
+            case .reset:
+                f.id = r.readUv()
+                f.code = r.readByte()
+
+            case .open:
+                f.id = r.readUv()
+                let n = Int(r.readByte())
+                guard let rawAddr = r.readBytes(n) else { return false }
+                f.addr = String(data: rawAddr, encoding: .utf8) ?? ""
+
+            case .ping, .gone:
+                break
+
+            case .tally:
+                guard let t = StreamTallyCodec.readTally(&r) else { return false }
+                f.tally = t
+
+            case .seen:
+                f.off = r.readUv()
+                f.max = r.readUv()
+                if r.failed || f.off > f.max { return false }
+
+            case .ackFreq:
+                f.id = r.readUv()
+                f.max = r.readUv()
+                f.off = r.readUv()
+
+            case .datagram:
+                f.id = r.readUv()
+                let n = r.readUv()
+                if r.failed || n > UInt64(r.remaining) { return false }
+                guard let payload = r.readBytes(Int(n)) else { return false }
+                f.data = payload
+
+            case .member:
+                f.id = r.readUv()
+                f.off = r.readUv()
+
+            case .repair:
+                f.off = r.readUv()
+                f.max = r.readUv()
+                f.id = r.readUv()
+                f.seed = r.readBE32()
+                let rawLen = r.readUv()
+                let take = Int(min(rawLen, 1 << 16))
+                guard let coded = r.readBytes(take) else { return false }
+                f.data = coded
             }
-        }
-        return lo < ranges.count && ranges[lo].start <= x && x < ranges[lo].end
-    }
-
-    func covers(_ start: UInt64, _ end: UInt64) -> Bool {
-        guard start < end else { return true }
-        var lo = 0
-        var hi = ranges.count
-        while lo < hi {
-            let mid = (lo + hi) >> 1
-            if ranges[mid].end <= start {
-                lo = mid + 1
-            } else {
-                hi = mid
+            if r.failed {
+                return false
             }
+            out.append(f)
         }
-        return lo < ranges.count && ranges[lo].start <= start && ranges[lo].end >= end
-    }
-
-    func prefixEnd(_ from: UInt64) -> UInt64 {
-        var lo = 0
-        var hi = ranges.count
-        while lo < hi {
-            let mid = (lo + hi) >> 1
-            if ranges[mid].end <= from {
-                lo = mid + 1
-            } else {
-                hi = mid
-            }
-        }
-        if lo < ranges.count && ranges[lo].start <= from {
-            return ranges[lo].end
-        }
-        return from
-    }
-
-    mutating func trimBelow(_ cutoff: UInt64) {
-        if cutoff == 0 { return }
-        remove(0, cutoff)
-    }
-
-    mutating func keepNewest(_ maxCount: Int) {
-        if ranges.count > maxCount {
-            ranges.removeFirst(ranges.count - maxCount)
-        }
-    }
-
-    func overlapping(_ start: UInt64, _ end: UInt64) -> [StreamRange] {
-        guard start < end, !ranges.isEmpty else { return [] }
-        var lo = 0
-        var hi = ranges.count
-        while lo < hi {
-            let mid = (lo + hi) >> 1
-            if ranges[mid].end <= start {
-                lo = mid + 1
-            } else {
-                hi = mid
-            }
-        }
-        var out: [StreamRange] = []
-        var i = lo
-        while i < ranges.count && ranges[i].start < end {
-            out.append(ranges[i])
-            i += 1
-        }
-        return out
-    }
-
-    func ackRanges(maxCount: Int) -> [StreamAckRange] {
-        guard !ranges.isEmpty else { return [] }
-        var out: [StreamAckRange] = []
-        out.reserveCapacity(min(maxCount, ranges.count))
-        var i = ranges.count - 1
-        while i >= 0 && out.count < maxCount {
-            out.append(StreamAckRange(lo: ranges[i].start, hi: ranges[i].end - 1))
-            i -= 1
-        }
-        return out
+        return !r.failed
     }
 }
 
@@ -488,7 +421,6 @@ struct StreamByteQueue {
     mutating func read(maxBytes: Int) -> Data {
         guard count > 0, maxBytes > 0 else { return Data() }
         let take = min(count, maxBytes)
-        // Fast path: single chunk covers the request cleanly
         if headChunk < chunks.count {
             let first = chunks[headChunk]
             let avail = first.count - headOffset
@@ -589,73 +521,5 @@ struct StreamByteQueue {
             chunks.removeFirst(headChunk)
             headChunk = 0
         }
-    }
-}
-
-// MARK: - Adaptive Reordering Tolerance (mirrors `internal/stream/reorder.go`)
-
-struct StreamReorderTracker {
-    private static let maxWiden = 4
-    private static let quietRTTs = 64.0
-
-    private struct Slot {
-        var pnPlus1: UInt64 = 0 // 0 = empty slot
-        var phase: UInt8 = 0
-        var bytes: Int = 0
-        var copied: Bool = false
-    }
-
-    private(set) var widen: Int = 0
-    private var recent = [Slot](repeating: Slot(), count: 64)
-    private var nextIdx: Int = 0
-    private var quietFrom: ContinuousClock.Instant = .now
-
-    var countRule: Bool { widen == 0 }
-
-    func extraSeconds(minRTT: Double) -> Double {
-        (minRTT / 4.0) * Double(widen)
-    }
-
-    mutating func declared(pn: UInt64, repairable: Bool, phase: UInt8 = 3, bytes: Int = 0, copied: Bool = false) {
-        guard !repairable else { return }
-        recent[nextIdx] = Slot(pnPlus1: pn + 1, phase: phase, bytes: bytes, copied: copied)
-        nextIdx = (nextIdx + 1) % recent.count
-    }
-
-    /// Clears a previously lost packet once a round of tail repairs covers it so its
-    /// rebuilt ACK is not misread as path reordering.
-    mutating func covered(pn: UInt64) {
-        let needle = pn + 1
-        for i in 0..<recent.count where recent[i].pnPlus1 == needle {
-            recent[i].pnPlus1 = 0
-        }
-    }
-
-    mutating func acked(
-        ranges: [StreamAckRange],
-        now: ContinuousClock.Instant,
-        onSpurious: ((_ phase: UInt8, _ bytes: Int, _ copied: Bool) -> Void)? = nil
-    ) -> Int {
-        var n = 0
-        for i in 0..<recent.count {
-            let slot = recent[i]
-            if slot.pnPlus1 == 0 || !StreamWireCodec.inRanges(ranges, pn: slot.pnPlus1 - 1) {
-                continue
-            }
-            recent[i].pnPlus1 = 0
-            n += 1
-            widen = min(widen + 1, Self.maxWiden)
-            quietFrom = now
-            onSpurious?(slot.phase, slot.bytes, slot.copied)
-        }
-        return n
-    }
-
-    mutating func decay(now: ContinuousClock.Instant, srtt: Double) {
-        guard widen > 0, srtt > 0, durationSeconds(now - quietFrom) >= Self.quietRTTs * srtt else {
-            return
-        }
-        quietFrom = now
-        widen -= 1
     }
 }

@@ -126,6 +126,85 @@ func TestSettingsDefaultsDoNotMutateCallerSizes(t *testing.T) {
 	}
 }
 
+// Each run's coarse sweep moves every configured size, by no more than a
+// quarter of the gap to its nearer neighbour nor coarseJitter bytes, so the
+// sweep keeps its coverage while no two runs ask for the same sizes.
+func TestCoarseSweepMovesEachRun(t *testing.T) {
+	c := New(Settings{}, func(uint32, []frame.ProbeSpec) error { return nil }, func(sizing.Window, int) {})
+	base := c.s.Sizes
+	seen := map[string]bool{}
+	for n := 0; n < 100; n++ {
+		got := c.coarse()
+		if len(got) != len(base) {
+			t.Fatalf("coarse sweep %v has %d sizes, configured %d", got, len(got), len(base))
+		}
+		key := ""
+		for i, sz := range got {
+			gap := coarseJitter * 4
+			if i > 0 {
+				gap = min(gap, base[i]-base[i-1])
+			}
+			if i+1 < len(base) {
+				gap = min(gap, base[i+1]-base[i])
+			}
+			if d := sz - base[i]; d < -gap/4 || d > gap/4 {
+				t.Fatalf("size %d moved to %d, more than %d", base[i], sz, gap/4)
+			}
+			if i > 0 && sz <= got[i-1] {
+				t.Fatalf("coarse sweep %v is not ascending", got)
+			}
+			if sz < c.s.MinWire || sz > c.s.MaxWire {
+				t.Fatalf("size %d outside [%d, %d]", sz, c.s.MinWire, c.s.MaxWire)
+			}
+			key += string(rune(sz))
+		}
+		seen[key] = true
+	}
+	if len(seen) < 90 {
+		t.Fatalf("100 runs asked for only %d different sweeps", len(seen))
+	}
+}
+
+// A request lists its sizes in a shuffled order, not as a staircase.
+func TestRequestsAreShuffled(t *testing.T) {
+	orders := map[string]bool{}
+	c := New(Settings{RoundTimeout: time.Millisecond}, func(gen uint32, specs []frame.ProbeSpec) error {
+		key := ""
+		for _, sp := range specs {
+			key += string(rune(sp.Size))
+		}
+		orders[key] = true
+		return nil
+	}, func(sizing.Window, int) {})
+	sizes := []int{64, 128, 256, 512, 1024, 1400}
+	for n := 0; n < 30; n++ {
+		if _, ok := c.round(context.Background(), sizes); !ok {
+			t.Fatal("round cancelled")
+		}
+	}
+	if len(orders) < 20 {
+		t.Fatalf("30 requests of six sizes came in %d orders", len(orders))
+	}
+}
+
+// Runs come Interval apart give or take intervalSpread, not on a fixed beat.
+func TestRunsAreNotOnAFixedBeat(t *testing.T) {
+	c := New(Settings{Interval: 5 * time.Minute}, func(uint32, []frame.ProbeSpec) error { return nil }, func(sizing.Window, int) {})
+	lo := time.Duration(float64(5*time.Minute) * (1 - intervalSpread))
+	hi := time.Duration(float64(5*time.Minute) * (1 + intervalSpread))
+	seen := map[time.Duration]bool{}
+	for n := 0; n < 100; n++ {
+		w := c.nextInterval()
+		if w < lo || w > hi {
+			t.Fatalf("a wait of %v, outside [%v, %v]", w, lo, hi)
+		}
+		seen[w] = true
+	}
+	if len(seen) < 90 {
+		t.Fatalf("100 waits took %d values", len(seen))
+	}
+}
+
 // scripted is a calibrator on a path the test plays by hand: for each request,
 // in turn, how many of the size's probes and of the canary's arrive (-1: the
 // request itself is lost). asked records what each request asked for.

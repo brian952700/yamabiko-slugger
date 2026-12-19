@@ -1,21 +1,29 @@
+use crate::stream::stripe::{MEMBER_ROOM, REPAIR_HEADER, STRIPE_MAX};
+use crate::stream::tally::{HeldStripe, Tally, MAX_STRIPES_NAMED};
 use std::collections::VecDeque;
-use std::time::Instant;
 
-// MARK: - Stream Wire Framing & Data Structures (bit-exact with `tsubasa/internal/stream/wire.go`)
+// MARK: - rc.3 Stream Wire Framing (`tsubasa/internal/stream/wire.go`)
+//
+// Packet layout:
+//   packet = [ 0x00 | n uv | report[n] ] [ pn uv | below uv | frame... ]
+//   report = TALLY (0x0D) | SEEN (0x0C) | GONE (0x0F)
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum StreamFrameType {
     Stream = 0x01,
-    Ack = 0x02,
     MaxData = 0x03,
     Reset = 0x04,
     Open = 0x05,
     Ping = 0x06,
     Repair = 0x07,
-    Rebuilt = 0x08,
     AckFreq = 0x09,
     Datagram = 0x0A,
+    Member = 0x0B,
+    Seen = 0x0C,
+    Tally = 0x0D,
+    Windows = 0x0E,
+    Gone = 0x0F,
 }
 
 impl StreamFrameType {
@@ -23,29 +31,32 @@ impl StreamFrameType {
     pub fn from_u8(v: u8) -> Option<Self> {
         match v {
             0x01 => Some(Self::Stream),
-            0x02 => Some(Self::Ack),
             0x03 => Some(Self::MaxData),
             0x04 => Some(Self::Reset),
             0x05 => Some(Self::Open),
             0x06 => Some(Self::Ping),
             0x07 => Some(Self::Repair),
-            0x08 => Some(Self::Rebuilt),
             0x09 => Some(Self::AckFreq),
             0x0A => Some(Self::Datagram),
+            0x0B => Some(Self::Member),
+            0x0C => Some(Self::Seen),
+            0x0D => Some(Self::Tally),
+            0x0E => Some(Self::Windows),
+            0x0F => Some(Self::Gone),
             _ => None,
         }
+    }
+
+    #[inline]
+    pub fn is_report(self) -> bool {
+        matches!(self, Self::Tally | Self::Seen | Self::Gone)
     }
 }
 
 pub const FLAG_FIN: u8 = 0x01;
 pub const STREAM_FRAME_OVERHEAD: usize = 1 + 1 + 10 + 10 + 10; // 32 bytes worst-case
-pub const REPAIR_HEADER: usize = 10 + 1 + 10 + 8 + 4 + 3; // 36 bytes worst-case
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct StreamAckRange {
-    pub lo: u64,
-    pub hi: u64,
-}
+pub const STREAM_REPAIR_HEADER: usize = REPAIR_HEADER;
+pub const STREAM_MEMBER_ROOM: usize = MEMBER_ROOM;
 
 #[derive(Debug, Clone)]
 pub struct StreamWireFrame {
@@ -57,13 +68,12 @@ pub struct StreamWireFrame {
     pub max: u64,
     pub code: u8,
     pub addr: String,
-    pub ranges: Vec<StreamAckRange>,
-    pub ack_delay: u64,
     pub seed: u32,
+    pub tally: Option<Tally>,
 }
 
 impl StreamWireFrame {
-    fn new(frame_type: StreamFrameType) -> Self {
+    pub fn new(frame_type: StreamFrameType) -> Self {
         Self {
             frame_type,
             id: 0,
@@ -73,9 +83,8 @@ impl StreamWireFrame {
             max: 0,
             code: 0,
             addr: String::new(),
-            ranges: Vec::new(),
-            ack_delay: 0,
             seed: 0,
+            tally: None,
         }
     }
 }
@@ -84,17 +93,22 @@ pub struct StreamWireCodec;
 
 impl StreamWireCodec {
     #[inline]
+    pub fn uv_len(mut v: u64) -> usize {
+        let mut n = 1usize;
+        while v >= 0x80 {
+            v >>= 7;
+            n += 1;
+        }
+        n
+    }
+
+    #[inline]
     pub fn append_uvarint(out: &mut Vec<u8>, mut v: u64) {
         while v >= 0x80 {
             out.push(((v & 0x7F) as u8) | 0x80);
             v >>= 7;
         }
         out.push(v as u8);
-    }
-
-    #[inline]
-    pub fn append_be64(out: &mut Vec<u8>, v: u64) {
-        out.extend_from_slice(&v.to_be_bytes());
     }
 
     #[inline]
@@ -110,6 +124,11 @@ impl StreamWireCodec {
         Self::append_uvarint(out, length);
     }
 
+    pub fn append_stream(out: &mut Vec<u8>, id: u64, off: u64, data: &[u8], fin: bool) {
+        Self::append_stream_header(out, id, off, data.len() as u64, fin);
+        out.extend_from_slice(data);
+    }
+
     pub fn append_open(out: &mut Vec<u8>, id: u64, addr: &str) {
         let utf8 = addr.as_bytes();
         let n = utf8.len().min(255);
@@ -119,6 +138,12 @@ impl StreamWireCodec {
         if n > 0 {
             out.extend_from_slice(&utf8[..n]);
         }
+    }
+
+    pub fn append_windows(out: &mut Vec<u8>, stream_win: u64, conn_win: u64) {
+        out.push(StreamFrameType::Windows as u8);
+        Self::append_uvarint(out, stream_win);
+        Self::append_uvarint(out, conn_win);
     }
 
     pub fn append_max_data(out: &mut Vec<u8>, id: u64, max: u64) {
@@ -133,6 +158,16 @@ impl StreamWireCodec {
         out.push(code);
     }
 
+    #[inline]
+    pub fn append_ping(out: &mut Vec<u8>) {
+        out.push(StreamFrameType::Ping as u8);
+    }
+
+    #[inline]
+    pub fn append_gone(out: &mut Vec<u8>) {
+        out.push(StreamFrameType::Gone as u8);
+    }
+
     pub fn append_ack_freq(out: &mut Vec<u8>, seq: u64, every: u64, delay_us: u64) {
         out.push(StreamFrameType::AckFreq as u8);
         Self::append_uvarint(out, seq);
@@ -140,196 +175,293 @@ impl StreamWireCodec {
         Self::append_uvarint(out, delay_us);
     }
 
-    pub fn append_repair(out: &mut Vec<u8>, first: u64, covered: u64, seed: u32, coded: &[u8]) {
+    pub fn append_datagram(out: &mut Vec<u8>, id: u64, payload: &[u8]) {
+        out.push(StreamFrameType::Datagram as u8);
+        Self::append_uvarint(out, id);
+        Self::append_uvarint(out, payload.len() as u64);
+        out.extend_from_slice(payload);
+    }
+
+    pub fn append_member(out: &mut Vec<u8>, index: usize, off: u64) {
+        out.push(StreamFrameType::Member as u8);
+        Self::append_uvarint(out, index as u64);
+        Self::append_uvarint(out, off);
+    }
+
+    pub fn append_seen(out: &mut Vec<u8>, lost: u64, of: u64) {
+        out.push(StreamFrameType::Seen as u8);
+        Self::append_uvarint(out, lost);
+        Self::append_uvarint(out, of);
+    }
+
+    pub fn append_repair(
+        out: &mut Vec<u8>,
+        first: u64,
+        span: u64,
+        k: usize,
+        seed: u32,
+        coded: &[u8],
+    ) {
         out.push(StreamFrameType::Repair as u8);
         Self::append_uvarint(out, first);
-        Self::append_be64(out, covered);
+        Self::append_uvarint(out, span);
+        Self::append_uvarint(out, k as u64);
         Self::append_be32(out, seed);
         Self::append_uvarint(out, coded.len() as u64);
         out.extend_from_slice(coded);
     }
 
-    pub fn append_rebuilt(out: &mut Vec<u8>, first: u64, bitmap: u64) {
-        out.push(StreamFrameType::Rebuilt as u8);
-        Self::append_uvarint(out, first);
-        Self::append_uvarint(out, bitmap);
-    }
-
-    /// Encodes `ranges` (highest-first, disjoint, non-adjacent) matching Go's `appendAck`.
-    pub fn append_ack(out: &mut Vec<u8>, ranges: &[StreamAckRange], delay_us: u64) {
-        let Some(&first) = ranges.first() else {
-            return;
-        };
-        out.push(StreamFrameType::Ack as u8);
-        Self::append_uvarint(out, first.hi);
-        Self::append_uvarint(out, delay_us);
-        Self::append_uvarint(out, (ranges.len() - 1) as u64);
-        Self::append_uvarint(out, first.hi - first.lo);
-        let mut prev_lo = first.lo;
-        for &r in &ranges[1..] {
-            Self::append_uvarint(out, prev_lo - r.hi - 2);
-            Self::append_uvarint(out, r.hi - r.lo);
-            prev_lo = r.lo;
+    pub fn append_tally(out: &mut Vec<u8>, t: &Tally) {
+        out.push(StreamFrameType::Tally as u8);
+        Self::append_uvarint(out, t.largest);
+        Self::append_uvarint(out, t.delay);
+        Self::append_uvarint(out, t.largest + 1 - t.settled);
+        Self::append_uvarint(out, t.largest + 1 - t.next);
+        Self::append_uvarint(out, t.missing);
+        Self::append_uvarint(out, t.bytes);
+        Self::append_uvarint(out, t.ahead);
+        let mut n = (t.stripes.len() as u64) << 1;
+        if t.more {
+            n |= 1;
+        }
+        Self::append_uvarint(out, n);
+        let mut prev = t.largest;
+        for (i, s) in t.stripes.iter().enumerate() {
+            if i == 0 {
+                Self::append_uvarint(out, prev - s.first);
+            } else {
+                Self::append_uvarint(out, s.first - prev);
+            }
+            prev = s.first;
+            if s.whole {
+                out.push(0);
+            } else {
+                Self::append_uvarint(out, (s.packets as u64) + 1);
+                Self::append_uvarint(out, s.repairs as u64);
+            }
         }
     }
 
-    pub fn parse_packet(packet: &[u8]) -> Option<(u64, Vec<StreamWireFrame>)> {
+    /// Writes `[0x00 | len(reports) uv | reports...]` if `reports` is non-empty.
+    pub fn report_part(out: &mut Vec<u8>, reports: &[u8]) {
+        if !reports.is_empty() {
+            out.push(0);
+            Self::append_uvarint(out, reports.len() as u64);
+            out.extend_from_slice(reports);
+        }
+    }
+
+    /// Strips any leading `0x00` report prefix, returning the numbered `ownPart` slice
+    /// (`&[]` if the packet carried reports alone, or `None` if malformed).
+    pub fn own_part(pkt: &[u8]) -> Option<&[u8]> {
+        if pkt.is_empty() || pkt[0] != 0 {
+            return Some(pkt);
+        }
+        let mut idx = 1usize;
+        let n_u64 = read_uvarint(pkt, &mut idx)?;
+        let n = usize::try_from(n_u64).ok()?;
+        if idx.checked_add(n)? > pkt.len() {
+            return None;
+        }
+        Some(&pkt[idx + n..])
+    }
+
+    /// Parses an `rc.3` stream packet into `(pn, below, frames)`.
+    /// Report-only packets return `pn == 0, below == 0`.
+    pub fn parse_packet(pkt: &[u8]) -> Option<(u64, u64, Vec<StreamWireFrame>)> {
+        if pkt.is_empty() {
+            return None;
+        }
         let mut idx = 0usize;
-        let pn = read_uv(packet, &mut idx)?;
-        let mut frames = Vec::with_capacity(4);
-
-        while idx < packet.len() {
-            let raw_type = read_byte(packet, &mut idx)?;
-            let ft = StreamFrameType::from_u8(raw_type)?;
-            let mut f = StreamWireFrame::new(ft);
-            match ft {
-                StreamFrameType::Stream => {
-                    let flags = read_byte(packet, &mut idx)?;
-                    let id = read_uv(packet, &mut idx)?;
-                    let off = read_uv(packet, &mut idx)?;
-                    let n = read_uv(packet, &mut idx)?;
-                    if n > (packet.len() - idx) as u64 {
-                        return None;
-                    }
-                    let payload = read_bytes(packet, &mut idx, n as usize)?;
-                    f.fin = (flags & FLAG_FIN) != 0;
-                    f.id = id;
-                    f.off = off;
-                    f.data = payload;
-                }
-                StreamFrameType::Ack => {
-                    let largest = read_uv(packet, &mut idx)?;
-                    let ack_delay = read_uv(packet, &mut idx)?;
-                    let n = read_uv(packet, &mut idx)?;
-                    let first = read_uv(packet, &mut idx)?;
-                    if first > largest || n > 256 {
-                        return None;
-                    }
-                    f.ack_delay = ack_delay;
-                    let mut lo = largest - first;
-                    f.ranges.reserve((n as usize) + 1);
-                    f.ranges.push(StreamAckRange { lo, hi: largest });
-                    for _ in 0..n {
-                        let gap = read_uv(packet, &mut idx)?;
-                        let ln = read_uv(packet, &mut idx)?;
-                        let gap2 = gap.checked_add(2)?;
-                        let hi = lo.checked_sub(gap2)?;
-                        lo = hi.checked_sub(ln)?;
-                        f.ranges.push(StreamAckRange { lo, hi });
-                    }
-                }
-                StreamFrameType::MaxData => {
-                    let id = read_uv(packet, &mut idx)?;
-                    let max_v = read_uv(packet, &mut idx)?;
-                    f.id = id;
-                    f.max = max_v;
-                }
-                StreamFrameType::Reset => {
-                    let id = read_uv(packet, &mut idx)?;
-                    let code = read_byte(packet, &mut idx)?;
-                    f.id = id;
-                    f.code = code;
-                }
-                StreamFrameType::Open => {
-                    let id = read_uv(packet, &mut idx)?;
-                    let n = read_byte(packet, &mut idx)? as usize;
-                    let raw_addr = read_bytes(packet, &mut idx, n)?;
-                    f.id = id;
-                    f.addr = String::from_utf8_lossy(&raw_addr).into_owned();
-                }
-                StreamFrameType::Ping => {}
-                StreamFrameType::Rebuilt => {
-                    let first = read_uv(packet, &mut idx)?;
-                    let bitmap = read_uv(packet, &mut idx)?;
-                    f.off = first;
-                    f.max = bitmap;
-                }
-                StreamFrameType::AckFreq => {
-                    let seq = read_uv(packet, &mut idx)?;
-                    let every = read_uv(packet, &mut idx)?;
-                    let delay_us = read_uv(packet, &mut idx)?;
-                    f.id = seq;
-                    f.max = every;
-                    f.off = delay_us;
-                }
-                StreamFrameType::Datagram => {
-                    let id = read_uv(packet, &mut idx)?;
-                    let n = read_uv(packet, &mut idx)?;
-                    if n > (packet.len() - idx) as u64 {
-                        return None;
-                    }
-                    let payload = read_bytes(packet, &mut idx, n as usize)?;
-                    f.id = id;
-                    f.data = payload;
-                }
-                StreamFrameType::Repair => {
-                    let first = read_uv(packet, &mut idx)?;
-                    if idx + 12 > packet.len() {
-                        return None;
-                    }
-                    let covered = u64::from_be_bytes([
-                        packet[idx],
-                        packet[idx + 1],
-                        packet[idx + 2],
-                        packet[idx + 3],
-                        packet[idx + 4],
-                        packet[idx + 5],
-                        packet[idx + 6],
-                        packet[idx + 7],
-                    ]);
-                    idx += 8;
-                    let seed = u32::from_be_bytes([
-                        packet[idx],
-                        packet[idx + 1],
-                        packet[idx + 2],
-                        packet[idx + 3],
-                    ]);
-                    idx += 4;
-                    let raw_len = read_uv(packet, &mut idx)?;
-                    let n = raw_len.min(1 << 16) as usize;
-                    let coded = read_bytes(packet, &mut idx, n)?;
-                    f.off = first;
-                    f.max = covered;
-                    f.seed = seed;
-                    f.data = coded;
-                }
+        let mut out = Vec::with_capacity(4);
+        if pkt[0] == 0 {
+            idx += 1;
+            let n_u64 = read_uvarint(pkt, &mut idx)?;
+            let n = usize::try_from(n_u64).ok()?;
+            let end = idx.checked_add(n)?;
+            if end > pkt.len() {
+                return None;
             }
-            frames.push(f);
-        }
-        Some((pn, frames))
-    }
-
-    #[inline]
-    pub fn in_ranges(ranges: &[StreamAckRange], pn: u64) -> bool {
-        for r in ranges {
-            if pn >= r.lo && pn <= r.hi {
-                return true;
+            parse_frames(&pkt[idx..end], &mut out, true)?;
+            idx = end;
+            if idx == pkt.len() {
+                return Some((0, 0, out));
             }
         }
-        false
+        let pn = read_uvarint(pkt, &mut idx)?;
+        let below = read_uvarint(pkt, &mut idx)?;
+        if pn == 0 {
+            return None;
+        }
+        parse_frames(&pkt[idx..], &mut out, false)?;
+        Some((pn, below, out))
     }
 }
 
-#[inline]
-fn read_uv(buf: &[u8], idx: &mut usize) -> Option<u64> {
-    let mut x: u64 = 0;
-    let mut s: u32 = 0;
-    let mut i: usize = 0;
-    while *idx < buf.len() {
-        let b = buf[*idx];
-        *idx += 1;
-        if i == 9 && b > 1 {
+fn parse_frames(buf: &[u8], out: &mut Vec<StreamWireFrame>, reports: bool) -> Option<()> {
+    let mut idx = 0usize;
+    while idx < buf.len() {
+        let typ_byte = read_byte(buf, &mut idx)?;
+        let typ = StreamFrameType::from_u8(typ_byte)?;
+        if typ.is_report() != reports {
             return None;
         }
+        let mut f = StreamWireFrame::new(typ);
+        match typ {
+            StreamFrameType::Stream => {
+                let flags = read_byte(buf, &mut idx)?;
+                f.fin = (flags & FLAG_FIN) != 0;
+                f.id = read_uvarint(buf, &mut idx)?;
+                f.off = read_uvarint(buf, &mut idx)?;
+                let n = usize::try_from(read_uvarint(buf, &mut idx)?).ok()?;
+                f.data = read_bytes(buf, &mut idx, n)?;
+            }
+            StreamFrameType::MaxData | StreamFrameType::Windows => {
+                f.id = read_uvarint(buf, &mut idx)?;
+                f.max = read_uvarint(buf, &mut idx)?;
+            }
+            StreamFrameType::Reset => {
+                f.id = read_uvarint(buf, &mut idx)?;
+                f.code = read_byte(buf, &mut idx)?;
+            }
+            StreamFrameType::Open => {
+                f.id = read_uvarint(buf, &mut idx)?;
+                let n = read_byte(buf, &mut idx)? as usize;
+                let raw = read_bytes(buf, &mut idx, n)?;
+                f.addr = String::from_utf8(raw).ok()?;
+            }
+            StreamFrameType::Ping | StreamFrameType::Gone => {}
+            StreamFrameType::Tally => {
+                f.tally = Some(read_tally(buf, &mut idx)?);
+            }
+            StreamFrameType::Seen => {
+                f.off = read_uvarint(buf, &mut idx)?;
+                f.max = read_uvarint(buf, &mut idx)?;
+                if f.off > f.max {
+                    return None;
+                }
+            }
+            StreamFrameType::AckFreq => {
+                f.id = read_uvarint(buf, &mut idx)?;
+                f.max = read_uvarint(buf, &mut idx)?;
+                f.off = read_uvarint(buf, &mut idx)?;
+            }
+            StreamFrameType::Datagram => {
+                f.id = read_uvarint(buf, &mut idx)?;
+                let n = usize::try_from(read_uvarint(buf, &mut idx)?).ok()?;
+                f.data = read_bytes(buf, &mut idx, n)?;
+            }
+            StreamFrameType::Member => {
+                f.id = read_uvarint(buf, &mut idx)?;
+                f.off = read_uvarint(buf, &mut idx)?;
+            }
+            StreamFrameType::Repair => {
+                f.off = read_uvarint(buf, &mut idx)?;
+                f.max = read_uvarint(buf, &mut idx)?;
+                f.id = read_uvarint(buf, &mut idx)?;
+                f.seed = read_be32(buf, &mut idx)?;
+                let raw_len = read_uvarint(buf, &mut idx)?;
+                let clamped = raw_len.min(1 << 16) as usize;
+                f.data = read_bytes(buf, &mut idx, clamped)?;
+            }
+        }
+        out.push(f);
+    }
+    Some(())
+}
+
+fn read_tally(buf: &[u8], idx: &mut usize) -> Option<Tally> {
+    let largest = read_uvarint(buf, idx)?;
+    let delay = read_uvarint(buf, idx)?;
+    let settled_off = read_uvarint(buf, idx)?;
+    let next_off = read_uvarint(buf, idx)?;
+    let missing = read_uvarint(buf, idx)?;
+    let bytes = read_uvarint(buf, idx)?;
+    let ahead = read_uvarint(buf, idx)?;
+    let n = read_uvarint(buf, idx)?;
+    let largest_plus_one = largest.checked_add(1)?;
+    if settled_off > largest_plus_one
+        || next_off > largest_plus_one
+        || (n >> 1) > (MAX_STRIPES_NAMED as u64)
+    {
+        return None;
+    }
+    let settled = largest_plus_one - settled_off;
+    let next = largest_plus_one - next_off;
+    let more = (n & 1) != 0;
+    let count = (n >> 1) as usize;
+    let mut stripes = Vec::with_capacity(count);
+    let mut prev = largest;
+    for i in 0..count {
+        let gap = read_uvarint(buf, idx)?;
+        let first = if i == 0 {
+            if gap > prev {
+                return None;
+            }
+            prev - gap
+        } else {
+            if gap == 0 || gap > largest.saturating_sub(prev) {
+                return None;
+            }
+            prev + gap
+        };
+        if first == 0 {
+            return None;
+        }
+        prev = first;
+        let st = read_uvarint(buf, idx)?;
+        let hs = if st == 0 {
+            HeldStripe {
+                first,
+                whole: true,
+                packets: 0,
+                repairs: 0,
+            }
+        } else {
+            let rep = read_uvarint(buf, idx)?;
+            if st - 1 > (STRIPE_MAX as u64) || rep > 4 * (STRIPE_MAX as u64) {
+                return None;
+            }
+            HeldStripe {
+                first,
+                whole: false,
+                packets: (st - 1) as usize,
+                repairs: rep as usize,
+            }
+        };
+        stripes.push(hs);
+    }
+    Some(Tally {
+        largest,
+        delay,
+        settled,
+        next,
+        missing,
+        bytes,
+        ahead,
+        stripes,
+        more,
+    })
+}
+
+#[inline]
+pub fn read_uvarint(buf: &[u8], idx: &mut usize) -> Option<u64> {
+    let mut x = 0u64;
+    let mut s = 0u32;
+    for i in 0..10 {
+        if *idx >= buf.len() {
+            return None;
+        }
+        let b = buf[*idx];
+        *idx += 1;
         if b < 0x80 {
+            if i == 9 && b > 1 {
+                return None;
+            }
             return Some(x | ((b as u64) << s));
         }
         x |= ((b & 0x7F) as u64) << s;
         s += 7;
-        i += 1;
-        if i > 9 {
-            return None;
-        }
     }
     None
 }
@@ -345,235 +477,24 @@ fn read_byte(buf: &[u8], idx: &mut usize) -> Option<u8> {
 }
 
 #[inline]
-fn read_bytes(buf: &[u8], idx: &mut usize, n: usize) -> Option<Vec<u8>> {
-    if *idx + n > buf.len() {
+fn read_be32(buf: &[u8], idx: &mut usize) -> Option<u32> {
+    if idx.checked_add(4)? > buf.len() {
         return None;
     }
-    let out = buf[*idx..*idx + n].to_vec();
-    *idx += n;
+    let v = u32::from_be_bytes([buf[*idx], buf[*idx + 1], buf[*idx + 2], buf[*idx + 3]]);
+    *idx += 4;
+    Some(v)
+}
+
+#[inline]
+fn read_bytes(buf: &[u8], idx: &mut usize, n: usize) -> Option<Vec<u8>> {
+    let end = idx.checked_add(n)?;
+    if end > buf.len() {
+        return None;
+    }
+    let out = buf[*idx..end].to_vec();
+    *idx = end;
     Some(out)
-}
-
-// MARK: - Sorted Disjoint Half-Open Interval Set `[start, end)`
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct StreamRange {
-    pub start: u64,
-    pub end: u64,
-}
-
-#[derive(Debug, Default, Clone)]
-pub struct StreamRangeSet {
-    ranges: Vec<StreamRange>,
-}
-
-impl StreamRangeSet {
-    pub fn new() -> Self {
-        Self { ranges: Vec::new() }
-    }
-
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.ranges.is_empty()
-    }
-
-    #[inline]
-    pub fn first(&self) -> Option<StreamRange> {
-        self.ranges.first().copied()
-    }
-
-    pub fn total_size(&self) -> u64 {
-        let mut total = 0u64;
-        for r in &self.ranges {
-            total = total.wrapping_add(r.end - r.start);
-        }
-        total
-    }
-
-    pub fn add(&mut self, start: u64, end: u64) {
-        if start >= end {
-            return;
-        }
-        let mut lo = 0usize;
-        let mut hi = self.ranges.len();
-        while lo < hi {
-            let mid = (lo + hi) >> 1;
-            if self.ranges[mid].end < start {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        let mut ns = start;
-        let mut ne = end;
-        let mut i = lo;
-        while i < self.ranges.len() && self.ranges[i].start <= ne {
-            if self.ranges[i].start < ns {
-                ns = self.ranges[i].start;
-            }
-            if self.ranges[i].end > ne {
-                ne = self.ranges[i].end;
-            }
-            i += 1;
-        }
-        let merged = StreamRange { start: ns, end: ne };
-        if lo == i {
-            self.ranges.insert(lo, merged);
-        } else {
-            self.ranges[lo] = merged;
-            if i > lo + 1 {
-                self.ranges.drain((lo + 1)..i);
-            }
-        }
-    }
-
-    pub fn remove(&mut self, start: u64, end: u64) {
-        if start >= end || self.ranges.is_empty() {
-            return;
-        }
-        let mut lo = 0usize;
-        let mut hi = self.ranges.len();
-        while lo < hi {
-            let mid = (lo + hi) >> 1;
-            if self.ranges[mid].end <= start {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        let mut idx = lo;
-        while idx < self.ranges.len() && self.ranges[idx].start < end {
-            let r = self.ranges[idx];
-            if r.start < start && r.end > end {
-                self.ranges[idx] = StreamRange {
-                    start: r.start,
-                    end: start,
-                };
-                self.ranges.insert(
-                    idx + 1,
-                    StreamRange {
-                        start: end,
-                        end: r.end,
-                    },
-                );
-                return;
-            } else if r.start < start {
-                self.ranges[idx] = StreamRange {
-                    start: r.start,
-                    end: start,
-                };
-                idx += 1;
-            } else if r.end > end {
-                self.ranges[idx] = StreamRange {
-                    start: end,
-                    end: r.end,
-                };
-                return;
-            } else {
-                self.ranges.remove(idx);
-            }
-        }
-    }
-
-    pub fn contains(&self, x: u64) -> bool {
-        let mut lo = 0usize;
-        let mut hi = self.ranges.len();
-        while lo < hi {
-            let mid = (lo + hi) >> 1;
-            if self.ranges[mid].end <= x {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        lo < self.ranges.len() && self.ranges[lo].start <= x && x < self.ranges[lo].end
-    }
-
-    pub fn covers(&self, start: u64, end: u64) -> bool {
-        if start >= end {
-            return true;
-        }
-        let mut lo = 0usize;
-        let mut hi = self.ranges.len();
-        while lo < hi {
-            let mid = (lo + hi) >> 1;
-            if self.ranges[mid].end <= start {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        lo < self.ranges.len() && self.ranges[lo].start <= start && self.ranges[lo].end >= end
-    }
-
-    pub fn prefix_end(&self, from: u64) -> u64 {
-        let mut lo = 0usize;
-        let mut hi = self.ranges.len();
-        while lo < hi {
-            let mid = (lo + hi) >> 1;
-            if self.ranges[mid].end <= from {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        if lo < self.ranges.len() && self.ranges[lo].start <= from {
-            self.ranges[lo].end
-        } else {
-            from
-        }
-    }
-
-    pub fn trim_below(&mut self, cutoff: u64) {
-        if cutoff > 0 {
-            self.remove(0, cutoff);
-        }
-    }
-
-    pub fn keep_newest(&mut self, max_count: usize) {
-        if self.ranges.len() > max_count {
-            let excess = self.ranges.len() - max_count;
-            self.ranges.drain(0..excess);
-        }
-    }
-
-    pub fn overlapping(&self, start: u64, end: u64) -> Vec<StreamRange> {
-        if start >= end || self.ranges.is_empty() {
-            return Vec::new();
-        }
-        let mut lo = 0usize;
-        let mut hi = self.ranges.len();
-        while lo < hi {
-            let mid = (lo + hi) >> 1;
-            if self.ranges[mid].end <= start {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        let mut out = Vec::new();
-        let mut i = lo;
-        while i < self.ranges.len() && self.ranges[i].start < end {
-            out.push(self.ranges[i]);
-            i += 1;
-        }
-        out
-    }
-
-    pub fn ack_ranges(&self, max_count: usize) -> Vec<StreamAckRange> {
-        if self.ranges.is_empty() || max_count == 0 {
-            return Vec::new();
-        }
-        let n = max_count.min(self.ranges.len());
-        let mut out = Vec::with_capacity(n);
-        for r in self.ranges.iter().rev().take(n) {
-            out.push(StreamAckRange {
-                lo: r.start,
-                hi: r.end - 1,
-            });
-        }
-        out
-    }
 }
 
 // MARK: - Chunked FIFO Byte Queue (O(1) Front Drain, Zero O(N) Shifts)
@@ -632,7 +553,6 @@ impl StreamByteQueue {
             return Vec::new();
         }
         let take = self.count.min(max_bytes);
-        // Fast path: single front chunk covers the request cleanly.
         if let Some(first) = self.chunks.front() {
             let avail = first.len() - self.head_offset;
             if take <= avail {
@@ -727,114 +647,99 @@ impl StreamByteQueue {
     }
 }
 
-// MARK: - Adaptive Reordering Tolerance (mirrors `internal/stream/reorder.go`)
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-#[derive(Clone, Copy, Default)]
-struct ReorderSlot {
-    pn_plus_one: u64, // 0 = empty slot
-    phase: u8,
-    size: usize,
-    copied: bool,
-}
-
-pub struct StreamReorderTracker {
-    widen: usize,
-    recent: [ReorderSlot; 64],
-    next_idx: usize,
-    quiet_from: Instant,
-}
-
-impl StreamReorderTracker {
-    const MAX_WIDEN: usize = 4;
-    const QUIET_RTTS: f64 = 64.0;
-
-    pub fn new(now: Instant) -> Self {
-        Self {
-            widen: 0,
-            recent: [ReorderSlot::default(); 64],
-            next_idx: 0,
-            quiet_from: now,
-        }
-    }
-
-    #[inline]
-    pub fn count_rule(&self) -> bool {
-        self.widen == 0
-    }
-
-    #[inline]
-    pub fn extra_seconds(&self, min_rtt: f64) -> f64 {
-        (min_rtt / 4.0) * (self.widen as f64)
-    }
-
-    pub fn declared(&mut self, pn: u64, repairable: bool) {
-        self.declared_meta(pn, repairable, 3, 0, false);
-    }
-
-    pub fn declared_meta(
-        &mut self,
-        pn: u64,
-        repairable: bool,
-        phase: u8,
-        size: usize,
-        copied: bool,
-    ) {
-        if repairable {
-            return;
-        }
-        self.recent[self.next_idx] = ReorderSlot {
-            pn_plus_one: pn.wrapping_add(1),
-            phase,
-            size,
-            copied,
+    #[test]
+    fn rc3_packet_split_reports_and_numbered_body() {
+        let tally = Tally {
+            largest: 300,
+            delay: 1450,
+            settled: 295,
+            next: 240,
+            missing: 4,
+            bytes: 350_000,
+            ahead: 6_000,
+            stripes: vec![
+                HeldStripe {
+                    first: 193,
+                    whole: false,
+                    packets: 60,
+                    repairs: 5,
+                },
+                HeldStripe {
+                    first: 257,
+                    whole: true,
+                    packets: 0,
+                    repairs: 0,
+                },
+            ],
+            more: true,
         };
-        self.next_idx = (self.next_idx + 1) % self.recent.len();
+
+        let mut reports = Vec::new();
+        StreamWireCodec::append_tally(&mut reports, &tally);
+        StreamWireCodec::append_seen(&mut reports, 12, 128);
+
+        // 1. Report-only packet
+        let mut rep_only = Vec::new();
+        StreamWireCodec::report_part(&mut rep_only, &reports);
+        assert_eq!(StreamWireCodec::own_part(&rep_only), Some(&[][..]));
+        let (pn, below, frames) = StreamWireCodec::parse_packet(&rep_only).expect("parse report");
+        assert_eq!(pn, 0);
+        assert_eq!(below, 0);
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].tally.as_ref(), Some(&tally));
+        assert_eq!(frames[1].frame_type, StreamFrameType::Seen);
+        assert_eq!(frames[1].off, 12);
+        assert_eq!(frames[1].max, 128);
+
+        // 2. Combined report + numbered stripe member packet
+        let mut pkt = Vec::new();
+        StreamWireCodec::report_part(&mut pkt, &reports);
+        let own_start = pkt.len();
+        StreamWireCodec::append_uvarint(&mut pkt, 42); // pn
+        StreamWireCodec::append_uvarint(&mut pkt, 10); // below (watermark = 32)
+        StreamWireCodec::append_windows(&mut pkt, 4 << 20, 16 << 20);
+        StreamWireCodec::append_open(&mut pkt, 1, "example.com:443");
+        StreamWireCodec::append_stream(&mut pkt, 1, 0, b"hello rc.3", true);
+        StreamWireCodec::append_member(&mut pkt, 10, 10);
+
+        let own = StreamWireCodec::own_part(&pkt).expect("own_part");
+        assert_eq!(own, &pkt[own_start..]);
+
+        let (pn2, below2, frames2) = StreamWireCodec::parse_packet(&pkt).expect("parse combined");
+        assert_eq!(pn2, 42);
+        assert_eq!(below2, 10);
+        assert_eq!(frames2.len(), 6);
+        assert_eq!(frames2[2].frame_type, StreamFrameType::Windows);
+        assert_eq!(frames2[2].id, 4 << 20);
+        assert_eq!(frames2[2].max, 16 << 20);
+        assert_eq!(frames2[3].addr, "example.com:443");
+        assert_eq!(frames2[4].data, b"hello rc.3");
+        assert!(frames2[4].fin);
+        assert_eq!(frames2[5].frame_type, StreamFrameType::Member);
+
+        // Rebuilt ownPart parses identically without reports
+        let (pn3, below3, frames3) = StreamWireCodec::parse_packet(own).expect("parse own");
+        assert_eq!(pn3, 42);
+        assert_eq!(below3, 10);
+        assert_eq!(frames3.len(), 4);
     }
 
-    pub fn covered(&mut self, pn: u64) {
-        let target = pn.wrapping_add(1);
-        for slot in self.recent.iter_mut() {
-            if slot.pn_plus_one == target {
-                *slot = ReorderSlot::default();
-            }
-        }
-    }
+    #[test]
+    fn rc3_rejects_frame_in_wrong_half() {
+        // Report frame placed inside numbered body must be rejected.
+        let mut bad_body = Vec::new();
+        StreamWireCodec::append_uvarint(&mut bad_body, 1);
+        StreamWireCodec::append_uvarint(&mut bad_body, 0);
+        StreamWireCodec::append_gone(&mut bad_body);
+        assert!(StreamWireCodec::parse_packet(&bad_body).is_none());
 
-    pub fn acked(&mut self, ranges: &[StreamAckRange], now: Instant) -> usize {
-        self.acked_with(ranges, now, |_, _, _| {})
-    }
-
-    pub fn acked_with<F>(&mut self, ranges: &[StreamAckRange], now: Instant, mut on_spurious: F) -> usize
-    where
-        F: FnMut(u8, usize, bool),
-    {
-        let mut n = 0usize;
-        for slot in self.recent.iter_mut() {
-            let v = slot.pn_plus_one;
-            if v == 0 || !StreamWireCodec::in_ranges(ranges, v - 1) {
-                continue;
-            }
-            let phase = slot.phase;
-            let size = slot.size;
-            let copied = slot.copied;
-            *slot = ReorderSlot::default();
-            n += 1;
-            self.widen = (self.widen + 1).min(Self::MAX_WIDEN);
-            self.quiet_from = now;
-            if size > 0 {
-                on_spurious(phase, size, copied);
-            }
-        }
-        n
-    }
-
-    pub fn decay(&mut self, now: Instant, srtt: f64) {
-        if self.widen == 0 || srtt <= 0.0 {
-            return;
-        }
-        if now.saturating_duration_since(self.quiet_from).as_secs_f64() >= Self::QUIET_RTTS * srtt {
-            self.quiet_from = now;
-            self.widen -= 1;
-        }
+        // Non-report frame placed inside 0x00 report prefix must be rejected.
+        let mut bad_rep = Vec::new();
+        StreamWireCodec::report_part(&mut bad_rep, &[StreamFrameType::Ping as u8]);
+        assert!(StreamWireCodec::parse_packet(&bad_rep).is_none());
     }
 }

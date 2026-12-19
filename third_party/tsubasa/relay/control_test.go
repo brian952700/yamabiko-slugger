@@ -52,8 +52,11 @@ func TestClientSocketsGoThroughControl(t *testing.T) {
 	mu.Lock()
 	got := append([]string(nil), seen...)
 	mu.Unlock()
-	if len(got) != 3 {
-		t.Fatalf("Control ran for %d sockets, not the 3 of a session with three paths: %v", len(got), got)
+	// The three of a session with three paths, and the one that is made only
+	// to be asked which address it leaves from (Config.wayOut): that one has
+	// to be set up as the others are, or it would answer for another way out.
+	if len(got) != 4 {
+		t.Fatalf("Control ran for %d sockets, not the 3 of a session with three paths and the one asked its way out: %v", len(got), got)
 	}
 	for _, s := range got {
 		if s != "udp4 "+server.String() {

@@ -55,37 +55,6 @@ func TestRoundTripPipe(t *testing.T) {
 	roundTrip(t, New(c1, maxMsg), New(c2, maxMsg))
 }
 
-func TestWriteMsgsCoalesced(t *testing.T) {
-	c1, c2 := net.Pipe()
-	defer c1.Close()
-	defer c2.Close()
-	a, b := New(c1, maxMsg), New(c2, maxMsg)
-	// 120 packets x 1300B > 64 KiB chunk boundary, plus edge sizes (0B, 1B, 5B)
-	msgs := make([][]byte, 0, 123)
-	msgs = append(msgs, []byte{}, []byte{0x42}, []byte("hello"))
-	for i := 0; i < 120; i++ {
-		m := bytes.Repeat([]byte{byte(i)}, 1300)
-		msgs = append(msgs, m)
-	}
-	errCh := make(chan error, 1)
-	go func() {
-		errCh <- a.WriteMsgs(msgs)
-	}()
-	buf := make([]byte, maxMsg)
-	for i, want := range msgs {
-		n, err := b.ReadMsg(buf)
-		if err != nil {
-			t.Fatalf("msg %d ReadMsg: %v", i, err)
-		}
-		if !bytes.Equal(buf[:n], want) {
-			t.Fatalf("msg %d mismatch: got %d bytes, want %d", i, n, len(want))
-		}
-	}
-	if err := <-errCh; err != nil {
-		t.Fatalf("WriteMsgs: %v", err)
-	}
-}
-
 func TestRoundTripTCP(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

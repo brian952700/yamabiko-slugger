@@ -56,6 +56,13 @@ const (
 	// does its own acknowledgement and retransmission. Token names the client's
 	// stream connection, which outlives any one session.
 	TypeStream Type = 0x0F
+
+	// The ports a server listens on. A client asks (and says how many paths
+	// may carry traffic at once); the server answers with the ports, the one
+	// the session was made on among them. A client then makes its further
+	// paths to any of them: a path is a pair of ports, and how the network
+	// carries it depends on both.
+	TypePorts Type = 0x10
 )
 
 // Header sizes, mirrored as DataHdr / FragHdr in a sizing.Params.
@@ -83,6 +90,38 @@ const (
 const (
 	// FecCfgHARQ says the sender of the FECCFG answers NACKs with fresh repairs.
 	FecCfgHARQ uint8 = 1 << 0
+	// FecCfgRest tells the peer that the path to its sender has lost nothing
+	// for long, and asks it to repair only where that costs little, until a
+	// FECCFG without the flag: a peer that sends little sends its datagrams
+	// as it would with error correction off, and one that sends much does as
+	// FecCfgWide has it. A peer that predates the flag sends the redundancy
+	// the frame names.
+	FecCfgRest uint8 = 1 << 1
+	// FecCfgKeep is on a FECCFG whose sender has counted nothing of its
+	// peer's yet: the peer goes on sending the repairs it sends, or the
+	// redundancy the frame names if that is more (the least its sender will
+	// have), and takes the other flags. A peer that predates the flag sends
+	// the redundancy the frame names.
+	FecCfgKeep uint8 = 1 << 2
+	// FecCfgWide lets the peer, until a FECCFG without the flag, make its
+	// generations as wide as its flush interval fills (to 128 sources) where
+	// that is more than a generation of its own size, with the redundancy
+	// the frame names: of a full stream the repairs are then a hundredth and
+	// not a sixteenth. A peer that predates the flag keeps to its size.
+	FecCfgWide uint8 = 1 << 3
+)
+
+// What the body of a KEEPALIVE is, when it has one: its first byte. An end
+// that predates them reads a KEEPALIVE with a body as one without.
+const (
+	// KeepMoved (sid u32): the client of the session it is sent on is on
+	// session sid from here on. It travels inside a KeepInPlace.
+	KeepMoved uint8 = 1
+	// KeepInPlace (n u16 | datagram[n]): the session it is sent on takes the
+	// place of another. The datagram is one of that other session's, sealed
+	// under its keys, and holds a KeepMoved that names this one: so only an
+	// end with the keys of both can have sent it.
+	KeepInPlace uint8 = 2
 )
 
 // What a KEM frame carries. The encapsulation key goes from the initiator to the
@@ -143,7 +182,10 @@ type Frame struct {
 	Nacks                  []NackEntry // NACK
 	KEMKind, KEMN, KEMIdx  uint8       // KEM (Data holds the symbol)
 	KEMSeed                uint32      // KEM: a repair's coefficient seed
-	Token                  uint32      // STREAM: the client's stream connection
+	Token                  uint32      // STREAM: the client's stream connection; KEEPALIVE (KeepMoved): the session named
+	Ports                  []uint16    // PORTS, answered: the server's ports; nil in the question
+	Carry                  uint8       // PORTS, asked: the most paths that may carry traffic, 0 for no limit
+	Keep                   uint8       // KEEPALIVE: what its body is (KeepMoved, or KeepInPlace with the datagram in Data); 0 with none
 	Ack                    Ack         // ACK
 	// STATUS fields (link-aware). WinLo/WinHi above carry the segment's window.
 	Hop       uint8  // segments upstream of the emitter (0 = the emitter's own upstream link)
@@ -205,6 +247,39 @@ func BuildKeepalive(padTo int) []byte {
 	b := make([]byte, 1, padTo)
 	b[0] = byte(TypeKeepalive)
 	return zeroPad(b, padTo)
+}
+
+// MaxPorts is the most ports a PORTS frame names.
+const MaxPorts = 64
+
+// BuildPortsAsk encodes the question of a PORTS exchange: which ports the
+// peer listens on. carry is the most paths that may carry traffic at once,
+// which the peer keeps to in what it sends; 0 is no limit.
+func BuildPortsAsk(carry uint8) []byte { return []byte{byte(TypePorts), 0, carry} }
+
+// BuildPorts encodes the answer: the ports, MaxPorts of them at most.
+func BuildPorts(ports []uint16) []byte {
+	if len(ports) > MaxPorts {
+		ports = ports[:MaxPorts]
+	}
+	b := []byte{byte(TypePorts), byte(len(ports))}
+	for _, p := range ports {
+		b = binary.BigEndian.AppendUint16(b, p)
+	}
+	return b
+}
+
+// BuildKeepMoved encodes a KEEPALIVE that names the session its sender's
+// client has moved to.
+func BuildKeepMoved(sid uint32) []byte {
+	return binary.BigEndian.AppendUint32([]byte{byte(TypeKeepalive), KeepMoved}, sid)
+}
+
+// BuildKeepInPlace encodes a KEEPALIVE that carries a datagram of the session
+// its own takes the place of.
+func BuildKeepInPlace(datagram []byte) []byte {
+	b := binary.BigEndian.AppendUint16([]byte{byte(TypeKeepalive), KeepInPlace}, uint16(len(datagram)))
+	return append(b, datagram...)
 }
 
 // BuildProbeReq encodes a PROBEREQ asking the peer to emit the given probes.
@@ -448,7 +523,16 @@ func Parse(plain []byte) (Frame, error) {
 		}
 		return Frame{Type: TypeFrag, Seq: seq, Data: plain[FragHdr : FragHdr+n], MsgID: msgID, Off: off, Total: total}, nil
 	case TypeKeepalive:
-		return Frame{Type: TypeKeepalive}, nil
+		f := Frame{Type: TypeKeepalive}
+		switch {
+		case len(plain) >= 6 && plain[1] == KeepMoved:
+			f.Keep, f.Token = KeepMoved, binary.BigEndian.Uint32(plain[2:6])
+		case len(plain) >= 4 && plain[1] == KeepInPlace:
+			if n := int(binary.BigEndian.Uint16(plain[2:4])); 4+n <= len(plain) {
+				f.Keep, f.Data = KeepInPlace, plain[4:4+n]
+			}
+		}
+		return f, nil
 	case TypeProbeReq:
 		if len(plain) < probeReqHdr {
 			return Frame{}, ErrShort
@@ -579,6 +663,22 @@ func Parse(plain []byte) (Frame, error) {
 			Type: TypeKEM, KEMKind: plain[1], KEMN: plain[2], KEMIdx: plain[3],
 			KEMSeed: binary.BigEndian.Uint32(plain[4:8]), Data: plain[KEMHdr : KEMHdr+n],
 		}, nil
+	case TypePorts:
+		if len(plain) < 3 {
+			return Frame{}, ErrShort
+		}
+		n := int(plain[1])
+		if n == 0 {
+			return Frame{Type: TypePorts, Carry: plain[2]}, nil
+		}
+		if n > MaxPorts || 2+2*n > len(plain) {
+			return Frame{}, ErrBounds
+		}
+		ports := make([]uint16, n)
+		for i := range ports {
+			ports[i] = binary.BigEndian.Uint16(plain[2+2*i:])
+		}
+		return Frame{Type: TypePorts, Ports: ports}, nil
 	case TypeStream:
 		if len(plain) < StreamHdr {
 			return Frame{}, ErrShort

@@ -9,30 +9,42 @@
 // driven by the measured loss rate.
 //
 // GF(256) uses the primitive polynomial 0x11D (x^8+x^4+x^3+x^2+1), the same
-// field as Reed-Solomon. Arithmetic is table-based pure Go: on a sub-Gbps link
-// the wire, not the field multiply, is the bottleneck (a SIMD/GFNI backend can
-// be slotted in later if profiling ever says otherwise).
+// field as Reed-Solomon. The two operations the code spends its time in --
+// a symbol times a coefficient, added to another or in place -- go through a
+// table of products, and on processors that have them through vector
+// instructions (kernel.go).
 package fec
 
-var (
-	gfExp [512]byte
-	gfLog [256]byte
-)
-
-func init() {
+// The field's tables. They are initialised as variables, not in an init
+// function: the tables the kernels use are made from them, and a variable is
+// initialised after those it is made from, whatever file it stands in.
+var gfExp, gfLog = func() (exp [512]byte, log [256]byte) {
 	x := 1
 	for i := 0; i < 255; i++ {
-		gfExp[i] = byte(x)
-		gfLog[x] = byte(i)
+		exp[i] = byte(x)
+		log[x] = byte(i)
 		x <<= 1
 		if x&0x100 != 0 {
 			x ^= 0x11D
 		}
 	}
 	for i := 255; i < 512; i++ {
-		gfExp[i] = gfExp[i-255]
+		exp[i] = exp[i-255]
 	}
-}
+	return exp, log
+}()
+
+// gfMul[c][x] is c times x: a symbol is multiplied by a coefficient with one
+// row of it, a lookup a byte and no branch.
+var gfMul = func() *[256][256]byte {
+	var t [256][256]byte
+	for c := 1; c < 256; c++ {
+		for x := 1; x < 256; x++ {
+			t[c][x] = gfExp[int(gfLog[c])+int(gfLog[x])]
+		}
+	}
+	return &t
+}()
 
 func gmul(a, b byte) byte {
 	if a == 0 || b == 0 {
@@ -50,11 +62,15 @@ func addMul(dst, src []byte, c byte) {
 	if c == 0 {
 		return
 	}
-	lc := int(gfLog[c])
-	for i := range dst {
-		if s := src[i]; s != 0 {
-			dst[i] ^= gfExp[lc+int(gfLog[s])]
-		}
+	src = src[:len(dst)]
+	n := 0
+	if k := best; k != nil && len(dst) >= k.block {
+		n = len(dst) &^ (k.block - 1)
+		k.mulAdd(dst[:n], src[:n], c)
+	}
+	row := &gfMul[c]
+	for i := n; i < len(dst); i++ {
+		dst[i] ^= row[src[i]]
 	}
 }
 
@@ -64,16 +80,17 @@ func scale(v []byte, c byte) {
 		return
 	}
 	if c == 0 {
-		for i := range v {
-			v[i] = 0
-		}
+		clear(v)
 		return
 	}
-	lc := int(gfLog[c])
-	for i := range v {
-		if s := v[i]; s != 0 {
-			v[i] = gfExp[lc+int(gfLog[s])]
-		}
+	n := 0
+	if k := best; k != nil && len(v) >= k.block {
+		n = len(v) &^ (k.block - 1)
+		k.mul(v[:n], v[:n], c)
+	}
+	row := &gfMul[c]
+	for i := n; i < len(v); i++ {
+		v[i] = row[v[i]]
 	}
 }
 

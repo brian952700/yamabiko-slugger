@@ -1,5 +1,5 @@
 #ifndef MyAppVersion
-  #define MyAppVersion "2.2.0"
+  #define MyAppVersion "3.0.0"
 #endif
 
 #ifndef DistDir
@@ -11,7 +11,7 @@
 #endif
 
 #ifndef OutputName
-  #define OutputName "Yamabiko-Windows-v2.2.0-x64-Setup"
+  #define OutputName "Yamabiko-Windows-v3.0.0-x64-Setup"
 #endif
 
 [Setup]

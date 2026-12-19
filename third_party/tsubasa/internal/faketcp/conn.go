@@ -29,6 +29,13 @@ type Endpoint struct {
 	sndSeq uint32 // next sequence number to emit
 	rcvSeq uint32 // next expected peer sequence (our ACK value)
 	synSeq uint32 // our initial sequence number (for retransmitting the SYN/SYN-ACK)
+
+	// What the segments say of a stack (stack.go).
+	peer   offer  // what the peer's SYN asked for
+	win    uint32 // the receive window this end offers, in bytes
+	unread uint32 // what has arrived since this end last sent
+	tuned  uint32 // and since the window last grew
+	ipID   uint16 // the IP identification of the last packet
 }
 
 // NewEndpoint builds a connection state. isn is our initial sequence number (the
@@ -38,6 +45,7 @@ func NewEndpoint(localIP [4]byte, localPort uint16, remoteIP [4]byte, remotePort
 	e := &Endpoint{
 		localIP: localIP, localPort: localPort, remoteIP: remoteIP, remotePort: remotePort,
 		isServer: isServer, synSeq: isn, sndSeq: isn,
+		peer: offer{scale: -1}, ipID: uint16(isn>>16) ^ uint16(isn),
 	}
 	if isServer {
 		e.st = stateInit
@@ -46,10 +54,15 @@ func NewEndpoint(localIP [4]byte, localPort uint16, remoteIP [4]byte, remotePort
 }
 
 func (e *Endpoint) seg(flags uint8, payload []byte) []byte {
-	return buildPacket(segment{
+	s := segment{
 		srcIP: e.localIP, dstIP: e.remoteIP, srcPort: e.localPort, dstPort: e.remotePort,
 		seq: e.sndSeq, ack: e.rcvSeq, flags: flags, payload: payload,
-	})
+		window: e.windowField(flags), id: e.ident(flags), ttl: e.ttl(),
+	}
+	if flags&flagSYN != 0 {
+		s.options = e.synOptions()
+	}
+	return buildPacket(s)
 }
 
 // Open returns the handshake packet the dialer should (re)send to start or retry
@@ -101,13 +114,13 @@ func (e *Endpoint) OnPacket(raw []byte) (send [][]byte, deliver [][]byte) {
 	defer e.mu.Unlock()
 
 	if s.flags&flagRST != 0 {
-		e.st = stateClosed
-		return nil, nil
+		return e.onReset(s), nil
 	}
 
 	switch {
 	case e.isServer && (e.st == stateInit || e.st == stateSynRcvd) && s.flags&flagSYN != 0:
 		// SYN (or a retransmit): (re)send SYN-ACK.
+		e.peer = parseOffer(s.options)
 		e.rcvSeq = s.seq + 1 // the peer's SYN consumes one sequence
 		e.sndSeq = e.synSeq
 		e.st = stateSynRcvd
@@ -117,6 +130,7 @@ func (e *Endpoint) OnPacket(raw []byte) (send [][]byte, deliver [][]byte) {
 
 	case !e.isServer && e.st == stateSynSent && s.flags&flagSYN != 0 && s.flags&flagACK != 0:
 		// SYN-ACK: complete the handshake with an ACK.
+		e.peer = parseOffer(s.options)
 		e.rcvSeq = s.seq + 1
 		e.sndSeq = e.synSeq + 1 // our SYN consumed one
 		e.st = stateEstab
@@ -132,10 +146,46 @@ func (e *Endpoint) OnPacket(raw []byte) (send [][]byte, deliver [][]byte) {
 		return nil, nil
 	}
 	if len(s.payload) > 0 {
-		e.rcvSeq = s.seq + uint32(len(s.payload)) // track the byte stream for our ACKs
+		// What is acknowledged is the highest byte seen: it does not go back
+		// for a segment that arrives out of its order, as no stack's does.
+		if end := s.seq + uint32(len(s.payload)); int32(end-e.rcvSeq) > 0 {
+			e.rcvSeq = end
+		}
+		e.arrived(uint32(len(s.payload)))
 		deliver = [][]byte{append([]byte(nil), s.payload...)}
 	}
 	return nil, deliver
+}
+
+// onReset takes a reset as RFC 5961 has stacks do, since anyone on the path
+// can send one: at the byte expected next it ends the connection; elsewhere
+// in the window it is answered with an ACK, which draws an exact reset from a
+// peer that did send it; outside, it is dropped. In the handshake a reset
+// counts if it answers our SYN (client) or is at the byte after the peer's
+// (server).
+func (e *Endpoint) onReset(s segment) [][]byte {
+	switch e.st {
+	case stateSynSent:
+		if s.flags&flagACK != 0 && s.ack == e.synSeq+1 {
+			e.st = stateClosed
+		}
+	case stateSynRcvd:
+		if s.seq == e.rcvSeq {
+			e.st = stateClosed
+		}
+	case stateEstab:
+		win := e.win
+		if win == 0 {
+			win = synWindow
+		}
+		switch d := s.seq - e.rcvSeq; {
+		case d == 0:
+			e.st = stateClosed
+		case d < win:
+			return [][]byte{e.seg(flagACK, nil)}
+		}
+	}
+	return nil
 }
 
 // Reset returns a RST for this connection (sent on teardown so the peer/middlebox

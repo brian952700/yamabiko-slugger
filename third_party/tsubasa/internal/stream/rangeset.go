@@ -21,8 +21,6 @@ type rangeSet struct {
 
 type span struct{ start, end uint64 }
 
-func (s *rangeSet) empty() bool { return len(s.r) == 0 }
-
 // from is the index of the first range that ends after v: the one v is in,
 // or the first one above it.
 func (s *rangeSet) from(v uint64) int {

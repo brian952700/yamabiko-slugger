@@ -50,6 +50,8 @@ final class SizeWindowCalibrator: @unchecked Sendable {
     private static let maxAsk = 16
     #endif
     private static let retryAfter: TimeInterval = 15.0
+    private static let coarseJitter = 16
+    private static let intervalSpread: Double = 0.30 // ±30% random jitter across calibration beats
 
     private struct State {
         var stopped: Bool = false
@@ -130,12 +132,45 @@ final class SizeWindowCalibrator: @unchecked Sendable {
         return !isStopped()
     }
 
+    private func nextIntervalSeconds() -> TimeInterval {
+        settings.interval * Double.random(in: (1.0 - Self.intervalSpread)...(1.0 + Self.intervalSpread))
+    }
+
+    private func coarseSizes() -> [Int] {
+        let base = settings.sizes
+        var out: [Int] = []
+        out.reserveCapacity(base.count)
+        for (i, rawSz) in base.enumerated() {
+            var gap = Self.coarseJitter * 4
+            if i > 0 {
+                gap = min(gap, rawSz - base[i - 1])
+            }
+            if i + 1 < base.count {
+                gap = min(gap, base[i + 1] - rawSz)
+            }
+            var sz = rawSz
+            let jitter = gap / 4
+            if jitter > 0 {
+                sz += Int.random(in: -jitter...jitter)
+            }
+            let clamped = max(settings.minWire, min(settings.maxWire, sz))
+            out.append(clamped)
+        }
+        out.sort()
+        var dedup: [Int] = []
+        dedup.reserveCapacity(out.count)
+        for sz in out where dedup.last != sz {
+            dedup.append(sz)
+        }
+        return dedup.isEmpty ? [settings.minWire] : dedup
+    }
+
     private func runLoop() {
         guard sleepOrStop(settings.initialDelay) else { return }
         var retry = Self.retryAfter
         var completedInitial = false
         while !isStopped() {
-            var wait = settings.interval
+            var wait = nextIntervalSeconds()
             let isPaused = lock.withLock { $0.paused }
             if isPaused || (completedInitial && !shouldRunPeriodic()) {
                 // Skip periodic calibration while sleeping or idle so cellular radios stay in RRC_IDLE.
@@ -148,7 +183,8 @@ final class SizeWindowCalibrator: @unchecked Sendable {
                 onResult(win, settings.maxWire)
             } else {
                 if isStopped() { return }
-                wait = min(retry, wait)
+                let jitteredRetry = retry * Double.random(in: (1.0 - Self.intervalSpread)...(1.0 + Self.intervalSpread))
+                wait = min(jitteredRetry, wait)
                 retry = min(retry * 2.0, settings.interval)
             }
             guard sleepOrStop(wait) else { return }
@@ -159,12 +195,13 @@ final class SizeWindowCalibrator: @unchecked Sendable {
     /// Returns `nil` when stopped or inconclusive (keep existing shaping).
     private func calibrateOnce() -> DropWindow? {
         canary = 0
+        let sweepSizes = coarseSizes()
         var passed: [Int: Bool] = [:]
         var anyPass = false
 
         for _ in 0..<Self.askAttempts where !anyPass {
-            guard let counts = runRound(sizes: settings.sizes) else { return nil }
-            for sz in settings.sizes where (counts[sz] ?? 0) > 0 {
+            guard let counts = runRound(sizes: sweepSizes) else { return nil }
+            for sz in sweepSizes where (counts[sz] ?? 0) > 0 {
                 passed[sz] = true
                 anyPass = true
             }
@@ -173,12 +210,12 @@ final class SizeWindowCalibrator: @unchecked Sendable {
             log("calibrate: no probe response; keeping maxWire=\(settings.maxWire)")
             return nil
         }
-        for sz in settings.sizes where passed[sz] == true {
+        for sz in sweepSizes where passed[sz] == true {
             canary = sz
             break
         }
 
-        for sz in settings.sizes where passed[sz] != true {
+        for sz in sweepSizes where passed[sz] != true {
             guard let isDropped = checkDropped(size: sz) else {
                 log("calibrate: inconclusive on size \(sz); keeping previous shaping")
                 return nil
@@ -186,7 +223,7 @@ final class SizeWindowCalibrator: @unchecked Sendable {
             passed[sz] = !isDropped
         }
 
-        guard let (win, found) = detectWindow(passed: passed) else {
+        guard let (win, found) = detectWindow(sizes: sweepSizes, passed: passed) else {
             log("calibrate: window edge probe inconclusive; keeping previous shaping")
             return nil
         }
@@ -198,8 +235,7 @@ final class SizeWindowCalibrator: @unchecked Sendable {
         return win
     }
 
-    private func detectWindow(passed: [Int: Bool]) -> (DropWindow, Bool)? {
-        let sizes = settings.sizes
+    private func detectWindow(sizes: [Int], passed: [Int: Bool]) -> (DropWindow, Bool)? {
         let n = sizes.count
         var loIdx = -1
         for i in 0..<(n - 1) {
@@ -313,6 +349,10 @@ final class SizeWindowCalibrator: @unchecked Sendable {
     }
 
     private func runSpecs(_ specs: [ProbeSpec]) -> [Int: Int]? {
+        var shuffled = specs
+        if shuffled.count > 1 {
+            shuffled.shuffle()
+        }
         let gen: UInt32? = lock.withLock { st in
             guard !st.stopped else { return nil }
             st.gen &+= 1
@@ -322,7 +362,7 @@ final class SizeWindowCalibrator: @unchecked Sendable {
         }
         guard let gen else { return nil }
 
-        _ = sendReq(gen, specs)
+        _ = sendReq(gen, shuffled)
         guard sleepOrStop(settings.roundTimeout) else {
             lock.withLock { _ = $0.pending.removeValue(forKey: gen) }
             return nil

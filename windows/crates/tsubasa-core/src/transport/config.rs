@@ -64,7 +64,7 @@ fn default_fec_gen() -> usize { 16 }
 fn default_fec_min() -> usize { 1 }
 fn default_fec_max() -> usize { 4 }
 fn default_fec_target() -> f64 { 0.001 }
-fn default_keepalive() -> String { "15s".into() }
+fn default_keepalive() -> String { "25s".into() }
 fn default_dns() -> Vec<String> { vec!["1.1.1.1".into(), "8.8.8.8".into()] }
 fn default_max_wire() -> usize { 1360 }
 fn default_routing_policy() -> String { "rule".into() }

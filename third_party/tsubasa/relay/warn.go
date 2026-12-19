@@ -21,6 +21,17 @@ func ObfsWarning(obfs bool, addr string) string {
 	return "warning: the wire to " + addr + " is not obfuscated: every handshake begins with four zero bytes and every packet with its session id and counter in the clear, which a classifier on the path recognises with one rule. Turn obfuscation on at both ends (-obfs, or obfs.enabled in yamabiko)."
 }
 
+// FakeTCPWarning is what a client should log at start when the fake-TCP flows
+// it may make to addr would open with bytes that look random, which a censor
+// is known to block, or "" when they would not; with obfuscation off,
+// ObfsWarning is the one that speaks.
+func FakeTCPWarning(transport string, obfs bool, obfsPrefix, look, addr string) string {
+	if (transport != "faketcp" && transport != "auto") || !obfs || obfsPrefix == "tls" || look != "" || isLoopbackAddr(addr) {
+		return ""
+	}
+	return "warning: fake-TCP flows to " + addr + " would open with bytes that look random, and a censor is known to block a TCP flow whose first data does, letting through those that begin as TLS or HTTP do. Give both ends a look (look = \"tls\" in yamabiko; -look quic on tsubasa-tun and tsubasa-client, which under TCP headers opens as TLS), or at least the TLS prefix (-obfs-prefix tls, obfs.prefix = \"tls\")."
+}
+
 // isLoopbackAddr reports whether addr (host:port, or a bare host) names only
 // this machine. An empty or unspecified host listens on every interface, so it
 // is not.

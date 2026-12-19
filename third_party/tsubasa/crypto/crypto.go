@@ -15,14 +15,16 @@
 // do not, for example, derive two directions' keys without the direction label,
 // or advance the replay window before the AEAD has authenticated the packet.
 //
-//	Handshake-Init  (C->S):  0x00000000 | ephC[32] | nonce[12] | GCM_kinit(ts | fields | pad)        = 128
-//	Handshake-Resp  (S->C):               ephS[32] | nonce[12] | GCM_kinit(ts | sid | fields | pad)  = 128
+//	Handshake-Init  (C->S):  0x00000000 | ephC[32] | nonce[12] | GCM_kinit(ts | fields | pad)        128..HSMax
+//	Handshake-Resp  (S->C):               ephS[32] | nonce[12] | GCM_kinit(ts | sid | fields | pad)  128..HSMax
 //	Data            (both):  sid[4] | counter[8] | GCM_session(frame)                                (overhead 28)
 //
 // The counter is a key phase, a path and a packet number: see Session.
 //
 // The sealed part of a handshake datagram runs to the datagram's end: the padding
-// is inside it, and a handshake may be longer than 128 bytes. After the fixed
+// is inside it, and a handshake may be longer than 128 bytes; each is sent at a
+// length drawn afresh between HSPadTo and HSMax, so that a session does not open
+// with two datagrams of one fixed length. After the fixed
 // part come optional fields, each type[1] | length[1] | value, ended by a zero
 // type -- that is, by the padding. A field of a type this build does not know is
 // skipped. Two are defined: the protocol versions the sender speaks (Init: its
@@ -40,6 +42,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	mrand "math/rand/v2"
 	"sync"
 	"time"
 
@@ -50,14 +53,12 @@ const (
 	// Overhead is the wire bytes a data packet adds on top of the inner frame:
 	// sid(4) + counter(8) + GCM tag(16). Mirror this as sizing.Params.Overhead.
 	Overhead = 4 + 8 + 16
-	// HSPadTo is the minimum size of every handshake datagram. Each handshake
-	// datagram is randomly padded into [HSPadTo, HSMaxPad] (128..276 bytes;
-	// 145..293 with 17B obfs) so handshakes never present a fixed length while
-	// staying safely below the canonical 312-byte ISP drop window.
-	HSPadTo  = 128
-	HSMaxPad = 276
-	// HSInitMin is the minimum valid Handshake-Init size (exported for stream framing checks).
-	HSInitMin = hsInitMin
+	// HSPadTo is the smallest a handshake datagram is sent, and HSMax the largest:
+	// each is sent at a length drawn between them. HSMax plus the outer
+	// obfuscation's 17 bytes is 297, below the canonical drop window (wire >=
+	// 312), so handshakes pass without special shaping at every length drawn.
+	HSPadTo = 128
+	HSMax   = 280
 	// PSKSize is the exact key size expected by the session layer. DerivePSK
 	// always returns this many bytes.
 	PSKSize = 32
@@ -93,15 +94,28 @@ type Caps uint64
 // (Session.Upgrade). Until they have, no application data crosses.
 const CapPQ Caps = 1 << 0
 
-// CapStream: the session carries reliable streams (frame.TypeStream). A client
-// announces it when it can open them; a server, only when it is set to take
-// them and open the connections they ask for.
-const CapStream Caps = 1 << 1
+// CapStream: the session carries reliable streams (frame.TypeStream), their
+// packets in stripes. A client announces it when it can open them; a server,
+// only when it is set to take them and open the connections they ask for.
+const CapStream Caps = 1 << 3
 
 // CapDatagram: streams may be opened to "udp:host:port" and carry datagrams
 // (stream DATAGRAM frames), the server keeping a UDP socket to there. Only
 // with CapStream.
-const CapDatagram Caps = 1 << 2
+const CapDatagram Caps = 1 << 4
+
+// CapCarry: the end carries sessions for others (a relay, the server at a
+// chain's end, relay.CarryPort's client) and takes a frame.TypeStream packet as
+// a payload to pass on bare, its token the channel, neither repaired nor put
+// in order. Used only where both ends announce it.
+const CapCarry Caps = 1 << 5
+
+// CapOldStream is how 1.0.0-rc.2 and its patch releases announced their
+// streams and the datagrams on them. Their stream packets are not the ones
+// this build reads, so it never announces these bits and no stream is opened
+// with such a peer; an end that sees them from its peer says which release
+// that is (Session.PeerAnnounced).
+const CapOldStream Caps = 1<<1 | 1<<2
 
 // Capabilities is what this build announces.
 const Capabilities Caps = CapPQ | CapStream | CapDatagram
@@ -111,6 +125,7 @@ const (
 	fieldEnd      = 0
 	fieldVersions = 1 // Init: lowest, highest. Resp: the one chosen -- or, beside session id 0, lowest and highest: a refusal
 	fieldCaps     = 2 // capability bits, byte k holding bits 8k to 8k+7; bytes past the eighth are for later
+	fieldPath     = 3 // Init of a hybrid handshake only: session id (4), path (1). The handshake is for that path of that session, and makes no session
 )
 
 // VersionError is a handshake that authenticated and found no protocol version
@@ -271,6 +286,7 @@ type Session struct {
 
 	version uint8 // the protocol version the handshake settled on
 	caps    Caps  // capabilities both ends announced
+	peer    Caps  // capabilities the peer announced
 
 	// chain is what Upgrade derives the second phase's keys from, with the secret
 	// it is given. Kept only on a session whose ends both announced CapPQ.
@@ -292,6 +308,27 @@ func (s *Session) Version() uint8 { return s.version }
 
 // Has reports whether both ends announced every capability in c.
 func (s *Session) Has(c Caps) bool { return s.caps&c == c }
+
+// PeerAnnounced reports whether the peer announced any capability in c,
+// whether this end has it or not.
+func (s *Session) PeerAnnounced(c Caps) bool { return s.peer&c != 0 }
+
+// Arrived counts the peer's packets this end has admitted, over every path
+// and both sets of keys, and how many numbers the peer had used by the
+// highest of them on each. What lies between the two was lost on the way
+// here, or is still on it.
+func (s *Session) Arrived() (got, of uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for ph := range s.windows {
+		for _, w := range s.windows[ph] {
+			if w != nil && w.init {
+				got, of = got+w.got, of+w.last+1
+			}
+		}
+	}
+	return got, of
+}
 
 // Upgraded reports whether Upgrade has run.
 func (s *Session) Upgraded() bool {
@@ -325,6 +362,9 @@ func (s *Session) seal(path uint8, initial bool, frame []byte) []byte {
 	num := s.sendNum[ph][path]
 	s.sendNum[ph][path]++
 	s.mu.Unlock()
+	if k == nil {
+		panic("crypto: the session has no keys of that phase") // SealInitial on a session of the hybrid handshake
+	}
 	if num > numberMask {
 		panic("crypto: packet numbers exhausted") // 2^56 packets on one path
 	}
@@ -451,7 +491,10 @@ func directionalKeys(prk []byte, context string, initiator bool) (*keys, error) 
 	return &keys{send: send, recv: recv}, nil
 }
 
-func newSession(psk, dh, ephC, ephS []byte, sid uint32, initiator bool, version uint8, caps Caps) (*Session, error) {
+// newSession makes the session of a handshake in which this end announced
+// mine and the other end peer.
+func newSession(psk, dh, ephC, ephS []byte, sid uint32, initiator bool, version uint8, mine, peer Caps) (*Session, error) {
+	caps := mine & peer
 	// Bind the PSK in as the extract salt: without it an attacker who somehow
 	// learned dh still cannot derive the traffic keys.
 	prk, err := hkdf.Extract(sha256.New, dh, psk)
@@ -465,7 +508,7 @@ func newSession(psk, dh, ephC, ephS []byte, sid uint32, initiator bool, version 
 	if err != nil {
 		return nil, err
 	}
-	s := &Session{id: sid, initiator: initiator, version: version, caps: caps}
+	s := &Session{id: sid, initiator: initiator, version: version, caps: caps, peer: peer}
 	s.phase[0] = k
 	if caps&CapPQ != 0 {
 		// The capabilities are part of what this key says was agreed, so two ends
@@ -505,18 +548,6 @@ func (i *Initiator) Offer(min, max uint8) { i.min, i.max = min, max }
 // build's: for an end that is to do without one of them, and for tests.
 func (i *Initiator) Announce(c Caps) { i.caps = c }
 
-func randHandshakeLen() int {
-	span := HSMaxPad - HSPadTo + 1
-	if span <= 1 {
-		return HSPadTo
-	}
-	var b [2]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return HSPadTo
-	}
-	return HSPadTo + int(binary.BigEndian.Uint16(b[:]))%span
-}
-
 // Hello returns the Handshake-Init datagram to send to the server.
 func (i *Initiator) Hello() ([]byte, error) {
 	ephC := i.priv.PublicKey().Bytes()
@@ -528,12 +559,12 @@ func (i *Initiator) Hello() ([]byte, error) {
 	if _, err := rand.Read(nonce); err != nil {
 		return nil, err
 	}
-	targetLen := randHandshakeLen()
-	pt := make([]byte, targetLen-hsInitHead-tagSize) // timestamp, fields, padding
+	size := HandshakeSize()
+	pt := make([]byte, size-hsInitHead-tagSize) // timestamp, fields, padding
 	binary.BigEndian.PutUint64(pt, uint64(time.Now().Unix()))
 	putFields(pt[8:], []byte{i.min, i.max}, i.caps)
 
-	out := make([]byte, 0, targetLen)
+	out := make([]byte, 0, size)
 	out = append(out, 0, 0, 0, 0) // sid=0 marks a handshake-init
 	out = append(out, ephC...)
 	out = append(out, nonce...)
@@ -590,7 +621,7 @@ func (i *Initiator) Finish(resp []byte) (*Session, error) {
 	if err != nil {
 		return nil, err
 	}
-	return newSession(i.psk, dh, i.priv.PublicKey().Bytes(), ephS, sid, true, versions[0], i.caps&peerCaps)
+	return newSession(i.psk, dh, i.priv.PublicKey().Bytes(), ephS, sid, true, versions[0], i.caps, peerCaps)
 }
 
 // ---- Handshake: responder (server) ----------------------------------------
@@ -674,20 +705,27 @@ func (r *Responder) AcceptKey(pkt []byte, only int) (resp []byte, s *Session, ke
 	return resp, s, key, err
 }
 
-// accept completes a handshake whose init authenticated under psk.
-func (r *Responder) accept(psk, ephC, pt []byte) (resp []byte, s *Session, err error) {
+// vet checks the plaintext of an init that authenticated: its timestamp is
+// within the allowed skew, its fields parse, and its ephemeral key has not been
+// accepted before. It returns the versions and capabilities the peer announced
+// and the time it took for "now". Both kinds of handshake share it, and so one
+// record of the ephemeral keys seen.
+func (r *Responder) vet(ephC, pt []byte) (versions []byte, peerCaps Caps, now int64, err error) {
+	if len(pt) < 8 {
+		return nil, 0, 0, ErrMalformed
+	}
 	rawTS := binary.BigEndian.Uint64(pt[0:8])
 	if rawTS > math.MaxInt64 {
-		return nil, nil, ErrStale
+		return nil, 0, 0, ErrStale
 	}
 	ts := int64(rawTS)
-	now := time.Now().Unix()
+	now = time.Now().Unix()
 	if ts < now-maxSkewS || ts > now+maxSkewS {
-		return nil, nil, ErrStale
+		return nil, 0, 0, ErrStale
 	}
 	versions, peerCaps, ok := parseFields(pt[8:])
 	if !ok || len(versions) != 2 || versions[0] > versions[1] {
-		return nil, nil, ErrMalformed
+		return nil, 0, 0, ErrMalformed
 	}
 
 	var key [pubSize]byte
@@ -700,10 +738,19 @@ func (r *Responder) accept(psk, ephC, pt []byte) (resp []byte, s *Session, err e
 	}
 	if _, dup := r.seen[key]; dup {
 		r.mu.Unlock()
-		return nil, nil, ErrReplay
+		return nil, 0, 0, ErrReplay
 	}
 	r.seen[key] = now
 	r.mu.Unlock()
+	return versions, peerCaps, now, nil
+}
+
+// accept completes a handshake whose init authenticated under psk.
+func (r *Responder) accept(psk, ephC, pt []byte) (resp []byte, s *Session, err error) {
+	versions, peerCaps, now, err := r.vet(ephC, pt)
+	if err != nil {
+		return nil, nil, err
+	}
 
 	version := min(versions[1], r.max) // the highest both speak, if there is one
 	if version < versions[0] || version < r.min {
@@ -735,7 +782,7 @@ func (r *Responder) accept(psk, ephC, pt []byte) (resp []byte, s *Session, err e
 		return nil, nil, err
 	}
 	sid := randSessionID()
-	sess, err := newSession(psk, dh, ephC, ephS, sid, false, version, r.caps&peerCaps)
+	sess, err := newSession(psk, dh, ephC, ephS, sid, false, version, r.caps, peerCaps)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -752,8 +799,8 @@ func (r *Responder) respond(psk, ephC, ephS []byte, now int64, sid uint32, versi
 	if _, err := rand.Read(nonce); err != nil {
 		return nil, err
 	}
-	targetLen := randHandshakeLen()
-	pt := make([]byte, targetLen-hsRespHead-tagSize)
+	size := HandshakeSize()
+	pt := make([]byte, size-hsRespHead-tagSize)
 	binary.BigEndian.PutUint64(pt[0:8], uint64(now))
 	binary.BigEndian.PutUint32(pt[8:12], sid)
 	putFields(pt[12:], versions, r.caps)
@@ -762,11 +809,15 @@ func (r *Responder) respond(psk, ephC, ephS []byte, now int64, sid uint32, versi
 	if err != nil {
 		return nil, err
 	}
-	resp := make([]byte, 0, targetLen)
+	resp := make([]byte, 0, size)
 	resp = append(resp, ephS...)
 	resp = append(resp, nonce...)
 	return aead.Seal(resp, nonce, pt, ephS), nil // AAD = ephS
 }
+
+// HandshakeSize draws the length of one handshake datagram, from HSPadTo to
+// HSMax. The length is not secret; it only must not be the same every time.
+func HandshakeSize() int { return HSPadTo + mrand.IntN(HSMax-HSPadTo+1) }
 
 func randSessionID() uint32 {
 	var b [4]byte
@@ -817,6 +868,7 @@ type replayWindow struct {
 	last uint64
 	ring [replayRingBlocks]uint64
 	init bool
+	got  uint64 // counters admitted
 }
 
 // replayVerdict says why a counter was or was not admitted, so a packet that
@@ -832,6 +884,14 @@ const (
 func (w *replayWindow) check(ctr uint64) bool { return w.admit(ctr) == replayAccepted }
 
 func (w *replayWindow) admit(ctr uint64) replayVerdict {
+	v := w.verdict(ctr)
+	if v == replayAccepted {
+		w.got++
+	}
+	return v
+}
+
+func (w *replayWindow) verdict(ctr uint64) replayVerdict {
 	if !w.init {
 		w.init = true
 		w.last = ctr

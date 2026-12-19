@@ -106,6 +106,18 @@ internal class PathSet {
      */
     fun pickSteady(): Int = lock.withLock { steady }
 
+    /**
+     * Returns [preferred] if that path is open and not declared dead, falling back
+     * to [steady] when [preferred] is unavailable or unresponsive.
+     */
+    fun resolveStreamPath(preferred: Int, nowNanos: Long = System.nanoTime()): Int = lock.withLock {
+        if (preferred in send.indices && send[preferred].open && !deadLocked(send[preferred], nowNanos)) {
+            preferred
+        } else {
+            steady
+        }
+    }
+
     fun activeIDs(): IntArray = lock.withLock { active.copyOf() }
 
     fun noteDataActivity(nowNanos: Long = System.nanoTime()) = lock.withLock {
@@ -114,10 +126,13 @@ internal class PathSet {
 
     fun noteSend(path: Int, nowNanos: Long = System.nanoTime(), isData: Boolean = false) = lock.withLock {
         val s = send[path]
+        val prevLast = s.lastSendNanos
         s.sent += 1L
         s.lastSendNanos = nowNanos
         if (isData) s.lastDataSendNanos = nowNanos
-        if (s.unackedSinceNanos == null) s.unackedSinceNanos = nowNanos
+        if (s.unackedSinceNanos == null || (prevLast != null && (nowNanos - prevLast) * 1e-9 > BUSY_FOR_SECONDS)) {
+            s.unackedSinceNanos = nowNanos
+        }
     }
 
     fun pathHeard(path: Int): Boolean {

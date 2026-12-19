@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Yamabiko / Tsubasa 自建节点一键部署脚本 (v1.2.8-yamabiko / Streams BBR + 双栈 TLS)
+# Yamabiko / Tsubasa 自建节点一键部署脚本 (v1.3.0-yamabiko / rc.3 Stripe-Streams + 双栈 TLS)
 #
 # 功能特性:
-#   - 基于上游 AFK-in-RL/tsubasa (v1.0.0-rc.2.5) 自动应用 0 Hz 移动端空闲静默、TCP/TLS 伪装与批写加速、多路径流分片回源、动态 SendBuffer、BBR 防超调与乱序丢包回滚补丁
-#   - 开启 -streams (端到端 BBR + Tail-FEC)、-multi (多设备)、-fec (HARQ)、-obfs (QUIC 混淆)
+#   - 基于上游 AFK-in-RL/tsubasa (v1.0.0-rc.3) 自动融合 6 项现网加固补丁：QUIC/DTLS 混淆零配置兼容、TCP/TLS 伪装与批写/ECN/RED 加速、4 路径按 Token 分片回包与 0 Hz 静默省电、5G BBR 慢启动防误退、CGNAT PathMemory 防投毒、低内存动态 SendBuffer
+#   - 开启 -streams (rc.3 条带流 BBR + Stripe-FEC + TALLY/SEEN)、-multi (多设备)、-fec (AVX2/GFNI/NEON HARQ)、-obfs (QUIC 混淆)
 #   - 自动配置持久化 nftables IPv4/IPv6 双栈 UDP 端口跳跃 (默认 15000-15999 -> :15300)
 #   - 默认自动生成自签 ECDSA P-256 证书 (/etc/tsubasa/tls/server.{crt,key})，开箱即用 UDP + TCP/TLS 双栈回落 + HTTP 伪装
 #   - 可选 --domain 自动申请 Let's Encrypt 证书并开启续签自动重启，或 --cert/--key 复用已有证书
@@ -29,8 +29,8 @@ set -euo pipefail
 
 # ---------- 默认参数 ----------
 TSUBASA_REPO="https://github.com/AFK-in-RL/tsubasa.git"
-TSUBASA_REF="v1.0.0-rc.2.5"
-BUILD_VERSION="1.2.8-yamabiko"
+TSUBASA_REF="v1.0.0-rc.3"
+BUILD_VERSION="1.3.0-yamabiko"
 FALLBACK_GO_VER="go1.27.5"
 
 BIN_PATH="/usr/local/bin/tsubasa-tun"
@@ -116,7 +116,7 @@ Yamabiko / Tsubasa 自建节点一键部署脚本
   --name <备注名>          分享链接 #后的节点名称 (默认自动检测地区/主机名)
   --tun-addr <CIDR>        服务端 TUN 网段 (默认: 10.9.0.1/24)
   --wan-if <网卡名>        手动指定公网出口网卡 (默认自动识别默认路由网卡)
-  --ref <tag/branch>       上游 tsubasa 源码版本 (默认: v1.0.0-rc.2.5)
+  --ref <tag/branch>       上游 tsubasa 源码版本 (默认: v1.0.0-rc.3)
   --binary <路径>          直接使用预编译好的 tsubasa-tun 二进制 (跳过 Go 编译)
 
 运维动作:
@@ -360,7 +360,7 @@ build_or_install_binary() {
     req_go="$(awk '/^go[[:space:]]+[0-9]/ {print $2; exit}' "${BUILD_TMP_DIR}/src/go.mod" || echo "1.27.3")"
     ensure_go "${req_go}"
 
-    info "应用移动端 0 Hz 空闲静默省电补丁与 TCP/TLS 伪装回落补丁..."
+    info "应用 Yamabiko v1.3.0 (rc.3 融合架构) 6 项现网加固补丁..."
     python3 - "${BUILD_TMP_DIR}/src" <<'PY'
 import sys
 from pathlib import Path
@@ -375,1497 +375,264 @@ def patch(rel, replacements):
         s = s.replace(old, new, 1)
     p.write_text(s)
 
-# 1. link/link.go: 单路径与多路径（含 EncodeStream）均记录最近一次真实应用数据时间戳 + EncodeStreamOn 路径绑定
-p_link = root / "link/link.go"
-s_link = p_link.read_text()
-old_ld = "\tif l.ps.multi.Load() {\n\t\tl.ps.lastData.Store(time.Now().UnixNano())\n\t}"
-assert s_link.count(old_ld) >= 2, f"expected >=2 lastData blocks, got {s_link.count(old_ld)}"
-s_link = s_link.replace(old_ld, "\tl.ps.lastData.Store(time.Now().UnixNano())")
-old_rx = "\t\tif perr == nil && l.ps.multi.Load() {"
-assert old_rx in s_link, "missing rx lastData anchor"
-s_link = s_link.replace(old_rx, "\t\tif perr == nil {", 1)
-p_link.write_text(s_link)
+(root / "relay/masquerade.go").write_text('// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0\n\npackage relay\n\nimport (\n\t"context"\n\t"io"\n\t"log"\n\t"net"\n\t"net/http"\n\t"net/http/httputil"\n\t"net/url"\n\t"sync"\n\t"time"\n)\n\n// prefixConn replays pre-read bytes before reading from the underlying net.Conn,\n// and signals done when closed so a single-connection HTTP server exits cleanly.\ntype prefixConn struct {\n\tnet.Conn\n\tpre  []byte\n\tdone chan struct{}\n\tonce sync.Once\n}\n\nfunc (c *prefixConn) Read(p []byte) (int, error) {\n\tif len(c.pre) > 0 {\n\t\tn := copy(p, c.pre)\n\t\tc.pre = c.pre[n:]\n\t\treturn n, nil\n\t}\n\treturn c.Conn.Read(p)\n}\n\nfunc (c *prefixConn) Close() error {\n\tc.once.Do(func() { close(c.done) })\n\treturn c.Conn.Close()\n}\n\n// singleConnListener yields one net.Conn to http.Server.Serve and then blocks\n// until that connection closes (or ctx cancels), so Serve stays alive for the\n// full lifetime of the proxied HTTP/1.1 connection.\ntype singleConnListener struct {\n\tmu   sync.Mutex\n\tconn net.Conn\n\tdone <-chan struct{}\n\tctx  context.Context\n\taddr net.Addr\n}\n\nfunc (l *singleConnListener) Accept() (net.Conn, error) {\n\tl.mu.Lock()\n\tc := l.conn\n\tl.conn = nil\n\tl.mu.Unlock()\n\tif c != nil {\n\t\treturn c, nil\n\t}\n\tselect {\n\tcase <-l.done:\n\tcase <-l.ctx.Done():\n\t}\n\treturn nil, net.ErrClosed\n}\n\nfunc (l *singleConnListener) Close() error   { return nil }\nfunc (l *singleConnListener) Addr() net.Addr { return l.addr }\n\nvar (\n\tmasqCacheMu sync.Mutex\n\tmasqProxies = make(map[string]*httputil.ReverseProxy)\n)\n\nfunc getMasqueradeProxy(rawURL string) *httputil.ReverseProxy {\n\tmasqCacheMu.Lock()\n\tdefer masqCacheMu.Unlock()\n\tif p, ok := masqProxies[rawURL]; ok {\n\t\treturn p\n\t}\n\ttarget, err := url.Parse(rawURL)\n\tif err != nil || target.Scheme == "" || target.Host == "" {\n\t\treturn nil\n\t}\n\trp := &httputil.ReverseProxy{\n\t\tRewrite: func(pr *httputil.ProxyRequest) {\n\t\t\tpr.SetURL(target)\n\t\t\tpr.Out.Host = target.Host\n\t\t},\n\t\tTransport: &http.Transport{\n\t\t\tProxy:                 http.ProxyFromEnvironment,\n\t\t\tDialContext:           (&net.Dialer{Timeout: 8 * time.Second, KeepAlive: 30 * time.Second}).DialContext,\n\t\t\tTLSHandshakeTimeout:   8 * time.Second,\n\t\t\tResponseHeaderTimeout: 10 * time.Second,\n\t\t\tMaxIdleConns:          16,\n\t\t\tIdleConnTimeout:       30 * time.Second,\n\t\t},\n\t\tErrorLog: log.New(io.Discard, "", 0),\n\t}\n\tmasqProxies[rawURL] = rp\n\treturn rp\n}\n\n// serveMasquerade hands a non-tsubasa TCP/TLS connection (with its already-read\n// prefix bytes) to an HTTP/1.1 reverse proxy targeting s.cfg.TCPMasquerade.\nfunc (s *StreamServer) serveMasquerade(ctx context.Context, conn net.Conn, pre []byte) {\n\tproxy := getMasqueradeProxy(s.cfg.TCPMasquerade)\n\tif proxy == nil {\n\t\treturn\n\t}\n\t_ = conn.SetDeadline(time.Time{})\n\tdone := make(chan struct{})\n\tpc := &prefixConn{Conn: conn, pre: pre, done: done}\n\tln := &singleConnListener{conn: pc, done: done, ctx: ctx, addr: conn.LocalAddr()}\n\tsrv := &http.Server{\n\t\tHandler:           proxy,\n\t\tReadHeaderTimeout: 10 * time.Second,\n\t\tIdleTimeout:       15 * time.Second,\n\t\tErrorLog:          log.New(io.Discard, "", 0),\n\t}\n\t_ = srv.Serve(ln)\n}\n')
 
-patch("link/link.go", [
-    ("\tif len(pl) > 0 && frame.Type(pl[0]) != frame.TypeAck {\n"
-     "\t\t// A report calls for no report back, so it says nothing about whether the\n"
-     "\t\t// path still answers: only the rest is counted as sent and awaiting one.\n"
-     "\t\tl.ps.noteSend(path, now)\n"
-     "\t}",
-     "\tif len(pl) > 0 {\n"
-     "\t\tft := frame.Type(pl[0])\n"
-     "\t\tif ft != frame.TypeAck {\n"
-     "\t\t\tisData := ft == frame.TypeData || ft == frame.TypeFrag || ft == frame.TypeFecData || ft == frame.TypeFecDataR || ft == frame.TypeFecRepair || ft == frame.TypeStream\n"
-     "\t\t\tl.ps.noteSend(path, now, isData)\n"
-     "\t\t}\n"
-     "\t}"),
-    ("func (l *Link) EncodeStream(token uint32, pkt []byte) ([]byte, error) {\n"
-     "\tif l.PQPending() {\n"
-     "\t\treturn nil, ErrNotReady\n"
-     "\t}\n"
-     "\tp := l.streamParams()\n"
-     "\tchunks, err := p.Plan(len(pkt))\n"
-     "\tif err != nil {\n"
-     "\t\treturn nil, err\n"
-     "\t}\n"
-     "\tif len(chunks) != 1 || chunks[0].Frag {\n"
-     "\t\treturn nil, fmt.Errorf(\"link: stream packet of %d B does not fit one datagram\", len(pkt))\n"
-     "\t}\n"
-     "\tf, err := frame.BuildStream(token, pkt, chunks[0].PadTo)\n"
-     "\tif err != nil {\n"
-     "\t\treturn nil, err\n"
-     "\t}\n"
-     "\tl.ps.lastData.Store(time.Now().UnixNano())\n"
-     "\treturn l.sealOn(l.ps.pickSteady(), f), nil\n"
-     "}",
-     "func (l *Link) EncodeStream(token uint32, pkt []byte) ([]byte, error) {\n"
-     "\treturn l.EncodeStreamOn(l.ps.pickSteady(), token, pkt)\n"
-     "}\n\n"
-     "func (l *Link) EncodeStreamOn(path uint8, token uint32, pkt []byte) ([]byte, error) {\n"
-     "\tif l.PQPending() {\n"
-     "\t\treturn nil, ErrNotReady\n"
-     "\t}\n"
-     "\tp := l.streamParams()\n"
-     "\tchunks, err := p.Plan(len(pkt))\n"
-     "\tif err != nil {\n"
-     "\t\treturn nil, err\n"
-     "\t}\n"
-     "\tif len(chunks) != 1 || chunks[0].Frag {\n"
-     "\t\treturn nil, fmt.Errorf(\"link: stream packet of %d B does not fit one datagram\", len(pkt))\n"
-     "\t}\n"
-     "\tf, err := frame.BuildStream(token, pkt, chunks[0].PadTo)\n"
-     "\tif err != nil {\n"
-     "\t\treturn nil, err\n"
-     "\t}\n"
-     "\tnow := time.Now()\n"
-     "\tl.ps.lastData.Store(now.UnixNano())\n"
-     "\tif !l.ps.isPathUsable(path, now) {\n"
-     "\t\tpath = l.ps.pickSteady()\n"
-     "\t}\n"
-     "\treturn l.sealOn(path, f), nil\n"
-     "}"),
+patch('version/version.go', [
+    ('// settle on in the handshake (crypto.Version): releases that speak the same one\n// work together whatever their own numbers.\nvar Version = "1.0.0-rc.3"\n\n// String is the line a command prints for -version. Its last item is what does\n',
+     '// settle on in the handshake (crypto.Version): releases that speak the same one\n// work together whatever their own numbers.\nvar Version = "1.3.0-yamabiko"\n\n// String is the line a command prints for -version. Its last item is what does\n'),
 ])
 
-# 2. link/paths.go: 0Hz 空闲静默 SetQuietIdle() + 无锁 isPathUsable + 防纯保活探测驱逐数据路径 + steady 10s 冷却防抖
-patch("link/paths.go", [
-    ("\tevalEvery = 250 * time.Millisecond\n)",
-     "\tevalEvery      = 250 * time.Millisecond\n\tsteadyCooldown = 10 * time.Second\n)"),
-    ("type pathSend struct {\n"
-     "\topen      bool\n"
-     "\tlastProbe time.Time\n"
-     "\tackedSent uint64 // sent, when the last report for the path arrived\n\n"
-     "\t// Of the datagrams that call for a report from the other end (everything but\n"
-     "\t// reports themselves):\n"
-     "\tsent         atomic.Uint64 // how many were sent on the path\n"
-     "\tlastSend     atomic.Int64  // when the last went, unix nanoseconds\n"
-     "\tunackedSince atomic.Int64  // when the first went that no report has followed; 0 if none\n"
-     "}",
-     "type pathSend struct {\n"
-     "\topen         atomic.Bool\n"
-     "\tlastProbe    time.Time\n"
-     "\tackedSent    atomic.Uint64\n"
-     "\tsent         atomic.Uint64\n"
-     "\tlastSend     atomic.Int64\n"
-     "\tlastDataSend atomic.Int64\n"
-     "\tunackedSince atomic.Int64\n"
-     "}"),
-    ("\tsteady   atomic.Uint32           // the one path a stream connection's packets keep to (pickSteady)\n"
-     "\tturn     atomic.Uint32\n"
-     "\tmulti    atomic.Bool // more than one path is open\n"
-     "\theard    [crypto.MaxPaths]atomic.Bool\n"
-     "\tlastEval time.Time\n"
-     "\tlastData atomic.Int64 // unix nanoseconds of the last application datagram\n"
-     "}",
-     "\tsteady     atomic.Uint32\n"
-     "\tsteadyAt   time.Time\n"
-     "\tturn       atomic.Uint32\n"
-     "\tmulti      atomic.Bool\n"
-     "\theard      [crypto.MaxPaths]atomic.Bool\n"
-     "\tlastEval   time.Time\n"
-     "\tlastData   atomic.Int64\n"
-     "\tcreatedAt  int64\n"
-     "\tquietAfter atomic.Int64\n"
-     "}"),
-    ("func (ps *pathSet) init() {\n\tps.send[0].open = true",
-     "func (ps *pathSet) init() {\n\tps.send[0].open.Store(true)\n\tps.createdAt = time.Now().UnixNano()"),
-    ("func (ps *pathSet) steadyLocked(cands []candidate, active []uint8) {\n"
-     "\tif isActive(active, uint8(ps.steady.Load())) {\n"
-     "\t\treturn\n"
-     "\t}\n"
-     "\tbest, found := active[0], false\n"
-     "\tvar bc candidate\n"
-     "\tfor _, c := range cands {\n"
-     "\t\tif !isActive(active, c.id) || !c.known {\n"
-     "\t\t\tcontinue\n"
-     "\t\t}\n"
-     "\t\tif !found || c.loss < bc.loss || (c.loss == bc.loss && c.rtt < bc.rtt) {\n"
-     "\t\t\tbest, bc, found = c.id, c, true\n"
-     "\t\t}\n"
-     "\t}\n"
-     "\tps.steady.Store(uint32(best))\n"
-     "}",
-     "func (ps *pathSet) isPathUsable(path uint8, now time.Time) bool {\n"
-     "\tif int(path) >= len(ps.send) {\n"
-     "\t\treturn false\n"
-     "\t}\n"
-     "\treturn ps.send[path].open.Load() && !ps.deadLocked(int(path), now)\n"
-     "}\n\n"
-     "func (ps *pathSet) steadyLocked(cands []candidate, active []uint8, now time.Time) {\n"
-     "\tcur := uint8(ps.steady.Load())\n"
-     "\tif isActive(active, cur) {\n"
-     "\t\treturn\n"
-     "\t}\n"
-     "\tcurAlive := false\n"
-     "\tfor _, c := range cands {\n"
-     "\t\tif c.id == cur {\n"
-     "\t\t\tcurAlive = !c.dead\n"
-     "\t\t\tbreak\n"
-     "\t\t}\n"
-     "\t}\n"
-     "\tif curAlive && !ps.steadyAt.IsZero() && now.Sub(ps.steadyAt) < steadyCooldown {\n"
-     "\t\treturn\n"
-     "\t}\n"
-     "\tbest, found := active[0], false\n"
-     "\tvar bc candidate\n"
-     "\tfor _, c := range cands {\n"
-     "\t\tif !isActive(active, c.id) || !c.known {\n"
-     "\t\t\tcontinue\n"
-     "\t\t}\n"
-     "\t\tif !found || c.loss < bc.loss || (c.loss == bc.loss && c.rtt < bc.rtt) {\n"
-     "\t\t\tbest, bc, found = c.id, c, true\n"
-     "\t\t}\n"
-     "\t}\n"
-     "\tps.steady.Store(uint32(best))\n"
-     "\tps.steadyAt = now\n"
-     "}"),
-    ("type candidate struct {\n"
-     "\tid    uint8\n"
-     "\tloss  float64\n"
-     "\tn     float64 // packets behind loss\n"
-     "\tknown bool    // loss is measured\n"
-     "\trtt   time.Duration\n"
-     "\tdead  bool\n"
-     "}",
-     "type candidate struct {\n"
-     "\tid      uint8\n"
-     "\tloss    float64\n"
-     "\tn       float64\n"
-     "\tknown   bool\n"
-     "\trtt     time.Duration\n"
-     "\tdead    bool\n"
-     "\thasData bool\n"
-     "}"),
-    ("\tbest := measured[0]\n"
-     "\tmargin := lossMarginAbs\n"
-     "\tif m := lossMarginRel * best.loss; m > margin {\n"
-     "\t\tmargin = m\n"
-     "\t}\n"
-     "\tout := []uint8{best.id}\n"
-     "\tfor _, c := range measured[1:] {\n"
-     "\t\tlossLimit, rttLimit := margin, rttJoin\n"
-     "\t\tif isCurrent(c.id) {\n"
-     "\t\t\tlossLimit, rttLimit = 2*margin, rttStay\n"
-     "\t\t}\n"
-     "\t\tif c.atBest() <= best.loss+lossLimit && c.rtt <= best.rtt+rttLimit {\n"
-     "\t\t\tout = append(out, c.id)\n"
-     "\t\t}\n"
-     "\t}",
-     "\tbest := measured[0]\n"
-     "\tmargin := lossMarginAbs\n"
-     "\tif m := lossMarginRel * best.loss; m > margin {\n"
-     "\t\tmargin = m\n"
-     "\t}\n"
-     "\tvar bestData candidate\n"
-     "\thasBestData := false\n"
-     "\tfor _, c := range measured {\n"
-     "\t\tif c.hasData {\n"
-     "\t\t\tbestData = c\n"
-     "\t\t\thasBestData = true\n"
-     "\t\t\tbreak\n"
-     "\t\t}\n"
-     "\t}\n"
-     "\tdataMargin := lossMarginAbs\n"
-     "\tif hasBestData {\n"
-     "\t\tif m := lossMarginRel * bestData.loss; m > dataMargin {\n"
-     "\t\t\tdataMargin = m\n"
-     "\t\t}\n"
-     "\t}\n"
-     "\tout := []uint8{best.id}\n"
-     "\tfor _, c := range measured[1:] {\n"
-     "\t\tref, refMargin := best, margin\n"
-     "\t\tif c.hasData && isCurrent(c.id) && hasBestData && !best.hasData {\n"
-     "\t\t\tref, refMargin = bestData, dataMargin\n"
-     "\t\t}\n"
-     "\t\tlossLimit, rttLimit := refMargin, rttJoin\n"
-     "\t\tif isCurrent(c.id) {\n"
-     "\t\t\tlossLimit, rttLimit = 2*refMargin, rttStay\n"
-     "\t\t}\n"
-     "\t\tif c.atBest() <= ref.loss+lossLimit && c.rtt <= ref.rtt+rttLimit {\n"
-     "\t\t\tout = append(out, c.id)\n"
-     "\t\t}\n"
-     "\t}"),
-    ("\tl.ps.mu.Lock()\n\tfor i := 1; i < n; i++ {\n\t\tl.ps.send[i].open = true\n\t}\n\tl.ps.mu.Unlock()",
-     "\tl.ps.mu.Lock()\n\tfor i := 1; i < n; i++ {\n\t\tl.ps.send[i].open.Store(true)\n\t}\n\tl.ps.mu.Unlock()"),
-    ("func (l *Link) Multipath() bool { return l.ps.multi.Load() }",
-     "func (l *Link) Multipath() bool { return l.ps.multi.Load() }\n\n"
-     "func (l *Link) LastDataTime() time.Time {\n\tif ns := l.ps.lastData.Load(); ns != 0 {\n\t\treturn time.Unix(0, ns)\n\t}\n\treturn time.Time{}\n}\n\n"
-     "func (l *Link) SetQuietIdle(after time.Duration) {\n\tif after < 0 { after = 0 }\n\tl.ps.quietAfter.Store(int64(after))\n}"),
-    ("\tl.ps.mu.Lock()\n\tl.ps.send[path].open = true\n\tl.ps.mu.Unlock()",
-     "\tl.ps.mu.Lock()\n\tl.ps.send[path].open.Store(true)\n\tl.ps.mu.Unlock()"),
-    ("\tps.mu.Lock()\n\ts.ackedSent = s.sent.Load()\n\tps.mu.Unlock()",
-     "\ts.ackedSent.Store(s.sent.Load())"),
-    ("\tvar cands []candidate\n"
-     "\tfor i := range ps.send {\n"
-     "\t\tif !ps.send[i].open {\n"
-     "\t\t\tcontinue\n"
-     "\t\t}\n"
-     "\t\tc := candidate{id: uint8(i), dead: ps.deadLocked(i, now), rtt: l.paths[i].est.MinRTT()}\n"
-     "\t\tc.loss, c.known = l.paths[i].est.Loss()\n"
-     "\t\tc.n = l.paths[i].est.LossSamples()\n"
-     "\t\tc.known = c.known && c.n >= joinSamples\n"
-     "\t\tcands = append(cands, c)\n"
-     "\t}\n"
-     "\tnext := choose(cands, current)\n"
-     "\tps.active.Store(&next)\n"
-     "\tps.steadyLocked(cands, next)\n"
-     "}\n\n"
-     "// deadLocked reports whether a path has been sent on and not heard of: enough\n"
-     "// datagrams, over long enough, with no report for any of them.\n"
-     "func (ps *pathSet) deadLocked(i int, now time.Time) bool {\n"
-     "\ts := &ps.send[i]\n"
-     "\tsince := s.unackedSince.Load()\n"
-     "\treturn since != 0 && s.sent.Load()-s.ackedSent >= deadPackets && now.UnixNano()-since > int64(deadAfter)\n"
-     "}\n\n"
-     "// noteSend counts a datagram sent on a path.\n"
-     "func (ps *pathSet) noteSend(path uint8, now time.Time) {\n"
-     "\ts := &ps.send[path]\n"
-     "\ts.sent.Add(1)\n"
-     "\tn := now.UnixNano()\n"
-     "\ts.lastSend.Store(n)\n"
-     "\tif s.unackedSince.Load() == 0 {\n"
-     "\t\ts.unackedSince.CompareAndSwap(0, n)\n"
-     "\t}\n"
-     "}",
-     "\tnowNS := now.UnixNano()\n"
-     "\tvar cands []candidate\n"
-     "\tfor i := range ps.send {\n"
-     "\t\tif !ps.send[i].open.Load() {\n"
-     "\t\t\tcontinue\n"
-     "\t\t}\n"
-     "\t\tld := ps.send[i].lastDataSend.Load()\n"
-     "\t\tc := candidate{id: uint8(i), dead: ps.deadLocked(i, now), rtt: l.paths[i].est.MinRTT(), hasData: ld != 0 && nowNS-ld < int64(busyFor)}\n"
-     "\t\tc.loss, c.known = l.paths[i].est.Loss()\n"
-     "\t\tc.n = l.paths[i].est.LossSamples()\n"
-     "\t\tc.known = c.known && c.n >= joinSamples\n"
-     "\t\tcands = append(cands, c)\n"
-     "\t}\n"
-     "\tnext := choose(cands, current)\n"
-     "\tps.active.Store(&next)\n"
-     "\tps.steadyLocked(cands, next, now)\n"
-     "}\n\n"
-     "func (ps *pathSet) deadLocked(i int, now time.Time) bool {\n"
-     "\ts := &ps.send[i]\n"
-     "\tsince := s.unackedSince.Load()\n"
-     "\tif since == 0 { return false }\n"
-     "\tacked := s.ackedSent.Load()\n"
-     "\tsent := s.sent.Load()\n"
-     "\treturn sent >= acked && sent-acked >= deadPackets && now.UnixNano()-since > int64(deadAfter)\n"
-     "}\n\n"
-     "func (ps *pathSet) noteSend(path uint8, now time.Time, isData bool) {\n"
-     "\ts := &ps.send[path]\n"
-     "\ts.sent.Add(1)\n"
-     "\tn := now.UnixNano()\n"
-     "\ts.lastSend.Store(n)\n"
-     "\tif isData {\n"
-     "\t\ts.lastDataSend.Store(n)\n"
-     "\t}\n"
-     "\tif s.unackedSince.Load() == 0 {\n"
-     "\t\ts.unackedSince.CompareAndSwap(0, n)\n"
-     "\t}\n"
-     "}"),
-    ("\tbusy := now.UnixNano()-ps.lastData.Load() < int64(busyFor)",
-     "\tlastData := ps.lastData.Load()\n\tbusy := lastData != 0 && now.UnixNano()-lastData < int64(busyFor)\n"
-     "\tif !busy {\n\t\tif qa := ps.quietAfter.Load(); qa > 0 {\n\t\t\tref := lastData\n\t\t\tif ref == 0 { ref = ps.createdAt }\n\t\t\tif now.UnixNano()-ref >= qa { return nil }\n\t\t}\n\t}"),
-    ("\t\tif !s.open {\n\t\t\tcontinue\n\t\t}",
-     "\t\tif !s.open.Load() {\n\t\t\tcontinue\n\t\t}"),
-    ("\tfor i := range ps.send {\n\t\tif !ps.send[i].open {\n\t\t\tcontinue\n\t\t}\n\t\tst := PathStat",
-     "\tfor i := range ps.send {\n\t\tif !ps.send[i].open.Load() {\n\t\t\tcontinue\n\t\t}\n\t\tst := PathStat"),
+patch('internal/obfs/obfs.go', [
+    ('\tModePlain Mode = iota // random prefix: the whole datagram uniformly random\n\tModeTLS               // a TLS application-data record header\n)\n\n',
+     '\tModePlain Mode = iota // random prefix: the whole datagram uniformly random\n\tModeTLS               // a TLS application-data record header\n\tModeQUIC              // RFC 9000 QUIC 1-RTT short header (01xxxxxx + 4-byte pseudo-DCID)\n\tModeDTLS              // DTLS 1.2 application-data record header (17 fe fd 00 01)\n)\n\n'),
+    ('\tcase ModeTLS:\n\t\treturn "tls"\n\tdefault:\n\t\treturn "mode?"\n',
+     '\tcase ModeTLS:\n\t\treturn "tls"\n\tcase ModeQUIC:\n\t\treturn "quic"\n\tcase ModeDTLS:\n\t\treturn "dtls"\n\tdefault:\n\t\treturn "mode?"\n'),
+    ('// may be changed concurrently with Wrap/Unwrap.\ntype Obfuscator struct {\n\tblock cipher.Block\n\tmode  atomic.Int32 // Mode\n}\n\n',
+     '// may be changed concurrently with Wrap/Unwrap.\ntype Obfuscator struct {\n\tblock   cipher.Block\n\tcidMask [4]byte // PSK-derived mask turning session IDs into opaque QUIC DCIDs\n\tmode    atomic.Int32\n}\n\n'),
+    ('\t\tpanic("obfs: aes key: " + err.Error()) // 32 bytes is always valid\n\t}\n\to := &Obfuscator{block: block}\n\to.mode.Store(int32(mode))\n\treturn o\n',
+     '\t\tpanic("obfs: aes key: " + err.Error()) // 32 bytes is always valid\n\t}\n\tcidHash := sha256.Sum256(append([]byte("tsubasa-cid-v1\\x00"), psk...))\n\to := &Obfuscator{block: block}\n\tcopy(o.cidMask[:], cidHash[:4])\n\to.mode.Store(int32(mode))\n\treturn o\n'),
+    ('\tnonce := out[prefixLen : prefixLen+nonceLen]\n\tbody := out[prefixLen+nonceLen:]\n\tif Mode(o.mode.Load()) == ModeTLS {\n\t\t// Fake TLS application-data record header; length covers everything\n\t\t// after the 5-byte header (nonce + body), matching a real record.\n',
+     '\tnonce := out[prefixLen : prefixLen+nonceLen]\n\tbody := out[prefixLen+nonceLen:]\n\tswitch Mode(o.mode.Load()) {\n\tcase ModeTLS:\n\t\t// Fake TLS application-data record header; length covers everything\n\t\t// after the 5-byte header (nonce + body), matching a real record.\n'),
+    ('\t\tout[3], out[4] = byte(rlen>>8), byte(rlen)\n\t\tmustRand(nonce)\n\t} else {\n\t\t// Random prefix + nonce in one draw: no fixed bytes anywhere.\n\t\tmustRand(out[:prefixLen+nonceLen])\n',
+     '\t\tout[3], out[4] = byte(rlen>>8), byte(rlen)\n\t\tmustRand(nonce)\n\tcase ModeQUIC:\n\t\t// RFC 9000 QUIC 1-RTT Short Header: Header Form=0, Fixed Bit=1,\n\t\t// remaining 6 bits protected/random, followed by a 4-byte DCID.\n\t\t// Data packets carry a stable per-session opaque DCID (sid ^ cidMask);\n\t\t// handshake packets (sid=0) carry a fresh random DCID.\n\t\tmustRand(out[:prefixLen+nonceLen])\n\t\tout[0] = 0x40 | (out[0] & 0x3F)\n\t\tif len(pkt) >= 4 && (pkt[0]|pkt[1]|pkt[2]|pkt[3]) != 0 {\n\t\t\tout[1] = pkt[0] ^ o.cidMask[0]\n\t\t\tout[2] = pkt[1] ^ o.cidMask[1]\n\t\t\tout[3] = pkt[2] ^ o.cidMask[2]\n\t\t\tout[4] = pkt[3] ^ o.cidMask[3]\n\t\t}\n\tcase ModeDTLS:\n\t\t// DTLS 1.2 Application Data magic + version + epoch 1.\n\t\tout[0], out[1], out[2], out[3], out[4] = 0x17, 0xfe, 0xfd, 0x00, 0x01\n\t\tmustRand(nonce)\n\tdefault:\n\t\t// Random prefix + nonce in one draw: no fixed bytes anywhere.\n\t\tmustRand(out[:prefixLen+nonceLen])\n'),
 ])
 
-# 3. relay/relay.go: 服务端会话开启 5s 空闲静默 + PQ HARQ 宣告保护 + TCPMasquerade + 入向路径透传与全局活跃流计数
-patch("relay/relay.go", [
-    ("\tTransport  string             // datagram wire: \"\" / \"udp\" (default), \"faketcp\", or \"auto\" (UDP with fake-TCP fallback)",
-     "\tTransport     string             // datagram wire: \"\" / \"udp\" (default), \"faketcp\", or \"auto\" (UDP with fake-TCP fallback)\n"
-     "\tTCPMasquerade string             // Server (TCP/TLS): optional HTTP reverse-proxy target URL for non-tsubasa probes"),
-    ("\tpathAckInterval = 250 * time.Millisecond\n)",
-     "\tpathAckInterval = 250 * time.Millisecond\n\tserverQuietIdle = 5 * time.Second\n)"),
-    ("\tstreamMu    sync.Mutex\n\tstreamConns map[streamKey]*serverStreams                             // each client's stream connection (Streams)",
-     "\tstreamMu      sync.Mutex\n\tstreamConns   map[streamKey]*serverStreams                             // each client's stream connection (Streams)\n\tactiveStreams atomic.Int32"),
-    ("\t\tcase link.EventStream:\n\t\t\ts.onStream(ctx, ss, ev)",
-     "\t\tcase link.EventStream:\n\t\t\ts.onStream(ctx, ss, ev, path)"),
-    ("\tl, err := link.New(sess, cfg.Win, cfg.MaxWire, cfg.Policy)\n\tif err != nil {\n\t\ts.cfg.logf(\"link: %v\", err)\n\t\treturn\n\t}",
-     "\tl, err := link.New(sess, cfg.Win, cfg.MaxWire, cfg.Policy)\n\tif err != nil {\n\t\ts.cfg.logf(\"link: %v\", err)\n\t\treturn\n\t}\n\tl.SetQuietIdle(serverQuietIdle)"),
-    ("\tannounced := !s.cfg.FEC.HARQ",
-     "\tannounceLeft := 0\n\tif s.cfg.FEC.HARQ {\n\t\tannounceLeft = 3\n\t}\n\thasSentAdapt := false\n\tlastSentR := -1\n\tlastSentDataNS := int64(0)"),
-    ("\t\t\tif !announced {\n\t\t\t\tannounced = true\n\t\t\t\t_, _ = s.writeTo(ss, ss.link.EncodeFecCfg(s.cfg.FEC.minR(), 0), peer)\n\t\t\t}",
-     "\t\t\tif announceLeft > 0 && !ss.link.PQPending() && ss.link.Received() {\n\t\t\t\tannounceLeft--\n\t\t\t\t_, _ = s.writeTo(ss, ss.link.EncodeFecCfg(s.cfg.FEC.minR(), 0), peer)\n\t\t\t}"),
-    ("\t\tcase <-adapt.C:\n\t\t\tpeer, _ := ss.snapshot()\n\t\t\tif peer == nil {\n\t\t\t\tcontinue\n\t\t\t}",
-     "\t\tcase <-adapt.C:\n\t\t\tpeer, _ := ss.snapshot()\n\t\t\tif peer == nil || ss.link.PQPending() || !ss.link.Received() {\n\t\t\t\tcontinue\n\t\t\t}"),
-    ("\t\t\tr := s.cfg.FEC.redundancyFor(loss, symbols, k, s.cfg.FEC.minR())",
-     "\t\t\tvar r int\n"
-     "\t\t\tif symbols < 8 {\n"
-     "\t\t\t\tr = s.cfg.FEC.minR()\n"
-     "\t\t\t} else if symbols < 32 {\n"
-     "\t\t\t\tr = min(s.cfg.FEC.redundancyFor(loss, 0, k, s.cfg.FEC.minR()), min(2, s.cfg.FEC.maxR()))\n"
-     "\t\t\t} else {\n"
-     "\t\t\t\tr = s.cfg.FEC.redundancyFor(loss, symbols, k, s.cfg.FEC.minR())\n"
-     "\t\t\t}"),
-    ("\t\t\t_, _ = s.writeTo(ss, ss.link.EncodeFecCfg(r, int(loss*1e6)), peer)",
-     "\t\t\tlastData := ss.link.LastDataTime()\n\t\t\tidle := lastData.IsZero() || time.Since(lastData) >= serverQuietIdle\n"
-     "\t\t\tvar lastDataNS int64\n\t\t\tif !lastData.IsZero() { lastDataNS = lastData.UnixNano() }\n"
-     "\t\t\tif hasSentAdapt && idle && r == lastSentR && lastDataNS == lastSentDataNS { continue }\n"
-     "\t\t\thasSentAdapt, lastSentR, lastSentDataNS = true, r, lastDataNS\n"
-     "\t\t\t_, _ = s.writeTo(ss, ss.link.EncodeFecCfg(r, int(loss*1e6)), peer)"),
+patch('streamconn/streamconn.go', [
+    ('\t"io"\n\t"net"\n\t"sync"\n\t"time"\n',
+     '\t"io"\n\t"net"\n\t"os"\n\t"sync"\n\t"time"\n'),
+    ('\tbinary.BigEndian.PutUint16(b, uint16(len(p)))\n\tcopy(b[2:], p)\n\tfor len(b) > 0 {\n\t\tn, err := s.c.Write(b)\n',
+     '\tbinary.BigEndian.PutUint16(b, uint16(len(p)))\n\tcopy(b[2:], p)\n\treturn s.writeAllLocked(b)\n}\n\n// WriteMsgs writes multiple length-prefixed messages coalesced into contiguous\n// underlying writes (up to 64 KiB per write). This is wire-identical to calling\n// WriteMsg for each message, while slashing TLS record overhead and syscalls\n// under multi-stream high-throughput traffic.\nfunc (s *Conn) WriteMsgs(msgs [][]byte) error {\n\tif len(msgs) == 0 {\n\t\treturn nil\n\t}\n\tif len(msgs) == 1 {\n\t\treturn s.WriteMsg(msgs[0])\n\t}\n\tfor _, p := range msgs {\n\t\tif len(p) > s.max {\n\t\t\treturn fmt.Errorf("streamconn: message %d exceeds max %d", len(p), s.max)\n\t\t}\n\t}\n\ts.wmu.Lock()\n\tdefer s.wmu.Unlock()\n\tconst maxChunk = 64 * 1024\n\tbuf := s.wbuf[:0]\n\tfor _, p := range msgs {\n\t\tneed := 2 + len(p)\n\t\tif len(buf) > 0 && len(buf)+need > maxChunk {\n\t\t\tif err := s.writeAllLocked(buf); err != nil {\n\t\t\t\ts.wbuf = buf[:0]\n\t\t\t\treturn err\n\t\t\t}\n\t\t\tbuf = buf[:0]\n\t\t}\n\t\toff := len(buf)\n\t\tif cap(buf) < off+need {\n\t\t\tgrown := make([]byte, off+need, max(off+need, maxChunk))\n\t\t\tcopy(grown, buf)\n\t\t\tbuf = grown\n\t\t} else {\n\t\t\tbuf = buf[:off+need]\n\t\t}\n\t\tbinary.BigEndian.PutUint16(buf[off:], uint16(len(p)))\n\t\tcopy(buf[off+2:], p)\n\t}\n\ts.wbuf = buf[:0]\n\tif len(buf) > 0 {\n\t\treturn s.writeAllLocked(buf)\n\t}\n\treturn nil\n}\n\nfunc (s *Conn) writeAllLocked(b []byte) error {\n\tfor len(b) > 0 {\n\t\tn, err := s.c.Write(b)\n'),
+    ('\t\treturn nil, err\n\t}\n\treturn &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}, nil\n}\n',
+     '\t\treturn nil, err\n\t}\n\treturn &tls.Config{\n\t\tCertificates: []tls.Certificate{cert},\n\t\tMinVersion:   tls.VersionTLS12,\n\t\tNextProtos:   []string{"http/1.1"},\n\t}, nil\n}\n\n// ServerTLSConfigFiles builds a server TLS config from cert/key file paths that\n// automatically hot-reloads whenever the certificate file\'s mtime changes (e.g.\n// when Hysteria2 / Certbot / acme.sh renews a Let\'s Encrypt certificate).\nfunc ServerTLSConfigFiles(certFile, keyFile string) (*tls.Config, error) {\n\tinitial, err := tls.LoadX509KeyPair(certFile, keyFile)\n\tif err != nil {\n\t\treturn nil, err\n\t}\n\tvar initMod time.Time\n\tif fi, serr := os.Stat(certFile); serr == nil {\n\t\tinitMod = fi.ModTime()\n\t}\n\tvar (\n\t\tmu       sync.RWMutex\n\t\tcur      = &initial\n\t\tlastMod  = initMod\n\t\tlastStat = time.Now()\n\t)\n\tgetCert := func(*tls.ClientHelloInfo) (*tls.Certificate, error) {\n\t\tmu.RLock()\n\t\tc := cur\n\t\tstale := time.Since(lastStat) >= time.Minute\n\t\tmu.RUnlock()\n\t\tif !stale {\n\t\t\treturn c, nil\n\t\t}\n\t\tmu.Lock()\n\t\tdefer mu.Unlock()\n\t\tif time.Since(lastStat) < time.Minute {\n\t\t\treturn cur, nil\n\t\t}\n\t\tlastStat = time.Now()\n\t\tfi, err := os.Stat(certFile)\n\t\tif err == nil && !fi.ModTime().Equal(lastMod) {\n\t\t\tif fresh, lerr := tls.LoadX509KeyPair(certFile, keyFile); lerr == nil {\n\t\t\t\tcur = &fresh\n\t\t\t\tlastMod = fi.ModTime()\n\t\t\t}\n\t\t}\n\t\treturn cur, nil\n\t}\n\treturn &tls.Config{\n\t\tGetCertificate: getCert,\n\t\tMinVersion:     tls.VersionTLS12,\n\t\tNextProtos:     []string{"http/1.1"},\n\t}, nil\n}\n'),
 ])
 
-# 3b. internal/stream/{bbr.go,reorder.go,tail.go,conn.go,stream.go}:
-#     - 防止 5G 空闲抖动 (appLimited / 极小轮次) 过早退出 Startup
-#     - BDP 比例 foldFate 窗口 + maxRandomLoss=0.40
-#     - 温和有界 PROBE_UP (1.25x / cwndGain=2 / probeStreak<3 / roundLost==0)，根除 1.5x/2.5x 超调
-#     - 乱序伪丢包回滚 BBR fate + tail lossEWMA + 抖动期 Gap-ACK 节流 + 动态 SendBufferFunc
-patch("internal/stream/bbr.go", [
-    ("\tcycleIdx      int\n\tcycleAt       time.Time\n\tprobeRTTUntil time.Time",
-     "\tcycleIdx      int\n\tcycleAt       time.Time\n\tprobeStartBw  float64\n\tprobeStreak   int\n\tprobeLost     float64\n\tprobeRTTUntil time.Time"),
-    ("\troundMinRTT   time.Duration // the shortest sample of the round under way\n\tinflatedRound int",
-     "\troundMinRTT     time.Duration\n\tlastRoundMinRTT time.Duration\n\tinflatedRound   int"),
-    ("\tmaxRandomLoss = 0.30  // the most random loss the rate makes up for",
-     "\tmaxRandomLoss = 0.40  // the most random loss the rate makes up for (1.67x max; still 1.0x when congested)"),
-    ("\t\tb.checkFullPipe(rs)\n\t\tb.checkStartupQueue()\n\t\tb.roundMinRTT = 0",
-     "\t\tb.checkFullPipe(rs)\n\t\tb.checkStartupQueue(rs, b.roundFate.delivered)\n\t\tb.lastRoundMinRTT = b.roundMinRTT\n\t\tb.roundMinRTT = 0"),
-    ("\tif rs.rtt > 0 && (b.minRTT == 0 || rs.rtt <= b.minRTT || now.Sub(b.minAt) > minRTTWindow) {\n"
-     "\t\tb.minRTT, b.minAt = rs.rtt, now\n"
-     "\t}\n"
-     "\tswitch b.mode {",
-     "\tprevMinRTT := b.minRTT\n"
-     "\tminRTTExpired := b.minRTT > 0 && !b.minAt.IsZero() && now.Sub(b.minAt) > minRTTWindow\n"
-     "\tif rs.rtt > 0 && (b.minRTT == 0 || rs.rtt <= b.minRTT || minRTTExpired) {\n"
-     "\t\tb.minRTT, b.minAt = rs.rtt, now\n"
-     "\t}\n"
-     "\twasProbeRTT := b.mode == bbrProbeRTT\n"
-     "\tswitch b.mode {"),
-    ("\tif b.mode != bbrProbeRTT && b.minRTT > 0 && now.Sub(b.minAt) > minRTTWindow {\n"
-     "\t\tb.mode, b.pacingGain, b.cwndGain = bbrProbeRTT, 1, 1\n"
-     "\t\tb.probeRTTUntil = time.Time{}\n"
-     "\t}",
-     "\tif !wasProbeRTT && b.mode != bbrProbeRTT && minRTTExpired && (rs.rtt == 0 || rs.rtt > prevMinRTT) {\n"
-     "\t\tb.mode, b.pacingGain, b.cwndGain = bbrProbeRTT, 1, 1\n"
-     "\t\tb.probeRTTUntil = time.Time{}\n"
-     "\t}"),
-    ("func (b *bbr) checkStartupQueue() {\n\tif b.mode != bbrStartup || b.filled || b.hold || b.minRTT == 0 || b.roundMinRTT == 0 {\n\t\treturn\n\t}",
-     "func (b *bbr) checkStartupQueue(rs rateSample, roundDelivered float64) {\n\tif b.mode != bbrStartup || b.filled || b.hold || b.minRTT == 0 || b.roundMinRTT == 0 {\n\t\treturn\n\t}\n\tif rs.appLimited || roundDelivered < float64(minCwndPackets*b.mss) {\n\t\tb.inflatedRound = 0\n\t\tb.pacingGain = bbrHighGain\n\t\treturn\n\t}"),
-    ("func (b *bbr) fateOf(phase uint8, bytes int, lost bool) {\n"
-     "\tif lost {\n"
-     "\t\tb.roundFate.lost += float64(bytes)\n"
-     "\t} else {\n"
-     "\t\tb.roundFate.delivered += float64(bytes)\n"
-     "\t}\n"
-     "\tif phase > 2 {\n"
-     "\t\treturn\n"
-     "\t}\n"
-     "\tif lost {\n"
-     "\t\tb.fate[phase].lost += float64(bytes)\n"
-     "\t} else {\n"
-     "\t\tb.fate[phase].delivered += float64(bytes)\n"
-     "\t}\n"
-     "\tb.foldFate()\n"
-     "}",
-     "func (b *bbr) fateOf(phase uint8, bytes int, lost bool) {\n"
-     "\tif lost {\n"
-     "\t\tb.roundFate.lost += float64(bytes)\n"
-     "\t\tif b.mode == bbrProbeBW && b.pacingGain > 1 {\n"
-     "\t\t\tb.probeLost += float64(bytes)\n"
-     "\t\t}\n"
-     "\t} else {\n"
-     "\t\tb.roundFate.delivered += float64(bytes)\n"
-     "\t}\n"
-     "\tif phase > 2 {\n"
-     "\t\treturn\n"
-     "\t}\n"
-     "\tif lost {\n"
-     "\t\tb.fate[phase].lost += float64(bytes)\n"
-     "\t} else {\n"
-     "\t\tb.fate[phase].delivered += float64(bytes)\n"
-     "\t}\n"
-     "\tb.foldFate()\n"
-     "}\n\n"
-     "func (b *bbr) unrecordLoss(phase uint8, bytes int) {\n"
-     "\tif bytes <= 0 {\n"
-     "\t\treturn\n"
-     "\t}\n"
-     "\tfb := float64(bytes)\n"
-     "\tif b.roundFate.lost > 0 {\n"
-     "\t\td := min(b.roundFate.lost, fb)\n"
-     "\t\tb.roundFate.lost -= d\n"
-     "\t\tb.roundFate.delivered += d\n"
-     "\t}\n"
-     "\tif b.probeLost > 0 {\n"
-     "\t\tb.probeLost = max(0, b.probeLost-fb)\n"
-     "\t}\n"
-     "\tif phase > 2 {\n"
-     "\t\treturn\n"
-     "\t}\n"
-     "\ttaken := min(b.fate[phase].lost, fb)\n"
-     "\tb.fate[phase].lost -= taken\n"
-     "\tb.fate[phase].delivered += taken\n"
-     "\tif rem := fb - taken; rem > 0 {\n"
-     "\t\tminBytes := float64(min(max(64<<10, b.bdp()/2), 512<<10))\n"
-     "\t\tdelta := rem / minBytes\n"
-     "\t\tswitch phase {\n"
-     "\t\tcase 0:\n"
-     "\t\t\tif b.fateRuns > 0 {\n"
-     "\t\t\t\tw := 0.25\n"
-     "\t\t\t\tif b.fateRuns == 1 { w = 1.0 }\n"
-     "\t\t\t\tb.lossDown = max(0, b.lossDown-delta*w)\n"
-     "\t\t\t}\n"
-     "\t\tcase 1:\n"
-     "\t\t\tif b.cruiseRuns > 0 {\n"
-     "\t\t\t\tw := 0.25\n"
-     "\t\t\t\tif b.cruiseRuns == 1 { w = 1.0 }\n"
-     "\t\t\t\tb.lossUp = max(0, b.lossUp-delta*w)\n"
-     "\t\t\t}\n"
-     "\t\t}\n"
-     "\t}\n"
-     "\tb.foldFate()\n"
-     "}"),
-    ("func (b *bbr) foldFate() {\n\tconst minBytes = 64 << 10",
-     "func (b *bbr) foldFate() {\n\tminBytes := float64(min(max(64<<10, b.bdp()/2), 512<<10))"),
-    ("func (b *bbr) enterProbeBW(now time.Time) {\n\tb.mode, b.cwndGain = bbrProbeBW, 2\n\tb.cycleIdx = 2 + b.rng.Intn(6) // start anywhere but the probe and the drain after it\n\tb.pacingGain = probeBWGains[b.cycleIdx]\n\tb.cycleAt = now\n}\n\nfunc (b *bbr) advanceCycle(now time.Time, inflight int) {\n\telapsed := now.Sub(b.cycleAt) > b.minRTT\n\tswitch b.pacingGain {\n\tcase 1.25:\n\t\tif !elapsed || inflight < b.bdpGain(1.25) {\n\t\t\treturn\n\t\t}\n\tcase 0.75:\n\t\tif !elapsed && inflight > b.bdp() {\n\t\t\treturn\n\t\t}\n\tdefault:\n\t\tif !elapsed {\n\t\t\treturn\n\t\t}\n\t}\n\tb.cycleIdx = (b.cycleIdx + 1) % len(probeBWGains)\n\tb.pacingGain = probeBWGains[b.cycleIdx]\n\tb.cycleAt = now\n}",
-     "func (b *bbr) enterProbeBW(now time.Time) {\n\tb.mode, b.cwndGain = bbrProbeBW, 2\n\tb.cycleIdx = 5 + b.rng.Intn(3)\n\tb.pacingGain = probeBWGains[b.cycleIdx]\n\tb.probeStartBw = 0\n\tb.probeStreak = 0\n\tb.probeLost = 0\n\tb.cycleAt = now\n}\n\nfunc (b *bbr) advanceCycle(now time.Time, inflight int) {\n\telapsed := now.Sub(b.cycleAt) > b.minRTT\n\tswitch {\n\tcase b.pacingGain > 1:\n\t\tif !elapsed || inflight < b.bdpGain(b.pacingGain) {\n\t\t\treturn\n\t\t}\n\t\trttSample := b.roundMinRTT\n\t\tif rttSample == 0 {\n\t\t\trttSample = b.lastRoundMinRTT\n\t\t}\n\t\tqueueOK := b.minRTT == 0 || rttSample == 0 || rttSample <= time.Duration(float64(b.minRTT)*startupQueueRTT)+2*time.Millisecond\n\t\tif !b.congested && queueOK && b.probeLost == 0 && b.roundFate.lost == 0 && b.probeStartBw > 0 && b.bw.get() >= b.probeStartBw*1.15 && b.probeStreak < 3 {\n\t\t\tb.probeStreak++\n\t\t\tb.probeStartBw = b.bw.get()\n\t\t\tb.probeLost = 0\n\t\t\tb.pacingGain = 1.25\n\t\t\tb.cwndGain = 2\n\t\t\tb.cycleAt = now\n\t\t\treturn\n\t\t}\n\t\tb.probeStreak = 0\n\t\tb.probeStartBw = 0\n\t\tb.probeLost = 0\n\t\tb.cwndGain = 2\n\tcase b.pacingGain < 1:\n\t\tif !elapsed && inflight > b.bdp() {\n\t\t\treturn\n\t\t}\n\tdefault:\n\t\tif !elapsed {\n\t\t\treturn\n\t\t}\n\t}\n\tb.cycleIdx = (b.cycleIdx + 1) % len(probeBWGains)\n\tb.pacingGain = probeBWGains[b.cycleIdx]\n\tb.cwndGain = 2\n\tif b.cycleIdx == 0 {\n\t\tb.probeStartBw = b.bw.get()\n\t\tb.probeStreak = 0\n\t\tb.probeLost = 0\n\t}\n\tb.cycleAt = now\n}"),
+patch('link/link.go', [
+    ('\tnow := time.Now()\n\tl.paths[path].est.OnSend(binary.BigEndian.Uint64(wire[4:12]), len(wire), now)\n\tif len(pl) > 0 && frame.Type(pl[0]) != frame.TypeAck {\n\t\t// A report calls for no report back, so it says nothing about whether the\n\t\t// path still answers: only the rest is counted as sent and awaiting one.\n\t\tl.ps.noteSend(path, now)\n\t}\n\treturn wire\n',
+     '\tnow := time.Now()\n\tl.paths[path].est.OnSend(binary.BigEndian.Uint64(wire[4:12]), len(wire), now)\n\tif len(pl) > 0 {\n\t\tft := frame.Type(pl[0])\n\t\tif ft != frame.TypeAck {\n\t\t\t// A report calls for no report back, so it says nothing about whether the\n\t\t\t// path still answers: only the rest is counted as sent and awaiting one.\n\t\t\tisData := ft == frame.TypeData || ft == frame.TypeFrag || ft == frame.TypeFecData || ft == frame.TypeFecDataR || ft == frame.TypeFecRepair || ft == frame.TypeStream\n\t\t\tl.ps.noteSend(path, now, isData)\n\t\t}\n\t}\n\treturn wire\n'),
+    ("\t\treturn nil, ErrNotReady // nothing of the application's goes out under the first keys\n\t}\n\tif l.ps.watched() {\n\t\tl.ps.lastData.Store(time.Now().UnixNano())\n\t}\n\tl.pmu.RLock()\n\tp := l.p\n",
+     "\t\treturn nil, ErrNotReady // nothing of the application's goes out under the first keys\n\t}\n\tl.ps.lastData.Store(time.Now().UnixNano())\n\tl.pmu.RLock()\n\tp := l.p\n"),
+    ('// application datagrams: the stream layer repairs and orders its own.\nfunc (l *Link) EncodeStream(token uint32, pkt []byte) ([]byte, error) {\n\tif l.PQPending() {\n\t\treturn nil, ErrNotReady\n',
+     '// application datagrams: the stream layer repairs and orders its own.\nfunc (l *Link) EncodeStream(token uint32, pkt []byte) ([]byte, error) {\n\treturn l.EncodeStreamOn(l.ps.pickSteady(), token, pkt)\n}\n\n// EncodeStreamOn seals one stream-layer packet on the requested path when that\n// path is open and alive, falling back to pickSteady otherwise. Pinning each\n// stream connection (token) to its own path lets concurrent streams aggregate\n// per-5-tuple rate-limited paths without reordering packets within any stream.\nfunc (l *Link) EncodeStreamOn(path uint8, token uint32, pkt []byte) ([]byte, error) {\n\tif l.PQPending() {\n\t\treturn nil, ErrNotReady\n'),
+    ('\t\treturn nil, err\n\t}\n\tif l.ps.watched() {\n\t\tl.ps.lastData.Store(time.Now().UnixNano())\n\t}\n\treturn l.sealOn(l.ps.pickSteady(), f), nil\n}\n\n',
+     '\t\treturn nil, err\n\t}\n\tnow := time.Now()\n\tl.ps.lastData.Store(now.UnixNano())\n\tif !l.ps.isPathUsable(path, now) {\n\t\tpath = l.ps.pickSteady()\n\t}\n\treturn l.sealOn(path, f), nil\n}\n\n'),
+    ("\t\tl.rmu.Unlock()\n\t\tl.pathHeard(pk.Path)\n\t\tif traffic && multi {\n\t\t\t// The peer's traffic makes this a link in use as much as this end's\n\t\t\t// own does: what this end sends back for it -- repairs, requests for\n",
+     "\t\tl.rmu.Unlock()\n\t\tl.pathHeard(pk.Path)\n\t\tif traffic {\n\t\t\t// The peer's traffic makes this a link in use as much as this end's\n\t\t\t// own does: what this end sends back for it -- repairs, requests for\n"),
 ])
 
-patch("internal/stream/reorder.go", [
-    ("type reorder struct {\n"
-     "\twiden     int // the time threshold's extra, in quarters of the minimum round trip\n"
-     "\trecent    [64]uint64\n"
-     "\tnext      int\n"
-     "\tquietFrom time.Time // since when no packet found lost has turned up\n"
-     "}\n\n"
-     "const (\n"
-     "\tmaxReorderWiden  = 4\n"
-     "\treorderQuietRTTs = 64\n"
-     ")\n\n"
-     "// countRule says whether packets acknowledged after one may declare it lost.\n"
-     "func (r *reorder) countRule() bool { return r.widen == 0 }\n\n"
-     "// extra is how much the time threshold is widened.\n"
-     "func (r *reorder) extra(minRTT time.Duration) time.Duration {\n"
-     "\treturn minRTT / 4 * time.Duration(r.widen)\n"
-     "}\n\n"
-     "// declared notes a packet found lost; repairable says a tail repair covers it.\n"
-     "func (r *reorder) declared(pn uint64, repairable bool) {\n"
-     "\tif repairable {\n"
-     "\t\treturn\n"
-     "\t}\n"
-     "\tr.recent[r.next] = pn + 1 // 0 is an empty slot\n"
-     "\tr.next = (r.next + 1) % len(r.recent)\n"
-     "}\n\n"
-     "// covered notes a packet that a round of tail repairs covers. One found lost\n"
-     "// before is forgotten: the repairs went out at the burst's end, after its\n"
-     "// loss was known from the packets behind it, and the receiver may rebuild it\n"
-     "// from them.\n"
-     "func (r *reorder) covered(pn uint64) {\n"
-     "\tfor i, v := range r.recent {\n"
-     "\t\tif v == pn+1 {\n"
-     "\t\t\tr.recent[i] = 0\n"
-     "\t\t}\n"
-     "\t}\n"
-     "}\n\n"
-     "// acked looks for packets found lost among those an ACK covers, widens the\n"
-     "// time threshold for each, and says how many there were.\n"
-     "func (r *reorder) acked(ranges []ackRange, now time.Time) int {\n"
-     "\tn := 0\n"
-     "\tfor i, v := range r.recent {\n"
-     "\t\tif v == 0 || !inRanges(ranges, v-1) {\n"
-     "\t\t\tcontinue\n"
-     "\t\t}\n"
-     "\t\tr.recent[i] = 0\n"
-     "\t\tn++\n"
-     "\t\tr.widen = min(r.widen+1, maxReorderWiden)\n"
-     "\t\tr.quietFrom = now\n"
-     "\t}\n"
-     "\treturn n\n"
-     "}",
-     "type lostRecord struct {\n"
-     "\tpn     uint64\n"
-     "\tphase  uint8\n"
-     "\tsize   int\n"
-     "\tcopied bool\n"
-     "}\n\n"
-     "type reorder struct {\n"
-     "\twiden     int\n"
-     "\trecent    [64]lostRecord\n"
-     "\tnext      int\n"
-     "\tquietFrom time.Time\n"
-     "}\n\n"
-     "const (\n"
-     "\tmaxReorderWiden  = 4\n"
-     "\treorderQuietRTTs = 64\n"
-     ")\n\n"
-     "func (r *reorder) countRule() bool { return r.widen == 0 }\n\n"
-     "func (r *reorder) extra(minRTT time.Duration) time.Duration {\n"
-     "\treturn minRTT / 4 * time.Duration(r.widen)\n"
-     "}\n\n"
-     "func (r *reorder) declared(pn uint64, repairable bool) {\n"
-     "\tr.declaredMeta(pn, repairable, phaseUncounted, 0, true)\n"
-     "}\n\n"
-     "func (r *reorder) declaredMeta(pn uint64, repairable bool, phase uint8, size int, copied bool) {\n"
-     "\tif repairable {\n"
-     "\t\treturn\n"
-     "\t}\n"
-     "\tr.recent[r.next] = lostRecord{pn: pn + 1, phase: phase, size: size, copied: copied}\n"
-     "\tr.next = (r.next + 1) % len(r.recent)\n"
-     "}\n\n"
-     "func (r *reorder) covered(pn uint64) {\n"
-     "\tfor i := range r.recent {\n"
-     "\t\tif r.recent[i].pn == pn+1 {\n"
-     "\t\t\tr.recent[i] = lostRecord{}\n"
-     "\t\t}\n"
-     "\t}\n"
-     "}\n\n"
-     "func (r *reorder) acked(ranges []ackRange, now time.Time) int {\n"
-     "\treturn len(r.ackedRecords(ranges, now))\n"
-     "}\n\n"
-     "func (r *reorder) ackedRecords(ranges []ackRange, now time.Time) []lostRecord {\n"
-     "\tvar out []lostRecord\n"
-     "\tfor i, rec := range r.recent {\n"
-     "\t\tif rec.pn == 0 || !inRanges(ranges, rec.pn-1) {\n"
-     "\t\t\tcontinue\n"
-     "\t\t}\n"
-     "\t\tr.recent[i] = lostRecord{}\n"
-     "\t\trec.pn--\n"
-     "\t\tout = append(out, rec)\n"
-     "\t\tr.widen = min(r.widen+1, maxReorderWiden)\n"
-     "\t\tr.quietFrom = now\n"
-     "\t}\n"
-     "\treturn out\n"
-     "}"),
+patch('link/paths.go', [
+    ('\n\t// The active paths are chosen again this often.\n\tevalEvery = 250 * time.Millisecond\n)\n\n',
+     '\n\t// The active paths are chosen again this often.\n\tevalEvery      = 250 * time.Millisecond\n\tsteadyCooldown = 10 * time.Second\n)\n\n'),
+    ('// pathSet.mu.\ntype pathSend struct {\n\topen      bool\n\tjudged    bool          // measured on judgeSamples once since its flow was opened\n\tquiet     time.Duration // how long without a report makes it dead (quietFor); 0 for deadAfter\n\tlastProbe time.Time\n\tackedSent uint64 // sent, when the last report for the path arrived\n\t// A path taken up for what it lost while it carried nothing is held to\n\t// that until it has carried enough to say what it loses with the\n',
+     '// pathSet.mu.\ntype pathSend struct {\n\topen      atomic.Bool\n\tjudged    bool          // measured on judgeSamples once since its flow was opened\n\tquiet     atomic.Int64  // how long without a report makes it dead (quietFor); 0 for deadAfter\n\tlastProbe time.Time\n\tackedSent atomic.Uint64 // sent, when the last report for the path arrived\n\t// A path taken up for what it lost while it carried nothing is held to\n\t// that until it has carried enough to say what it loses with the\n'),
+    ('\tsent         atomic.Uint64 // how many were sent on the path\n\tlastSend     atomic.Int64  // when the last went, unix nanoseconds\n\tunackedSince atomic.Int64  // when the first went that no report has followed; 0 if none\n}\n',
+     '\tsent         atomic.Uint64 // how many were sent on the path\n\tlastSend     atomic.Int64  // when the last went, unix nanoseconds\n\tlastDataSend atomic.Int64  // when the last application/stream datagram went, unix nanoseconds\n\tunackedSince atomic.Int64  // when the first went that no report has followed; 0 if none\n}\n'),
+    ("// pathSet is a link's choice among its paths.\ntype pathSet struct {\n\tmu       sync.Mutex\n\tsend     [crypto.MaxPaths]pathSend\n\tactive   atomic.Pointer[[]uint8] // never empty\n\tsteady   atomic.Uint32           // the one path a stream connection's packets keep to (pickSteady)\n\tturn     atomic.Uint32\n\tmulti    atomic.Bool  // more than one path is open\n\tcarry    atomic.Int32 // the most paths that carry traffic; 0: every one that is good enough\n\tjudgeOn  atomic.Int32 // packets a path is judged on, in judgeSamples' place (JudgeOn): 0 for that\n\theard    [crypto.MaxPaths]atomic.Bool\n\tlastEval time.Time\n\tlastData atomic.Int64 // unix nanoseconds of the last application datagram\n\n\t// What carrying the session's traffic costs a path, as it was last seen\n",
+     "// pathSet is a link's choice among its paths.\ntype pathSet struct {\n\tmu         sync.Mutex\n\tsend       [crypto.MaxPaths]pathSend\n\tactive     atomic.Pointer[[]uint8] // never empty\n\tsteady     atomic.Uint32           // the one path a stream connection's packets keep to (pickSteady)\n\tsteadyAt   time.Time               // when steady last switched (under mu)\n\tturn       atomic.Uint32\n\tmulti      atomic.Bool  // more than one path is open\n\tcarry      atomic.Int32 // the most paths that carry traffic; 0: every one that is good enough\n\tjudgeOn    atomic.Int32 // packets a path is judged on, in judgeSamples' place (JudgeOn): 0 for that\n\theard      [crypto.MaxPaths]atomic.Bool\n\tlastEval   time.Time\n\tlastData   atomic.Int64 // unix nanoseconds of the last application datagram\n\tcreatedAt  int64        // unix nanoseconds when pathSet was initialized\n\tquietAfter atomic.Int64 // nanoseconds of data silence after which idle PathProbes stop (0 = off)\n\n\t// What carrying the session's traffic costs a path, as it was last seen\n"),
+    ('\nfunc (ps *pathSet) init() {\n\tps.send[0].open = true\n\tfirst := []uint8{0}\n\tps.active.Store(&first)\n',
+     '\nfunc (ps *pathSet) init() {\n\tps.send[0].open.Store(true)\n\tps.createdAt = time.Now().UnixNano()\n\tfirst := []uint8{0}\n\tps.active.Store(&first)\n'),
+    ('}\n\n// steadyLocked chooses the steady path again from the candidates and the new\n// active set: the one in use while it is still active, else the active one\n// that loses least, then has the shortest round trip.\nfunc (ps *pathSet) steadyLocked(cands []candidate, active []uint8) {\n\tif isActive(active, uint8(ps.steady.Load())) {\n\t\treturn\n\t}\n',
+     '}\n\n// isPathUsable reports whether path is open and not currently declared dead.\n// Lock-free so EncodeStreamOn can pin packets on the hot path.\nfunc (ps *pathSet) isPathUsable(path uint8, now time.Time) bool {\n\tif int(path) >= len(ps.send) {\n\t\treturn false\n\t}\n\treturn ps.send[path].open.Load() && !ps.deadLocked(int(path), now)\n}\n\n// steadyLocked chooses the steady path again from the candidates and the new\n// active set: the one in use while it is still active, else the active one\n// that loses least, then has the shortest round trip.\nfunc (ps *pathSet) steadyLocked(cands []candidate, active []uint8) {\n\tps.steadyLockedAt(cands, active, time.Time{})\n}\n\nfunc (ps *pathSet) steadyLockedAt(cands []candidate, active []uint8, now time.Time) {\n\tcur := uint8(ps.steady.Load())\n\tif isActive(active, cur) {\n\t\treturn\n\t}\n\tcurAlive := false\n\tfor _, c := range cands {\n\t\tif c.id == cur {\n\t\t\tcurAlive = !c.dead\n\t\t\tbreak\n\t\t}\n\t}\n\tif curAlive && !now.IsZero() && !ps.steadyAt.IsZero() && now.Sub(ps.steadyAt) < steadyCooldown {\n\t\treturn\n\t}\n'),
+    ('\t}\n\tps.steady.Store(uint32(best))\n}\n\n',
+     '\t}\n\tps.steady.Store(uint32(best))\n\tif !now.IsZero() {\n\t\tps.steadyAt = now\n\t}\n}\n\n'),
+    ("\t// constant by which the ends' clocks differ, the same for every path), so\n\t// only its differences mean anything.\n\trtt    time.Duration\n\tdead   bool\n\tjudged bool // measured well enough, once, to take another's place (judgeSamples)\n\t// onTrust: taken up for what it lost carrying nothing, and not yet\n\t// measured with the traffic on it: it keeps its place until it is, for\n",
+     "\t// constant by which the ends' clocks differ, the same for every path), so\n\t// only its differences mean anything.\n\trtt     time.Duration\n\tdead    bool\n\thasData bool // carried application/stream traffic recently (not keepalive-only)\n\tjudged  bool // measured well enough, once, to take another's place (judgeSamples)\n\t// onTrust: taken up for what it lost carrying nothing, and not yet\n\t// measured with the traffic on it: it keeps its place until it is, for\n"),
+    ('\t\treturn chooseFew(measured, held, isCurrent, margin, carry, load)\n\t}\n\tout := []uint8{best.id}\n\tfor _, c := range measured[1:] {\n\t\tlossLimit, rttLimit := margin, rttJoin\n\t\tif isCurrent(c.id) {\n\t\t\tlossLimit, rttLimit = 2*margin, rttStay\n\t\t}\n\t\tif c.atBest() <= best.loss+lossLimit && c.rtt <= best.rtt+rttLimit {\n\t\t\tout = append(out, c.id)\n\t\t}\n',
+     '\t\treturn chooseFew(measured, held, isCurrent, margin, carry, load)\n\t}\n\tvar bestData candidate\n\thasBestData := false\n\tfor _, c := range measured {\n\t\tif c.hasData {\n\t\t\tbestData = c\n\t\t\thasBestData = true\n\t\t\tbreak\n\t\t}\n\t}\n\tdataMargin := lossMarginAbs\n\tif hasBestData {\n\t\tif m := lossMarginRel * bestData.loss; m > dataMargin {\n\t\t\tdataMargin = m\n\t\t}\n\t}\n\tout := []uint8{best.id}\n\tfor _, c := range measured[1:] {\n\t\tref, refMargin := best, margin\n\t\tif c.hasData && isCurrent(c.id) && hasBestData && !best.hasData {\n\t\t\tref, refMargin = bestData, dataMargin\n\t\t}\n\t\tlossLimit, rttLimit := refMargin, rttJoin\n\t\tif isCurrent(c.id) {\n\t\t\tlossLimit, rttLimit = 2*refMargin, rttStay\n\t\t}\n\t\tif c.atBest() <= ref.loss+lossLimit && c.rtt <= ref.rtt+rttLimit {\n\t\t\tout = append(out, c.id)\n\t\t}\n'),
+    ('\tl.ps.mu.Lock()\n\tfor i := 1; i < n; i++ {\n\t\tl.ps.send[i].open = true\n\t}\n\tif n > 1 {\n',
+     '\tl.ps.mu.Lock()\n\tfor i := 1; i < n; i++ {\n\t\tl.ps.send[i].open.Store(true)\n\t}\n\tif n > 1 {\n'),
+    ('\tfor i := range ps.send {\n\t\ts := &ps.send[i]\n\t\ts.ackedSent = s.sent.Load()\n\t\ts.unackedSince.Store(0)\n\t}\n',
+     '\tfor i := range ps.send {\n\t\ts := &ps.send[i]\n\t\ts.ackedSent.Store(s.sent.Load())\n\t\ts.unackedSince.Store(0)\n\t}\n'),
+    ('func (l *Link) Multipath() bool { return l.ps.multi.Load() }\n\n// pathHeard notes a packet that arrived on a path: this end may now answer on\n// it.\n',
+     'func (l *Link) Multipath() bool { return l.ps.multi.Load() }\n\n// LastDataTime reports when an application or stream datagram was last sent or\n// received on this link (zero time if none has crossed yet).\nfunc (l *Link) LastDataTime() time.Time {\n\tif ns := l.ps.lastData.Load(); ns != 0 {\n\t\treturn time.Unix(0, ns)\n\t}\n\treturn time.Time{}\n}\n\n// SetQuietIdle suspends unsolicited server PathProbes once no application/stream\n// datagram has crossed the link for at least after (0 disables).\nfunc (l *Link) SetQuietIdle(after time.Duration) {\n\tif after < 0 {\n\t\tafter = 0\n\t}\n\tl.ps.quietAfter.Store(int64(after))\n}\n\n// pathHeard notes a packet that arrived on a path: this end may now answer on\n// it.\n'),
+    ('\t}\n\tl.ps.mu.Lock()\n\tl.ps.send[path].open = true\n\tl.ps.severalLocked()\n\tl.ps.mu.Unlock()\n',
+     '\t}\n\tl.ps.mu.Lock()\n\tl.ps.send[path].open.Store(true)\n\tl.ps.severalLocked()\n\tl.ps.mu.Unlock()\n'),
+    ('\tps := &l.ps\n\ts := &ps.send[path]\n\tps.mu.Lock()\n\ts.ackedSent = s.sent.Load()\n\tps.mu.Unlock()\n\ts.unackedSince.Store(0)\n\tl.evaluatePaths(now)\n',
+     '\tps := &l.ps\n\ts := &ps.send[path]\n\ts.ackedSent.Store(s.sent.Load())\n\ts.unackedSince.Store(0)\n\tl.evaluatePaths(now)\n'),
+    ('\tl.rmu.Lock()\n\tfor i := range ps.send {\n\t\tif ps.send[i].open {\n\t\t\t// What the way back lost when it was last known stands while it is\n\t\t\t// not: after a pause it is the first reports that would say.\n\t\t\tif lossIn, _, known := l.paths[i].in.Loss(); known {\n\t\t\t\tps.send[i].quiet = quietFor(lossIn, true)\n\t\t\t}\n\t\t}\n\t}\n\tl.rmu.Unlock()\n\tcurrent := *ps.active.Load()\n\tvar cands []candidate\n\tfor i := range ps.send {\n\t\tif !ps.send[i].open {\n\t\t\tcontinue\n\t\t}\n\t\tc := candidate{id: uint8(i), dead: ps.deadLocked(i, now)}\n\t\tc.loss, c.known = l.paths[i].est.Loss()\n\t\tc.n = l.paths[i].est.LossSamples()\n',
+     '\tl.rmu.Lock()\n\tfor i := range ps.send {\n\t\tif ps.send[i].open.Load() {\n\t\t\t// What the way back lost when it was last known stands while it is\n\t\t\t// not: after a pause it is the first reports that would say.\n\t\t\tif lossIn, _, known := l.paths[i].in.Loss(); known {\n\t\t\t\tps.send[i].quiet.Store(int64(quietFor(lossIn, true)))\n\t\t\t}\n\t\t}\n\t}\n\tl.rmu.Unlock()\n\tnowNS := now.UnixNano()\n\tcurrent := *ps.active.Load()\n\tvar cands []candidate\n\tfor i := range ps.send {\n\t\tif !ps.send[i].open.Load() {\n\t\t\tcontinue\n\t\t}\n\t\tld := ps.send[i].lastDataSend.Load()\n\t\tc := candidate{id: uint8(i), dead: ps.deadLocked(i, now), hasData: ld != 0 && nowNS-ld < int64(busyFor)}\n\t\tc.loss, c.known = l.paths[i].est.Loss()\n\t\tc.n = l.paths[i].est.LossSamples()\n'),
+    ('\t\tc.paired = true\n\t\tfor j := range ps.send {\n\t\t\tif j != i && ps.send[j].open {\n\t\t\t\tc.since[j].loss, c.since[j].n = l.paths[i].est.LossSince(j)\n\t\t\t}\n',
+     '\t\tc.paired = true\n\t\tfor j := range ps.send {\n\t\t\tif j != i && ps.send[j].open.Load() {\n\t\t\t\tc.since[j].loss, c.since[j].n = l.paths[i].est.LossSince(j)\n\t\t\t}\n'),
+    ('\t}\n\tps.active.Store(&next)\n\tps.steadyLocked(cands, next)\n}\n\n',
+     '\t}\n\tps.active.Store(&next)\n\tps.steadyLockedAt(cands, next, now)\n}\n\n'),
+    ('\n// deadLocked reports whether a path has been sent on and not heard of: enough\n// datagrams, over long enough, with no report for any of them.\nfunc (ps *pathSet) deadLocked(i int, now time.Time) bool {\n\ts := &ps.send[i]\n\tsince := s.unackedSince.Load()\n\treturn since != 0 && s.sent.Load()-s.ackedSent >= deadPackets && now.UnixNano()-since > int64(max(deadAfter, s.quiet))\n}\n\n',
+     '\n// deadLocked reports whether a path has been sent on and not heard of: enough\n// datagrams, over long enough, with no report for any of them. Safe for\n// concurrent lock-free reads via atomic fields.\nfunc (ps *pathSet) deadLocked(i int, now time.Time) bool {\n\ts := &ps.send[i]\n\tsince := s.unackedSince.Load()\n\tif since == 0 {\n\t\treturn false\n\t}\n\tacked := s.ackedSent.Load()\n\tsent := s.sent.Load()\n\tquiet := max(deadAfter, time.Duration(s.quiet.Load()))\n\treturn sent >= acked && sent-acked >= deadPackets && now.UnixNano()-since > int64(quiet)\n}\n\n'),
+    ('\n// noteSend counts a datagram sent on a path.\nfunc (ps *pathSet) noteSend(path uint8, now time.Time) {\n\ts := &ps.send[path]\n\ts.sent.Add(1)\n\tn := now.UnixNano()\n\tlast := s.lastSend.Swap(n)\n\tswitch since := s.unackedSince.Load(); {\n',
+     '\n// noteSend counts a datagram sent on a path.\nfunc (ps *pathSet) noteSend(path uint8, now time.Time, isData bool) {\n\ts := &ps.send[path]\n\ts.sent.Add(1)\n\tn := now.UnixNano()\n\tif isData {\n\t\ts.lastDataSend.Store(n)\n\t}\n\tlast := s.lastSend.Swap(n)\n\tswitch since := s.unackedSince.Load(); {\n'),
+    ('\tnow := time.Now()\n\tl.evaluatePaths(now)\n\tbusy := now.UnixNano()-ps.lastData.Load() < int64(busyFor)\n\tactive := *ps.active.Load()\n\tvar due []uint8\n',
+     '\tnow := time.Now()\n\tl.evaluatePaths(now)\n\tlastData := ps.lastData.Load()\n\tbusy := lastData != 0 && now.UnixNano()-lastData < int64(busyFor)\n\tif !busy {\n\t\tif qa := ps.quietAfter.Load(); qa > 0 {\n\t\t\tref := lastData\n\t\t\tif ref == 0 {\n\t\t\t\tref = ps.createdAt\n\t\t\t}\n\t\t\tif now.UnixNano()-ref >= qa {\n\t\t\t\treturn nil\n\t\t\t}\n\t\t}\n\t}\n\tactive := *ps.active.Load()\n\tvar due []uint8\n'),
+    ('\tfor i := range ps.send {\n\t\ts := &ps.send[i]\n\t\tif !s.open {\n\t\t\tcontinue\n\t\t}\n',
+     '\tfor i := range ps.send {\n\t\ts := &ps.send[i]\n\t\tif !s.open.Load() {\n\t\t\tcontinue\n\t\t}\n'),
+    ('\tps.mu.Lock()\n\tfor i := range ps.send {\n\t\tif !ps.send[i].open {\n\t\t\tcontinue\n\t\t}\n',
+     '\tps.mu.Lock()\n\tfor i := range ps.send {\n\t\tif !ps.send[i].open.Load() {\n\t\t\tcontinue\n\t\t}\n'),
+    ('\tdefer ps.mu.Unlock()\n\tfor i := 1; i < len(ps.send); i++ {\n\t\tif !ps.send[i].open {\n\t\t\tl.resetPathLocked(uint8(i))\n\t\t\tps.send[i].open = true\n\t\t\tps.severalLocked()\n\t\t\tl.acksOn.Store(true)\n',
+     '\tdefer ps.mu.Unlock()\n\tfor i := 1; i < len(ps.send); i++ {\n\t\tif !ps.send[i].open.Load() {\n\t\t\tl.resetPathLocked(uint8(i))\n\t\t\tps.send[i].open.Store(true)\n\t\t\tps.severalLocked()\n\t\t\tl.acksOn.Store(true)\n'),
+    ('\tps := &l.ps\n\ts := &ps.send[path]\n\ts.judged, s.quiet, s.lastProbe, s.onTrust = false, 0, time.Time{}, false\n\ts.ackedSent = s.sent.Load()\n\ts.unackedSince.Store(0)\n\tl.paths[path].est.Reset()\n',
+     '\tps := &l.ps\n\ts := &ps.send[path]\n\ts.judged, s.lastProbe, s.onTrust = false, time.Time{}, false\n\ts.quiet.Store(0)\n\ts.lastDataSend.Store(0)\n\ts.ackedSent.Store(s.sent.Load())\n\ts.unackedSince.Store(0)\n\tl.paths[path].est.Reset()\n'),
+    ('\tps.mu.Lock()\n\tl.resetPathLocked(path)\n\tps.send[path].open = false\n\tps.mu.Unlock()\n}\n',
+     '\tps.mu.Lock()\n\tl.resetPathLocked(path)\n\tps.send[path].open.Store(false)\n\tps.mu.Unlock()\n}\n'),
 ])
 
-patch("internal/stream/tail.go", [
-    ("func (c *Conn) tailOnFate(lost bool) {\n"
-     "\tt := &c.tail\n"
-     "\tx := 0.0\n"
-     "\tif lost {\n"
-     "\t\tx = 1\n"
-     "\t}\n"
-     "\tif t.lossSeen < lossSpan {\n"
-     "\t\tt.lossSeen++\n"
-     "\t}\n"
-     "\tt.lossEWMA += (x - t.lossEWMA) / float64(t.lossSeen)\n"
-     "}",
-     "func (c *Conn) tailOnFate(lost bool) {\n"
-     "\tt := &c.tail\n"
-     "\tx := 0.0\n"
-     "\tif lost {\n"
-     "\t\tx = 1\n"
-     "\t}\n"
-     "\tif t.lossSeen < lossSpan {\n"
-     "\t\tt.lossSeen++\n"
-     "\t}\n"
-     "\tt.lossEWMA += (x - t.lossEWMA) / float64(t.lossSeen)\n"
-     "}\n\n"
-     "func (c *Conn) tailOnSpurious() {\n"
-     "\tt := &c.tail\n"
-     "\tif t.lossSeen <= 0 {\n"
-     "\t\treturn\n"
-     "\t}\n"
-     "\tt.lossEWMA = max(0, t.lossEWMA-1.0/float64(t.lossSeen))\n"
-     "}"),
-    ("\t\tc.tailRebuilt++\n"
-     "\t\tc.rebuiltReport(pns[i])\n"
-     "\t\tc.onPacket(append(append([]byte(nil), h[0]...), h[1]...), now)",
-     "\t\tc.tailRebuilt++\n"
-     "\t\tc.rebuiltReport(pns[i])\n"
-     "\t\tc.inTailDecode = true\n"
-     "\t\tc.onPacket(append(append([]byte(nil), h[0]...), h[1]...), now)\n"
-     "\t\tc.inTailDecode = false"),
+patch('internal/stream/bbr.go', [
+    ('\t\tb.nextRoundAt = delivered\n\t\tb.checkFullPipe(rs)\n\t\tb.checkStartupQueue()\n\t\tb.roundMinRTT = 0\n\t\tf := b.roundFate\n',
+     '\t\tb.nextRoundAt = delivered\n\t\tb.checkFullPipe(rs)\n\t\tb.checkStartupQueueOnAck(rs.appLimited, b.roundFate.delivered)\n\t\tb.roundMinRTT = 0\n\t\tf := b.roundFate\n'),
+    ('}\n\n// checkStartupQueue ends startup after two rounds in a row whose every round\n// trip shows a queue: the pipe is full, whatever the rate samples still say.\n// Random loss leaves round trips alone, so unlike a loss-based exit this does\n',
+     '}\n\n// checkStartupQueueOnAck guards checkStartupQueue against 5G cellular radio\n// idle/DRX scheduling jitter on tiny or application-limited rounds: only a\n// non-app-limited round delivering at least minCwndPackets*mss can declare a\n// standing bottleneck queue.\nfunc (b *bbr) checkStartupQueueOnAck(appLimited bool, roundDelivered float64) {\n\tif b.mode != bbrStartup || b.filled || b.hold || b.minRTT == 0 || b.roundMinRTT == 0 {\n\t\treturn\n\t}\n\tif appLimited || roundDelivered < float64(minCwndPackets*b.mss) {\n\t\tb.inflatedRound = 0\n\t\tb.pacingGain = bbrHighGain\n\t\treturn\n\t}\n\tb.checkStartupQueue()\n}\n\n// checkStartupQueue ends startup after three rounds in a row whose every round\n// trip shows a queue: the pipe is full, whatever the rate samples still say.\n// Random loss leaves round trips alone, so unlike a loss-based exit this does\n'),
+    ('\t}\n\tif b.ceiling > 0 && b.bw.get() >= crCeiling*b.ceiling {\n\t\t// Back at the rate this path carried last time: the pipe is as full as\n\t\t// it was then, and going on doubling would only overflow its queue.\n\t\t// ProbeBW goes on looking above it, a quarter at a time.\n\t\tb.filled = true\n\t\treturn\n\t}\n\tif bw := b.bw.get(); bw >= b.fullBw*1.25 {\n',
+     '\t}\n\tif b.ceiling > 0 && b.bw.get() >= crCeiling*b.ceiling {\n\t\tif b.bw.get() > 1.15*b.ceiling {\n\t\t\t// Delivery exceeded the remembered ceiling (e.g. a halved /24 or\n\t\t\t// quartered /16 CGNAT prefix memory on a faster link): clear the\n\t\t\t// ceiling so Startup continues exponential probing to the true rate.\n\t\t\tb.ceiling = 0\n\t\t} else {\n\t\t\t// Back at the rate this path carried last time: the pipe is as full as\n\t\t\t// it was then, and going on doubling would only overflow its queue.\n\t\t\t// ProbeBW goes on looking above it, a quarter at a time.\n\t\t\tb.filled = true\n\t\t\treturn\n\t\t}\n\t}\n\tif bw := b.bw.get(); bw >= b.fullBw*1.25 {\n'),
 ])
 
-patch("internal/stream/conn.go", [
-    ("\t// SendBuffer bounds the bytes a stream holds that the peer has not yet\n"
-     "\t// acknowledged; Write blocks beyond it.\n"
-     "\tSendBuffer int",
-     "\tSendBuffer     int\n"
-     "\tSendBufferFunc func(activeStreams int) int"),
-    ("\tmu      sync.Mutex // guards streams, nextID, closed\n"
-     "\tstreams map[uint64]*Stream\n"
-     "\tnextID  uint64\n"
-     "\tclosed  bool",
-     "\tmu          sync.Mutex\n"
-     "\tstreams     map[uint64]*Stream\n"
-     "\tstreamCount atomic.Int32\n"
-     "\tnextID      uint64\n"
-     "\tclosed      bool"),
-    ("\tackDue       time.Time\n\tackNow       bool",
-     "\tackDue        time.Time\n\tlastAckAt     time.Time\n\tlastReorderAt time.Time\n\tinTailDecode  bool\n\tackNow        bool"),
-    ("func (c *Conn) Open(addr string) (*Stream, error) {\n"
-     "\tif len(addr) > 255 {\n"
-     "\t\treturn nil, errors.New(\"stream: address too long\")\n"
-     "\t}\n"
-     "\tc.mu.Lock()\n"
-     "\tif c.closed {\n"
-     "\t\tc.mu.Unlock()\n"
-     "\t\treturn nil, ErrClosed\n"
-     "\t}\n"
-     "\ts := newStream(c, c.nextID, addr, true)\n"
-     "\tc.nextID += 2\n"
-     "\tc.streams[s.id] = s\n"
-     "\tc.mu.Unlock()",
-     "func (c *Conn) sendBufferLimit() int {\n"
-     "\tif c.cfg.SendBufferFunc != nil {\n"
-     "\t\tif n := c.cfg.SendBufferFunc(int(c.streamCount.Load())); n > 0 {\n"
-     "\t\t\treturn n\n"
-     "\t\t}\n"
-     "\t}\n"
-     "\treturn c.cfg.SendBuffer\n"
-     "}\n\n"
-     "func (c *Conn) Open(addr string) (*Stream, error) {\n"
-     "\tif len(addr) > 255 {\n"
-     "\t\treturn nil, errors.New(\"stream: address too long\")\n"
-     "\t}\n"
-     "\tc.mu.Lock()\n"
-     "\tif c.closed {\n"
-     "\t\tc.mu.Unlock()\n"
-     "\t\treturn nil, ErrClosed\n"
-     "\t}\n"
-     "\ts := newStream(c, c.nextID, addr, true)\n"
-     "\tc.nextID += 2\n"
-     "\tc.streams[s.id] = s\n"
-     "\tc.streamCount.Store(int32(len(c.streams)))\n"
-     "\tc.mu.Unlock()"),
-    ("\tif pn > c.largestRecv || c.largestAt.IsZero() {\n"
-     "\t\tif !c.largestAt.IsZero() && pn != c.largestRecv+1 {\n"
-     "\t\t\tc.ackNow = true // a gap: tell the sender at once\n"
-     "\t\t\t// and again once enough later packets are in for its rule to\n"
-     "\t\t\t// take the missing one for lost, as TCP's duplicate ACKs do\n"
-     "\t\t\tif m := c.largestRecv + 1; pn < m+packetThresh {\n"
-     "\t\t\t\tc.gapAckAt = m + packetThresh\n"
-     "\t\t\t}\n"
-     "\t\t} else if c.gapAckAt != 0 && pn >= c.gapAckAt {\n"
-     "\t\t\tc.ackNow = true\n"
-     "\t\t\tc.gapAckAt = 0\n"
-     "\t\t}\n"
-     "\t\tc.largestRecv, c.largestAt = pn, now\n"
-     "\t} else if eliciting {\n"
-     "\t\tc.ackNow = true // late or repeated: the sender may be retransmitting already\n"
-     "\t}",
-     "\tif pn > c.largestRecv || c.largestAt.IsZero() {\n"
-     "\t\tif !c.largestAt.IsZero() && pn != c.largestRecv+1 {\n"
-     "\t\t\tc.wantGapAck(now, false)\n"
-     "\t\t\tif m := c.largestRecv + 1; pn < m+packetThresh {\n"
-     "\t\t\t\tc.gapAckAt = m + packetThresh\n"
-     "\t\t\t}\n"
-     "\t\t} else if c.gapAckAt != 0 && pn >= c.gapAckAt {\n"
-     "\t\t\tc.wantGapAck(now, false)\n"
-     "\t\t\tc.gapAckAt = 0\n"
-     "\t\t}\n"
-     "\t\tc.largestRecv, c.largestAt = pn, now\n"
-     "\t} else {\n"
-     "\t\treordered := !dup && !c.inTailDecode && pn < c.largestRecv\n"
-     "\t\tif reordered {\n"
-     "\t\t\tc.lastReorderAt = now\n"
-     "\t\t}\n"
-     "\t\tif eliciting {\n"
-     "\t\t\tc.wantGapAck(now, reordered)\n"
-     "\t\t}\n"
-     "\t}"),
-    ("func (c *Conn) stream(id uint64) *Stream {",
-     "func (c *Conn) wantGapAck(now time.Time, reordered bool) {\n"
-     "\tif !reordered && (c.lastReorderAt.IsZero() || now.Sub(c.lastReorderAt) >= time.Second) {\n"
-     "\t\tc.ackNow = true\n"
-     "\t\treturn\n"
-     "\t}\n"
-     "\tgapMin := min(max(c.ackDelay/2, time.Millisecond), 2*time.Millisecond)\n"
-     "\tif c.lastAckAt.IsZero() || now.Sub(c.lastAckAt) >= gapMin || c.elicitedNoAk+1 >= max(2, c.ackThresh/2) {\n"
-     "\t\tc.ackNow = true\n"
-     "\t\treturn\n"
-     "\t}\n"
-     "\tdue := c.lastAckAt.Add(gapMin)\n"
-     "\tif c.ackDue.IsZero() || due.Before(c.ackDue) {\n"
-     "\t\tc.ackDue = due\n"
-     "\t}\n"
-     "}\n\n"
-     "func (c *Conn) stream(id uint64) *Stream {"),
-    ("\ts := newStream(c, id, \"\", false)\n\tc.streams[id] = s\n\treturn s",
-     "\ts := newStream(c, id, \"\", false)\n\tc.streams[id] = s\n\tc.streamCount.Store(int32(len(c.streams)))\n\treturn s"),
-    ("\tif n := c.reo.acked(f.ranges, now); n > 0 {\n"
-     "\t\tc.spurious += uint64(n)\n"
-     "\t\tc.note(\"%d packet(s) found lost were acknowledged after all: reordering; loss after 9/8 RTT + %d/4 min RTT\", n, c.reo.widen)\n"
-     "\t}",
-     "\tif sp := c.reo.ackedRecords(f.ranges, now); len(sp) > 0 {\n"
-     "\t\tfor _, rec := range sp {\n"
-     "\t\t\tif rec.size > 0 {\n"
-     "\t\t\t\tc.cc.unrecordLoss(rec.phase, rec.size)\n"
-     "\t\t\t\tif c.lostBytes >= uint64(rec.size) {\n"
-     "\t\t\t\t\tc.lostBytes -= uint64(rec.size)\n"
-     "\t\t\t\t}\n"
-     "\t\t\t}\n"
-     "\t\t\tif !rec.copied {\n"
-     "\t\t\t\tc.tailOnSpurious()\n"
-     "\t\t\t}\n"
-     "\t\t}\n"
-     "\t\tc.spurious += uint64(len(sp))\n"
-     "\t\tc.note(\"%d packet(s) found lost were acknowledged after all: reordering; loss after 9/8 RTT + %d/4 min RTT\", len(sp), c.reo.widen)\n"
-     "\t}"),
-    ("\t\tif !p.copied {\n\t\t\tc.tailOnFate(p.gapSeen || p.rebuilt) // lost on the way, whether rebuilt or not\n\t\t}",
-     "\t\tif !p.copied {\n\t\t\tc.tailOnFate((p.gapSeen && !p.repairedAt.IsZero()) || p.rebuilt)\n\t\t}"),
-    ("\t\t\tc.reo.declared(p.pn, !p.repairedAt.IsZero())",
-     "\t\t\tc.reo.declaredMeta(p.pn, !p.repairedAt.IsZero(), p.phase, p.size, p.copied)"),
-    ("\tif hasAck {\n\t\tc.ackNow, c.ackDue, c.elicitedNoAk = false, time.Time{}, 0\n\t\tc.rebuiltSent()",
-     "\tif hasAck {\n\t\tc.ackNow, c.ackDue, c.elicitedNoAk = false, time.Time{}, 0\n\t\tc.lastAckAt = now\n\t\tc.rebuiltSent()"),
-    ("\t\tif done {\n\t\t\tc.connConsumedBase += consumed\n\t\t\tdelete(c.streams, id)",
-     "\t\tif done {\n\t\t\tc.connConsumedBase += consumed\n\t\t\tdelete(c.streams, id)\n\t\t\tc.streamCount.Store(int32(len(c.streams)))"),
+patch('internal/stream/resume.go', [
+    ('\t\t\treturn\n\t\t}\n\t\tc.cc.jump(cr.hint, c.minRTT)\n\t\tcr.state, cr.until, cr.jumpedAt, cr.outcome = crUnvalidated, now.Add(c.minRTT), now, "jumped"\n\tcase crUnvalidated:\n',
+     '\t\t\treturn\n\t\t}\n\t\tif initRate := float64(c.cc.initCwnd) / c.minRTT.Seconds(); crRetreatShare*cr.hint.Bandwidth <= initRate {\n\t\t\tcr.state, cr.outcome = crDone, "not used: remembered rate below initial window"\n\t\t\treturn\n\t\t}\n\t\tc.cc.jump(cr.hint, c.minRTT, now)\n\t\tcr.state, cr.until, cr.jumpedAt, cr.outcome = crUnvalidated, now.Add(c.minRTT), now, "jumped"\n\tcase crUnvalidated:\n'),
+    ('\t\tcr.outcome = "retreated"\n\t} else {\n\t\tc.cc.resumeStartup(cr.hint.Bandwidth)\n\t\tcr.outcome = "validated"\n',
+     '\t\tcr.outcome = "retreated"\n\t} else {\n\t\t// Soft-gain Startup convergence: pass the remembered bandwidth so BBR\n\t\t// tapers Startup to cssGain/cwndGain=2 near crCeiling*hint without\n\t\t// hard-setting filled=true (allowing halved/quartered CGNAT memories\n\t\t// to continue exponential probing up to the true bottleneck).\n\t\tc.cc.resumeStartup(cr.hint.Bandwidth)\n\t\tcr.outcome = "validated"\n'),
+    ('// jump starts the controller at half the remembered rate, its random loss\n// made up for, pacing at that rate (gain 1) for the unvalidated round trip.\nfunc (b *bbr) jump(r Resume, rtt time.Duration) {\n\tb.bw.update(b.round, crRetreatShare*r.Bandwidth)\n\tif b.minRTT == 0 || rtt < b.minRTT {\n\t\tb.minRTT = rtt\n\t}\n\tif r.Loss > 0 && b.fateRuns == 0 {\n',
+     '// jump starts the controller at half the remembered rate, its random loss\n// made up for, pacing at that rate (gain 1) for the unvalidated round trip.\nfunc (b *bbr) jump(r Resume, rtt time.Duration, now time.Time) {\n\tb.bw.update(b.round, crRetreatShare*r.Bandwidth)\n\tif b.minRTT == 0 || rtt < b.minRTT {\n\t\tb.minRTT, b.minAt = rtt, now\n\t} else if b.minAt.IsZero() {\n\t\tb.minAt = now\n\t}\n\tif r.Loss > 0 && b.fateRuns == 0 {\n'),
 ])
 
-patch("internal/stream/stream.go", [
-    ("\tfor len(p) > 0 {\n"
-     "\t\tfor s.err == nil && !s.writeClosed && s.sendQ.len() >= s.c.cfg.SendBuffer {\n"
-     "\t\t\ts.cond.Wait()\n"
-     "\t\t}\n"
-     "\t\tif s.err != nil {\n"
-     "\t\t\treturn n, s.err\n"
-     "\t\t}\n"
-     "\t\tif s.writeClosed {\n"
-     "\t\t\treturn n, net.ErrClosed\n"
-     "\t\t}\n"
-     "\t\ttake := s.c.cfg.SendBuffer - s.sendQ.len()\n"
-     "\t\tif take > len(p) {\n"
-     "\t\t\ttake = len(p)\n"
-     "\t\t}",
-     "\tfor len(p) > 0 {\n"
-     "\t\tlimit := s.c.sendBufferLimit()\n"
-     "\t\tfor s.err == nil && !s.writeClosed && s.sendQ.len() >= limit {\n"
-     "\t\t\ts.cond.Wait()\n"
-     "\t\t\tlimit = s.c.sendBufferLimit()\n"
-     "\t\t}\n"
-     "\t\tif s.err != nil {\n"
-     "\t\t\treturn n, s.err\n"
-     "\t\t}\n"
-     "\t\tif s.writeClosed {\n"
-     "\t\t\treturn n, net.ErrClosed\n"
-     "\t\t}\n"
-     "\t\ttake := limit - s.sendQ.len()\n"
-     "\t\tif take <= 0 {\n"
-     "\t\t\tcontinue\n"
-     "\t\t}\n"
-     "\t\tif take > len(p) {\n"
-     "\t\t\ttake = len(p)\n"
-     "\t\t}"),
+patch('internal/stream/conn.go', [
+    ("\t// end's windows.)\n\tSendBuffer int\n\t// MaxAckDelay is how long a receiver may hold an acknowledgement back.\n\tMaxAckDelay time.Duration\n",
+     "\t// end's windows.)\n\tSendBuffer int\n\t// SendBufferFunc, when set, dynamically computes the per-stream send buffer\n\t// limit from the connection's active stream count (e.g., to stay within low\n\t// GOMEMLIMIT budgets under high concurrency).\n\tSendBufferFunc func(activeStreams int) int\n\t// MaxAckDelay is how long a receiver may hold an acknowledgement back.\n\tMaxAckDelay time.Duration\n"),
+    ("\taccept chan *Stream\n\n\tmu      sync.Mutex // guards streams, nextID, closed\n\tstreams map[uint64]*Stream\n\tnextID  uint64\n\tclosed  bool\n\n\t// Everything below belongs to the connection's goroutine.\n",
+     "\taccept chan *Stream\n\n\tmu          sync.Mutex // guards streams, nextID, closed\n\tstreams     map[uint64]*Stream\n\tstreamCount atomic.Int32\n\tnextID      uint64\n\tclosed      bool\n\n\t// Everything below belongs to the connection's goroutine.\n"),
+    ('func (c *Conn) Done() <-chan struct{} { return c.done }\n\n// Open starts a stream to addr (the far end connects there). Data written to it\n// goes out at once, in the same packet as the request when it is there in time:\n',
+     'func (c *Conn) Done() <-chan struct{} { return c.done }\n\nfunc (c *Conn) sendBufferLimit() int {\n\tif c.cfg.SendBufferFunc != nil {\n\t\tif n := c.cfg.SendBufferFunc(int(c.streamCount.Load())); n > 0 {\n\t\t\treturn n\n\t\t}\n\t}\n\treturn c.cfg.SendBuffer\n}\n\n// Open starts a stream to addr (the far end connects there). Data written to it\n// goes out at once, in the same packet as the request when it is there in time:\n'),
+    ('\tc.nextID += 2\n\tc.streams[s.id] = s\n\tc.mu.Unlock()\n\tc.signal()\n',
+     '\tc.nextID += 2\n\tc.streams[s.id] = s\n\tc.streamCount.Store(int32(len(c.streams)))\n\tc.mu.Unlock()\n\tc.signal()\n'),
+    ('\ts := newStream(c, id, "", false)\n\tc.streams[id] = s\n\treturn s\n}\n',
+     '\ts := newStream(c, id, "", false)\n\tc.streams[id] = s\n\tc.streamCount.Store(int32(len(c.streams)))\n\treturn s\n}\n'),
+    ('\t\t\tc.connConsumedBase += consumed\n\t\t\tdelete(c.streams, id)\n\t\t\tif !s.local {\n\t\t\t\tc.closedPeer[id] = time.Now()\n',
+     '\t\t\tc.connConsumedBase += consumed\n\t\t\tdelete(c.streams, id)\n\t\t\tc.streamCount.Store(int32(len(c.streams)))\n\t\t\tif !s.local {\n\t\t\t\tc.closedPeer[id] = time.Now()\n'),
 ])
 
-patch("internal/stream/resume.go", [
-    ("\t\tif c.minRTT < lo || c.minRTT > hi {\n"
-     "\t\t\tcr.state, cr.outcome = crDone, \"not used: the round trip differs\"\n"
-     "\t\t\treturn\n"
-     "\t\t}\n"
-     "\t\tc.cc.jump(cr.hint, c.minRTT)",
-     "\t\tif c.minRTT < lo || c.minRTT > hi {\n"
-     "\t\t\tcr.state, cr.outcome = crDone, \"not used: the round trip differs\"\n"
-     "\t\t\treturn\n"
-     "\t\t}\n"
-     "\t\tif initRate := float64(c.cc.initCwnd) / c.minRTT.Seconds(); crRetreatShare*cr.hint.Bandwidth <= initRate {\n"
-     "\t\t\tcr.state, cr.outcome = crDone, \"not used: remembered rate below initial window\"\n"
-     "\t\t\treturn\n"
-     "\t\t}\n"
-     "\t\tc.cc.jump(cr.hint, c.minRTT, now)"),
-    ("\t} else {\n\t\tc.cc.resumeStartup(cr.hint.Bandwidth)\n\t\tcr.outcome = \"validated\"\n\t}",
-     "\t} else {\n\t\tc.cc.resumeStartup(0)\n\t\tcr.outcome = \"validated\"\n\t}"),
-    ("func (b *bbr) jump(r Resume, rtt time.Duration) {\n"
-     "\tb.bw.update(b.round, crRetreatShare*r.Bandwidth)\n"
-     "\tif b.minRTT == 0 || rtt < b.minRTT {\n"
-     "\t\tb.minRTT = rtt\n"
-     "\t}",
-     "func (b *bbr) jump(r Resume, rtt time.Duration, now time.Time) {\n"
-     "\tb.bw.update(b.round, crRetreatShare*r.Bandwidth)\n"
-     "\tif b.minRTT == 0 || rtt < b.minRTT {\n"
-     "\t\tb.minRTT, b.minAt = rtt, now\n"
-     "\t} else if b.minAt.IsZero() {\n"
-     "\t\tb.minAt = now\n"
-     "\t}"),
+patch('internal/stream/stream.go', [
+    ('\tdefer s.mu.Unlock()\n\tfor len(p) > 0 {\n\t\tfor s.err == nil && !s.writeClosed && s.sendQ.len() >= s.c.cfg.SendBuffer {\n\t\t\ts.cond.Wait()\n\t\t}\n\t\tif s.err != nil {\n',
+     '\tdefer s.mu.Unlock()\n\tfor len(p) > 0 {\n\t\tlimit := s.c.sendBufferLimit()\n\t\tfor s.err == nil && !s.writeClosed && s.sendQ.len() >= limit {\n\t\t\ts.cond.Wait()\n\t\t\tlimit = s.c.sendBufferLimit()\n\t\t}\n\t\tif s.err != nil {\n'),
+    ('\t\t\treturn n, net.ErrClosed\n\t\t}\n\t\ttake := s.c.cfg.SendBuffer - s.sendQ.len()\n\t\tif take > len(p) {\n\t\t\ttake = len(p)\n',
+     '\t\t\treturn n, net.ErrClosed\n\t\t}\n\t\ttake := limit - s.sendQ.len()\n\t\tif take <= 0 {\n\t\t\tcontinue\n\t\t}\n\t\tif take > len(p) {\n\t\t\ttake = len(p)\n'),
 ])
 
-patch("relay/pathmemory.go", [
-    ("const (\n\tpathMemoryLife = time.Hour // a path's rate is not trusted longer than this\n\tpathMemoryMax  = 4096 * 3  // three widths of up to 4096 clients\n)",
-     "const (\n\tpathMemoryLife  = time.Hour\n\tpathMemoryMax   = 4096 * 3\n\tpathMemoryMinBw = 512 << 10\n)"),
-    ("func (s *Server) rememberPath(key *serverKey, a netip.Addr, st rstream.Stats, now time.Time) {\n"
-     "\tif !st.Filled || st.Bandwidth <= 0 || st.MinRTT <= 0 {\n"
-     "\t\treturn\n"
-     "\t}\n"
-     "\tkeys := pathKeys(key, a)\n"
-     "\ts.streamMu.Lock()\n"
-     "\tdefer s.streamMu.Unlock()\n"
-     "\tif s.pathMem == nil {\n"
-     "\t\ts.pathMem = make(map[pathKey]pathMemory)\n"
-     "\t}\n"
-     "\tfor _, k := range keys {\n"
-     "\t\tif _, ok := s.pathMem[k]; !ok && len(s.pathMem) >= pathMemoryMax {\n"
-     "\t\t\tfor old, m := range s.pathMem { // full: drop what is past trusting, or one at random\n"
-     "\t\t\t\tif now.Sub(m.at) > pathMemoryLife || len(s.pathMem) >= pathMemoryMax {\n"
-     "\t\t\t\t\tdelete(s.pathMem, old)\n"
-     "\t\t\t\t}\n"
-     "\t\t\t\tif len(s.pathMem) < pathMemoryMax {\n"
-     "\t\t\t\t\tbreak\n"
-     "\t\t\t\t}\n"
-     "\t\t\t}\n"
-     "\t\t}\n"
-     "\t\ts.pathMem[k] = pathMemory{rstream.Resume{Bandwidth: st.Bandwidth, MinRTT: st.MinRTT, Loss: max(st.Loss, 0), Seen: st.PacketLoss}, now}\n"
-     "\t}\n"
-     "}",
-     "func (s *Server) rememberPath(key *serverKey, a netip.Addr, st rstream.Stats, now time.Time) {\n"
-     "\tif !st.Filled || st.Bandwidth < pathMemoryMinBw || st.MinRTT <= 0 {\n"
-     "\t\treturn\n"
-     "\t}\n"
-     "\tkeys := pathKeys(key, a)\n"
-     "\ts.streamMu.Lock()\n"
-     "\tdefer s.streamMu.Unlock()\n"
-     "\tif s.pathMem == nil {\n"
-     "\t\ts.pathMem = make(map[pathKey]pathMemory)\n"
-     "\t}\n"
-     "\tfor i, k := range keys {\n"
-     "\t\tif prev, ok := s.pathMem[k]; ok {\n"
-     "\t\t\tif i > 0 && now.Sub(prev.at) <= pathMemoryLife && st.Bandwidth < prev.r.Bandwidth {\n"
-     "\t\t\t\tcontinue\n"
-     "\t\t\t}\n"
-     "\t\t} else if len(s.pathMem) >= pathMemoryMax {\n"
-     "\t\t\tfor old, m := range s.pathMem {\n"
-     "\t\t\t\tif now.Sub(m.at) > pathMemoryLife || len(s.pathMem) >= pathMemoryMax {\n"
-     "\t\t\t\t\tdelete(s.pathMem, old)\n"
-     "\t\t\t\t}\n"
-     "\t\t\t\tif len(s.pathMem) < pathMemoryMax {\n"
-     "\t\t\t\t\tbreak\n"
-     "\t\t\t\t}\n"
-     "\t\t\t}\n"
-     "\t\t}\n"
-     "\t\ts.pathMem[k] = pathMemory{rstream.Resume{Bandwidth: st.Bandwidth, MinRTT: st.MinRTT, Loss: max(st.Loss, 0), Seen: st.PacketLoss}, now}\n"
-     "\t}\n"
-     "}"),
+patch('relay/config.go', [
+    ('\t\treturn fmt.Errorf("relay config: invalid transport %q", c.Transport)\n\t}\n\tif c.Idle < 0 || c.Report < 0 || c.Failover < 0 || c.Autotune < 0 || c.ReorderHold < 0 {\n\t\treturn fmt.Errorf("relay config: durations must not be negative")\n\t}\n\tif c.Workers < 0 || c.Workers > 1024 {\n',
+     '\t\treturn fmt.Errorf("relay config: invalid transport %q", c.Transport)\n\t}\n\tif c.Idle < 0 || c.Report < 0 || c.Failover < 0 || c.Autotune < 0 || c.ReorderHold < 0 || c.PortHopInterval < 0 {\n\t\treturn fmt.Errorf("relay config: durations must not be negative")\n\t}\n\tif c.PortHopLo != 0 || c.PortHopHi != 0 {\n\t\tif c.PortHopLo < 1 || c.PortHopHi > 65535 || c.PortHopHi < c.PortHopLo {\n\t\t\treturn fmt.Errorf("relay config: invalid port-hop range %d-%d", c.PortHopLo, c.PortHopHi)\n\t\t}\n\t}\n\tif c.Workers < 0 || c.Workers > 1024 {\n'),
+    ('\t\treturn fmt.Errorf("relay config: several paths need the UDP transport, not %q", c.Transport)\n\t}\n\tif c.ObfsPrefix != "" && c.ObfsPrefix != "none" && c.ObfsPrefix != "tls" {\n\t\treturn fmt.Errorf("relay config: invalid obfs prefix %q", c.ObfsPrefix)\n\t}\n',
+     '\t\treturn fmt.Errorf("relay config: several paths need the UDP transport, not %q", c.Transport)\n\t}\n\tif c.ObfsPrefix != "" && c.ObfsPrefix != "none" && c.ObfsPrefix != "tls" && c.ObfsPrefix != "quic" && c.ObfsPrefix != "dtls" {\n\t\treturn fmt.Errorf("relay config: invalid obfs prefix %q", c.ObfsPrefix)\n\t}\n'),
 ])
 
-# 3c. relay/streams.go: 按入向 path 绑定流回程 (EncodeStreamOn) + 按活跃流数动态伸缩 SendBuffer
-patch("relay/streams.go", [
-    ("\t\"os\"\n\t\"strings\"",
-     "\t\"os\"\n\t\"runtime/debug\"\n\t\"strings\""),
-    ("type serverStreams struct {\n"
-     "\tconn *rstream.Conn\n"
-     "\tcur  atomic.Pointer[serverSession] // the session the client last sent a stream packet on\n\n"
-     "\t// Used by the connection's goroutine alone, for SendBatch.\n"
-     "\tbatch *batchWriter\n"
-     "\twires [][]byte\n"
-     "\taddrs []*net.UDPAddr\n"
-     "}\n\n"
-     "// onStream hands a stream packet to its client's stream connection, starting\n"
-     "// one for a token not seen before.\n"
-     "func (s *Server) onStream(ctx context.Context, ss *serverSession, ev link.Event) {\n"
-     "\tif !s.cfg.Streams {\n"
-     "\t\treturn\n"
-     "\t}\n"
-     "\tk := streamKey{ss.key, ev.Token}\n"
-     "\ts.streamMu.Lock()\n"
-     "\tst := s.streamConns[k]\n"
-     "\ts.streamMu.Unlock()\n"
-     "\tif st == nil {\n"
-     "\t\tst = s.newServerStreams(ctx, k, ss, ev.Token)\n"
-     "\t}\n"
-     "\tst.cur.Store(ss)\n"
-     "\tst.conn.Receive(ev.Data)\n"
-     "}\n\n"
-     "// newServerStreams starts the stream connection for a token not seen before\n"
-     "// (or returns the one another packet just started).\n"
-     "func (s *Server) newServerStreams(ctx context.Context, k streamKey, ss *serverSession, token uint32) *serverStreams {\n"
-     "\tvar addr netip.Addr\n"
-     "\tif peer, _ := ss.snapshot(); peer != nil {\n"
-     "\t\taddr = peer.AddrPort().Addr().Unmap()\n"
-     "\t}\n"
-     "\tresume, level := s.recallPath(ss.key, addr, time.Now())\n"
-     "\ts.streamMu.Lock()\n"
-     "\tdefer s.streamMu.Unlock()\n"
-     "\tst := s.streamConns[k]\n"
-     "\tif st == nil {\n"
-     "\t\tif s.streamConns == nil {\n"
-     "\t\t\ts.streamConns = make(map[streamKey]*serverStreams)\n"
-     "\t\t}\n"
-     "\t\tst = &serverStreams{batch: newBatchWriter(s.conn)}\n"
-     "\t\tst.cur.Store(ss)\n"
-     "\t\tvar sendBatch func([][]byte) error\n"
-     "\t\tif st.batch != nil {\n"
-     "\t\t\tsendBatch = func(pkts [][]byte) error { return s.sendStreamBatch(st, token, pkts) }\n"
-     "\t\t}\n"
-     "\t\tst.conn = rstream.New(rstream.Config{\n"
-     "\t\t\tClient:      false,\n"
-     "\t\t\tSend:        func(p []byte) error { return s.sendStream(st, token, p) },\n"
-     "\t\t\tSendBatch:   sendBatch,\n"
-     "\t\t\tMaxPacket:   func() int { return st.cur.Load().link.MaxStreamPayload() },\n"
-     "\t\t\tInitialRTT:  ss.link.MinRTT(),\n"
-     "\t\t\tIdleTimeout: streamIdle,\n"
-     "\t\t\tTailRepair:  !s.cfg.NoTailRepair,\n"
-     "\t\t\tResume:      resume,\n"
-     "\t\t\tLogf:        s.cfg.logf,\n"
-     "\t\t})\n"
-     "\t\ts.streamConns[k] = st\n"
-     "\t\tgo s.acceptStreams(ctx, k, st)\n"
-     "\t\tgo s.watchPath(ss.key, addr, level, st.conn)\n"
-     "\t\ttraceStream(s.cfg.logf, fmt.Sprintf(\"to %v\", addr), st.conn)\n"
-     "\t}\n"
-     "\treturn st\n"
-     "}\n\n"
-     "func (s *Server) sendStream(st *serverStreams, token uint32, p []byte) error {\n"
-     "\tss := st.cur.Load()\n"
-     "\tw, err := ss.link.EncodeStream(token, p)\n"
-     "\tif err != nil {\n"
-     "\t\treturn err\n"
-     "\t}\n"
-     "\tss.touch(0, nil)\n"
-     "\tpeer, _ := ss.snapshot()\n"
-     "\t_, err = s.writeTo(ss, w, peer)\n"
-     "\treturn err\n"
-     "}\n\n"
-     "// sendStreamBatch seals stream packets and sends them in one system call.\n"
-     "func (s *Server) sendStreamBatch(st *serverStreams, token uint32, pkts [][]byte) error {\n"
-     "\tss := st.cur.Load()\n"
-     "\tss.touch(0, nil)\n"
-     "\tpeer, _ := ss.snapshot()\n"
-     "\tst.wires, st.addrs = st.wires[:0], st.addrs[:0]\n"
-     "\tvar firstErr error\n"
-     "\tfor _, p := range pkts {\n"
-     "\t\tw, err := ss.link.EncodeStream(token, p)",
-     "type serverStreams struct {\n"
-     "\tconn     *rstream.Conn\n"
-     "\tcur      atomic.Pointer[serverSession]\n"
-     "\tlastPath atomic.Uint32\n"
-     "\thasPath  atomic.Bool\n"
-     "\tbatch    *batchWriter\n"
-     "\twires    [][]byte\n"
-     "\taddrs    []*net.UDPAddr\n"
-     "}\n\n"
-     "func serverSendBuffer(memLimit int64, activeStreams int) int {\n"
-     "\tif memLimit > 0 && memLimit <= 256<<20 {\n"
-     "\t\tswitch {\n"
-     "\t\tcase activeStreams <= 2:\n"
-     "\t\t\treturn 4 << 20\n"
-     "\t\tcase activeStreams <= 4:\n"
-     "\t\t\treturn 2 << 20\n"
-     "\t\tdefault:\n"
-     "\t\t\treturn 1 << 20\n"
-     "\t\t}\n"
-     "\t}\n"
-     "\tif activeStreams <= 4 {\n"
-     "\t\treturn 6 << 20\n"
-     "\t}\n"
-     "\treturn 4 << 20\n"
-     "}\n\n"
-     "func (s *Server) onStream(ctx context.Context, ss *serverSession, ev link.Event, path uint8) {\n"
-     "\tif !s.cfg.Streams {\n"
-     "\t\treturn\n"
-     "\t}\n"
-     "\tk := streamKey{ss.key, ev.Token}\n"
-     "\ts.streamMu.Lock()\n"
-     "\tst := s.streamConns[k]\n"
-     "\ts.streamMu.Unlock()\n"
-     "\tif st == nil {\n"
-     "\t\tst = s.newServerStreams(ctx, k, ss, ev.Token, path)\n"
-     "\t}\n"
-     "\tst.cur.Store(ss)\n"
-     "\tst.lastPath.Store(uint32(path))\n"
-     "\tst.hasPath.Store(true)\n"
-     "\tst.conn.Receive(ev.Data)\n"
-     "}\n\n"
-     "func (s *Server) newServerStreams(ctx context.Context, k streamKey, ss *serverSession, token uint32, path uint8) *serverStreams {\n"
-     "\tvar addr netip.Addr\n"
-     "\tif peer, _ := ss.snapshot(); peer != nil {\n"
-     "\t\taddr = peer.AddrPort().Addr().Unmap()\n"
-     "\t}\n"
-     "\tresume, level := s.recallPath(ss.key, addr, time.Now())\n"
-     "\ts.streamMu.Lock()\n"
-     "\tdefer s.streamMu.Unlock()\n"
-     "\tst := s.streamConns[k]\n"
-     "\tif st == nil {\n"
-     "\t\tif s.streamConns == nil {\n"
-     "\t\t\ts.streamConns = make(map[streamKey]*serverStreams)\n"
-     "\t\t}\n"
-     "\t\tst = &serverStreams{batch: newBatchWriter(s.conn)}\n"
-     "\t\tst.cur.Store(ss)\n"
-     "\t\tst.lastPath.Store(uint32(path))\n"
-     "\t\tst.hasPath.Store(true)\n"
-     "\t\tvar sendBatch func([][]byte) error\n"
-     "\t\tif st.batch != nil {\n"
-     "\t\t\tsendBatch = func(pkts [][]byte) error { return s.sendStreamBatch(st, token, pkts) }\n"
-     "\t\t}\n"
-     "\t\tmemLimit := debug.SetMemoryLimit(-1)\n"
-     "\t\tsendBufFn := func(connStreams int) int {\n"
-     "\t\t\tn := max(connStreams, int(s.activeStreams.Load()))\n"
-     "\t\t\tif n < 1 { n = 1 }\n"
-     "\t\t\treturn serverSendBuffer(memLimit, n)\n"
-     "\t\t}\n"
-     "\t\tst.conn = rstream.New(rstream.Config{\n"
-     "\t\t\tClient:         false,\n"
-     "\t\t\tSend:           func(p []byte) error { return s.sendStream(st, token, p) },\n"
-     "\t\t\tSendBatch:      sendBatch,\n"
-     "\t\t\tMaxPacket:      func() int { return st.cur.Load().link.MaxStreamPayload() },\n"
-     "\t\t\tSendBuffer:     sendBufFn(1),\n"
-     "\t\t\tSendBufferFunc: sendBufFn,\n"
-     "\t\t\tInitialRTT:     ss.link.MinRTT(),\n"
-     "\t\t\tIdleTimeout:    streamIdle,\n"
-     "\t\t\tTailRepair:     !s.cfg.NoTailRepair,\n"
-     "\t\t\tResume:         resume,\n"
-     "\t\t\tLogf:           s.cfg.logf,\n"
-     "\t\t})\n"
-     "\t\ts.streamConns[k] = st\n"
-     "\t\tgo s.acceptStreams(ctx, k, st)\n"
-     "\t\tgo s.watchPath(ss.key, addr, level, st.conn)\n"
-     "\t\ttraceStream(s.cfg.logf, fmt.Sprintf(\"to %v\", addr), st.conn)\n"
-     "\t}\n"
-     "\treturn st\n"
-     "}\n\n"
-     "func encodeServerStream(ss *serverSession, st *serverStreams, token uint32, p []byte) ([]byte, error) {\n"
-     "\tif st.hasPath.Load() {\n"
-     "\t\tif path := uint8(st.lastPath.Load()); path == 0 || ss.pathAddr(path) != nil {\n"
-     "\t\t\treturn ss.link.EncodeStreamOn(path, token, p)\n"
-     "\t\t}\n"
-     "\t}\n"
-     "\treturn ss.link.EncodeStream(token, p)\n"
-     "}\n\n"
-     "func (s *Server) sendStream(st *serverStreams, token uint32, p []byte) error {\n"
-     "\tss := st.cur.Load()\n"
-     "\tw, err := encodeServerStream(ss, st, token, p)\n"
-     "\tif err != nil {\n"
-     "\t\treturn err\n"
-     "\t}\n"
-     "\tss.touch(0, nil)\n"
-     "\tpeer, _ := ss.snapshot()\n"
-     "\t_, err = s.writeTo(ss, w, peer)\n"
-     "\treturn err\n"
-     "}\n\n"
-     "func (s *Server) sendStreamBatch(st *serverStreams, token uint32, pkts [][]byte) error {\n"
-     "\tss := st.cur.Load()\n"
-     "\tss.touch(0, nil)\n"
-     "\tpeer, _ := ss.snapshot()\n"
-     "\tst.wires, st.addrs = st.wires[:0], st.addrs[:0]\n"
-     "\tvar firstErr error\n"
-     "\tfor _, p := range pkts {\n"
-     "\t\tw, err := encodeServerStream(ss, st, token, p)"),
-    ("\t\tgo s.serveStream(ctx, str)",
-     "\t\ts.activeStreams.Add(1)\n\t\tgo func() {\n\t\t\tdefer s.activeStreams.Add(-1)\n\t\t\ts.serveStream(ctx, str)\n\t\t}()"),
+patch('relay/obfswire.go', [
+    ('// obfsMode maps Config.ObfsPrefix to an obfs.Mode.\nfunc (c Config) obfsMode() obfs.Mode {\n\tif c.ObfsPrefix == "tls" {\n\t\treturn obfs.ModeTLS\n\t}\n\treturn obfs.ModePlain\n}\n\n',
+     '// obfsMode maps Config.ObfsPrefix to an obfs.Mode.\nfunc (c Config) obfsMode() obfs.Mode {\n\tswitch c.ObfsPrefix {\n\tcase "tls":\n\t\treturn obfs.ModeTLS\n\tcase "quic":\n\t\treturn obfs.ModeQUIC\n\tcase "dtls":\n\t\treturn obfs.ModeDTLS\n\tdefault:\n\t\treturn obfs.ModePlain\n\t}\n}\n\n'),
 ])
 
-# 4. relay/masquerade.go + relay/stream.go + streamconn/streamconn.go + cmd/tsubasa-tun/main.go:
-#    TCP/TLS 主动探测伪装 (-tcp-masquerade) 与 HTTP/1.1 ALPN 支持
-(root / "relay/masquerade.go").write_text('''// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-
-package relay
-
-import (
-\t"context"
-\t"io"
-\t"log"
-\t"net"
-\t"net/http"
-\t"net/http/httputil"
-\t"net/url"
-\t"sync"
-\t"time"
-)
-
-type prefixConn struct {
-\tnet.Conn
-\tpre  []byte
-\tdone chan struct{}
-\tonce sync.Once
-}
-
-func (c *prefixConn) Read(p []byte) (int, error) {
-\tif len(c.pre) > 0 {
-\t\tn := copy(p, c.pre)
-\t\tc.pre = c.pre[n:]
-\t\treturn n, nil
-\t}
-\treturn c.Conn.Read(p)
-}
-
-func (c *prefixConn) Close() error {
-\tc.once.Do(func() { close(c.done) })
-\treturn c.Conn.Close()
-}
-
-type singleConnListener struct {
-\tmu   sync.Mutex
-\tconn net.Conn
-\tdone <-chan struct{}
-\tctx  context.Context
-\taddr net.Addr
-}
-
-func (l *singleConnListener) Accept() (net.Conn, error) {
-\tl.mu.Lock()
-\tc := l.conn
-\tl.conn = nil
-\tl.mu.Unlock()
-\tif c != nil {
-\t\treturn c, nil
-\t}
-\tselect {
-\tcase <-l.done:
-\tcase <-l.ctx.Done():
-\t}
-\treturn nil, net.ErrClosed
-}
-
-func (l *singleConnListener) Close() error   { return nil }
-func (l *singleConnListener) Addr() net.Addr { return l.addr }
-
-var (
-\tmasqCacheMu sync.Mutex
-\tmasqProxies = make(map[string]*httputil.ReverseProxy)
-)
-
-func getMasqueradeProxy(rawURL string) *httputil.ReverseProxy {
-\tmasqCacheMu.Lock()
-\tdefer masqCacheMu.Unlock()
-\tif p, ok := masqProxies[rawURL]; ok {
-\t\treturn p
-\t}
-\ttarget, err := url.Parse(rawURL)
-\tif err != nil || target.Scheme == "" || target.Host == "" {
-\t\treturn nil
-\t}
-\trp := &httputil.ReverseProxy{
-\t\tRewrite: func(pr *httputil.ProxyRequest) {
-\t\t\tpr.SetURL(target)
-\t\t\tpr.Out.Host = target.Host
-\t\t},
-\t\tTransport: &http.Transport{
-\t\t\tProxy:                 http.ProxyFromEnvironment,
-\t\t\tDialContext:           (&net.Dialer{Timeout: 8 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
-\t\t\tTLSHandshakeTimeout:   8 * time.Second,
-\t\t\tResponseHeaderTimeout: 10 * time.Second,
-\t\t\tMaxIdleConns:          16,
-\t\t\tIdleConnTimeout:       30 * time.Second,
-\t\t},
-\t\tErrorLog: log.New(io.Discard, "", 0),
-\t}
-\tmasqProxies[rawURL] = rp
-\treturn rp
-}
-
-func (s *StreamServer) serveMasquerade(ctx context.Context, conn net.Conn, pre []byte) {
-\tproxy := getMasqueradeProxy(s.cfg.TCPMasquerade)
-\tif proxy == nil {
-\t\treturn
-\t}
-\t_ = conn.SetDeadline(time.Time{})
-\tdone := make(chan struct{})
-\tpc := &prefixConn{Conn: conn, pre: pre, done: done}
-\tln := &singleConnListener{conn: pc, done: done, ctx: ctx, addr: conn.LocalAddr()}
-\tsrv := &http.Server{
-\t\tHandler:           proxy,
-\t\tReadHeaderTimeout: 10 * time.Second,
-\t\tIdleTimeout:       15 * time.Second,
-\t\tErrorLog:          log.New(io.Discard, "", 0),
-\t}
-\t_ = srv.Serve(ln)
-}
-''')
-
-patch("relay/stream.go", [
-    ('\t"crypto/tls"\n\t"errors"\n\t"fmt"',
-     '\t"crypto/tls"\n\t"encoding/binary"\n\t"errors"\n\t"fmt"\n\t"io"'),
-    ('func (s *StreamServer) serve(ctx context.Context, conn net.Conn) {\n\tdefer conn.Close()',
-     'func tuneStreamConn(conn net.Conn) {\n'
-     '\traw := conn\n'
-     '\tif tc, ok := conn.(*tls.Conn); ok { raw = tc.NetConn() }\n'
-     '\ttc, ok := raw.(*net.TCPConn)\n'
-     '\tif !ok { return }\n'
-     '\t_ = tc.SetNoDelay(true)\n'
-     '\t_ = tc.SetKeepAliveConfig(net.KeepAliveConfig{Enable: true, Idle: 15 * time.Second, Interval: 5 * time.Second, Count: 3})\n'
-     '}\n\n'
-     'func markIPv4ECN(pkt []byte) bool {\n'
-     '\tif len(pkt) < 20 || (pkt[0]>>4) != 4 { return false }\n'
-     '\tecn := pkt[1] & 0x03\n'
-     '\tif ecn == 0 { return false }\n'
-     '\tif ecn == 3 { return true }\n'
-     '\toldWord := uint16(pkt[0])<<8 | uint16(pkt[1])\n'
-     '\tpkt[1] |= 0x03\n'
-     '\tnewWord := uint16(pkt[0])<<8 | uint16(pkt[1])\n'
-     '\toldSum := binary.BigEndian.Uint16(pkt[10:12])\n'
-     '\tsum := uint32(^oldSum) + uint32(^oldWord) + uint32(newWord)\n'
-     '\tfor (sum >> 16) != 0 { sum = (sum & 0xFFFF) + (sum >> 16) }\n'
-     '\tbinary.BigEndian.PutUint16(pkt[10:12], ^uint16(sum))\n'
-     '\treturn true\n'
-     '}\n\n'
-     'func (s *StreamServer) serve(ctx context.Context, conn net.Conn) {\n\tdefer conn.Close()\n\ttuneStreamConn(conn)'),
-    ('\t// Handshake. On any failure we just close — a prober gets nothing back,\n'
-     '\t// exactly like the UDP path.\n'
-     '\tif err := conn.SetDeadline(time.Now().Add(streamHandshakeTimeout)); err != nil {\n'
-     '\t\treturn\n'
-     '\t}\n'
-     '\tbuf := make([]byte, maxDatagram)\n'
-     '\tn, err := sc.ReadMsg(buf)\n'
-     '\tif err != nil {\n'
-     '\t\treturn\n'
-     '\t}\n'
-     '\tresp, sess, key, err := s.keys.accept(s.cfg, buf[:n], -1, conn.RemoteAddr())\n'
-     '\tif err != nil {\n'
-     '\t\tif n, due := s.keys.failed.count(time.Now()); due {\n'
-     '\t\t\ts.cfg.logf("%d stream handshake(s) did not complete, the latest from %v: %v", n, conn.RemoteAddr(), err)\n'
-     '\t\t}\n'
-     '\t\tif resp != nil { // an answer that says why, for a peer that authenticated\n'
-     '\t\t\t_ = sc.WriteMsg(resp)\n'
-     '\t\t}\n'
-     '\t\treturn\n'
-     '\t}',
-     '\t// Handshake with optional HTTP reverse-proxy masquerade for non-tsubasa probes.\n'
-     '\tif err := conn.SetDeadline(time.Now().Add(streamHandshakeTimeout)); err != nil {\n'
-     '\t\treturn\n'
-     '\t}\n'
-     '\tvar hdr [2]byte\n'
-     '\tif _, err := io.ReadFull(conn, hdr[:]); err != nil {\n'
-     '\t\treturn\n'
-     '\t}\n'
-     '\tmsgLen := int(binary.BigEndian.Uint16(hdr[:]))\n'
-     '\tif msgLen < 72 || msgLen > 1024 {\n'
-     '\t\tif s.cfg.TCPMasquerade != "" {\n'
-     '\t\t\ts.serveMasquerade(ctx, conn, hdr[:])\n'
-     '\t\t}\n'
-     '\t\treturn\n'
-     '\t}\n'
-     '\tbuf := make([]byte, maxDatagram)\n'
-     '\tif _, err := io.ReadFull(conn, buf[:msgLen]); err != nil {\n'
-     '\t\treturn\n'
-     '\t}\n'
-     '\tresp, sess, key, err := s.keys.accept(s.cfg, buf[:msgLen], -1, conn.RemoteAddr())\n'
-     '\tif err != nil {\n'
-     '\t\tif n, due := s.keys.failed.count(time.Now()); due {\n'
-     '\t\t\ts.cfg.logf("%d stream handshake(s) did not complete, the latest from %v: %v", n, conn.RemoteAddr(), err)\n'
-     '\t\t}\n'
-     '\t\tif resp != nil {\n'
-     '\t\t\t_ = sc.WriteMsg(resp)\n'
-     '\t\t\treturn\n'
-     '\t\t}\n'
-     '\t\tif s.cfg.TCPMasquerade != "" {\n'
-     '\t\t\tpre := make([]byte, 2+msgLen)\n'
-     '\t\t\tcopy(pre[:2], hdr[:])\n'
-     '\t\t\tcopy(pre[2:], buf[:msgLen])\n'
-     '\t\t\ts.serveMasquerade(ctx, conn, pre)\n'
-     '\t\t}\n'
-     '\t\treturn\n'
-     '\t}'),
-    ('\treplies := make(chan []byte, 256)\n'
-     '\tdone, writerDone := make(chan struct{}), make(chan struct{})\n'
-     '\tpulse := startStreamPulse(s.beat, done, l, sc, func(time.Duration) { _ = sc.Close() })\n'
-     '\tdefer func() {\n'
-     '\t\tclose(done)\n'
-     '\t\t_ = sc.Close()\n'
-     '\t\t<-writerDone\n'
-     '\t\tpulse.wait()\n'
-     '\t}()\n'
-     '\tgo func() {\n'
-     '\t\tdefer close(writerDone)\n'
-     '\t\tfor {\n'
-     '\t\t\tselect {\n'
-     '\t\t\tcase <-done:\n'
-     '\t\t\t\treturn\n'
-     '\t\t\tcase reply := <-replies:\n'
-     '\t\t\t\twires, err := l.Encode(reply)\n'
-     '\t\t\t\tif err != nil {\n'
-     '\t\t\t\t\tcontinue\n'
-     '\t\t\t\t}\n'
-     '\t\t\t\tif err := sc.SetWriteDeadline(time.Now().Add(s.cfg.idle())); err != nil {\n'
-     '\t\t\t\t\t_ = sc.Close()\n'
-     '\t\t\t\t\treturn\n'
-     '\t\t\t\t}\n'
-     '\t\t\t\tfor _, w := range wires {\n'
-     '\t\t\t\t\tif err := sc.WriteMsg(w); err != nil {\n'
-     '\t\t\t\t\t\t_ = sc.Close()\n'
-     '\t\t\t\t\t\treturn\n'
-     '\t\t\t\t\t}\n'
-     '\t\t\t\t}\n'
-     '\t\t\t}\n'
-     '\t\t}\n'
-     '\t}()',
-     '\tconst (\n'
-     '\t\thubReplyQueueCap  = 1024\n'
-     '\t\thubWriteBatchMax  = 48\n'
-     '\t\thubWriteBatchByte = 60 * 1024\n'
-     '\t\thubECNMarkStart   = 128\n'
-     '\t\thubEarlyDropStart = 256\n'
-     '\t)\n'
-     '\treplies := make(chan []byte, hubReplyQueueCap)\n'
-     '\tdone, writerDone := make(chan struct{}), make(chan struct{})\n'
-     '\ts.cfg.logf("stream session %d up from %v", l.ID(), sc.RemoteAddr())\n'
-     '\tpulse := startStreamPulse(s.beat, done, l, sc, func(silent time.Duration) {\n'
-     '\t\ts.cfg.logf("stream session %d silent for %v, closing", l.ID(), silent.Round(time.Millisecond))\n'
-     '\t\t_ = sc.Close()\n'
-     '\t})\n'
-     '\tdefer func() {\n'
-     '\t\tclose(done)\n'
-     '\t\t_ = sc.Close()\n'
-     '\t\t<-writerDone\n'
-     '\t\tpulse.wait()\n'
-     '\t\ts.cfg.logf("stream session %d closed (%v)", l.ID(), sc.RemoteAddr())\n'
-     '\t}()\n'
-     '\tgo func() {\n'
-     '\t\tdefer close(writerDone)\n'
-     '\t\tbatch := make([][]byte, 0, hubWriteBatchMax)\n'
-     '\t\tvar lastDeadline time.Time\n'
-     '\t\tfor {\n'
-     '\t\t\tselect {\n'
-     '\t\t\tcase <-done:\n'
-     '\t\t\t\treturn\n'
-     '\t\t\tcase reply := <-replies:\n'
-     '\t\t\t\tbatch = batch[:0]\n'
-     '\t\t\t\tbatchBytes := 0\n'
-     '\t\t\t\tif wires, err := l.Encode(reply); err == nil {\n'
-     '\t\t\t\t\tfor _, w := range wires {\n'
-     '\t\t\t\t\t\tbatch = append(batch, w)\n'
-     '\t\t\t\t\t\tbatchBytes += 2 + len(w)\n'
-     '\t\t\t\t\t}\n'
-     '\t\t\t\t}\n'
-     '\t\t\tdrain:\n'
-     '\t\t\t\tfor len(batch) < hubWriteBatchMax && batchBytes < hubWriteBatchByte {\n'
-     '\t\t\t\t\tselect {\n'
-     '\t\t\t\t\tcase <-done:\n'
-     '\t\t\t\t\t\treturn\n'
-     '\t\t\t\t\tcase more := <-replies:\n'
-     '\t\t\t\t\t\tif wires, err := l.Encode(more); err == nil {\n'
-     '\t\t\t\t\t\t\tfor _, w := range wires {\n'
-     '\t\t\t\t\t\t\t\tbatch = append(batch, w)\n'
-     '\t\t\t\t\t\t\t\tbatchBytes += 2 + len(w)\n'
-     '\t\t\t\t\t\t\t}\n'
-     '\t\t\t\t\t\t}\n'
-     '\t\t\t\t\tdefault:\n'
-     '\t\t\t\t\t\tbreak drain\n'
-     '\t\t\t\t\t}\n'
-     '\t\t\t\t}\n'
-     '\t\t\t\tif len(batch) == 0 {\n'
-     '\t\t\t\t\tcontinue\n'
-     '\t\t\t\t}\n'
-     '\t\t\t\tnow := time.Now()\n'
-     '\t\t\t\tif now.Sub(lastDeadline) >= time.Second {\n'
-     '\t\t\t\t\tif err := sc.SetWriteDeadline(now.Add(s.cfg.idle())); err != nil {\n'
-     '\t\t\t\t\t\t_ = sc.Close()\n'
-     '\t\t\t\t\t\treturn\n'
-     '\t\t\t\t\t}\n'
-     '\t\t\t\t\tlastDeadline = now\n'
-     '\t\t\t\t}\n'
-     '\t\t\t\tif err := sc.WriteMsgs(batch); err != nil {\n'
-     '\t\t\t\t\ts.cfg.logf("stream session %d write error: %v", l.ID(), err)\n'
-     '\t\t\t\t\t_ = sc.Close()\n'
-     '\t\t\t\t\treturn\n'
-     '\t\t\t\t}\n'
-     '\t\t\t\tclear(batch)\n'
-     '\t\t\t}\n'
-     '\t\t}\n'
-     '\t}()'),
-    ('\tdeliver := func(reply []byte) {\n'
-     '\t\tselect {\n'
-     '\t\tcase <-done:\n'
-     '\t\tcase replies <- reply:\n'
-     '\t\tdefault: // shed excess inner datagrams, as on the UDP/middle path\n'
-     '\t\t}\n'
-     '\t}',
-     '\tvar aqmSeq uint32\n'
-     '\tdeliver := func(reply []byte) {\n'
-     '\t\tif len(reply) > 100 {\n'
-     '\t\t\tqlen := len(replies)\n'
-     '\t\t\tif qlen >= hubECNMarkStart {\n'
-     '\t\t\t\taqmSeq++\n'
-     '\t\t\t\tif !markIPv4ECN(reply) && qlen >= hubEarlyDropStart {\n'
-     '\t\t\t\t\tvar stride uint32 = 32\n'
-     '\t\t\t\t\tif qlen >= 768 { stride = 4 } else if qlen >= 512 { stride = 8 } else if qlen >= 384 { stride = 16 }\n'
-     '\t\t\t\t\tif aqmSeq%stride == 0 { return }\n'
-     '\t\t\t\t}\n'
-     '\t\t\t}\n'
-     '\t\t}\n'
-     '\t\tselect {\n'
-     '\t\tcase <-done:\n'
-     '\t\tcase replies <- reply:\n'
-     '\t\tdefault:\n'
-     '\t\t}\n'
-     '\t}'),
+patch('relay/parse.go', [
+    ('\treturn fallback\n}\n',
+     '\treturn fallback\n}\n\n// ParsePortRange parses an optional UDP port-hopping range "LO-HI" (e.g.\n// "15000-15999"). Empty string returns (0, 0, nil) meaning port hopping is off.\nfunc ParsePortRange(s string) (int, int, error) {\n\ts = strings.TrimSpace(s)\n\tif s == "" || s == "none" || s == "0" {\n\t\treturn 0, 0, nil\n\t}\n\tloS, hiS, ok := strings.Cut(s, "-")\n\tif !ok {\n\t\treturn 0, 0, fmt.Errorf("port-hop %q: want LO-HI (e.g. 15000-15999)", s)\n\t}\n\tlo, err := strconv.Atoi(strings.TrimSpace(loS))\n\tif err != nil {\n\t\treturn 0, 0, fmt.Errorf("port-hop low %q: %w", loS, err)\n\t}\n\thi, err := strconv.Atoi(strings.TrimSpace(hiS))\n\tif err != nil {\n\t\treturn 0, 0, fmt.Errorf("port-hop high %q: %w", hiS, err)\n\t}\n\tif lo < 1 || hi > 65535 || hi < lo {\n\t\treturn 0, 0, fmt.Errorf("port-hop %q: ports must satisfy 1 <= LO <= HI <= 65535", s)\n\t}\n\treturn lo, hi, nil\n}\n'),
 ])
 
-patch("streamconn/streamconn.go", [
-    ('return &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}, nil',
-     'return &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12, NextProtos: []string{"http/1.1"}}, nil'),
-    ('\tfor len(b) > 0 {\n'
-     '\t\tn, err := s.c.Write(b)\n'
-     '\t\tif n > 0 {\n'
-     '\t\t\tb = b[n:]\n'
-     '\t\t}\n'
-     '\t\tif err != nil {\n'
-     '\t\t\treturn err\n'
-     '\t\t}\n'
-     '\t\tif n == 0 {\n'
-     '\t\t\treturn io.ErrShortWrite\n'
-     '\t\t}\n'
-     '\t}\n'
-     '\treturn nil\n'
-     '}',
-     '\treturn s.writeAllLocked(b)\n'
-     '}\n\n'
-     'func (s *Conn) WriteMsgs(msgs [][]byte) error {\n'
-     '\tif len(msgs) == 0 { return nil }\n'
-     '\tif len(msgs) == 1 { return s.WriteMsg(msgs[0]) }\n'
-     '\tfor _, p := range msgs {\n'
-     '\t\tif len(p) > s.max { return fmt.Errorf("streamconn: message %d exceeds max %d", len(p), s.max) }\n'
-     '\t}\n'
-     '\ts.wmu.Lock()\n'
-     '\tdefer s.wmu.Unlock()\n'
-     '\tconst maxChunk = 64 * 1024\n'
-     '\tbuf := s.wbuf[:0]\n'
-     '\tfor _, p := range msgs {\n'
-     '\t\tneed := 2 + len(p)\n'
-     '\t\tif len(buf) > 0 && len(buf)+need > maxChunk {\n'
-     '\t\t\tif err := s.writeAllLocked(buf); err != nil { s.wbuf = buf[:0]; return err }\n'
-     '\t\t\tbuf = buf[:0]\n'
-     '\t\t}\n'
-     '\t\toff := len(buf)\n'
-     '\t\tif cap(buf) < off+need {\n'
-     '\t\t\tgrown := make([]byte, off+need, max(off+need, maxChunk))\n'
-     '\t\t\tcopy(grown, buf)\n'
-     '\t\t\tbuf = grown\n'
-     '\t\t} else {\n'
-     '\t\t\tbuf = buf[:off+need]\n'
-     '\t\t}\n'
-     '\t\tbinary.BigEndian.PutUint16(buf[off:], uint16(len(p)))\n'
-     '\t\tcopy(buf[off+2:], p)\n'
-     '\t}\n'
-     '\ts.wbuf = buf[:0]\n'
-     '\tif len(buf) > 0 { return s.writeAllLocked(buf) }\n'
-     '\treturn nil\n'
-     '}\n\n'
-     'func (s *Conn) writeAllLocked(b []byte) error {\n'
-     '\tfor len(b) > 0 {\n'
-     '\t\tn, err := s.c.Write(b)\n'
-     '\t\tif n > 0 { b = b[n:] }\n'
-     '\t\tif err != nil { return err }\n'
-     '\t\tif n == 0 { return io.ErrShortWrite }\n'
-     '\t}\n'
-     '\treturn nil\n'
-     '}'),
+patch('relay/multiwire.go', [
+    ('\nimport (\n\t"net"\n\t"os"\n',
+     '\nimport (\n\t"crypto/rand"\n\t"encoding/binary"\n\t"net"\n\t"os"\n'),
+    ('\t"github.com/AFK-in-RL/tsubasa/crypto"\n)\n\n// multiWire is several wires to one server used as one: each is a path of the\n',
+     '\t"github.com/AFK-in-RL/tsubasa/crypto"\n)\n\n// portHopConfig configures zero-drop background UDP port rotation across\n// multiWire\'s paths. Each hop opens a new UDP socket to a fresh random port in\n// [lo, hi], swaps it atomically into place, and drains the old socket for\n// retiredFor before closing so no in-flight replies are dropped.\ntype portHopConfig struct {\n\tbase     *net.UDPAddr\n\tlo, hi   int\n\tinterval time.Duration\n\tdialPath func(addr *net.UDPAddr) (wireConn, error)\n\tlogf     func(format string, args ...any)\n}\n\nfunc randomPortIn(lo, hi int) int {\n\tif hi <= lo {\n\t\treturn lo\n\t}\n\tvar b [2]byte\n\t_, _ = rand.Read(b[:])\n\treturn lo + int(binary.BigEndian.Uint16(b[:]))%(hi-lo+1)\n}\n\nfunc hopUDPAddr(base *net.UDPAddr, lo, hi int) *net.UDPAddr {\n\tif base == nil || lo <= 0 || hi < lo {\n\t\treturn base\n\t}\n\tcp := *base\n\tcp.Port = randomPortIn(lo, hi)\n\treturn &cp\n}\n\n// multiWire is several wires to one server used as one: each is a path of the\n'),
+    ('\t}\n\treturn m\n}\n\n',
+     '\t}\n\treturn m\n}\n\nfunc (m *multiWire) startPortHop(hop portHopConfig, nPaths int) {\n\tif hop.lo <= 0 || hop.hi < hop.lo || hop.interval <= 0 || hop.dialPath == nil || nPaths <= 0 {\n\t\treturn\n\t}\n\tgo m.hopLoop(hop, min(nPaths, len(m.paths)))\n}\n\nfunc (m *multiWire) hopLoop(hop portHopConfig, nPaths int) {\n\tnextPath := 0\n\tfor {\n\t\tvar rb [1]byte\n\t\t_, _ = rand.Read(rb[:])\n\t\tfrac := 0.75 + 0.50*float64(rb[0])/255.0\n\t\twait := time.Duration(float64(hop.interval) * frac)\n\t\tif wait < 5*time.Second {\n\t\t\twait = 5 * time.Second\n\t\t}\n\t\tt := time.NewTimer(wait)\n\t\tselect {\n\t\tcase <-m.closed:\n\t\t\tt.Stop()\n\t\t\treturn\n\t\tcase <-t.C:\n\t\t}\n\t\tidx := nextPath % nPaths\n\t\tnextPath++\n\t\tdst := hopUDPAddr(hop.base, hop.lo, hop.hi)\n\t\tnw, err := hop.dialPath(dst)\n\t\tif err != nil {\n\t\t\tcontinue\n\t\t}\n\t\tif m.set(uint8(idx), nw) && hop.logf != nil {\n\t\t\thop.logf("port-hop: path %d -> %s", idx, dst)\n\t\t}\n\t}\n}\n\n'),
 ])
 
-patch("cmd/tsubasa-tun/main.go", [
-    ('\ttcpKey := flag.String("tcp-key", "", "server: PEM private key for the TCP listener")',
-     '\ttcpKey := flag.String("tcp-key", "", "server: PEM private key for the TCP listener")\n'
-     '\ttcpMasquerade := flag.String("tcp-masquerade", "", "server: reverse-proxy non-tsubasa TCP/TLS probes to this URL (e.g. https://news.ycombinator.com/)")'),
-    ('\t\tAutotune: *autotune, Obfs: *obfsOn, ObfsPrefix: *obfsPrefix,',
-     '\t\tAutotune: *autotune, Obfs: *obfsOn, ObfsPrefix: *obfsPrefix, TCPMasquerade: *tcpMasquerade,'),
-    ('\t\tlog.Printf("tsubasa-tun dual server: UDP %s + TCP %s (tls=%v) | %s -> kernel | gateway=%v",\n'
-     '\t\t\tudpConn.LocalAddr(), opts.tcpListen, opts.tcpCert != "", dev.Name(), opts.gateway)',
-     '\t\tlog.Printf("tsubasa-tun dual server: UDP %s + TCP %s (tls=%v masquerade=%q) | %s -> kernel | gateway=%v",\n'
-     '\t\t\tudpConn.LocalAddr(), opts.tcpListen, opts.tcpCert != "", cfg.TCPMasquerade, dev.Name(), opts.gateway)'),
+patch('relay/pathmemory.go', [
+    ("\nconst (\n\tpathMemoryLife = time.Hour // a path's rate is not trusted longer than this\n\tpathMemoryMax  = 4096 * 3  // three widths of up to 4096 clients\n)\n\n",
+     "\nconst (\n\tpathMemoryLife  = time.Hour // a path's rate is not trusted longer than this\n\tpathMemoryMax   = 4096 * 3  // three widths of up to 4096 clients\n\tpathMemoryMinBw = 512 << 10 // ignore tiny/app-limited samples (<~4.1 Mbps) so stalled exits never poison CGNAT prefixes\n)\n\n"),
+    ('// measured the path (startup has seen the pipe full), at every width.\nfunc (s *Server) rememberPath(key *serverKey, a netip.Addr, st rstream.Stats, now time.Time) {\n\tif !st.Filled || st.Bandwidth <= 0 || st.MinRTT <= 0 {\n\t\treturn\n\t}\n',
+     '// measured the path (startup has seen the pipe full), at every width.\nfunc (s *Server) rememberPath(key *serverKey, a netip.Addr, st rstream.Stats, now time.Time) {\n\tif !st.Filled || st.Bandwidth < pathMemoryMinBw || st.MinRTT <= 0 {\n\t\treturn\n\t}\n'),
+    ('\t\ts.pathMem = make(map[pathKey]pathMemory)\n\t}\n\tfor _, k := range keys {\n\t\tif _, ok := s.pathMem[k]; !ok && len(s.pathMem) >= pathMemoryMax {\n\t\t\tfor old, m := range s.pathMem { // full: drop what is past trusting, or one at random\n\t\t\t\tif now.Sub(m.at) > pathMemoryLife || len(s.pathMem) >= pathMemoryMax {\n',
+     '\t\ts.pathMem = make(map[pathKey]pathMemory)\n\t}\n\tfor i, k := range keys {\n\t\tif prev, ok := s.pathMem[k]; ok {\n\t\t\t// On shared CGNAT prefixes (/24, /16, IPv6 /48, /32), never let a\n\t\t\t// slower session overwrite a higher non-expired measurement.\n\t\t\tif i > 0 && now.Sub(prev.at) <= pathMemoryLife && st.Bandwidth < prev.r.Bandwidth {\n\t\t\t\tcontinue\n\t\t\t}\n\t\t} else if len(s.pathMem) >= pathMemoryMax {\n\t\t\tfor old, m := range s.pathMem { // full: drop what is past trusting, or one at random\n\t\t\t\tif now.Sub(m.at) > pathMemoryLife || len(s.pathMem) >= pathMemoryMax {\n'),
 ])
 
-print("Idle-quiesce + TCP/TLS masquerade patches applied cleanly.")
+patch('relay/relay.go', [
+    ('\tWorkers    int            // Server: parallel receive workers via SO_REUSEPORT (Linux; <=1 -> single)\n\tAutotune   time.Duration  // Client: sweep CC/FEC configs by scorecard, re-tune this often (0 = off)\n\tObfs       bool           // wrap the wire in the PSK-keyed obfuscation layer (set on both ends)\n\tObfsPrefix string         // obfs prefix: "" / "none" (random) or "tls" (each datagram begins like a TLS record)\n\t// Look is how the wire looks to someone watching it. "": as Obfs says. "quic":\n\t// a session opens as a browser\'s QUIC handshake and every packet after is a\n',
+     '\tWorkers    int            // Server: parallel receive workers via SO_REUSEPORT (Linux; <=1 -> single)\n\tAutotune   time.Duration  // Client: sweep CC/FEC configs by scorecard, re-tune this often (0 = off)\n\tObfs            bool   // wrap the wire in the PSK-keyed obfuscation layer (set on both ends)\n\tObfsPrefix      string // obfs prefix: "" / "none" (random), "tls", "quic" (RFC 9000 1-RTT), or "dtls" (DTLS 1.2)\n\tPortHopLo       int    // Client (UDP): optional port-hopping range low bound (0 = off)\n\tPortHopHi       int    // Client (UDP): optional port-hopping range high bound\n\tPortHopInterval time.Duration\n\tTCPMasquerade   string // Server (TCP/TLS): optional HTTP reverse-proxy target URL for non-tsubasa probes\n\t// Look is how the wire looks to someone watching it. "": as Obfs says. "quic":\n\t// a session opens as a browser\'s QUIC handshake and every packet after is a\n'),
+    ('\tpathTick        = 10 * time.Millisecond\n\tpathAckInterval = link.ReportEvery // what the link takes a silence against: no longer than that\n)\n\n',
+     '\tpathTick        = 10 * time.Millisecond\n\tpathAckInterval = link.ReportEvery // what the link takes a silence against: no longer than that\n\tserverQuietIdle = 5 * time.Second\n)\n\n'),
+    ("\tborn       atomic.Uint64 // counts the sessions made, for serverSession.born\n\n\tstreamMu    sync.Mutex\n\tstreamConns map[streamKey]*serverStreams                             // each client's stream connection (Streams)\n\trateOnce    sync.Once                                                // sets rateLine up\n\trateLine    *rateLine                                                // MaxRate's, its stream connections' together\n",
+     "\tborn       atomic.Uint64 // counts the sessions made, for serverSession.born\n\n\tstreamMu      sync.Mutex\n\tstreamConns   map[streamKey]*serverStreams                             // each client's stream connection (Streams)\n\tactiveStreams atomic.Int32\n\trateOnce    sync.Once                                                // sets rateLine up\n\trateLine    *rateLine                                                // MaxRate's, its stream connections' together\n"),
+    ('\t\t\t}\n\t\tcase link.EventStream:\n\t\t\ts.onStream(ctx, ss, ev)\n\t\t}\n\t}\n',
+     '\t\t\t}\n\t\tcase link.EventStream:\n\t\t\ts.onStream(ctx, ss, ev, path)\n\t\t}\n\t}\n'),
+    ('\t\treturn\n\t}\n\tl.JudgeOn(cfg.judgeOn)\n\tif cfg.FEC.Enabled {\n',
+     '\t\treturn\n\t}\n\tl.SetQuietIdle(serverQuietIdle)\n\tl.JudgeOn(cfg.judgeOn)\n\tif cfg.FEC.Enabled {\n'),
+    ('\t\t\t\t}\n\t\t\t}\n\t\t\tif !announced {\n\t\t\t\tannounced = true\n\t\t\t\t_, _ = s.writeTo(ss, ss.link.EncodeFecKeep(s.cfg.FEC.minR(), false), peer)\n',
+     '\t\t\t\t}\n\t\t\t}\n\t\t\tif !announced && !ss.link.PQPending() {\n\t\t\t\tannounced = true\n\t\t\t\t_, _ = s.writeTo(ss, ss.link.EncodeFecKeep(s.cfg.FEC.minR(), false), peer)\n'),
+    ('\t\t\tadapt.Reset(jittered(s.cfg.FEC.adaptInterval()))\n\t\t\tpeer, _ := ss.snapshot()\n\t\t\tif peer == nil {\n\t\t\t\tcontinue\n\t\t\t}\n',
+     '\t\t\tadapt.Reset(jittered(s.cfg.FEC.adaptInterval()))\n\t\t\tpeer, _ := ss.snapshot()\n\t\t\tif peer == nil || ss.link.PQPending() {\n\t\t\t\tcontinue\n\t\t\t}\n'),
+    ('\t\twc = fc\n\t} else {\n\t\tudp, derr := cfg.dialUDP(addr)\n\t\tif derr != nil {\n\t\t\treturn nil, nil, derr\n',
+     '\t\twc = fc\n\t} else {\n\t\tdialDst := addr\n\t\tif cfg.PortHopLo > 0 && cfg.PortHopHi >= cfg.PortHopLo {\n\t\t\tdialDst = hopUDPAddr(addr, cfg.PortHopLo, cfg.PortHopHi)\n\t\t}\n\t\tudp, derr := cfg.dialUDP(dialDst)\n\t\tif derr != nil {\n\t\t\treturn nil, nil, derr\n'),
+    ('\t}\n\t_ = tun.SetReadDeadline(time.Time{})\n\tif n := cfg.paths(); n > 1 {\n\t\t// The session is made; the other paths are sockets of their own to the same\n',
+     '\t}\n\t_ = tun.SetReadDeadline(time.Time{})\n\tuseHop := cfg.Transport != "faketcp" && cfg.carry == nil && cfg.PortHopLo > 0 && cfg.PortHopHi >= cfg.PortHopLo\n\tif n := cfg.paths(); n > 1 {\n\t\t// The session is made; the other paths are sockets of their own to the same\n'),
+    ('\t\tvar raws []wireConn\n\t\tfor i := 1; i < n; i++ {\n\t\t\tudp, derr := cfg.dialUDP(addr)\n\t\t\tif derr != nil {\n\t\t\t\tfor _, w := range raws {\n',
+     '\t\tvar raws []wireConn\n\t\tfor i := 1; i < n; i++ {\n\t\t\tdst := addr\n\t\t\tif useHop {\n\t\t\t\tdst = hopUDPAddr(addr, cfg.PortHopLo, cfg.PortHopHi)\n\t\t\t}\n\t\t\tudp, derr := cfg.dialUDP(dst)\n\t\t\tif derr != nil {\n\t\t\t\tfor _, w := range raws {\n'),
+    ('\t\t// add (explore).\n\t\ttun = newMultiWire(tun, nil)\n\t}\n\treturn tun, l, nil\n',
+     '\t\t// add (explore).\n\t\ttun = newMultiWire(tun, nil)\n\t}\n\tif mw, ok := tun.(*multiWire); ok && useHop {\n\t\tinterval := cfg.PortHopInterval\n\t\tif interval <= 0 {\n\t\t\tinterval = 120 * time.Second\n\t\t}\n\t\tmw.startPortHop(portHopConfig{\n\t\t\tbase:     addr,\n\t\t\tlo:       cfg.PortHopLo,\n\t\t\thi:       cfg.PortHopHi,\n\t\t\tinterval: interval,\n\t\t\tdialPath: func(dst *net.UDPAddr) (wireConn, error) {\n\t\t\t\tudp, derr := cfg.dialUDP(dst)\n\t\t\t\tif derr != nil {\n\t\t\t\t\treturn nil, derr\n\t\t\t\t}\n\t\t\t\tsetUDPBuffers(udp)\n\t\t\t\treturn wrapWire(udp, cfg, obf), nil\n\t\t\t},\n\t\t\tlogf: cfg.logf,\n\t\t}, cfg.paths())\n\t}\n\treturn tun, l, nil\n'),
+])
+
+patch('relay/streams.go', [
+    ('\t"net/netip"\n\t"os"\n\t"strings"\n\t"sync"\n',
+     '\t"net/netip"\n\t"os"\n\t"runtime/debug"\n\t"strings"\n\t"sync"\n'),
+    ("// serverStreams is one client's stream connection on a server.\ntype serverStreams struct {\n\tconn *rstream.Conn\n\tcur  atomic.Pointer[serverSession] // the session the client last sent a stream packet on\n\n\t// Used by the connection's goroutine alone, for SendBatch.\n",
+     "// serverStreams is one client's stream connection on a server.\ntype serverStreams struct {\n\tconn     *rstream.Conn\n\tcur      atomic.Pointer[serverSession] // the session the client last sent a stream packet on\n\tlastPath atomic.Uint32                 // the path the client last sent this stream connection's packets on\n\thasPath  atomic.Bool\n\n\t// Used by the connection's goroutine alone, for SendBatch.\n"),
+    ("}\n\n// onStream hands a stream packet to its client's stream connection, starting\n// one for a token not seen before.\nfunc (s *Server) onStream(ctx context.Context, ss *serverSession, ev link.Event) {\n\tif !s.cfg.Streams {\n\t\tif up, ok := ss.upstream().(bareUpstream); ok {\n",
+     "}\n\n// serverSendBuffer returns the per-stream send buffer budget based on the\n// host's GOMEMLIMIT and total active stream count. Low-RAM VPS nodes (<=256MiB)\n// get 4 MiB for 1-2 streams, 2 MiB for 3-4 streams, and 1 MiB for >=5 streams\n// to prevent OOM under high concurrency; high-RAM nodes get 8 MiB (1-4 streams)\n// and 4 MiB (>=5 streams).\nfunc serverSendBuffer(memLimit int64, activeStreams int) int {\n\tif memLimit > 0 && memLimit <= 256<<20 {\n\t\tswitch {\n\t\tcase activeStreams <= 2:\n\t\t\treturn 4 << 20\n\t\tcase activeStreams <= 4:\n\t\t\treturn 2 << 20\n\t\tdefault:\n\t\t\treturn 1 << 20\n\t\t}\n\t}\n\tif activeStreams <= 4 {\n\t\treturn 8 << 20\n\t}\n\treturn 4 << 20\n}\n\n// onStream hands a stream packet to its client's stream connection, starting\n// one for a token not seen before.\nfunc (s *Server) onStream(ctx context.Context, ss *serverSession, ev link.Event, path uint8) {\n\tif !s.cfg.Streams {\n\t\tif up, ok := ss.upstream().(bareUpstream); ok {\n"),
+    ('\ts.streamMu.Unlock()\n\tif st == nil {\n\t\tst = s.newServerStreams(ctx, k, ss, ev.Token)\n\t}\n\tst.cur.Store(ss)\n\tst.conn.Receive(ev.Data)\n}\n',
+     '\ts.streamMu.Unlock()\n\tif st == nil {\n\t\tst = s.newServerStreams(ctx, k, ss, ev.Token, path)\n\t}\n\tst.cur.Store(ss)\n\tst.lastPath.Store(uint32(path))\n\tst.hasPath.Store(true)\n\tst.conn.Receive(ev.Data)\n}\n'),
+    ('// newServerStreams starts the stream connection for a token not seen before\n// (or returns the one another packet just started).\nfunc (s *Server) newServerStreams(ctx context.Context, k streamKey, ss *serverSession, token uint32) *serverStreams {\n\tvar addr netip.Addr\n\tif peer, _ := ss.snapshot(); peer != nil {\n',
+     '// newServerStreams starts the stream connection for a token not seen before\n// (or returns the one another packet just started).\nfunc (s *Server) newServerStreams(ctx context.Context, k streamKey, ss *serverSession, token uint32, path uint8) *serverStreams {\n\tvar addr netip.Addr\n\tif peer, _ := ss.snapshot(); peer != nil {\n'),
+    ('\t\tst = &serverStreams{batch: newBatchWriter(s.conn)}\n\t\tst.cur.Store(ss)\n\t\tvar sendBatch func([][]byte) error\n\t\tif st.batch != nil {\n\t\t\tsendBatch = func(pkts [][]byte) error { return s.sendStreamBatch(st, token, pkts) }\n\t\t}\n\t\tst.conn = rstream.New(rstream.Config{\n\t\t\tClient:       false,\n\t\t\tSend:         func(p []byte) error { return s.sendStream(st, token, p) },\n\t\t\tSendBatch:    sendBatch,\n\t\t\tMaxPacket:    func() int { return st.cur.Load().link.MaxStreamPayload() },\n\t\t\tInitialRTT:   ss.link.MinRTT(),\n\t\t\tReserve:      s.streamReserve(st),\n\t\t\tArrived:      func() (uint64, uint64) { return st.cur.Load().link.Arrived() },\n\t\t\tIdleTimeout:  streamIdle,\n\t\t\tTailRepair:   !s.cfg.NoTailRepair,\n\t\t\tStreamWindow: s.cfg.StreamWindow,\n\t\t\tConnWindow:   s.cfg.ConnWindow,\n\t\t\tSendBuffer:   s.cfg.StreamSendBuffer,\n\t\t\tResume:       resume,\n\t\t\tLogf:         s.cfg.logf,\n\t\t})\n\t\ts.streamConns[k] = st\n',
+     '\t\tst = &serverStreams{batch: newBatchWriter(s.conn)}\n\t\tst.cur.Store(ss)\n\t\tst.lastPath.Store(uint32(path))\n\t\tst.hasPath.Store(true)\n\t\tvar sendBatch func([][]byte) error\n\t\tif st.batch != nil {\n\t\t\tsendBatch = func(pkts [][]byte) error { return s.sendStreamBatch(st, token, pkts) }\n\t\t}\n\t\tvar sendBufFn func(int) int\n\t\tsendBuf := s.cfg.StreamSendBuffer\n\t\tif sendBuf == 0 {\n\t\t\tmemLimit := debug.SetMemoryLimit(-1)\n\t\t\tsendBufFn = func(connStreams int) int {\n\t\t\t\tn := max(connStreams, int(s.activeStreams.Load()))\n\t\t\t\tif n < 1 {\n\t\t\t\t\tn = 1\n\t\t\t\t}\n\t\t\t\treturn serverSendBuffer(memLimit, n)\n\t\t\t}\n\t\t\tsendBuf = sendBufFn(1)\n\t\t}\n\t\tst.conn = rstream.New(rstream.Config{\n\t\t\tClient:         false,\n\t\t\tSend:           func(p []byte) error { return s.sendStream(st, token, p) },\n\t\t\tSendBatch:      sendBatch,\n\t\t\tMaxPacket:      func() int { return st.cur.Load().link.MaxStreamPayload() },\n\t\t\tInitialRTT:     ss.link.MinRTT(),\n\t\t\tReserve:        s.streamReserve(st),\n\t\t\tArrived:        func() (uint64, uint64) { return st.cur.Load().link.Arrived() },\n\t\t\tIdleTimeout:    streamIdle,\n\t\t\tTailRepair:     !s.cfg.NoTailRepair,\n\t\t\tStreamWindow:   s.cfg.StreamWindow,\n\t\t\tConnWindow:     s.cfg.ConnWindow,\n\t\t\tSendBuffer:     sendBuf,\n\t\t\tSendBufferFunc: sendBufFn,\n\t\t\tResume:         resume,\n\t\t\tLogf:           s.cfg.logf,\n\t\t})\n\t\ts.streamConns[k] = st\n'),
+    ('}\n\nfunc (s *Server) sendStream(st *serverStreams, token uint32, p []byte) error {\n\tss := st.cur.Load()\n\tw, err := ss.link.EncodeStream(token, p)\n\tif err != nil {\n\t\treturn err\n',
+     '}\n\nfunc encodeServerStream(ss *serverSession, st *serverStreams, token uint32, p []byte) ([]byte, error) {\n\tif st.hasPath.Load() {\n\t\tif path := uint8(st.lastPath.Load()); path == 0 || ss.pathAddr(path) != nil {\n\t\t\treturn ss.link.EncodeStreamOn(path, token, p)\n\t\t}\n\t}\n\treturn ss.link.EncodeStream(token, p)\n}\n\nfunc (s *Server) sendStream(st *serverStreams, token uint32, p []byte) error {\n\tss := st.cur.Load()\n\tw, err := encodeServerStream(ss, st, token, p)\n\tif err != nil {\n\t\treturn err\n'),
+    ('\tvar firstErr error\n\tfor _, p := range pkts {\n\t\tw, err := ss.link.EncodeStream(token, p)\n\t\tif err != nil {\n\t\t\tif firstErr == nil {\n',
+     '\tvar firstErr error\n\tfor _, p := range pkts {\n\t\tw, err := encodeServerStream(ss, st, token, p)\n\t\tif err != nil {\n\t\t\tif firstErr == nil {\n'),
+    ('\t\t\tbreak\n\t\t}\n\t\tgo s.serveStream(ctx, str)\n\t}\n\tst.conn.Close()\n',
+     '\t\t\tbreak\n\t\t}\n\t\ts.activeStreams.Add(1)\n\t\tgo func() {\n\t\t\tdefer s.activeStreams.Add(-1)\n\t\t\ts.serveStream(ctx, str)\n\t\t}()\n\t}\n\tst.conn.Close()\n'),
+])
+
+patch('relay/stream.go', [
+    ('\t"crypto/rand"\n\t"crypto/tls"\n\t"errors"\n\t"fmt"\n\t"net"\n\t"net/netip"\n',
+     '\t"crypto/rand"\n\t"crypto/tls"\n\t"encoding/binary"\n\t"errors"\n\t"fmt"\n\t"io"\n\t"net"\n\t"net/netip"\n'),
+    ('}\n\nfunc (s *StreamServer) serve(ctx context.Context, conn net.Conn) {\n\tdefer conn.Close()\n\tstopCancel := context.AfterFunc(ctx, func() { _ = conn.Close() })\n\tdefer stopCancel()\n',
+     '}\n\nfunc tuneStreamConn(conn net.Conn) {\n\traw := conn\n\tif tc, ok := conn.(*tls.Conn); ok {\n\t\traw = tc.NetConn()\n\t}\n\ttc, ok := raw.(*net.TCPConn)\n\tif !ok {\n\t\treturn\n\t}\n\t_ = tc.SetNoDelay(true)\n\t_ = tc.SetKeepAliveConfig(net.KeepAliveConfig{\n\t\tEnable:   true,\n\t\tIdle:     15 * time.Second,\n\t\tInterval: 5 * time.Second,\n\t\tCount:    3,\n\t})\n}\n\n// markIPv4ECN sets the ECN Congestion Experienced (CE = 0b11) codepoint on an\n// ECN-capable IPv4 packet (ECT(0) or ECT(1)) and incrementally updates its\n// RFC 1624 header checksum in-place. Returns true if the packet is ECN-capable.\nfunc markIPv4ECN(pkt []byte) bool {\n\tif len(pkt) < 20 || (pkt[0]>>4) != 4 {\n\t\treturn false\n\t}\n\tecn := pkt[1] & 0x03\n\tif ecn == 0 {\n\t\treturn false\n\t}\n\tif ecn == 3 {\n\t\treturn true\n\t}\n\toldWord := uint16(pkt[0])<<8 | uint16(pkt[1])\n\tpkt[1] |= 0x03\n\tnewWord := uint16(pkt[0])<<8 | uint16(pkt[1])\n\toldSum := binary.BigEndian.Uint16(pkt[10:12])\n\tsum := uint32(^oldSum) + uint32(^oldWord) + uint32(newWord)\n\tfor (sum >> 16) != 0 {\n\t\tsum = (sum & 0xFFFF) + (sum >> 16)\n\t}\n\tbinary.BigEndian.PutUint16(pkt[10:12], ^uint16(sum))\n\treturn true\n}\n\nfunc (s *StreamServer) serve(ctx context.Context, conn net.Conn) {\n\tdefer conn.Close()\n\ttuneStreamConn(conn)\n\tstopCancel := context.AfterFunc(ctx, func() { _ = conn.Close() })\n\tdefer stopCancel()\n'),
+    ('\tif sc == nil {\n\t\tsc = streamconn.New(conn, maxDatagram)\n\t\t// Handshake. On any failure we just close — a prober gets nothing back,\n\t\t// exactly like the UDP path.\n\t\tn, err := sc.ReadMsg(buf)\n\t\tif err != nil {\n\t\t\treturn\n\t\t}\n\t\tresp, se, k, err := s.keys.accept(s.cfg, buf[:n], -1, conn.RemoteAddr())\n\t\tif err != nil {\n\t\t\tif n, due := s.keys.failed.count(time.Now()); due {\n',
+     '\tif sc == nil {\n\t\tsc = streamconn.New(conn, maxDatagram)\n\t\t// Handshake with optional HTTP reverse-proxy masquerade for non-tsubasa probes.\n\t\tvar hdr [2]byte\n\t\tif _, err := io.ReadFull(conn, hdr[:]); err != nil {\n\t\t\treturn\n\t\t}\n\t\tmsgLen := int(binary.BigEndian.Uint16(hdr[:]))\n\t\tif msgLen < 72 || msgLen > 1024 {\n\t\t\tif s.cfg.TCPMasquerade != "" {\n\t\t\t\ts.serveMasquerade(ctx, conn, hdr[:])\n\t\t\t}\n\t\t\treturn\n\t\t}\n\t\tif _, err := io.ReadFull(conn, buf[:msgLen]); err != nil {\n\t\t\treturn\n\t\t}\n\t\tresp, se, k, err := s.keys.accept(s.cfg, buf[:msgLen], -1, conn.RemoteAddr())\n\t\tif err != nil {\n\t\t\tif n, due := s.keys.failed.count(time.Now()); due {\n'),
+    ('\t\t\tif resp != nil { // an answer that says why, for a peer that authenticated\n\t\t\t\t_ = sc.WriteMsg(resp)\n\t\t\t}\n\t\t\treturn\n',
+     '\t\t\tif resp != nil { // an answer that says why, for a peer that authenticated\n\t\t\t\t_ = sc.WriteMsg(resp)\n\t\t\t\treturn\n\t\t\t}\n\t\t\tif s.cfg.TCPMasquerade != "" {\n\t\t\t\tpre := make([]byte, 2+msgLen)\n\t\t\t\tcopy(pre[:2], hdr[:])\n\t\t\t\tcopy(pre[2:], buf[:msgLen])\n\t\t\t\ts.serveMasquerade(ctx, conn, pre)\n\t\t\t}\n\t\t\treturn\n'),
+    ("\t// Match the middle relay's bounded datagram queue: a slow stream must not\n\t// block the single TUN reader shared by every UDP and stream client.\n\treplies := make(chan []byte, 256)\n\tdone, writerDone := make(chan struct{}), make(chan struct{})\n\tpulse := startStreamPulse(s.beat, done, l, sc, func(time.Duration) { _ = sc.Close() })\n\tdefer func() {\n\t\tclose(done)\n",
+     '\t// Match the middle relay\'s bounded datagram queue: a slow stream must not\n\t// block the single TUN reader shared by every UDP and stream client.\n\tconst (\n\t\thubReplyQueueCap  = 1024\n\t\thubWriteBatchMax  = 48\n\t\thubWriteBatchByte = 60 * 1024\n\t\thubECNMarkStart   = 128\n\t\thubEarlyDropStart = 256\n\t)\n\treplies := make(chan []byte, hubReplyQueueCap)\n\tdone, writerDone := make(chan struct{}), make(chan struct{})\n\ts.cfg.logf("stream session %d up from %v", l.ID(), sc.RemoteAddr())\n\tpulse := startStreamPulse(s.beat, done, l, sc, func(silent time.Duration) {\n\t\ts.cfg.logf("stream session %d silent for %v, closing", l.ID(), silent.Round(time.Millisecond))\n\t\t_ = sc.Close()\n\t})\n\tdefer func() {\n\t\tclose(done)\n'),
+    ('\t\t<-writerDone\n\t\tpulse.wait()\n\t}()\n\tgo func() {\n\t\tdefer close(writerDone)\n\t\tfor {\n\t\t\tselect {\n',
+     '\t\t<-writerDone\n\t\tpulse.wait()\n\t\ts.cfg.logf("stream session %d closed (%v)", l.ID(), sc.RemoteAddr())\n\t}()\n\tgo func() {\n\t\tdefer close(writerDone)\n\t\tbatch := make([][]byte, 0, hubWriteBatchMax)\n\t\tvar lastDeadline time.Time\n\t\tfor {\n\t\t\tselect {\n'),
+    ('\t\t\t\treturn\n\t\t\tcase reply := <-replies:\n\t\t\t\twires, err := l.Encode(reply)\n\t\t\t\tif err != nil {\n\t\t\t\t\tcontinue\n\t\t\t\t}\n\t\t\t\tif err := sc.SetWriteDeadline(time.Now().Add(s.cfg.idle())); err != nil {\n\t\t\t\t\t_ = sc.Close()\n\t\t\t\t\treturn\n\t\t\t\t}\n\t\t\t\tfor _, w := range wires {\n\t\t\t\t\tif err := sc.WriteMsg(w); err != nil {\n\t\t\t\t\t\t_ = sc.Close()\n\t\t\t\t\t\treturn\n\t\t\t\t\t}\n',
+     '\t\t\t\treturn\n\t\t\tcase reply := <-replies:\n\t\t\t\tbatch = batch[:0]\n\t\t\t\tbatchBytes := 0\n\t\t\t\tif wires, err := l.Encode(reply); err == nil {\n\t\t\t\t\tfor _, w := range wires {\n\t\t\t\t\t\tbatch = append(batch, w)\n\t\t\t\t\t\tbatchBytes += 2 + len(w)\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\tdrain:\n\t\t\t\tfor len(batch) < hubWriteBatchMax && batchBytes < hubWriteBatchByte {\n\t\t\t\t\tselect {\n\t\t\t\t\tcase <-done:\n\t\t\t\t\t\treturn\n\t\t\t\t\tcase more := <-replies:\n\t\t\t\t\t\tif wires, err := l.Encode(more); err == nil {\n\t\t\t\t\t\t\tfor _, w := range wires {\n\t\t\t\t\t\t\t\tbatch = append(batch, w)\n\t\t\t\t\t\t\t\tbatchBytes += 2 + len(w)\n\t\t\t\t\t\t\t}\n\t\t\t\t\t\t}\n\t\t\t\t\tdefault:\n\t\t\t\t\t\tbreak drain\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t\tif len(batch) == 0 {\n\t\t\t\t\tcontinue\n\t\t\t\t}\n\t\t\t\tnow := time.Now()\n\t\t\t\tif now.Sub(lastDeadline) >= time.Second {\n\t\t\t\t\tif err := sc.SetWriteDeadline(now.Add(s.cfg.idle())); err != nil {\n\t\t\t\t\t\t_ = sc.Close()\n\t\t\t\t\t\treturn\n\t\t\t\t\t}\n\t\t\t\t\tlastDeadline = now\n\t\t\t\t}\n\t\t\t\tif err := sc.WriteMsgs(batch); err != nil {\n\t\t\t\t\ts.cfg.logf("stream session %d write error: %v", l.ID(), err)\n\t\t\t\t\t_ = sc.Close()\n\t\t\t\t\treturn\n\t\t\t\t}\n\t\t\t\tclear(batch)\n\t\t\t}\n\t\t}\n\t}()\n\tvar aqmSeq uint32\n\tdeliver := func(reply []byte) {\n\t\tif len(reply) > 100 {\n\t\t\tqlen := len(replies)\n\t\t\tif qlen >= hubECNMarkStart {\n\t\t\t\taqmSeq++\n\t\t\t\tif !markIPv4ECN(reply) && qlen >= hubEarlyDropStart {\n\t\t\t\t\tvar stride uint32 = 32\n\t\t\t\t\tif qlen >= 768 {\n\t\t\t\t\t\tstride = 4\n\t\t\t\t\t} else if qlen >= 512 {\n\t\t\t\t\t\tstride = 8\n\t\t\t\t\t} else if qlen >= 384 {\n\t\t\t\t\t\tstride = 16\n\t\t\t\t\t}\n\t\t\t\t\tif aqmSeq%stride == 0 {\n\t\t\t\t\t\treturn\n\t\t\t\t\t}\n'),
+    ('\t\t\t}\n\t\t}\n\t}()\n\tdeliver := func(reply []byte) {\n\t\tselect {\n\t\tcase <-done:\n',
+     '\t\t\t}\n\t\t}\n\t\tselect {\n\t\tcase <-done:\n'),
+])
+
+patch('cmd/tsubasa-tun/main.go', [
+    ('\tlookName := flag.String("look-name", "", "client: "+"with -look quic: the server name the handshake asks for, the name of the site the server\'s -look-site is")\n\tlookSite := flag.String("look-site", "", "server: "+"with -look quic: the real site, host:port (UDP, as for HTTP/3), that flights which are not handshakes of this build are carried to, so that whoever probes the port talks to that site; it is sent at most three times what it sent. Over fake-TCP the same host:port over TCP, where a stranger\'s connection, its SYN not a client\'s, is carried. Empty: such flights get no answer, and a stranger\'s SYN none")\n\tobfsPrefix := flag.String("obfs-prefix", "none", "obfs prefix for this node\'s egress: none|tls (the peer decodes either, so it need NOT match)")\n\tpaths := flag.Int("paths", 1, "client: sockets to open to the server, each a path of the one session with a source port of its own. Routers send different source ports over different links, which lose differently: each end measures every path and sends on those that lose least. 1 = one path. UDP transport only")\n\treorder := flag.Bool("reorder", true, "resequence the received inner stream so path reordering doesn\'t make the inner TCP false-retransmit (each end, for what it receives; in-order traffic is unaffected)")\n',
+     '\tlookName := flag.String("look-name", "", "client: "+"with -look quic: the server name the handshake asks for, the name of the site the server\'s -look-site is")\n\tlookSite := flag.String("look-site", "", "server: "+"with -look quic: the real site, host:port (UDP, as for HTTP/3), that flights which are not handshakes of this build are carried to, so that whoever probes the port talks to that site; it is sent at most three times what it sent. Over fake-TCP the same host:port over TCP, where a stranger\'s connection, its SYN not a client\'s, is carried. Empty: such flights get no answer, and a stranger\'s SYN none")\n\tobfsPrefix := flag.String("obfs-prefix", "none", "obfs prefix for this node\'s egress: none|tls|quic|dtls (the peer decodes any, so it need NOT match)")\n\tportHop := flag.String("port-hop", "", "client (UDP): optional destination port-hopping range LO-HI (e.g. 15000-15999)")\n\tportHopInterval := flag.Duration("port-hop-interval", 120*time.Second, "client (UDP): average interval between port hops")\n\tpaths := flag.Int("paths", 1, "client: sockets to open to the server, each a path of the one session with a source port of its own. Routers send different source ports over different links, which lose differently: each end measures every path and sends on those that lose least. 1 = one path. UDP transport only")\n\treorder := flag.Bool("reorder", true, "resequence the received inner stream so path reordering doesn\'t make the inner TCP false-retransmit (each end, for what it receives; in-order traffic is unaffected)")\n'),
+    ('\ttcpCert := flag.String("tcp-cert", "", "server: PEM certificate for the TCP listener (with -tcp-key enables TLS; omit for plain TCP)")\n\ttcpKey := flag.String("tcp-key", "", "server: PEM private key for the TCP listener")\n\troutes := flag.String("routes", "", "client: route these CIDRs through the tunnel, comma-separated (auto-reverted; \'0.0.0.0/0\' = full tunnel, pins the server IPs via the old gateway first)")\n\tpassword := flag.String("password", "", "PSK password (prefer TSUBASA_PASSWORD env)")\n',
+     '\ttcpCert := flag.String("tcp-cert", "", "server: PEM certificate for the TCP listener (with -tcp-key enables TLS; omit for plain TCP)")\n\ttcpKey := flag.String("tcp-key", "", "server: PEM private key for the TCP listener")\n\ttcpMasquerade := flag.String("tcp-masquerade", "", "server: reverse-proxy non-tsubasa TCP/TLS probes to this URL (e.g. https://news.ycombinator.com/)")\n\troutes := flag.String("routes", "", "client: route these CIDRs through the tunnel, comma-separated (auto-reverted; \'0.0.0.0/0\' = full tunnel, pins the server IPs via the old gateway first)")\n\tpassword := flag.String("password", "", "PSK password (prefer TSUBASA_PASSWORD env)")\n'),
+    ('\t\tlog.Fatalf("tsubasa-tun: %v", err)\n\t}\n\n\tvar psk []byte\n',
+     '\t\tlog.Fatalf("tsubasa-tun: %v", err)\n\t}\n\thopLo, hopHi, err := relay.ParsePortRange(*portHop)\n\tif err != nil {\n\t\tlog.Fatalf("tsubasa-tun: %v", err)\n\t}\n\n\tvar psk []byte\n'),
+    ('\t\tCC:  *ccOn, Measure: *report > 0 || *ccOn || *autotune > 0, Report: *report,\n\t\tAutotune: *autotune, Obfs: *obfsOn, ObfsPrefix: *obfsPrefix, Look: *look,\n\t\tReorder: *reorder, ReorderHold: *reorderHold, Transport: *transport, Idle: *idle,\n\t}\n',
+     '\t\tCC:  *ccOn, Measure: *report > 0 || *ccOn || *autotune > 0, Report: *report,\n\t\tAutotune: *autotune, Obfs: *obfsOn, ObfsPrefix: *obfsPrefix, Look: *look,\n\t\tPortHopLo: hopLo, PortHopHi: hopHi, PortHopInterval: *portHopInterval,\n\t\tTCPMasquerade: *tcpMasquerade,\n\t\tReorder: *reorder, ReorderHold: *reorderHold, Transport: *transport, Idle: *idle,\n\t}\n'),
+    ('\t\tvar tcpLn net.Listener\n\t\tif opts.tcpCert != "" {\n\t\t\tcertPEM, readErr := os.ReadFile(opts.tcpCert)\n\t\t\tif readErr != nil {\n\t\t\t\treturn fmt.Errorf("read TCP certificate: %w", readErr)\n\t\t\t}\n\t\t\tkeyPEM, readErr := os.ReadFile(opts.tcpKey)\n\t\t\tif readErr != nil {\n\t\t\t\treturn fmt.Errorf("read TCP key: %w", readErr)\n\t\t\t}\n\t\t\ttlsConf, tlsErr := streamconn.ServerTLSConfig(certPEM, keyPEM)\n\t\t\tif tlsErr != nil {\n\t\t\t\treturn fmt.Errorf("TCP TLS: %w", tlsErr)\n',
+     '\t\tvar tcpLn net.Listener\n\t\tif opts.tcpCert != "" {\n\t\t\ttlsConf, tlsErr := streamconn.ServerTLSConfigFiles(opts.tcpCert, opts.tcpKey)\n\t\t\tif tlsErr != nil {\n\t\t\t\treturn fmt.Errorf("TCP TLS: %w", tlsErr)\n'),
+    ('\t\t}\n\t\tdefer tcpLn.Close()\n\t\tlog.Printf("tsubasa-tun dual server: UDP %s + TCP %s (tls=%v) | %s -> kernel | gateway=%v",\n\t\t\topts.listen, opts.tcpListen, opts.tcpCert != "", dev.Name(), opts.gateway)\n\t\treturn relay.RunDualTunServer(ctx, udpConn, tcpLn, dev, cfg)\n\t}\n',
+     '\t\t}\n\t\tdefer tcpLn.Close()\n\t\tlog.Printf("tsubasa-tun dual server: UDP %s + TCP %s (tls=%v masquerade=%q) | %s -> kernel | gateway=%v",\n\t\t\topts.listen, opts.tcpListen, opts.tcpCert != "", cfg.TCPMasquerade, dev.Name(), opts.gateway)\n\t\treturn relay.RunDualTunServer(ctx, udpConn, tcpLn, dev, cfg)\n\t}\n'),
+])
+
+patch('cmd/tsubasa-tun/modeflags.go', [
+    ('// peer measures by) are not here, so they draw no warning.\nvar (\n\tclientOnlyFlags = []string{"server", "calibrate", "pmtu", "paths", "keepalive", "hop", "metrics", "routes", "look-name", "via", "via-password"}\n\tserverOnlyFlags = []string{"listen", "streams", "tail-repair", "gateway", "multi", "tcp-listen", "tcp-cert", "tcp-key", "idle", "look-site", "carry-listen", "carry-password", "max-rate"}\n)\n\n',
+     '// peer measures by) are not here, so they draw no warning.\nvar (\n\tclientOnlyFlags = []string{"server", "calibrate", "pmtu", "paths", "keepalive", "hop", "port-hop", "port-hop-interval", "metrics", "routes", "look-name", "via", "via-password"}\n\tserverOnlyFlags = []string{"listen", "streams", "tail-repair", "gateway", "multi", "tcp-listen", "tcp-cert", "tcp-key", "tcp-masquerade", "idle", "look-site", "carry-listen", "carry-password", "max-rate"}\n)\n\n'),
+])
+
+print("Yamabiko 1.3.0-yamabiko (rc.3) patches applied cleanly.")
 PY
 
     # 低内存 VPS 编译保护 (避免 512M 内存机编译 OOM)

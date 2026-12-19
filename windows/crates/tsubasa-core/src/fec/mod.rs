@@ -14,6 +14,7 @@ struct GfTables {
     exp: [u8; 512],
     log: [u8; 256],
     mul: Box<[u8; 65536]>,
+    nibbles: Box<[[u8; 32]; 256]>,
 }
 
 fn gf_tables() -> &'static GfTables {
@@ -41,7 +42,20 @@ fn gf_tables() -> &'static GfTables {
                 mul[row | b] = exp[la + log[b] as usize];
             }
         }
-        GfTables { exp, log, mul }
+        let mut nibbles = Box::new([[0u8; 32]; 256]);
+        for c in 1..256usize {
+            let row = c << 8;
+            for v in 0..16usize {
+                nibbles[c][v] = mul[row | v];
+                nibbles[c][16 + v] = mul[row | (v << 4)];
+            }
+        }
+        GfTables {
+            exp,
+            log,
+            mul,
+            nibbles,
+        }
     })
 }
 
@@ -52,26 +66,51 @@ pub fn gf_inv(a: u8) -> u8 {
     t.exp[255 - t.log[a as usize] as usize]
 }
 
+/// Reports the active GF(256) kernel on the current CPU (`"avx2"`, `"ssse3"`, `"neon"`, or `"table"`).
+pub fn gf_kernel_name() -> &'static str {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            return "avx2";
+        }
+        if std::arch::is_x86_feature_detected!("ssse3") {
+            return "ssse3";
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        return "neon";
+    }
+    #[allow(unreachable_code)]
+    "table"
+}
+
+/// Pure scalar 256x256 flat-table `dst[i] ^= c * src[i]` over GF(256).
 #[inline]
-pub fn gf_add_mul(dst: &mut [u8], src: &[u8], c: u8) {
+pub fn gf_add_mul_scalar(dst: &mut [u8], src: &[u8], c: u8) {
     if c == 0 {
         return;
     }
+    let len = dst.len().min(src.len());
+    if len == 0 {
+        return;
+    }
     if c == 1 {
-        for (d, &s) in dst.iter_mut().zip(src.iter()) {
+        for (d, &s) in dst[..len].iter_mut().zip(src[..len].iter()) {
             *d ^= s;
         }
         return;
     }
     let row = &gf_tables().mul[(c as usize) << 8..((c as usize) << 8) + 256];
-    for (d, &s) in dst.iter_mut().zip(src.iter()) {
+    for (d, &s) in dst[..len].iter_mut().zip(src[..len].iter()) {
         *d ^= row[s as usize];
     }
 }
 
+/// Pure scalar 256x256 flat-table `v[i] *= c` over GF(256).
 #[inline]
-pub fn gf_scale(v: &mut [u8], c: u8) {
-    if c == 1 {
+pub fn gf_scale_scalar(v: &mut [u8], c: u8) {
+    if c == 1 || v.is_empty() {
         return;
     }
     if c == 0 {
@@ -81,6 +120,309 @@ pub fn gf_scale(v: &mut [u8], c: u8) {
     let row = &gf_tables().mul[(c as usize) << 8..((c as usize) << 8) + 256];
     for d in v.iter_mut() {
         *d = row[*d as usize];
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod simd_x86 {
+    use std::arch::x86_64::*;
+
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn xor_avx2(mut dst: *mut u8, mut src: *const u8, blocks32: usize) {
+        for _ in 0..blocks32 {
+            let s = _mm256_loadu_si256(src as *const __m256i);
+            let d = _mm256_loadu_si256(dst as *const __m256i);
+            _mm256_storeu_si256(dst as *mut __m256i, _mm256_xor_si256(d, s));
+            src = src.add(32);
+            dst = dst.add(32);
+        }
+    }
+
+    #[target_feature(enable = "sse2")]
+    pub unsafe fn xor_sse2(mut dst: *mut u8, mut src: *const u8, blocks16: usize) {
+        for _ in 0..blocks16 {
+            let s = _mm_loadu_si128(src as *const __m128i);
+            let d = _mm_loadu_si128(dst as *const __m128i);
+            _mm_storeu_si128(dst as *mut __m128i, _mm_xor_si128(d, s));
+            src = src.add(16);
+            dst = dst.add(16);
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn add_mul_avx2(
+        tab: &[u8; 32],
+        mut dst: *mut u8,
+        mut src: *const u8,
+        blocks32: usize,
+    ) {
+        let lo_128 = _mm_loadu_si128(tab.as_ptr() as *const __m128i);
+        let hi_128 = _mm_loadu_si128(tab.as_ptr().add(16) as *const __m128i);
+        let tbl_lo = _mm256_broadcastsi128_si256(lo_128);
+        let tbl_hi = _mm256_broadcastsi128_si256(hi_128);
+        let mask = _mm256_set1_epi8(0x0F);
+
+        for _ in 0..blocks32 {
+            let s = _mm256_loadu_si256(src as *const __m256i);
+            let lo = _mm256_and_si256(s, mask);
+            let hi = _mm256_and_si256(_mm256_srli_epi64(s, 4), mask);
+            let prod = _mm256_xor_si256(
+                _mm256_shuffle_epi8(tbl_lo, lo),
+                _mm256_shuffle_epi8(tbl_hi, hi),
+            );
+            let d = _mm256_loadu_si256(dst as *const __m256i);
+            _mm256_storeu_si256(dst as *mut __m256i, _mm256_xor_si256(d, prod));
+            src = src.add(32);
+            dst = dst.add(32);
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn scale_avx2(tab: &[u8; 32], mut v: *mut u8, blocks32: usize) {
+        let lo_128 = _mm_loadu_si128(tab.as_ptr() as *const __m128i);
+        let hi_128 = _mm_loadu_si128(tab.as_ptr().add(16) as *const __m128i);
+        let tbl_lo = _mm256_broadcastsi128_si256(lo_128);
+        let tbl_hi = _mm256_broadcastsi128_si256(hi_128);
+        let mask = _mm256_set1_epi8(0x0F);
+
+        for _ in 0..blocks32 {
+            let s = _mm256_loadu_si256(v as *const __m256i);
+            let lo = _mm256_and_si256(s, mask);
+            let hi = _mm256_and_si256(_mm256_srli_epi64(s, 4), mask);
+            let prod = _mm256_xor_si256(
+                _mm256_shuffle_epi8(tbl_lo, lo),
+                _mm256_shuffle_epi8(tbl_hi, hi),
+            );
+            _mm256_storeu_si256(v as *mut __m256i, prod);
+            v = v.add(32);
+        }
+    }
+
+    #[target_feature(enable = "ssse3")]
+    pub unsafe fn add_mul_ssse3(
+        tab: &[u8; 32],
+        mut dst: *mut u8,
+        mut src: *const u8,
+        blocks16: usize,
+    ) {
+        let tbl_lo = _mm_loadu_si128(tab.as_ptr() as *const __m128i);
+        let tbl_hi = _mm_loadu_si128(tab.as_ptr().add(16) as *const __m128i);
+        let mask = _mm_set1_epi8(0x0F);
+
+        for _ in 0..blocks16 {
+            let s = _mm_loadu_si128(src as *const __m128i);
+            let lo = _mm_and_si128(s, mask);
+            let hi = _mm_and_si128(_mm_srli_epi64(s, 4), mask);
+            let prod = _mm_xor_si128(
+                _mm_shuffle_epi8(tbl_lo, lo),
+                _mm_shuffle_epi8(tbl_hi, hi),
+            );
+            let d = _mm_loadu_si128(dst as *const __m128i);
+            _mm_storeu_si128(dst as *mut __m128i, _mm_xor_si128(d, prod));
+            src = src.add(16);
+            dst = dst.add(16);
+        }
+    }
+
+    #[target_feature(enable = "ssse3")]
+    pub unsafe fn scale_ssse3(tab: &[u8; 32], mut v: *mut u8, blocks16: usize) {
+        let tbl_lo = _mm_loadu_si128(tab.as_ptr() as *const __m128i);
+        let tbl_hi = _mm_loadu_si128(tab.as_ptr().add(16) as *const __m128i);
+        let mask = _mm_set1_epi8(0x0F);
+
+        for _ in 0..blocks16 {
+            let s = _mm_loadu_si128(v as *const __m128i);
+            let lo = _mm_and_si128(s, mask);
+            let hi = _mm_and_si128(_mm_srli_epi64(s, 4), mask);
+            let prod = _mm_xor_si128(
+                _mm_shuffle_epi8(tbl_lo, lo),
+                _mm_shuffle_epi8(tbl_hi, hi),
+            );
+            _mm_storeu_si128(v as *mut __m128i, prod);
+            v = v.add(16);
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+mod simd_neon {
+    use std::arch::aarch64::*;
+
+    #[target_feature(enable = "neon")]
+    pub unsafe fn xor_neon(mut dst: *mut u8, mut src: *const u8, blocks16: usize) {
+        for _ in 0..blocks16 {
+            let s = vld1q_u8(src);
+            let d = vld1q_u8(dst);
+            vst1q_u8(dst, veorq_u8(d, s));
+            src = src.add(16);
+            dst = dst.add(16);
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    pub unsafe fn add_mul_neon(
+        tab: &[u8; 32],
+        mut dst: *mut u8,
+        mut src: *const u8,
+        blocks16: usize,
+    ) {
+        let tbl_lo = vld1q_u8(tab.as_ptr());
+        let tbl_hi = vld1q_u8(tab.as_ptr().add(16));
+        let mask = vdupq_n_u8(0x0F);
+
+        for _ in 0..blocks16 {
+            let s = vld1q_u8(src);
+            let lo = vandq_u8(s, mask);
+            let hi = vshrq_n_u8::<4>(s);
+            let prod = veorq_u8(vqtbl1q_u8(tbl_lo, lo), vqtbl1q_u8(tbl_hi, hi));
+            let d = vld1q_u8(dst);
+            vst1q_u8(dst, veorq_u8(d, prod));
+            src = src.add(16);
+            dst = dst.add(16);
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    pub unsafe fn scale_neon(tab: &[u8; 32], mut v: *mut u8, blocks16: usize) {
+        let tbl_lo = vld1q_u8(tab.as_ptr());
+        let tbl_hi = vld1q_u8(tab.as_ptr().add(16));
+        let mask = vdupq_n_u8(0x0F);
+
+        for _ in 0..blocks16 {
+            let s = vld1q_u8(v);
+            let lo = vandq_u8(s, mask);
+            let hi = vshrq_n_u8::<4>(s);
+            let prod = veorq_u8(vqtbl1q_u8(tbl_lo, lo), vqtbl1q_u8(tbl_hi, hi));
+            vst1q_u8(v, prod);
+            v = v.add(16);
+        }
+    }
+}
+
+#[inline]
+pub fn gf_add_mul(dst: &mut [u8], src: &[u8], c: u8) {
+    if c == 0 {
+        return;
+    }
+    let len = dst.len().min(src.len());
+    if len == 0 {
+        return;
+    }
+    let mut done = 0usize;
+
+    if c == 1 {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if len >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+                let b32 = len / 32;
+                unsafe { simd_x86::xor_avx2(dst.as_mut_ptr(), src.as_ptr(), b32) };
+                done = b32 * 32;
+            }
+            if len - done >= 16 {
+                let b16 = (len - done) / 16;
+                unsafe {
+                    simd_x86::xor_sse2(dst.as_mut_ptr().add(done), src.as_ptr().add(done), b16);
+                }
+                done += b16 * 16;
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            if len >= 16 {
+                let b16 = len / 16;
+                unsafe { simd_neon::xor_neon(dst.as_mut_ptr(), src.as_ptr(), b16) };
+                done = b16 * 16;
+            }
+        }
+        for i in done..len {
+            dst[i] ^= src[i];
+        }
+        return;
+    }
+
+    let tables = gf_tables();
+    let nib = &tables.nibbles[c as usize];
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        if len >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+            let b32 = len / 32;
+            unsafe { simd_x86::add_mul_avx2(nib, dst.as_mut_ptr(), src.as_ptr(), b32) };
+            done = b32 * 32;
+        }
+        if len - done >= 16 && std::arch::is_x86_feature_detected!("ssse3") {
+            let b16 = (len - done) / 16;
+            unsafe {
+                simd_x86::add_mul_ssse3(
+                    nib,
+                    dst.as_mut_ptr().add(done),
+                    src.as_ptr().add(done),
+                    b16,
+                );
+            }
+            done += b16 * 16;
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        if len >= 16 {
+            let b16 = len / 16;
+            unsafe { simd_neon::add_mul_neon(nib, dst.as_mut_ptr(), src.as_ptr(), b16) };
+            done = b16 * 16;
+        }
+    }
+
+    if done < len {
+        let row = &tables.mul[(c as usize) << 8..((c as usize) << 8) + 256];
+        for i in done..len {
+            dst[i] ^= row[src[i] as usize];
+        }
+    }
+}
+
+#[inline]
+pub fn gf_scale(v: &mut [u8], c: u8) {
+    if c == 1 || v.is_empty() {
+        return;
+    }
+    if c == 0 {
+        v.fill(0);
+        return;
+    }
+    let len = v.len();
+    let mut done = 0usize;
+    let tables = gf_tables();
+    let nib = &tables.nibbles[c as usize];
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        if len >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+            let b32 = len / 32;
+            unsafe { simd_x86::scale_avx2(nib, v.as_mut_ptr(), b32) };
+            done = b32 * 32;
+        }
+        if len - done >= 16 && std::arch::is_x86_feature_detected!("ssse3") {
+            let b16 = (len - done) / 16;
+            unsafe { simd_x86::scale_ssse3(nib, v.as_mut_ptr().add(done), b16) };
+            done += b16 * 16;
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        if len >= 16 {
+            let b16 = len / 16;
+            unsafe { simd_neon::scale_neon(nib, v.as_mut_ptr(), b16) };
+            done = b16 * 16;
+        }
+    }
+
+    if done < len {
+        let row = &tables.mul[(c as usize) << 8..((c as usize) << 8) + 256];
+        for d in &mut v[done..len] {
+            *d = row[*d as usize];
+        }
     }
 }
 
@@ -156,6 +498,215 @@ pub struct FECShortfall {
     pub age: f64,
     pub idle: f64,
     pub unseen: bool,
+}
+
+// MARK: - rc.3 Block & Missing-Only m x m Rebuild (`internal/fec/block.go` & `fec.go:873`)
+
+#[derive(Debug, Clone)]
+pub struct BlockRepair {
+    pub seed: u32,
+    pub coded: Vec<u8>,
+}
+
+/// Fixed set of source symbols laid out contiguously for on-demand repair generation (`fec.Block`).
+pub struct FECBlock {
+    k: usize,
+    e: usize,
+    syms: Vec<u8>,
+}
+
+impl FECBlock {
+    pub fn new(src: &[Vec<u8>]) -> Self {
+        let e = src
+            .iter()
+            .map(|s| s.len() + SYM_LEN_HDR)
+            .max()
+            .unwrap_or(0);
+        let k = src.len();
+        let mut syms = vec![0u8; k * e];
+        for (i, s) in src.iter().enumerate() {
+            let sym = &mut syms[i * e..(i + 1) * e];
+            sym[0..2].copy_from_slice(&(s.len() as u16).to_be_bytes());
+            sym[SYM_LEN_HDR..SYM_LEN_HDR + s.len()].copy_from_slice(s);
+        }
+        Self { k, e, syms }
+    }
+
+    pub fn from_slices(src: &[&[u8]]) -> Self {
+        let e = src
+            .iter()
+            .map(|s| s.len() + SYM_LEN_HDR)
+            .max()
+            .unwrap_or(0);
+        let k = src.len();
+        let mut syms = vec![0u8; k * e];
+        for (i, s) in src.iter().enumerate() {
+            let sym = &mut syms[i * e..(i + 1) * e];
+            sym[0..2].copy_from_slice(&(s.len() as u16).to_be_bytes());
+            sym[SYM_LEN_HDR..SYM_LEN_HDR + s.len()].copy_from_slice(s);
+        }
+        Self { k, e, syms }
+    }
+
+    #[inline]
+    pub fn k(&self) -> usize {
+        self.k
+    }
+
+    #[inline]
+    pub fn e(&self) -> usize {
+        self.e
+    }
+
+    /// Produces repair `r` using `repair_seed(0, r)` + `gf_gen_coeffs_mixed` (`Block.Repair`).
+    pub fn repair(&self, r: usize) -> (u32, Vec<u8>) {
+        let seed = FECEncoder::repair_seed(0, r);
+        let coeffs = gf_gen_coeffs_mixed(seed, self.k);
+        let mut coded = vec![0u8; self.e];
+        for (i, &c) in coeffs.iter().enumerate() {
+            gf_add_mul(
+                &mut coded,
+                &self.syms[i * self.e..(i + 1) * self.e],
+                c,
+            );
+        }
+        (seed, coded)
+    }
+}
+
+struct RepairRowRef<'a> {
+    seed: u32,
+    mixed: bool,
+    coded: &'a [u8],
+}
+
+/// Solves ONLY for the `m` missing sources in `have` (`None` slots) via incremental echelon
+/// row selection + `m x m` Gauss-Jordan elimination (`internal/fec/fec.go:873`).
+pub fn fec_rebuild(
+    have: &[Option<&[u8]>],
+    repairs: &[BlockRepair],
+    e: usize,
+) -> Option<HashMap<usize, Vec<u8>>> {
+    let rows: Vec<RepairRowRef<'_>> = repairs
+        .iter()
+        .map(|r| RepairRowRef {
+            seed: r.seed,
+            mixed: true,
+            coded: &r.coded,
+        })
+        .collect();
+    rebuild_rows(have, &rows, e)
+}
+
+fn rebuild_rows(
+    have: &[Option<&[u8]>],
+    reps: &[RepairRowRef<'_>],
+    e: usize,
+) -> Option<HashMap<usize, Vec<u8>>> {
+    if e < SYM_LEN_HDR {
+        return None;
+    }
+    let missing: Vec<usize> = have
+        .iter()
+        .enumerate()
+        .filter_map(|(i, slot)| if slot.is_none() { Some(i) } else { None })
+        .collect();
+    let m = missing.len();
+    if m == 0 || reps.len() < m {
+        return None;
+    }
+
+    let mut picked: Vec<usize> = Vec::with_capacity(m);
+    let mut a: Vec<Vec<u8>> = Vec::with_capacity(m);
+    let mut basis: Vec<Vec<u8>> = Vec::with_capacity(m);
+    let mut lead: Vec<usize> = Vec::with_capacity(m);
+
+    for (rp_idx, rp) in reps.iter().enumerate() {
+        if rp.coded.len() != e {
+            continue;
+        }
+        let c = gf_coeffs_for(rp.seed, have.len(), rp.mixed);
+        let mut row = vec![0u8; m];
+        for (t, &i) in missing.iter().enumerate() {
+            row[t] = c[i];
+        }
+        let mut red = row.clone();
+        for (j, br) in basis.iter().enumerate() {
+            let f = red[lead[j]];
+            if f != 0 {
+                gf_add_mul(&mut red, br, f);
+            }
+        }
+        let Some(col) = red.iter().position(|&v| v != 0) else {
+            continue; // linearly dependent on already-picked repairs
+        };
+        let inv = gf_inv(red[col]);
+        gf_scale(&mut red, inv);
+        basis.push(red);
+        lead.push(col);
+        picked.push(rp_idx);
+        a.push(row);
+        if picked.len() == m {
+            break;
+        }
+    }
+    if picked.len() < m {
+        return None;
+    }
+
+    let mut b: Vec<Vec<u8>> = Vec::with_capacity(m);
+    for &rp_idx in &picked {
+        let rp = &reps[rp_idx];
+        let c = gf_coeffs_for(rp.seed, have.len(), rp.mixed);
+        let mut rhs = rp.coded.to_vec();
+        for (i, slot) in have.iter().enumerate() {
+            let Some(p) = *slot else { continue };
+            let f = c[i];
+            if f == 0 {
+                continue;
+            }
+            let hdr = (p.len() as u16).to_be_bytes();
+            gf_add_mul(&mut rhs[..SYM_LEN_HDR], &hdr, f);
+            let n = p.len().min(e - SYM_LEN_HDR);
+            if n > 0 {
+                gf_add_mul(&mut rhs[SYM_LEN_HDR..SYM_LEN_HDR + n], &p[..n], f);
+            }
+        }
+        b.push(rhs);
+    }
+
+    for col in 0..m {
+        let sel = (col..m).find(|&s| a[s][col] != 0)?;
+        if sel != col {
+            a.swap(col, sel);
+            b.swap(col, sel);
+        }
+        let inv = gf_inv(a[col][col]);
+        gf_scale(&mut a[col], inv);
+        gf_scale(&mut b[col], inv);
+
+        let pivot_a = a[col].clone();
+        let pivot_b = b[col].clone();
+        for i in 0..m {
+            if i != col {
+                let f = a[i][col];
+                if f != 0 {
+                    gf_add_mul(&mut a[i], &pivot_a, f);
+                    gf_add_mul(&mut b[i], &pivot_b, f);
+                }
+            }
+        }
+    }
+
+    let mut out = HashMap::with_capacity(m);
+    for (t, &orig_idx) in missing.iter().enumerate() {
+        let n = u16::from_be_bytes([b[t][0], b[t][1]]) as usize;
+        if SYM_LEN_HDR + n > b[t].len() {
+            return None;
+        }
+        out.insert(orig_idx, b[t][SYM_LEN_HDR..SYM_LEN_HDR + n].to_vec());
+    }
+    Some(out)
 }
 
 // MARK: - Tail Redundancy Math
@@ -938,7 +1489,7 @@ impl FECDecoder {
     }
 
     fn try_solve(&mut self, gen: u32, now: Instant) -> Vec<RecoveredSymbol> {
-        let (k, e, m) = {
+        {
             let Some(gs) = self.gens.get_mut(&gen) else {
                 return Vec::new();
             };
@@ -955,37 +1506,28 @@ impl FECDecoder {
             if gs.have.len() + gs.repairs.len() < gs.k {
                 return Vec::new();
             }
-            (gs.k, gs.e, gs.have.len() + gs.repairs.len())
-        };
-
-        let mut a = vec![0u8; m * k];
-        let mut b = vec![0u8; m * e];
-        let mut row_idx = 0usize;
-        {
-            let gs = self.gens.get(&gen).unwrap();
-            for (&idx, payload) in &gs.have {
-                if idx >= k {
-                    continue;
-                }
-                a[row_idx * k + idx] = 1;
-                let plen = payload.len();
-                let boff = row_idx * e;
-                b[boff] = (plen >> 8) as u8;
-                b[boff + 1] = (plen & 0xFF) as u8;
-                let copy_n = plen.min(e.saturating_sub(SYM_LEN_HDR));
-                b[boff + SYM_LEN_HDR..boff + SYM_LEN_HDR + copy_n].copy_from_slice(&payload[..copy_n]);
-                row_idx += 1;
-            }
-            for rp in &gs.repairs {
-                let coeffs = gf_coeffs_for(rp.seed, k, rp.mixed);
-                a[row_idx * k..row_idx * k + k].copy_from_slice(&coeffs);
-                let copy_n = rp.coded.len().min(e);
-                b[row_idx * e..row_idx * e + copy_n].copy_from_slice(&rp.coded[..copy_n]);
-                row_idx += 1;
-            }
         }
 
-        let Some(pivot_row) = Self::gauss_jordan_flat(&mut a, &mut b, row_idx, k, e) else {
+        let sol = {
+            let gs = self.gens.get(&gen).unwrap();
+            let mut have_slices: Vec<Option<&[u8]>> = vec![None; gs.k];
+            for (&idx, payload) in &gs.have {
+                if idx < gs.k {
+                    have_slices[idx] = Some(payload.as_slice());
+                }
+            }
+            let rep_refs: Vec<RepairRowRef<'_>> = gs
+                .repairs
+                .iter()
+                .map(|rp| RepairRowRef {
+                    seed: rp.seed,
+                    mixed: rp.mixed,
+                    coded: rp.coded.as_slice(),
+                })
+                .collect();
+            rebuild_rows(&have_slices, &rep_refs, gs.e)
+        };
+        let Some(mut sol) = sol else {
             return Vec::new();
         };
 
@@ -994,22 +1536,19 @@ impl FECDecoder {
             let gs = self.gens.get_mut(&gen).unwrap();
             gs.solved = true;
             gs.solved_at = now;
-            for (idx, &pr) in pivot_row.iter().enumerate() {
+            for idx in 0..gs.k {
                 if gs.delivered.contains(&idx) {
                     continue;
                 }
-                let boff = pr * e;
-                let n = ((b[boff] as usize) << 8) | (b[boff + 1] as usize);
-                if SYM_LEN_HDR + n > e {
-                    continue;
+                if let Some(payload) = sol.remove(&idx) {
+                    gs.delivered.insert(idx);
+                    out.push(RecoveredSymbol {
+                        gen,
+                        idx,
+                        payload,
+                        reconstructed: true,
+                    });
                 }
-                gs.delivered.insert(idx);
-                out.push(RecoveredSymbol {
-                    gen,
-                    idx,
-                    payload: b[boff + SYM_LEN_HDR..boff + SYM_LEN_HDR + n].to_vec(),
-                    reconstructed: true,
-                });
             }
             gs.release()
         };
@@ -1017,54 +1556,108 @@ impl FECDecoder {
         self.rebuilt.push_back(gen);
         out
     }
+}
 
-    fn gauss_jordan_flat(a: &mut [u8], b: &mut [u8], m: usize, k: usize, e: usize) -> Option<Vec<usize>> {
-        let mut pivot_row = vec![usize::MAX; k];
-        let mut r = 0usize;
-        for col in 0..k {
-            if r >= m {
-                break;
-            }
-            let sel = (r..m).find(|&i| a[i * k + col] != 0);
-            let Some(sel) = sel else { continue };
-            if sel != r {
-                for j in 0..k {
-                    a.swap(r * k + j, sel * k + j);
-                }
-                for j in 0..e {
-                    b.swap(r * e + j, sel * e + j);
-                }
-            }
-            let inv = gf_inv(a[r * k + col]);
-            gf_scale(&mut a[r * k..r * k + k], inv);
-            gf_scale(&mut b[r * e..r * e + e], inv);
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-            for i in 0..m {
-                if i == r {
-                    continue;
-                }
-                let f = a[i * k + col];
-                if f != 0 {
-                    // Split borrows cleanly with zero unsafe code
-                    if i < r {
-                        let (lo_a, hi_a) = a.split_at_mut(r * k);
-                        gf_add_mul(&mut lo_a[i * k..i * k + k], &hi_a[..k], f);
-                        let (lo_b, hi_b) = b.split_at_mut(r * e);
-                        gf_add_mul(&mut lo_b[i * e..i * e + e], &hi_b[..e], f);
-                    } else {
-                        let (lo_a, hi_a) = a.split_at_mut(i * k);
-                        gf_add_mul(&mut hi_a[..k], &lo_a[r * k..r * k + k], f);
-                        let (lo_b, hi_b) = b.split_at_mut(i * e);
-                        gf_add_mul(&mut hi_b[..e], &lo_b[r * e..r * e + e], f);
-                    }
-                }
+    #[test]
+    fn simd_gf256_matches_scalar_all_256_coefficients_and_lengths() {
+        let kernel = gf_kernel_name();
+        #[cfg(target_arch = "aarch64")]
+        assert_eq!(kernel, "neon");
+
+        let lengths = [
+            0usize, 1, 2, 7, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 65, 256, 1363,
+        ];
+        for &len in &lengths {
+            let src: Vec<u8> = (0..len).map(|i| (i & 0xFF) as u8).collect();
+            let base: Vec<u8> = (0..len)
+                .map(|i| ((i.wrapping_mul(73).wrapping_add(19)) & 0xFF) as u8)
+                .collect();
+
+            for c in 0u16..=255 {
+                let coeff = c as u8;
+
+                let mut dst_simd = base.clone();
+                let mut dst_scalar = base.clone();
+                gf_add_mul(&mut dst_simd, &src, coeff);
+                gf_add_mul_scalar(&mut dst_scalar, &src, coeff);
+                assert_eq!(
+                    dst_simd, dst_scalar,
+                    "gf_add_mul mismatch for coeff={coeff}, len={len}, kernel={kernel}"
+                );
+
+                let mut sc_simd = src.clone();
+                let mut sc_scalar = src.clone();
+                gf_scale(&mut sc_simd, coeff);
+                gf_scale_scalar(&mut sc_scalar, coeff);
+                assert_eq!(
+                    sc_simd, sc_scalar,
+                    "gf_scale mismatch for coeff={coeff}, len={len}, kernel={kernel}"
+                );
             }
-            pivot_row[col] = r;
-            r += 1;
         }
-        if pivot_row.contains(&usize::MAX) {
-            return None;
+    }
+
+    #[test]
+    fn fec_block_and_missing_only_rebuild_256_packet_stripe() {
+        // 256 packets -> 512 half-symbols of ~650B each, 30% missing -> m x m rebuild
+        let k_pkts = 256usize;
+        let mut halves: Vec<Vec<u8>> = Vec::with_capacity(2 * k_pkts);
+        for i in 0..(2 * k_pkts) {
+            let sz = 600 + (i % 41);
+            let sym: Vec<u8> = (0..sz)
+                .map(|j| ((i.wrapping_mul(37).wrapping_add(j * 13 + 5)) & 0xFF) as u8)
+                .collect();
+            halves.push(sym);
         }
-        Some(pivot_row)
+
+        let block = FECBlock::new(&halves);
+        assert_eq!(block.k(), 512);
+        assert_eq!(block.e(), 640 + SYM_LEN_HDR);
+
+        // Drop every 3rd packet (both halves missing -> ~172 missing symbols out of 512)
+        let mut have: Vec<Option<&[u8]>> = vec![None; 2 * k_pkts];
+        let mut missing_indices = Vec::new();
+        for p in 0..k_pkts {
+            if p % 3 == 1 {
+                missing_indices.push(2 * p);
+                missing_indices.push(2 * p + 1);
+            } else {
+                have[2 * p] = Some(halves[2 * p].as_slice());
+                have[2 * p + 1] = Some(halves[2 * p + 1].as_slice());
+            }
+        }
+        let m = missing_indices.len();
+
+        // Fewer than m repairs -> None
+        let mut repairs = Vec::with_capacity(m + 4);
+        for r in 0..(m - 1) {
+            let (seed, coded) = block.repair(r);
+            repairs.push(BlockRepair { seed, coded });
+        }
+        assert!(fec_rebuild(&have, &repairs, block.e()).is_none());
+
+        // Add a duplicate dependent repair -> still short of m independent repairs -> None
+        repairs.push(repairs[0].clone());
+        assert!(fec_rebuild(&have, &repairs, block.e()).is_none());
+
+        // Add the m-th independent repair -> solves all m missing symbols byte-for-byte!
+        let (seed_m, coded_m) = block.repair(m - 1);
+        repairs.push(BlockRepair {
+            seed: seed_m,
+            coded: coded_m,
+        });
+        let solved = fec_rebuild(&have, &repairs, block.e()).expect("must solve m x m");
+        assert_eq!(solved.len(), m);
+        for idx in missing_indices {
+            assert_eq!(
+                solved.get(&idx).map(|v| v.as_slice()),
+                Some(halves[idx].as_slice()),
+                "rebuilt symbol {idx} mismatch"
+            );
+        }
     }
 }

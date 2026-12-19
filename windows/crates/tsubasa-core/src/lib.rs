@@ -10,10 +10,12 @@ pub mod wire;
 
 pub use crypto::{
     derive_psk, derive_psk_hex, ReplayVerdict, ReplayWindow, TsubasaCryptoError, TsubasaInitiator,
-    TsubasaPacketHeader, TsubasaSession, CAP_DATAGRAM, CAP_PQ, CAP_STREAM, PSK_SIZE,
+    TsubasaPacketHeader, TsubasaResponder, TsubasaSession, CAP_CARRY, CAP_DATAGRAM, CAP_OLD_STREAM,
+    CAP_PQ, CAP_STREAM, PSK_SIZE,
 };
 pub use fec::{
-    gf_coeffs_for, gf_gen_coeffs, gf_gen_coeffs_mixed, FECDecoder, FECEncoder, FECMath,
+    fec_rebuild, gf_add_mul_scalar, gf_coeffs_for, gf_gen_coeffs, gf_gen_coeffs_mixed,
+    gf_kernel_name, gf_scale_scalar, BlockRepair, FECBlock, FECDecoder, FECEncoder, FECMath,
     FECShortfall, RecoveredSymbol, RepairMeta,
 };
 pub use link::{HARQConfig, LinkEvent, PathStat, ReorderBuffer, TsubasaLink};
@@ -24,8 +26,8 @@ pub use node::{
 pub use obfs::{ObfsError, ObfsMode, Obfuscator};
 pub use routing::{IPv4CIDR, PacketDNSInterceptor, SplitRules};
 pub use stream::{
-    LocalTCPBridge, NonBlockingReadResult, StreamConfig, StreamConn, StreamError, StreamStats,
-    TsubasaStream,
+    ArrivedFn, LocalTCPBridge, MaxPacketFn, NonBlockingReadResult, SendBatchFn, SendPacketFn,
+    StreamConfig, StreamConn, StreamError, StreamResume, StreamStats, TsubasaStream,
 };
 pub use transport::{
     decode_hex, encode_hex, parse_duration_seconds, parse_port_range, LogsSnapshot, RingLogger,

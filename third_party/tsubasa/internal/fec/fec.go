@@ -786,28 +786,13 @@ func (d *Decoder) trySolve(gen uint32, gs *genState) []Recovered {
 		return nil // not enough symbols to solve yet
 	}
 
-	// Build the linear system: one row per known source (unit vector) and one
-	// row per repair (its coefficient vector), each with an E-byte right side.
-	var rows [][]byte
-	var rhs [][]byte
+	have := make([][]byte, gs.k)
 	for idx, payload := range gs.have {
-		if idx >= gs.k {
-			continue // defensive: a source tagged beyond the declared k (already pruned in AddRepair)
+		if idx < gs.k {
+			have[idx] = payload
 		}
-		row := make([]byte, gs.k)
-		row[idx] = 1
-		sym := make([]byte, gs.e)
-		binary.BigEndian.PutUint16(sym[0:symLenHdr], uint16(len(payload)))
-		copy(sym[symLenHdr:], payload)
-		rows = append(rows, row)
-		rhs = append(rhs, sym)
 	}
-	for _, rp := range gs.repairs {
-		rows = append(rows, coeffsFor(rp.seed, gs.k, rp.mixed))
-		rhs = append(rhs, rp.coded)
-	}
-
-	sol := solve(rows, rhs, gs.k, gs.e)
+	sol := rebuild(have, gs.repairs, gs.e)
 	if sol == nil {
 		return nil // not full rank yet
 	}
@@ -816,16 +801,12 @@ func (d *Decoder) trySolve(gen uint32, gs *genState) []Recovered {
 	d.rebuilt = append(d.rebuilt, gs) // counted after lateGrace: its other sources may yet arrive
 	var out []Recovered
 	for idx := 0; idx < gs.k; idx++ {
-		if gs.delivered[idx] {
-			continue // already emitted (received or recovered earlier)
-		}
-		n := int(binary.BigEndian.Uint16(sol[idx][0:symLenHdr]))
-		if symLenHdr+n > len(sol[idx]) {
-			continue // corrupt (cannot happen with consistent peers)
+		p, ok := sol[idx]
+		if !ok || gs.delivered[idx] {
+			continue
 		}
 		gs.delivered[idx] = true
-		out = append(out, Recovered{Gen: gen, Idx: idx, Reconstructed: true,
-			Payload: append([]byte(nil), sol[idx][symLenHdr:symLenHdr+n]...)})
+		out = append(out, Recovered{Gen: gen, Idx: idx, Reconstructed: true, Payload: append([]byte(nil), p...)})
 	}
 	gs.release()
 	return out
@@ -885,53 +866,101 @@ func (rg *retiredGen) take(idx int) bool {
 	return true
 }
 
-// solve performs Gauss-Jordan elimination over GF(256) on the m×k system
-// (rows | rhs) and returns the k solution symbols (each E bytes), or nil if the
-// rows do not span all k unknowns.
-func solve(rows, rhs [][]byte, k, e int) [][]byte {
-	a := make([][]byte, len(rows))
-	b := make([][]byte, len(rows))
-	for i := range rows {
-		a[i] = append([]byte(nil), rows[i]...)
-		b[i] = append([]byte(nil), rhs[i]...)
+// rebuild returns the sources missing from have (nil where missing), by
+// index, or nil while the repairs do not determine them. It picks as many
+// independent repairs as sources are missing, takes the sources that arrived
+// out of those, and solves for the missing ones alone.
+func rebuild(have [][]byte, reps []repairRow, e int) map[int][]byte {
+	var missing []int
+	for i, p := range have {
+		if p == nil {
+			missing = append(missing, i)
+		}
 	}
-	pivotRow := make([]int, k)
-	for i := range pivotRow {
-		pivotRow[i] = -1
+	m := len(missing)
+	if m == 0 || len(reps) < m {
+		return nil
 	}
-	r := 0
-	for col := 0; col < k && r < len(a); col++ {
-		sel := -1
-		for i := r; i < len(a); i++ {
-			if a[i][col] != 0 {
-				sel = i
+	var picked []repairRow
+	var a [][]byte     // their coefficients at the missing columns
+	var basis [][]byte // the same, reduced to echelon form, to tell the independent ones
+	var lead []int
+	for _, rp := range reps {
+		if len(rp.coded) != e {
+			continue
+		}
+		c := coeffsFor(rp.seed, len(have), rp.mixed)
+		row := make([]byte, m)
+		for t, i := range missing {
+			row[t] = c[i]
+		}
+		red := append([]byte(nil), row...)
+		for j, br := range basis {
+			if f := red[lead[j]]; f != 0 {
+				addMul(red, br, f)
+			}
+		}
+		col := -1
+		for t, v := range red {
+			if v != 0 {
+				col = t
 				break
 			}
 		}
-		if sel == -1 {
-			continue
+		if col < 0 {
+			continue // dependent on those picked
 		}
-		a[r], a[sel] = a[sel], a[r]
-		b[r], b[sel] = b[sel], b[r]
-		inv := ginv(a[r][col])
-		scale(a[r], inv)
-		scale(b[r], inv)
-		for i := 0; i < len(a); i++ {
-			if i != r && a[i][col] != 0 {
-				f := a[i][col]
-				addMul(a[i], a[r], f)
-				addMul(b[i], b[r], f)
+		scale(red, ginv(red[col]))
+		basis, lead = append(basis, red), append(lead, col)
+		picked, a = append(picked, rp), append(a, row)
+		if len(picked) == m {
+			break
+		}
+	}
+	if len(picked) < m {
+		return nil
+	}
+	b := make([][]byte, m)
+	var hdr [symLenHdr]byte
+	for j, rp := range picked {
+		c := coeffsFor(rp.seed, len(have), rp.mixed)
+		rhs := append([]byte(nil), rp.coded...)
+		for i, p := range have {
+			f := c[i]
+			if p == nil || f == 0 {
+				continue
+			}
+			binary.BigEndian.PutUint16(hdr[:], uint16(len(p)))
+			addMul(rhs[:symLenHdr], hdr[:], f)
+			if n := min(len(p), e-symLenHdr); n > 0 {
+				addMul(rhs[symLenHdr:symLenHdr+n], p[:n], f)
 			}
 		}
-		pivotRow[col] = r
-		r++
+		b[j] = rhs
 	}
-	sol := make([][]byte, k)
-	for col := 0; col < k; col++ {
-		if pivotRow[col] == -1 {
-			return nil
+	for col := 0; col < m; col++ {
+		sel := col
+		for a[sel][col] == 0 {
+			sel++
 		}
-		sol[col] = b[pivotRow[col]]
+		a[col], a[sel], b[col], b[sel] = a[sel], a[col], b[sel], b[col]
+		inv := ginv(a[col][col])
+		scale(a[col], inv)
+		scale(b[col], inv)
+		for i := range a {
+			if f := a[i][col]; i != col && f != 0 {
+				addMul(a[i], a[col], f)
+				addMul(b[i], b[col], f)
+			}
+		}
 	}
-	return sol
+	out := make(map[int][]byte, m)
+	for t, i := range missing {
+		n := int(binary.BigEndian.Uint16(b[t][:symLenHdr]))
+		if symLenHdr+n > len(b[t]) {
+			return nil // corrupt (cannot happen with consistent peers)
+		}
+		out[i] = b[t][symLenHdr : symLenHdr+n]
+	}
+	return out
 }

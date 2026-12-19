@@ -1,0 +1,105 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+package relay
+
+import (
+	"crypto/hkdf"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/binary"
+	"net/netip"
+	"sync"
+	"time"
+)
+
+// Under a look, which fake-TCP flows are strangers' must be known at the SYN:
+// its answer is the first thing a prober sees. So a client's initial sequence
+// number is a token that looks as random as any stack's: a 16-bit nonce, which
+// keeps two clients of one password apart, over the first 16 bits of
+// HMAC-SHA256(synKey(password), minute || nonce). A server takes as its own a
+// SYN whose token is right under one of its passwords for a minute within
+// synSkew of its clock, and takes a token once: the same one from another
+// address in its time is a replay. Any other SYN is a stranger's; a prober's
+// gets through one time in 65 536, to a handshake that does not authenticate.
+const (
+	synMinute = 60 // seconds a token is made for
+	synSkew   = 2  // minutes either way a server takes: the handshake's 120 s
+)
+
+// synKey is the key a password's tokens are made with.
+func synKey(psk []byte) []byte {
+	k, err := hkdf.Expand(sha256.New, psk, "tsubasa fake-TCP SYN", 32)
+	if err != nil {
+		panic(err) // a fixed length within what HKDF gives
+	}
+	return k
+}
+
+// synToken is the token for nonce in minute m under key.
+func synToken(key []byte, m int64, nonce uint16) uint32 {
+	h := hmac.New(sha256.New, key)
+	var b [10]byte
+	binary.BigEndian.PutUint64(b[:8], uint64(m))
+	binary.BigEndian.PutUint16(b[8:], nonce)
+	h.Write(b[:])
+	return uint32(nonce)<<16 | uint32(binary.BigEndian.Uint16(h.Sum(nil)))
+}
+
+// synISN is the initial sequence number of a client's fake-TCP flow: a token
+// with a look, which a server tells its clients' flows by; random without.
+func (c Config) synISN(now time.Time) uint32 {
+	if !c.lookSegments() {
+		return randU32()
+	}
+	return synToken(synKey(c.PSK), now.Unix()/synMinute, uint16(randU32()))
+}
+
+// synGate is a server's judgement of SYNs: which carry a token under one of
+// its passwords.
+type synGate struct {
+	keys [][]byte
+
+	mu   sync.Mutex
+	used map[uint32]synUse // tokens taken, until they could no longer be
+}
+
+type synUse struct {
+	from  netip.AddrPort
+	until int64 // Unix seconds
+}
+
+func newSynGate(psks [][]byte) *synGate {
+	g := &synGate{used: make(map[uint32]synUse)}
+	for _, p := range psks {
+		g.keys = append(g.keys, synKey(p))
+	}
+	return g
+}
+
+// admit says whether a SYN with initial sequence number isn, from from, is a
+// client's.
+func (g *synGate) admit(isn uint32, from netip.AddrPort, now time.Time) bool {
+	m, nonce := now.Unix()/synMinute, uint16(isn>>16)
+	ok := false
+	for _, k := range g.keys {
+		for d := int64(-synSkew); d <= synSkew && !ok; d++ {
+			ok = synToken(k, m+d, nonce) == isn
+		}
+	}
+	if !ok {
+		return false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	t := now.Unix()
+	if u, seen := g.used[isn]; seen && u.until >= t && u.from != from {
+		return false // a replay from somewhere else
+	}
+	for k, u := range g.used {
+		if u.until < t {
+			delete(g.used, k)
+		}
+	}
+	g.used[isn] = synUse{from: from, until: t + (2*synSkew+1)*synMinute}
+	return true
+}

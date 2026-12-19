@@ -38,6 +38,190 @@ data class FECShortfall(
     val unseen: Boolean
 )
 
+/** Repair symbol of a `FECBlock`: `seed` (UInt32 in low 32 bits) and `coded` bytes. */
+data class FECRepair(
+    val seed: Long,
+    val coded: ByteArray
+)
+
+internal class RepairRow(
+    val seed: Long,
+    val mixed: Boolean,
+    val coded: ByteArray
+)
+
+/**
+ * Fixed set of sources laid out for incremental GF(256) repair generation & missing-only `m × m`
+ * reconstruction, matching `tsubasa/internal/fec/block.go` & `fec.go:873` (`rc.3`) bit-for-bit.
+ */
+class FECBlock(src: List<ByteArray>) {
+    val k: Int = src.size
+    val e: Int = run {
+        var maxE = 0
+        for (s in src) {
+            val l = s.size + FECConstants.SYM_LEN_HDR
+            if (l > maxE) maxE = l
+        }
+        maxE
+    }
+    private val syms = ByteArray(k * e)
+
+    init {
+        for (i in 0 until k) {
+            val s = src[i]
+            val off = i * e
+            val len = s.size
+            syms[off] = (len ushr 8).toByte()
+            syms[off + 1] = len.toByte()
+            if (len > 0) {
+                System.arraycopy(s, 0, syms, off + FECConstants.SYM_LEN_HDR, len)
+            }
+        }
+    }
+
+    /** Generates repair `r` (`repairSeed(0, r)` + `genCoeffsMixed`), matching Go `Block.Repair(r)`. */
+    fun repair(r: Int): FECRepair {
+        val seed = FECEncoder.repairSeed(0L, r)
+        val coeffs = GF256.genCoeffsMixed(seed, k)
+        val coded = ByteArray(e)
+        for (i in 0 until k) {
+            GF256.addMul(coded, 0, syms, i * e, e, coeffs[i].toInt() and 0xFF)
+        }
+        return FECRepair(seed, coded)
+    }
+
+    companion object {
+        /**
+         * Reconstructs ONLY the missing sources (`have[i] == null`) by selecting `m` linearly
+         * independent repairs on the `m` missing columns, subtracting arrived sources from those
+         * `m` rows, and running `m × m` Gauss-Jordan elimination (`fec.go:873`).
+         */
+        fun rebuild(have: Array<ByteArray?>, repairs: List<FECRepair>, e: Int): Map<Int, ByteArray>? {
+            val rows = ArrayList<RepairRow>(repairs.size)
+            for (i in repairs.indices) {
+                val r = repairs[i]
+                rows.add(RepairRow(seed = r.seed, mixed = true, coded = r.coded))
+            }
+            return rebuildRows(have, rows, e)
+        }
+
+        internal fun rebuildRows(have: Array<ByteArray?>, reps: List<RepairRow>, e: Int): Map<Int, ByteArray>? {
+            var missingCount = 0
+            for (p in have) {
+                if (p == null) missingCount += 1
+            }
+            if (missingCount == 0 || reps.size < missingCount) {
+                return null
+            }
+            val missing = IntArray(missingCount)
+            var pos = 0
+            for (i in have.indices) {
+                if (have[i] == null) {
+                    missing[pos++] = i
+                }
+            }
+            val m = missingCount
+            val picked = ArrayList<RepairRow>(m)
+            val a = arrayOfNulls<ByteArray>(m)
+            val basis = ArrayList<ByteArray>(m)
+            val lead = IntArray(m)
+
+            for (idx in reps.indices) {
+                val rp = reps[idx]
+                if (rp.coded.size != e) continue
+                val c = GF256.coeffsFor(rp.seed, have.size, rp.mixed)
+                val row = ByteArray(m)
+                for (t in 0 until m) {
+                    row[t] = c[missing[t]]
+                }
+                val red = row.copyOf()
+                for (j in 0 until basis.size) {
+                    val f = red[lead[j]].toInt() and 0xFF
+                    if (f != 0) {
+                        GF256.addMul(red, basis[j], f)
+                    }
+                }
+                var col = -1
+                for (t in 0 until m) {
+                    if (red[t] != 0.toByte()) {
+                        col = t
+                        break
+                    }
+                }
+                if (col < 0) continue // linearly dependent on already-picked rows
+                GF256.scale(red, GF256.inv(red[col].toInt() and 0xFF))
+                val curIdx = picked.size
+                basis.add(red)
+                lead[curIdx] = col
+                picked.add(rp)
+                a[curIdx] = row
+                if (picked.size == m) break
+            }
+            if (picked.size < m) {
+                return null
+            }
+
+            val matA = Array(m) { a[it]!! }
+            val matB = Array(m) { ByteArray(0) }
+            val hdr = ByteArray(FECConstants.SYM_LEN_HDR)
+            for (j in 0 until m) {
+                val rp = picked[j]
+                val c = GF256.coeffsFor(rp.seed, have.size, rp.mixed)
+                val rhs = rp.coded.copyOf()
+                for (i in have.indices) {
+                    val p = have[i] ?: continue
+                    val f = c[i].toInt() and 0xFF
+                    if (f == 0) continue
+                    val plen = p.size
+                    hdr[0] = (plen ushr 8).toByte()
+                    hdr[1] = plen.toByte()
+                    GF256.addMul(rhs, 0, hdr, 0, FECConstants.SYM_LEN_HDR, f)
+                    val n = minOf(plen, e - FECConstants.SYM_LEN_HDR)
+                    if (n > 0) {
+                        GF256.addMul(rhs, FECConstants.SYM_LEN_HDR, p, 0, n, f)
+                    }
+                }
+                matB[j] = rhs
+            }
+
+            for (col in 0 until m) {
+                var sel = col
+                while (matA[sel][col] == 0.toByte()) {
+                    sel += 1
+                }
+                if (sel != col) {
+                    val tmpA = matA[col]; matA[col] = matA[sel]; matA[sel] = tmpA
+                    val tmpB = matB[col]; matB[col] = matB[sel]; matB[sel] = tmpB
+                }
+                val inv = GF256.inv(matA[col][col].toInt() and 0xFF)
+                GF256.scale(matA[col], inv)
+                GF256.scale(matB[col], inv)
+                val pivotA = matA[col]
+                val pivotB = matB[col]
+                for (i in 0 until m) {
+                    if (i == col) continue
+                    val f = matA[i][col].toInt() and 0xFF
+                    if (f != 0) {
+                        GF256.addMul(matA[i], pivotA, f)
+                        GF256.addMul(matB[i], pivotB, f)
+                    }
+                }
+            }
+
+            val out = HashMap<Int, ByteArray>(m * 2)
+            for (t in 0 until m) {
+                val bt = matB[t]
+                val n = ((bt[0].toInt() and 0xFF) shl 8) or (bt[1].toInt() and 0xFF)
+                if (FECConstants.SYM_LEN_HDR + n > bt.size) {
+                    return null
+                }
+                out[missing[t]] = bt.copyOfRange(FECConstants.SYM_LEN_HDR, FECConstants.SYM_LEN_HDR + n)
+            }
+            return out
+        }
+    }
+}
+
 object FECMath {
     private val LANCZOS = doubleArrayOf(
         0.99999999999980993,
@@ -51,7 +235,7 @@ object FECMath {
         1.5056327351493116e-7
     )
 
-    private fun lgamma(xIn: Double): Double {
+    internal fun lgamma(xIn: Double): Double {
         val x = xIn - 1.0
         var sum = LANCZOS[0]
         for (i in 1 until LANCZOS.size) {
@@ -162,9 +346,9 @@ class FECEncoder {
         val metas = ArrayList<RepairMeta>(n)
         val coded = ArrayList<ByteArray>(n)
         if (n > 0) {
-            val tmp = ByteArray(e)
+            val hdr = ByteArray(FECConstants.SYM_LEN_HDR)
             for (r in 0 until n) {
-                val (m, c) = encodeRepair(gen, r, cur, e, tmp)
+                val (m, c) = encodeRepair(gen, r, cur, e, hdr)
                 metas.add(m)
                 coded.add(c)
             }
@@ -198,9 +382,9 @@ class FECEncoder {
 
         val metas = ArrayList<RepairMeta>(n)
         val coded = ArrayList<ByteArray>(n)
-        val tmp = ByteArray(sg.e)
+        val hdr = ByteArray(FECConstants.SYM_LEN_HDR)
         for (i in 0 until n) {
-            val (m, c) = encodeRepair(sg.gen, sg.nextR, sg.src, sg.e, tmp)
+            val (m, c) = encodeRepair(sg.gen, sg.nextR, sg.src, sg.e, hdr)
             sg.nextR += 1
             metas.add(m)
             coded.add(c)
@@ -259,22 +443,23 @@ class FECEncoder {
         r: Int,
         src: List<ByteArray>,
         e: Int,
-        tmp: ByteArray
+        hdr: ByteArray
     ): Pair<RepairMeta, ByteArray> {
         val k = src.size
         val seed = repairSeed(g, r)
         val c = ByteArray(e)
         val coeffs = GF256.coeffsFor(seed, k, mixed)
         for (i in 0 until k) {
+            val coeff = coeffs[i].toInt() and 0xFF
+            if (coeff == 0) continue
             val s = src[i]
             val sLen = s.size
-            tmp[0] = (sLen ushr 8).toByte()
-            tmp[1] = sLen.toByte()
-            if (sLen > 0) System.arraycopy(s, 0, tmp, FECConstants.SYM_LEN_HDR, sLen)
-            if (FECConstants.SYM_LEN_HDR + sLen < e) {
-                tmp.fill(0, FECConstants.SYM_LEN_HDR + sLen, e)
+            hdr[0] = (sLen ushr 8).toByte()
+            hdr[1] = sLen.toByte()
+            GF256.addMul(c, 0, hdr, 0, FECConstants.SYM_LEN_HDR, coeff)
+            if (sLen > 0) {
+                GF256.addMul(c, FECConstants.SYM_LEN_HDR, s, 0, sLen, coeff)
             }
-            GF256.addMul(c, tmp, coeffs[i].toInt() and 0xFF)
         }
         return RepairMeta(g, k, e, seed, mixed) to c
     }
@@ -284,8 +469,6 @@ class FECDecoder(
     maxGensInit: Int = 64,
     maxBytesInit: Int = 6 * 1024 * 1024
 ) {
-    private class RepairRow(val seed: Long, val mixed: Boolean, val coded: ByteArray)
-
     private class GenState(nowNanos: Long) {
         var k = 0
         var e = 0
@@ -605,33 +788,13 @@ class FECDecoder(
         }
         if (gs.have.size + gs.repairs.size < gs.k) return emptyList()
 
-        val k = gs.k
-        val e = gs.e
-        val m = gs.have.size + gs.repairs.size
-        val a = ByteArray(m * k)
-        val b = ByteArray(m * e)
-
-        var rowIdx = 0
+        val haveArr = arrayOfNulls<ByteArray>(gs.k)
         for ((idx, payload) in gs.have) {
-            if (idx >= k) continue
-            a[rowIdx * k + idx] = 1
-            val pLen = payload.size
-            val bOff = rowIdx * e
-            b[bOff] = (pLen ushr 8).toByte()
-            b[bOff + 1] = pLen.toByte()
-            if (pLen > 0) {
-                System.arraycopy(payload, 0, b, bOff + FECConstants.SYM_LEN_HDR, minOf(pLen, e - FECConstants.SYM_LEN_HDR))
+            if (idx < gs.k) {
+                haveArr[idx] = payload
             }
-            rowIdx += 1
         }
-        for (rp in gs.repairs) {
-            val coeffs = GF256.coeffsFor(rp.seed, k, rp.mixed)
-            System.arraycopy(coeffs, 0, a, rowIdx * k, k)
-            System.arraycopy(rp.coded, 0, b, rowIdx * e, minOf(rp.coded.size, e))
-            rowIdx += 1
-        }
-
-        val pivotRow = gaussJordanSolveFlat(a, b, rowIdx, k, e) ?: return emptyList()
+        val sol = FECBlock.rebuildRows(haveArr, gs.repairs, gs.e) ?: return emptyList()
         gs.solved = true
         gs.recovered = true
         gs.nRepairs = gs.repairs.size
@@ -639,61 +802,12 @@ class FECDecoder(
         rebuilt.addLast(gs)
 
         val out = ArrayList<RecoveredSymbol>()
-        for (idx in 0 until k) {
+        for (idx in 0 until gs.k) {
+            val payload = sol[idx] ?: continue
             if (!gs.delivered.add(idx)) continue
-            val pr = pivotRow[idx]
-            val bOff = pr * e
-            val n = ((b[bOff].toInt() and 0xFF) shl 8) or (b[bOff + 1].toInt() and 0xFF)
-            if (FECConstants.SYM_LEN_HDR + n > e) continue
-            val payload = b.copyOfRange(bOff + FECConstants.SYM_LEN_HDR, bOff + FECConstants.SYM_LEN_HDR + n)
             out.add(RecoveredSymbol(gen, idx, payload, true))
         }
         heldBytes = maxOf(0, heldBytes - gs.release())
         return out
-    }
-
-    private fun gaussJordanSolveFlat(a: ByteArray, b: ByteArray, m: Int, k: Int, e: Int): IntArray? {
-        val pivotRow = IntArray(k) { -1 }
-        var r = 0
-        for (col in 0 until k) {
-            if (r >= m) break
-            var sel = -1
-            for (i in r until m) {
-                if (a[i * k + col] != 0.toByte()) {
-                    sel = i
-                    break
-                }
-            }
-            if (sel == -1) continue
-            if (sel != r) {
-                val rA = r * k; val sA = sel * k
-                for (j in 0 until k) {
-                    val t = a[rA + j]; a[rA + j] = a[sA + j]; a[sA + j] = t
-                }
-                val rB = r * e; val sB = sel * e
-                for (j in 0 until e) {
-                    val t = b[rB + j]; b[rB + j] = b[sB + j]; b[sB + j] = t
-                }
-            }
-            val inv = GF256.inv(a[r * k + col].toInt() and 0xFF)
-            GF256.scaleFlat(a, r * k, k, inv)
-            GF256.scaleFlat(b, r * e, e, inv)
-            val rA = r * k
-            val rB = r * e
-            for (i in 0 until m) {
-                if (i == r) continue
-                val f = a[i * k + col].toInt() and 0xFF
-                if (f != 0) {
-                    GF256.addMulFlat(a, i * k, rA, k, f)
-                    GF256.addMulFlat(b, i * e, rB, e, f)
-                }
-            }
-            pivotRow[col] = r
-            r += 1
-        }
-        for (col in 0 until k) {
-            if (pivotRow[col] == -1) return null
-        }
-        return pivotRow
     }
 }

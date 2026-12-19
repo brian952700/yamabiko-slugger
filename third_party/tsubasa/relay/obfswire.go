@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/AFK-in-RL/tsubasa/internal/mimic"
 	"github.com/AFK-in-RL/tsubasa/internal/obfs"
 )
 
@@ -28,6 +29,15 @@ func (w plainWire) Write(p []byte) (int, error)       { return w.c.Write(p) }
 func (w plainWire) SetReadDeadline(t time.Time) error { return w.c.SetReadDeadline(t) }
 func (w plainWire) Close() error                      { return w.c.Close() }
 
+// writeBare sends b bare where the wire is a chain's channel, and as Write
+// does elsewhere.
+func (w plainWire) writeBare(b []byte) (int, error) {
+	if bw, ok := w.c.(bareWire); ok {
+		return bw.writeBare(b)
+	}
+	return w.c.Write(b)
+}
+
 // obfsWire wraps a connected datagram socket (UDP or fake-TCP), obfuscating writes
 // and de-obfuscating reads with the PSK-keyed Obfuscator. A datagram too short to
 // be one of ours is skipped, not reported: the relay loops take a read error for a
@@ -41,9 +51,7 @@ type obfsWire struct {
 // the same wire (pumpWire and drainOld during a make-before-break re-handshake)
 // never share one, while still reusing buffers across reads to avoid a 64 KiB
 // allocation per packet.
-// Use 4 KiB scratch buffers (real obfuscated UDP frames are <= 1500 B) so concurrent
-// readers never retain 64 KiB buffers under iOS's strict 50 MiB Network Extension cap.
-var obfsReadPool = sync.Pool{New: func() any { b := make([]byte, 4096); return &b }}
+var obfsReadPool = sync.Pool{New: func() any { b := make([]byte, maxDatagram+64); return &b }}
 
 func (w *obfsWire) Read(p []byte) (int, error) {
 	bp := obfsReadPool.Get().(*[]byte)
@@ -102,6 +110,12 @@ func (c Config) newObf() *obfs.Obfuscator {
 // the caller's persistent, possibly-tuned shaping mode carries across a
 // reconnect); otherwise a fresh obfuscator is derived from cfg.
 func wrapWire(c wireConn, cfg Config, obf *obfs.Obfuscator) wireConn {
+	if cfg.lookSegments() {
+		return &shapedWire{c: c, s: mimic.NewRecordShaper(cfg.PSK)}
+	}
+	if cfg.lookQUIC() {
+		return &shapedWire{c: c, s: mimic.NewDataShaper(cfg.PSK, true)}
+	}
 	if !cfg.Obfs {
 		return plainWire{c: c}
 	}
@@ -114,8 +128,33 @@ func wrapWire(c wireConn, cfg Config, obf *obfs.Obfuscator) wireConn {
 // obfsOverhead reports the wire bytes the obfuscation layer adds (0 if off), so
 // the link can reserve it from the size budget.
 func (c Config) obfsOverhead() int {
+	if c.lookSegments() {
+		return mimic.RecordOverhead
+	}
+	if c.lookQUIC() {
+		return mimic.DataOverheadClient // the larger of the two ends': see wireOverhead
+	}
 	if c.Obfs {
 		return obfs.New(c.PSK, c.obfsMode()).Overhead()
 	}
 	return 0
+}
+
+// wireOverhead is the bytes this end's wrapping adds to each datagram it sends:
+// what its link takes from the size budget, and what it works the lengths of
+// its datagrams out from. The obfuscation adds the same at both ends. The QUIC
+// look does not -- a client's packet carries a connection ID and a server's
+// none -- and an end that counted the other's would put the datagrams it pads
+// out of a drop window eight bytes off, which is to say back into it.
+func (c Config) wireOverhead(server bool) int {
+	if c.lookSegments() {
+		return mimic.RecordOverhead // a record's header, the same either way
+	}
+	if c.lookQUIC() {
+		if server {
+			return mimic.DataOverheadServer
+		}
+		return mimic.DataOverheadClient
+	}
+	return c.obfsOverhead()
 }

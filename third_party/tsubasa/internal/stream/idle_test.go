@@ -30,15 +30,10 @@ func TestAConnectionWithNoStreamsSleeps(t *testing.T) {
 		}
 	})
 	up.mu.Lock()
-	up.drop = func(p []byte) bool { // drops nothing: it counts the pings that go
-		if _, fs, err := parsePacket(p); err == nil {
-			for _, f := range fs {
-				if f.typ == fPing {
-					pings.Add(1)
-				}
-			}
+	up.watch = func(p []byte, _ bool) {
+		if has(p, fPing) {
+			pings.Add(1)
 		}
-		return false
 	}
 	up.mu.Unlock()
 	s, _ := cl.Open("x:1")
@@ -61,7 +56,7 @@ func TestAConnectionWithNoStreamsSleeps(t *testing.T) {
 			t.Fatalf("the stream was not forgotten: %d and %d kept", cl.Stats().Streams, sv.Stats().Streams)
 		}
 	}
-	time.Sleep(100 * time.Millisecond) // past the keepalive's time
+	time.Sleep(1200 * time.Millisecond) // past the ping that carries the last watermark, and the keepalive's time after it
 	before := pings.Load()
 	if turns := loopTurns(&calls, 300*time.Millisecond); turns > 40 {
 		t.Fatalf("the loop of a connection with no stream open asked for the packet size %d times in 300 ms", turns)

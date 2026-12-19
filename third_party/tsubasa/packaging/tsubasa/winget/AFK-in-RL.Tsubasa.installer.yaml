@@ -1,16 +1,16 @@
-# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.10.0.schema.json
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.28.0.schema.json
 PackageIdentifier: AFK-in-RL.Tsubasa
 PackageVersion: {{VERSION}}
 InstallerType: zip
 NestedInstallerType: portable
 NestedInstallerFiles:
-- RelativeFilePath: tsubasa-{{VERSION}}-windows-amd64/tsubasa-client.exe
+- RelativeFilePath: tsubasa-{{VERSION}}-windows-amd64\tsubasa-client.exe
   PortableCommandAlias: tsubasa-client
-- RelativeFilePath: tsubasa-{{VERSION}}-windows-amd64/tsubasa-server.exe
+- RelativeFilePath: tsubasa-{{VERSION}}-windows-amd64\tsubasa-server.exe
   PortableCommandAlias: tsubasa-server
-- RelativeFilePath: tsubasa-{{VERSION}}-windows-amd64/tsubasa-middle.exe
+- RelativeFilePath: tsubasa-{{VERSION}}-windows-amd64\tsubasa-middle.exe
   PortableCommandAlias: tsubasa-middle
-- RelativeFilePath: tsubasa-{{VERSION}}-windows-amd64/tsubasa-tun.exe
+- RelativeFilePath: tsubasa-{{VERSION}}-windows-amd64\tsubasa-tun.exe
   PortableCommandAlias: tsubasa-tun
 Commands:
 - tsubasa-client
@@ -18,9 +18,12 @@ Commands:
 - tsubasa-middle
 - tsubasa-tun
 ReleaseDate: {{DATE}}
+# The folder goes on PATH and the programs run from it: tsubasa-tun looks for
+# wintun.dll beside itself, which a link to it elsewhere would not have.
+ArchiveBinariesDependOnPath: true
 Installers:
 - Architecture: x64
   InstallerUrl: {{URL:tsubasa-windows-amd64}}
   InstallerSha256: {{SHA256:tsubasa-windows-amd64}}
 ManifestType: installer
-ManifestVersion: 1.10.0
+ManifestVersion: 1.28.0

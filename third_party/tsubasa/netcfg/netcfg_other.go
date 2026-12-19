@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
-//go:build !linux && !windows && !freebsd
+//go:build !linux && !windows && !freebsd && !darwin
 
-// Package netcfg — stub for platforms without a host-networking backend (only
-// Linux and Windows are implemented). Lets the tree build everywhere; the VPN
-// modes fail earlier at TUN open on these platforms anyway.
+// Package netcfg — stub for systems without a host-networking backend. Lets
+// the tree build everywhere; the adapter modes fail earlier, at TUN open.
 package netcfg
 
 import (
@@ -13,7 +12,7 @@ import (
 	"net/netip"
 )
 
-var errUnsupported = errors.New("netcfg: host networking is only implemented on Linux and Windows")
+var errUnsupported = errors.New("netcfg: host networking is not written for this system (Linux, Windows, FreeBSD and macOS have it)")
 
 func SetupTun(string, string, int) error                           { return errUnsupported }
 func SetupGateway(string) (func(), error)                          { return nil, errUnsupported }

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/AFK-in-RL/tsubasa/crypto"
+	"github.com/AFK-in-RL/tsubasa/internal/mimic"
 	"github.com/AFK-in-RL/tsubasa/internal/obfs"
 )
 
@@ -47,10 +48,10 @@ const (
 
 // serverKey is one key a server accepts, and what a session under it may do.
 type serverKey struct {
-	name    string           // "" for the shared key
-	allowed []netip.Prefix   // inner addresses the key is bound to; nil: any not held by a peer
-	refuse  string           // non-empty: handshakes under this key are refused, with this reason
-	obf     *obfs.Obfuscator // outer obfuscation under this key (nil if Config.Obfs is off)
+	name    string         // "" for the shared key
+	allowed []netip.Prefix // inner addresses the key is bound to; nil: any not held by a peer
+	refuse  string         // non-empty: handshakes under this key are refused, with this reason
+	obf     wireShaper     // what wraps packets under this key: the obfuscation, or the QUIC look's shaper (nil: nothing)
 }
 
 // keyring is every key a server accepts: the shared Config.PSK, if there is one,
@@ -58,6 +59,8 @@ type serverKey struct {
 type keyring struct {
 	keys     []*serverKey
 	resp     *crypto.Responder
+	look     *mimic.Server  // the QUIC look's handshake, under the same keys (nil without the look)
+	syn      *synGate       // which fake-TCP SYNs are clients' (syntoken.go)
 	reserved []netip.Prefix // every address some peer holds
 
 	refused eventLog // handshakes under a refused key
@@ -130,7 +133,12 @@ func newKeyring(cfg Config) *keyring {
 			sk.allowed = append([]netip.Prefix(nil), allowed...)
 			k.reserved = append(k.reserved, allowed...)
 		}
-		if cfg.Obfs {
+		switch {
+		case cfg.lookSegments():
+			sk.obf = mimic.NewRecordShaper(psk)
+		case cfg.lookQUIC():
+			sk.obf = mimic.NewDataShaper(psk, false)
+		case cfg.Obfs:
 			sk.obf = obfs.New(psk, cfg.obfsMode())
 		}
 		k.keys = append(k.keys, sk)
@@ -143,14 +151,16 @@ func newKeyring(cfg Config) *keyring {
 		add(p.Name, p.PSK, p.AllowedIPs, p.Refuse)
 	}
 	k.resp = crypto.NewMultiResponder(psks)
-	caps := crypto.Capabilities
-	if cfg.noPQ {
-		caps &^= crypto.CapPQ
-	}
+	k.syn = newSynGate(psks)
+	caps := cfg.announced(crypto.Capabilities)
 	if !cfg.Streams {
-		caps &^= crypto.CapStream | crypto.CapDatagram // a server takes streams only when told to
+		caps &^= crypto.CapStream | crypto.CapDatagram | crypto.CapOldStream // a server takes streams only when told to
 	}
 	k.resp.Announce(caps)
+	if cfg.Look != "" {
+		k.look = mimic.NewServer(psks, mimic.DefaultShape)
+		k.look.Responder().Announce(caps)
+	}
 	return k
 }
 
@@ -177,12 +187,18 @@ func (k *keyring) accept(cfg Config, pkt []byte, only int, from fmt.Stringer) (r
 	}
 	key = k.keys[i]
 	if key.refuse != "" {
-		if n, due := k.refused.count(time.Now()); due {
-			cfg.logf("refused %d handshake(s), the latest from %v as %s: %s", n, from, key.who(), key.refuse)
-		}
+		k.noteRefused(cfg, key, from)
 		return nil, nil, nil, fmt.Errorf("relay: handshake under a refused key (%s)", key.who())
 	}
 	return resp, sess, key, nil
+}
+
+// noteRefused logs a handshake under a key this server refuses, no more than
+// every so often.
+func (k *keyring) noteRefused(cfg Config, key *serverKey, from fmt.Stringer) {
+	if n, due := k.refused.count(time.Now()); due {
+		cfg.logf("refused %d handshake(s), the latest from %v as %s: %s", n, from, key.who(), key.refuse)
+	}
 }
 
 func (sk *serverKey) who() string {

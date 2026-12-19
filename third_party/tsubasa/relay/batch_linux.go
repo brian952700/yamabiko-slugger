@@ -38,6 +38,11 @@ type batchWriter struct {
 	noGSO bool   // the socket refused segmentation: plain messages from now on
 	// refused is why, until the caller has logged it (takeRefusal).
 	refused error
+
+	// A server on several ports (PortSet): a writer for each socket, and a
+	// datagram goes by the one its flow came to.
+	set *PortSet
+	per []*batchWriter
 }
 
 const (
@@ -49,6 +54,13 @@ const (
 // newBatchWriter returns a writer for a plain UDP socket, or nil for any
 // other wire (fake-TCP), which then sends one datagram at a time.
 func newBatchWriter(w packetWire) *batchWriter {
+	if set, ok := w.(*PortSet); ok {
+		b := &batchWriter{set: set}
+		for _, c := range set.socks {
+			b.per = append(b.per, newBatchWriter(c))
+		}
+		return b
+	}
 	c, ok := w.(*net.UDPConn)
 	if !ok {
 		return nil
@@ -63,6 +75,23 @@ func newBatchWriter(w packetWire) *batchWriter {
 // write sends bufs[i] to addrs[i], all of them unless the socket fails;
 // segmented runs only if segment says they may go.
 func (b *batchWriter) write(bufs [][]byte, addrs []*net.UDPAddr, segment bool) error {
+	if b.set != nil {
+		for i := 0; i < len(bufs); {
+			j := i + 1
+			for j < len(bufs) && sameAddr(addrs[j], addrs[i]) {
+				j++
+			}
+			w := b.per[b.set.sockFor(addrs[i])]
+			if err := w.write(bufs[i:j], addrs[i:j], segment); err != nil {
+				return err
+			}
+			if w.refused != nil {
+				b.refused, w.refused = w.refused, nil
+			}
+			i = j
+		}
+		return nil
+	}
 	if !segment || b.noGSO {
 		return b.send(bufs, addrs, false)
 	}

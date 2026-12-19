@@ -28,6 +28,9 @@ var ErrNoPacket = errUpTimeout
 // (instead of a TUN device) — used by the SOCKS inbound, whose netstack
 // originates the IP packets carried over the tunnel.
 func NewPacketClient(app PacketIO, servers []*net.UDPAddr, cfg Config, keepalive time.Duration) *Client {
+	if _, ok := app.(barePort); ok {
+		cfg.bare = true // it carries for others: what they send bare goes on bare (carry.go)
+	}
 	return &Client{app: app, servers: cloneServers(servers), cfg: cfg, keepalive: keepalive, obf: cfg.newObf()}
 }
 

@@ -4,6 +4,7 @@ package relay
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/tls"
 	"encoding/binary"
 	"errors"
@@ -17,6 +18,7 @@ import (
 	"time"
 
 	"github.com/AFK-in-RL/tsubasa/crypto"
+	"github.com/AFK-in-RL/tsubasa/internal/mimic"
 	"github.com/AFK-in-RL/tsubasa/link"
 	"github.com/AFK-in-RL/tsubasa/sizing"
 	"github.com/AFK-in-RL/tsubasa/streamconn"
@@ -91,13 +93,16 @@ func startStreamPulse(every time.Duration, done <-chan struct{}, l *link.Link, s
 		p.wg.Add(1)
 		go func() { // may block in a write to a dead stream; kill closes it
 			defer p.wg.Done()
-			t := time.NewTicker(every)
+			// A drawn beat, not a fixed one. Its longest gap, 1+jitterSpread beats,
+			// stays well inside the streamDeadBeats of silence the far end allows.
+			t := time.NewTimer(jittered(every))
 			defer t.Stop()
 			for {
 				select {
 				case <-done:
 					return
 				case <-t.C:
+					t.Reset(jittered(every))
 					if sc.WriteMsg(l.Keepalive()) != nil {
 						return
 					}
@@ -142,7 +147,9 @@ func (p *streamPulse) wait() { p.wg.Wait() }
 // StreamServer terminates stream-carried tsubasa sessions.
 type StreamServer struct {
 	ln          net.Listener
-	keys        *keyring // the shared key and the peers'
+	keys        *keyring               // the shared key and the peers'
+	splices     chan struct{}          // under the look: one token per stranger's connection being carried to the site
+	siteAddr    atomic.Pointer[string] // the look's site as an address, once its name has been looked up
 	newUpstream func(context.Context, uint32) (upConn, error)
 	cfg         Config
 	hub         *tunHub       // dual UDP+TCP mode: share one TUN demuxer with the UDP server
@@ -153,7 +160,7 @@ type StreamServer struct {
 // NewStreamServer is a proxy-mode stream server: each session's payloads are
 // forwarded to the upstream UDP service.
 func NewStreamServer(ln net.Listener, upstream *net.UDPAddr, cfg Config) *StreamServer {
-	s := &StreamServer{ln: ln, keys: newKeyring(cfg), cfg: cfg}
+	s := &StreamServer{ln: ln, keys: newKeyring(cfg), cfg: cfg, splices: make(chan struct{}, lookSpliceMax)}
 	s.newUpstream = func(context.Context, uint32) (upConn, error) {
 		c, err := net.DialUDP("udp", nil, upstream)
 		if err != nil {
@@ -191,6 +198,13 @@ func (s *StreamServer) Run(ctx context.Context) error {
 	}()
 	stopCancel := context.AfterFunc(runCtx, func() { _ = s.ln.Close() })
 	defer stopCancel()
+	if s.cfg.lookTLS() && s.cfg.LookTarget != "" {
+		handlers.Add(1)
+		go func() {
+			defer handlers.Done()
+			s.watchSite(runCtx)
+		}()
+	}
 	for {
 		conn, err := s.ln.Accept()
 		if err != nil {
@@ -216,8 +230,6 @@ func tuneStreamConn(conn net.Conn) {
 	if !ok {
 		return
 	}
-	// Only set TCP_NODELAY and keepalive; leave SO_SNDBUF/SO_RCVBUF unset so
-	// Linux kernel TCP BBR auto-tuning scales buffers dynamically to the path BDP.
 	_ = tc.SetNoDelay(true)
 	_ = tc.SetKeepAliveConfig(net.KeepAliveConfig{
 		Enable:   true,
@@ -227,9 +239,9 @@ func tuneStreamConn(conn net.Conn) {
 	})
 }
 
-// markIPv4ECN marks Congestion Experienced (CE = 0b11) on an ECN-capable IPv4
-// packet (ECT(0)=1 or ECT(1)=2) and incrementally updates its header checksum
-// per RFC 1624. Returns true if the packet was ECN-capable (already CE or marked).
+// markIPv4ECN sets the ECN Congestion Experienced (CE = 0b11) codepoint on an
+// ECN-capable IPv4 packet (ECT(0) or ECT(1)) and incrementally updates its
+// RFC 1624 header checksum in-place. Returns true if the packet is ECN-capable.
 func markIPv4ECN(pkt []byte) bool {
 	if len(pkt) < 20 || (pkt[0]>>4) != 4 {
 		return false
@@ -245,7 +257,6 @@ func markIPv4ECN(pkt []byte) bool {
 	pkt[1] |= 0x03
 	newWord := uint16(pkt[0])<<8 | uint16(pkt[1])
 	oldSum := binary.BigEndian.Uint16(pkt[10:12])
-	// RFC 1624: HC' = ~(~HC + ~m + m')
 	sum := uint32(^oldSum) + uint32(^oldWord) + uint32(newWord)
 	for (sum >> 16) != 0 {
 		sum = (sum & 0xFFFF) + (sum >> 16)
@@ -257,6 +268,27 @@ func markIPv4ECN(pkt []byte) bool {
 func (s *StreamServer) serve(ctx context.Context, conn net.Conn) {
 	defer conn.Close()
 	tuneStreamConn(conn)
+	stopCancel := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stopCancel()
+	if err := conn.SetDeadline(time.Now().Add(streamHandshakeTimeout)); err != nil {
+		return
+	}
+	var (
+		sc   *streamconn.Conn
+		sess *crypto.Session
+		key  *serverKey
+	)
+	buf := make([]byte, maxDatagram)
+	if s.cfg.lookTLS() {
+		// Under the look a session opens as a TLS handshake, and a connection
+		// that opens any other way is a stranger's, carried to the real site.
+		// This comes before the single-client slot: a stranger must not hold it.
+		tc, se, k, ok := s.acceptLook(conn)
+		if !ok {
+			return
+		}
+		sc, sess, key = streamconn.New(tc, maxDatagram), se, k
+	}
 	if s.single != nil {
 		select {
 		case s.single <- struct{}{}:
@@ -265,53 +297,44 @@ func (s *StreamServer) serve(ctx context.Context, conn net.Conn) {
 			return // this constructor deliberately shares one TUN reader
 		}
 	}
-	stopCancel := context.AfterFunc(ctx, func() { _ = conn.Close() })
-	defer stopCancel()
-	sc := streamconn.New(conn, maxDatagram)
-
-	// Handshake. When TCPMasquerade is configured, any non-tsubasa probe (such
-	// as an HTTP/1.1 browser or active prober) is transparently reverse-proxied
-	// to the configured upstream website over the already-established TLS conn.
-	if err := conn.SetDeadline(time.Now().Add(streamHandshakeTimeout)); err != nil {
-		return
-	}
-	var hdr [2]byte
-	if _, err := io.ReadFull(conn, hdr[:]); err != nil {
-		return
-	}
-	msgLen := int(binary.BigEndian.Uint16(hdr[:]))
-	// Every valid tsubasa Handshake-Init is in [HSInitMin, HSMaxPad] (<= 1024B).
-	// HTTP/1.x / HTTP/2 methods begin with uppercase ASCII (>= 0x4141 = 16705),
-	// so probing traffic is routed to masquerade immediately on byte 2.
-	if msgLen < crypto.HSInitMin || msgLen > 1024 {
-		if s.cfg.TCPMasquerade != "" {
-			s.serveMasquerade(ctx, conn, hdr[:])
-		}
-		return
-	}
-	buf := make([]byte, maxDatagram)
-	if _, err := io.ReadFull(conn, buf[:msgLen]); err != nil {
-		return
-	}
-	resp, sess, key, err := s.keys.accept(s.cfg, buf[:msgLen], -1, conn.RemoteAddr())
-	if err != nil {
-		if n, due := s.keys.failed.count(time.Now()); due {
-			s.cfg.logf("%d stream handshake(s) did not complete, the latest from %v: %v", n, conn.RemoteAddr(), err)
-		}
-		if resp != nil { // an answer that says why, for a peer that authenticated
-			_ = sc.WriteMsg(resp)
+	if sc == nil {
+		sc = streamconn.New(conn, maxDatagram)
+		// Handshake with optional HTTP reverse-proxy masquerade for non-tsubasa probes.
+		var hdr [2]byte
+		if _, err := io.ReadFull(conn, hdr[:]); err != nil {
 			return
 		}
-		if s.cfg.TCPMasquerade != "" {
-			pre := make([]byte, 2+msgLen)
-			copy(pre[:2], hdr[:])
-			copy(pre[2:], buf[:msgLen])
-			s.serveMasquerade(ctx, conn, pre)
+		msgLen := int(binary.BigEndian.Uint16(hdr[:]))
+		if msgLen < 72 || msgLen > 1024 {
+			if s.cfg.TCPMasquerade != "" {
+				s.serveMasquerade(ctx, conn, hdr[:])
+			}
+			return
 		}
-		return
-	}
-	if err := sc.WriteMsg(resp); err != nil {
-		return
+		if _, err := io.ReadFull(conn, buf[:msgLen]); err != nil {
+			return
+		}
+		resp, se, k, err := s.keys.accept(s.cfg, buf[:msgLen], -1, conn.RemoteAddr())
+		if err != nil {
+			if n, due := s.keys.failed.count(time.Now()); due {
+				s.cfg.logf("%d stream handshake(s) did not complete, the latest from %v: %v", n, conn.RemoteAddr(), err)
+			}
+			if resp != nil { // an answer that says why, for a peer that authenticated
+				_ = sc.WriteMsg(resp)
+				return
+			}
+			if s.cfg.TCPMasquerade != "" {
+				pre := make([]byte, 2+msgLen)
+				copy(pre[:2], hdr[:])
+				copy(pre[2:], buf[:msgLen])
+				s.serveMasquerade(ctx, conn, pre)
+			}
+			return
+		}
+		if err := sc.WriteMsg(resp); err != nil {
+			return
+		}
+		sess, key = se, k
 	}
 	if err := conn.SetDeadline(time.Time{}); err != nil {
 		return
@@ -398,10 +421,8 @@ func (s *StreamServer) serve(ctx context.Context, conn net.Conn) {
 // are written to the shared TUN, and the session registers its inner IP so the
 // hub's single device reader can route replies back over this stream.
 func (s *StreamServer) serveHub(sc *streamconn.Conn, l *link.Link, key *serverKey) {
-	// Size the per-stream reply queue for high-BDP multi-stream downloads
-	// (2048 packets ~= 2.5 MiB worst-case) so transient TCP/TLS stalls do not
-	// drop hundreds of inner TCP segments and trigger TCP-over-TCP timeouts,
-	// while still staying bounded so one slow client never blocks the shared TUN reader.
+	// Match the middle relay's bounded datagram queue: a slow stream must not
+	// block the single TUN reader shared by every UDP and stream client.
 	const (
 		hubReplyQueueCap  = 1024
 		hubWriteBatchMax  = 48
@@ -440,8 +461,6 @@ func (s *StreamServer) serveHub(sc *streamconn.Conn, l *link.Link, key *serverKe
 						batchBytes += 2 + len(w)
 					}
 				}
-				// Greedily coalesce immediately-queued replies into one contiguous
-				// TLS/TCP write to slash syscalls and prevent channel overflow.
 			drain:
 				for len(batch) < hubWriteBatchMax && batchBytes < hubWriteBatchByte {
 					select {
@@ -480,18 +499,11 @@ func (s *StreamServer) serveHub(sc *streamconn.Conn, l *link.Link, key *serverKe
 	}()
 	var aqmSeq uint32
 	deliver := func(reply []byte) {
-		// Active Queue Management (ECN CE + gentle RED) for TCP-over-TCP streams:
-		// signal congestion early on isolated large data packets instead of letting
-		// the queue hit 100% and tail-dropping hundreds of consecutive segments
-		// (which destroys inner TCP fast recovery and causes RTO timeouts).
-		// Small control packets (<=100B: SYN/ACK/FIN/RST/DNS) are never early-dropped.
 		if len(reply) > 100 {
 			qlen := len(replies)
 			if qlen >= hubECNMarkStart {
 				aqmSeq++
-				if markIPv4ECN(reply) {
-					// ECN-capable flow: already marked CE above when queue >= 128 (zero loss!).
-				} else if qlen >= hubEarlyDropStart {
+				if !markIPv4ECN(reply) && qlen >= hubEarlyDropStart {
 					var stride uint32 = 32
 					if qlen >= 768 {
 						stride = 4
@@ -509,7 +521,7 @@ func (s *StreamServer) serveHub(sc *streamconn.Conn, l *link.Link, key *serverKe
 		select {
 		case <-done:
 		case replies <- reply:
-		default: // hard cap shed if outer stream is stalled
+		default: // shed excess inner datagrams, as on the UDP/middle path
 		}
 	}
 	// Every inner source address this client sends from gets its own hub route
@@ -558,20 +570,22 @@ func (s *StreamServer) serveHub(sc *streamconn.Conn, l *link.Link, key *serverKe
 // newStreamServerHub builds a stream server bound to an existing hub (shared
 // with a UDP multi-client server in a dual UDP+TCP setup).
 func newStreamServerHub(ln net.Listener, hub *tunHub, cfg Config) *StreamServer {
-	return &StreamServer{ln: ln, keys: newKeyring(cfg), cfg: cfg, hub: hub}
+	return &StreamServer{ln: ln, keys: newKeyring(cfg), cfg: cfg, hub: hub, splices: make(chan struct{}, lookSpliceMax)}
 }
 
 // RunDualTunServer serves VPN clients over BOTH a UDP socket and a TCP stream
 // listener at once, sharing one TUN device through a single demultiplexing hub —
 // so a client can use UDP normally and fall back to TCP (e.g. :443/TLS) to the
 // *same* server when UDP is blocked. Each client must use a distinct inner
-// address. It returns when ctx is cancelled.
-func RunDualTunServer(ctx context.Context, udp *net.UDPConn, tcpLn net.Listener, dev tunDevice, cfg Config) error {
+// address. udp is a socket or the sockets of a range of ports (ListenPorts).
+// It returns when ctx is cancelled.
+func RunDualTunServer(ctx context.Context, udp packetWire, tcpLn net.Listener, dev tunDevice, cfg Config) error {
 	hub := newTunHub(dev)
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	udpSrv := newMultiTunServerHub(udp, hub, cfg)
 	strSrv := newStreamServerHub(tcpLn, hub, cfg)
+	alsoCarried(runCtx, hub, cfg)
 	errs := make(chan namedRunError, 3)
 	go func() { errs <- namedRunError{"TUN hub", hub.run(runCtx)} }()
 	go func() { errs <- namedRunError{"UDP", udpSrv.Run(runCtx)} }()
@@ -674,6 +688,34 @@ func (c *StreamClient) connect(ctx context.Context) (*streamClientSession, error
 	if err := conn.SetDeadline(deadline); err != nil {
 		conn.Close()
 		return nil, err
+	}
+	if c.cfg.lookTLS() {
+		// The look's handshake makes the session, post-quantum keys and all, in
+		// its one round trip; the stream then runs inside its records.
+		tmpl, err := mimic.ChromeTLS()
+		if err != nil {
+			conn.Close()
+			return nil, err
+		}
+		if c.cfg.LookName == "" {
+			conn.Close()
+			return nil, errors.New("relay: the look needs the server name to ask for (LookName)")
+		}
+		tc, sess, err := mimic.TLSClientHandshake(conn, tmpl, c.cfg.PSK, c.cfg.LookName)
+		if err != nil {
+			conn.Close()
+			return nil, err
+		}
+		l, err := newStreamLink(sess)
+		if err != nil {
+			conn.Close()
+			return nil, err
+		}
+		if err := conn.SetDeadline(time.Time{}); err != nil {
+			conn.Close()
+			return nil, err
+		}
+		return &streamClientSession{conn: conn, sc: streamconn.New(tc, maxDatagram), link: l}, nil
 	}
 
 	init, err := c.cfg.newInitiator()
@@ -879,19 +921,6 @@ func StreamDialerControl(addr string, tlsConf *tls.Config, control func(network,
 		if err != nil {
 			return nil, err
 		}
-		if tc, ok := c.(*net.TCPConn); ok {
-			_ = tc.SetNoDelay(true)
-			for _, sz := range []int{2 << 20, 1 << 20, 512 << 10} {
-				if tc.SetReadBuffer(sz) == nil {
-					break
-				}
-			}
-			for _, sz := range []int{2 << 20, 1 << 20, 512 << 10} {
-				if tc.SetWriteBuffer(sz) == nil {
-					break
-				}
-			}
-		}
 		if tlsConf == nil {
 			return c, nil
 		}
@@ -902,4 +931,165 @@ func StreamDialerControl(addr string, tlsConf *tls.Config, control func(network,
 		}
 		return tc, nil
 	}
+}
+
+// How long a stranger's connection is given to reach the site, how long it may
+// then be silent both ways, and how many are carried at once.
+const (
+	lookSpliceDial = 10 * time.Second
+	lookSpliceIdle = 60 * time.Second
+	lookSpliceMax  = 256
+)
+
+// acceptLook answers a connection that opens with a handshake of the look under
+// one of the server's keys. ok is false for any other: it has then been carried
+// to the real site until it ended, if the server has one, or left unanswered.
+func (s *StreamServer) acceptLook(conn net.Conn) (tc *mimic.TLSConn, sess *crypto.Session, key *serverKey, ok bool) {
+	tc, sess, k, seen, err := s.keys.look.AcceptTLS(conn, func(key int) bool { return s.keys.keys[key].refuse != "" }, streamJunk)
+	switch {
+	case err == nil:
+		return tc, sess, s.keys.keys[k], true
+	case errors.Is(err, mimic.ErrRefusedKey):
+		s.keys.noteRefused(s.cfg, s.keys.keys[k], conn.RemoteAddr())
+	case errors.Is(err, mimic.ErrNotOurs):
+		if n, due := s.keys.failed.count(time.Now()); due {
+			s.cfg.logf("%d connection(s) did not open with a handshake of this build, the latest from %v: %v", n, conn.RemoteAddr(), err)
+		}
+	default: // it authenticated and could not be served, or the connection failed
+		if n, due := s.keys.failed.count(time.Now()); due {
+			s.cfg.logf("%d stream handshake(s) did not complete, the latest from %v: %v", n, conn.RemoteAddr(), err)
+		}
+		return nil, nil, nil, false
+	}
+	s.toSite(conn, seen)
+	return nil, nil, nil, false
+}
+
+// toSite carries a stranger's connection to the look's site, with what was read
+// of it first, and returns when it has ended.
+func (s *StreamServer) toSite(conn net.Conn, seen []byte) {
+	if s.cfg.LookTarget == "" {
+		return
+	}
+	select {
+	case s.splices <- struct{}{}:
+		defer func() { <-s.splices }()
+	default:
+		return // as many as it carries at once: this one is closed
+	}
+	site, err := net.DialTimeout("tcp", s.siteAddress(), lookSpliceDial)
+	if err != nil {
+		return
+	}
+	_ = conn.SetDeadline(time.Time{})
+	mimic.SpliceTCP(conn, seen, site, lookSpliceIdle)
+}
+
+// streamJunk is n bytes of stream that its reader discards: messages in the
+// stream's framing whose contents are random, which open as no packet. It is
+// what fills the records of a server's answer that come after its reply. nil
+// for an n no message fits.
+func streamJunk(n int) []byte {
+	if n < 2 {
+		return nil
+	}
+	out := make([]byte, n)
+	if _, err := rand.Read(out); err != nil {
+		return nil
+	}
+	for at := 0; at < n; {
+		m := min(n-at-2, 1200)
+		if n-at-2-m == 1 { // one byte would be left over, and a message needs two for its length
+			m--
+		}
+		out[at], out[at+1] = byte(m>>8), byte(m)
+		at += 2 + m
+	}
+	return out
+}
+
+// How long the look's site is given to answer when it is asked what its answer
+// looks like, and how often it is asked again (a site's certificate changes).
+const (
+	lookSiteWait    = 700 * time.Millisecond
+	lookSiteRecheck = 6 * time.Hour
+	lookSiteAsks    = 4
+)
+
+// watchSite asks the look's site, now and from time to time, what it answers a
+// browser's hello, gives the server's own answers that shape, and says so; and
+// warns about a site whose answer the server's cannot resemble.
+func (s *StreamServer) watchSite(ctx context.Context) {
+	host, _, err := net.SplitHostPort(s.cfg.LookTarget)
+	if err != nil || net.ParseIP(host) != nil {
+		s.cfg.logf("stream server: the look's site %q is not given by name, so what it answers cannot be asked; the server's answers keep a shape of their own", s.cfg.LookTarget)
+		return
+	}
+	var last string
+	for {
+		// Asked a few times: a site's answers differ by a byte or two from one
+		// connection to the next, and the server's should differ as much.
+		var shapes []mimic.TLSFlight
+		var st mimic.SiteTLS
+		var err error
+		for i := 0; i < lookSiteAsks && ctx.Err() == nil; i++ {
+			if st, err = s.askSite(ctx, host); err != nil || !st.Hybrid {
+				break
+			}
+			shapes = append(shapes, mimic.TLSFlight{Suite: st.Suite, Records: st.Flight})
+		}
+		var now string
+		switch {
+		case ctx.Err() != nil:
+			return
+		case err != nil:
+			now = fmt.Sprintf("stream server: the look's site %s did not answer a hello: %v. A stranger's connection will find nothing there", s.cfg.LookTarget, err)
+		case !st.Hybrid:
+			now = fmt.Sprintf("stream server: the look's site %s does not answer with the post-quantum key exchange this server always answers with (it chose group %#04x): its answer is a kilobyte shorter than this server's, which anyone comparing the two can see. Choose a site that does", s.cfg.LookTarget, st.Group)
+		default:
+			s.keys.look.SetTLSFlights(shapes)
+			now = fmt.Sprintf("stream server: the look's site %s answers with cipher suite %#04x and records of about %v bytes; this server's answers take that shape", s.cfg.LookTarget, st.Suite, st.Flight)
+		}
+		if now != last { // say it once, and again only when it changes
+			s.cfg.logf("%s", now)
+			last = now
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(lookSiteRecheck):
+		}
+	}
+}
+
+func (s *StreamServer) askSite(ctx context.Context, host string) (mimic.SiteTLS, error) {
+	tmpl, err := mimic.ChromeTLS()
+	if err != nil {
+		return mimic.SiteTLS{}, err
+	}
+	conn, err := (&net.Dialer{Timeout: lookSpliceDial}).DialContext(ctx, "tcp", s.siteAddress())
+	if err != nil {
+		return mimic.SiteTLS{}, err
+	}
+	defer conn.Close()
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
+	return mimic.ProbeSiteTLS(conn, tmpl, host, lookSiteWait)
+}
+
+// siteAddress is the look's site as an address: its name looked up once, so that
+// the host whose answers the server takes the shape of is the host strangers
+// are carried to. A name may stand for several that answer differently. Until
+// the lookup succeeds it is the name.
+func (s *StreamServer) siteAddress() string {
+	if a := s.siteAddr.Load(); a != nil {
+		return *a
+	}
+	ta, err := net.ResolveTCPAddr("tcp", s.cfg.LookTarget)
+	if err != nil {
+		return s.cfg.LookTarget
+	}
+	addr := ta.String()
+	s.siteAddr.CompareAndSwap(nil, &addr)
+	return *s.siteAddr.Load()
 }
