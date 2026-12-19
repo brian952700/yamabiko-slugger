@@ -1,6 +1,4 @@
-#ifndef MyAppVersion
-  #define MyAppVersion "3.0.0"
-#endif
+#define MyAppVersion "3.0.0"
 
 #ifndef DistDir
   #define DistDir "..\dist\portable"

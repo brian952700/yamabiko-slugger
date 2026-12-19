@@ -3999,18 +3999,29 @@ mod tests {
             let cl = StreamConn::new(cl_cfg, &tokio::runtime::Handle::current());
             let sv = StreamConn::new(sv_cfg, &tokio::runtime::Handle::current());
 
-            // Deterministic ~25% bidirectional packet loss forwarders (every 4th packet dropped)
+            // Deterministic ~25% bidirectional packet loss forwarders (every 4th packet dropped).
+            // Use `yield_now()` + batch drain rather than a serial per-packet `sleep(2ms)` so
+            // Windows's 15.625ms timer tick does not throttle the pipe to 64 pps.
             let sv_in = Arc::clone(&sv);
             let la1 = Arc::clone(&loss_active);
             tokio::spawn(async move {
                 let mut seq = 0u64;
-                while let Some(pkt) = c2s_rx.recv().await {
+                while let Some(first) = c2s_rx.recv().await {
+                    let mut batch = Vec::with_capacity(16);
                     seq += 1;
-                    if la1.load(Ordering::Relaxed) && seq % 4 == 0 {
-                        continue;
+                    if !(la1.load(Ordering::Relaxed) && seq % 4 == 0) {
+                        batch.push(first);
                     }
-                    tokio::time::sleep(Duration::from_millis(2)).await;
-                    sv_in.receive(pkt);
+                    while let Ok(pkt) = c2s_rx.try_recv() {
+                        seq += 1;
+                        if !(la1.load(Ordering::Relaxed) && seq % 4 == 0) {
+                            batch.push(pkt);
+                        }
+                    }
+                    tokio::task::yield_now().await;
+                    if !batch.is_empty() {
+                        sv_in.receive_batch(batch);
+                    }
                 }
             });
 
@@ -4018,13 +4029,22 @@ mod tests {
             let la2 = Arc::clone(&loss_active);
             tokio::spawn(async move {
                 let mut seq = 0u64;
-                while let Some(pkt) = s2c_rx.recv().await {
+                while let Some(first) = s2c_rx.recv().await {
+                    let mut batch = Vec::with_capacity(16);
                     seq += 1;
-                    if la2.load(Ordering::Relaxed) && seq % 4 == 3 {
-                        continue;
+                    if !(la2.load(Ordering::Relaxed) && seq % 4 == 3) {
+                        batch.push(first);
                     }
-                    tokio::time::sleep(Duration::from_millis(2)).await;
-                    cl_in.receive(pkt);
+                    while let Ok(pkt) = s2c_rx.try_recv() {
+                        seq += 1;
+                        if !(la2.load(Ordering::Relaxed) && seq % 4 == 3) {
+                            batch.push(pkt);
+                        }
+                    }
+                    tokio::task::yield_now().await;
+                    if !batch.is_empty() {
+                        cl_in.receive_batch(batch);
+                    }
                 }
             });
 
