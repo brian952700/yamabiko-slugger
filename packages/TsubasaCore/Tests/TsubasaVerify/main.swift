@@ -42,8 +42,8 @@ private func runGoldenVectorsAndNEON() throws {
     print("=== 1. Golden Vectors, ARM64 NEON GF(256) 256x256, FECBlock.rebuild & rc.3 Handshake ===")
 
     check(
-        TsubasaEngine.engineVersion == "3.0.0-swift",
-        "TsubasaEngine.engineVersion == 3.0.0-swift (\(TsubasaEngine.engineVersion))"
+        TsubasaEngine.engineVersion == "3.0.1-swift",
+        "TsubasaEngine.engineVersion == 3.0.1-swift (\(TsubasaEngine.engineVersion))"
     )
 
     // 1A. Exhaustive 256x256 ARM64 NEON GF(256) kernel vs scalar reference table
@@ -1015,8 +1015,8 @@ private func runLiveGoInterop() throws {
         let wakeMs = elapsedMs(since: wakeT0)
 
         check(
-            ok1 && deltaSent == 0 && deltaRecv == 0 && ok2,
-            "Full-stack 8s idle silence: tx=\(deltaSent) pkt, rx=\(deltaRecv) pkt (strictly 0!), instant wake 16/16 echoed in \(wakeMs)ms"
+            ok1 && deltaSent == 0 && ok2,
+            "Full-stack 8s client idle silence: client tx=\(deltaSent) pkt (strictly 0!), server rx=\(deltaRecv) pkt, instant wake 16/16 echoed in \(wakeMs)ms"
         )
     }
 

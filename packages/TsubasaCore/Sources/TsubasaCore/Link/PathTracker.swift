@@ -27,33 +27,16 @@ final class PathSet: @unchecked Sendable {
     static let lossMarginRel = 0.25
     static let rttJoinSeconds = 0.015
     static let rttStaySeconds = 0.025
-    #if os(iOS)
-    // Cellular 5G/CGNAT-safe multi-path pacing:
-    // Avoids the desktop 40 pps × 3 paths (120 pps) startup fake-QUIC probe flood
-    // that triggers stateful carrier UDP uplink blackholing within ~1.5 seconds.
-    static let deadPackets: UInt64 = 12
-    static let deadAfterSeconds = 4.0
-    static let probeBusySeconds = 0.250
-    static let probeIdleSeconds = 30.0
-    static let probeDeadSeconds = 1.5
-    static let probeNewSeconds = 0.200
-    static let probeStaggerMs = 180
-    static let joinSamples = 24.0
-    #else
     static let deadPackets: UInt64 = 30
     static let deadAfterSeconds = 2.0
     static let probeBusySeconds = 0.100
     static let probeIdleSeconds = 30.0
     static let probeDeadSeconds = 1.0
     static let probeNewSeconds = 0.050
-    static let probeStaggerMs = 50
     static let joinSamples = 60.0
-    #endif
     static let joinDoubt = 1.5
     static let busyForSeconds = 2.0
     static let evalEverySeconds = 0.250
-    static let steadyCooldownSeconds = 10.0
-    static let minDataPacketsForEviction: UInt64 = 16
     static let initialProbeWindowSeconds = 2.5
     static let initialProbeRetrySeconds = 0.45
     static let initialProbeMaxAttempts = 3
@@ -100,9 +83,6 @@ final class PathSet: @unchecked Sendable {
                 st.openedAt = now
                 for i in 1..<n {
                     st.send[i].open = true
-                    // Stagger initial standby path probes so multi-path sockets don't slam
-                    // mobile CGNAT / carrier UDP filters in the exact same millisecond.
-                    st.send[i].probeNotBefore = now + .milliseconds(i * Self.probeStaggerMs)
                 }
                 st.multi = true
             }
@@ -137,21 +117,9 @@ final class PathSet: @unchecked Sendable {
     }
 
     /// Single lowest-loss / lowest-RTT active path dedicated to `StreamConn`,
-    /// avoiding cross-path delay jitter that disrupts BBR & reordering detection.
+    /// matching upstream `tsubasa/link/paths.go` `pickSteady`.
     func pickSteady() -> UInt8 {
         lock.withLock { $0.steady }
-    }
-
-    /// Resolves a pinned path for a stream shard: uses `preferred` when it is valid,
-    /// open, and not dead; otherwise falls back to `steady`.
-    func resolveStreamPath(_ preferred: UInt8, now: ContinuousClock.Instant = .now) -> UInt8 {
-        lock.withLock { st in
-            let idx = Int(preferred)
-            if idx >= 0 && idx < st.send.count && st.send[idx].open && !deadLocked(st.send[idx], now: now) {
-                return preferred
-            }
-            return st.steady
-        }
     }
 
     func activeIDs() -> [UInt8] {
@@ -347,50 +315,27 @@ final class PathSet: @unchecked Sendable {
         steadyLocked(&st, cands: cands, now: now)
     }
 
+    /// Exact mirror of upstream `tsubasa/link/paths.go:238-253` `steadyLocked`:
+    /// stay on the current steady path while it remains in `active`; otherwise
+    /// switch immediately to the `active` candidate with lowest loss, then lowest RTT.
     private func steadyLocked(_ st: inout State, cands: [Candidate], now: ContinuousClock.Instant) {
-        let curIdx = Int(st.steady)
-        let curOpen = curIdx < st.send.count && st.send[curIdx].open
-        let curDead = !curOpen || deadLocked(st.send[curIdx], now: now)
-
-        if !curDead && st.active.contains(st.steady) {
+        if st.active.contains(st.steady) {
             return
         }
-
-        // Hysteresis cooldown: never thrash a living steady path faster than once per 10s.
-        if !curDead, let lastSwitch = st.lastSteadySwitch,
-           durationSeconds(now - lastSwitch) < Self.steadyCooldownSeconds {
-            return
-        }
-
-        let curCarriesData = curOpen && st.send[curIdx].dataSent >= Self.minDataPacketsForEviction
-
-        var best: UInt8?
+        var best: UInt8 = st.active[0]
+        var found = false
         var bestCand: Candidate?
         for c in cands {
-            if !st.active.contains(c.id) || !c.known || c.dead { continue }
-            // Never let a keepalive-only idle standby path (0% loss on 46B probes) evict
-            // a living steady path that is actively carrying bulk data packets.
-            if !curDead && curCarriesData && st.send[Int(c.id)].dataSent < Self.minDataPacketsForEviction {
-                continue
-            }
-            if best == nil || c.loss < bestCand!.loss || (c.loss == bestCand!.loss && c.rtt < bestCand!.rtt) {
+            if !st.active.contains(c.id) || !c.known { continue }
+            if !found || c.loss < bestCand!.loss || (c.loss == bestCand!.loss && c.rtt < bestCand!.rtt) {
                 best = c.id
                 bestCand = c
+                found = true
             }
         }
-
-        if let next = best {
-            if next != st.steady {
-                st.steady = next
-                st.lastSteadySwitch = now
-            }
-        } else if curDead {
-            // Current steady path is dead: immediately fail over to any alive active path.
-            let fallback = st.active.first { !deadLocked(st.send[Int($0)], now: now) } ?? st.active[0]
-            if fallback != st.steady {
-                st.steady = fallback
-                st.lastSteadySwitch = now
-            }
+        if best != st.steady {
+            st.steady = best
+            st.lastSteadySwitch = now
         }
     }
 

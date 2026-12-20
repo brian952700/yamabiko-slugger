@@ -110,22 +110,20 @@ public struct StreamConfig: Sendable {
         self.sendBatch = sendBatch
         self.maxPacket = maxPacket
         self.arrived = arrived
-        #if os(iOS)
-        // Strict iOS 50 MiB NEPacketTunnelProvider Jetsam safety envelope:
-        // First outbound packet announces `fWindows(4 MiB, 6 MiB)` so the rc.3 server never
-        // sends >6 MiB across a shard, keeping 4-shard peak RSS strictly < 38 MiB.
-        self.streamWindow = streamWindow ?? (4 << 20)
-        self.connWindow = connWindow ?? (6 << 20)
-        self.sendBuffer = sendBuffer ?? (2 << 20)
-        self.maxRecvSpan = maxRecvSpan ?? 16384
-        self.maxRecvSets = maxRecvSets ?? 64
-        self.keepaliveSeconds = keepaliveSeconds ?? 25.0
-        #else
-        self.streamWindow = streamWindow ?? (8 << 20)
-        self.connWindow = connWindow ?? (32 << 20)
-        self.sendBuffer = sendBuffer ?? (4 << 20)
+        // Match upstream `AFK-in-RL/tsubasa` `v1.0.0-rc.3` defaults (`8 MiB` stream window,
+        // `32 MiB` conn window, `maxRecvSpan = 1<<18`, `maxRecvSets = 1<<12`).
+        // On iOS, follow upstream `yamabiko` `sendBufferFor(36 MiB)` -> `1 MiB` per-stream
+        // upload send buffer to stay well inside the 50 MiB NetworkExtension Jetsam envelope
+        // without throttling downloads.
+        self.streamWindow = streamWindow ?? Self.protocolInitialStreamWindow
+        self.connWindow = connWindow ?? Self.protocolInitialConnWindow
         self.maxRecvSpan = maxRecvSpan ?? (1 << 18)
         self.maxRecvSets = maxRecvSets ?? (1 << 12)
+        #if os(iOS)
+        self.sendBuffer = sendBuffer ?? (1 << 20)
+        self.keepaliveSeconds = keepaliveSeconds ?? 25.0
+        #else
+        self.sendBuffer = sendBuffer ?? (8 << 20)
         self.keepaliveSeconds = keepaliveSeconds ?? 20.0
         #endif
         self.maxStreams = max(1, maxStreams)
@@ -215,7 +213,6 @@ public final class TsubasaStream: @unchecked Sendable {
     // Optional non-blocking event observer (for LocalTCPBridge)
     private var observer: (@Sendable () -> Void)?
     private var waiterCount: Int = 0
-    let oooCapBytes: Int
 
     public var addr: String {
         cond.lock()
@@ -237,11 +234,6 @@ public final class TsubasaStream: @unchecked Sendable {
         self.sendBufferLimit = conn.cfg.sendBuffer
         self.streamWindowLimit = conn.cfg.streamWindow
         self.initialMSS = conn.cfg.initialMSS
-        #if os(iOS)
-        self.oooCapBytes = max(Int(conn.cfg.streamWindow), 4 << 20)
-        #else
-        self.oooCapBytes = max(Int(conn.cfg.streamWindow), Int(StreamConfig.protocolInitialStreamWindow))
-        #endif
         self.peerMax = initialPeerWindow
         self.recvMax = conn.cfg.streamWindow
     }
@@ -321,7 +313,9 @@ public final class TsubasaStream: @unchecked Sendable {
         while true {
             if readQ.count > 0 {
                 outData = readQ.read(maxBytes: maxBytes)
-                consumed &+= UInt64(outData.count)
+                if !resetRecv && !resetSent {
+                    consumed &+= UInt64(outData.count)
+                }
                 let win = windowLocked(maxPacket: initialMSS)
                 if recvLimitLocked(maxPacket: initialMSS) >= recvMax &+ win / StreamConn.windowStep {
                     needSignal = true
@@ -494,7 +488,9 @@ public final class TsubasaStream: @unchecked Sendable {
         if readQ.count > 0 {
             let prev = consumed
             let out = readQ.read(maxBytes: maxBytes)
-            consumed &+= UInt64(out.count)
+            if !resetRecv && !resetSent {
+                consumed &+= UInt64(out.count)
+            }
             let win = windowLocked(maxPacket: initialMSS)
             // Signal connection when stream window advances by 1/8 (`windowStep = 8`) OR every 256 KiB consumed
             // so aggregate multi-stream `connRecvMax` refills never stall waiting on another packet.
@@ -547,7 +543,9 @@ public final class TsubasaStream: @unchecked Sendable {
         cond.lock()
         writeClosed = true
         readClosed = true
-        consumed &+= UInt64(readQ.count)
+        if !resetRecv && !resetSent {
+            consumed &+= UInt64(readQ.count)
+        }
         readQ.reset()
         segs.removeAll(keepingCapacity: false)
         segBytes = 0
@@ -665,6 +663,15 @@ public final class TsubasaStream: @unchecked Sendable {
         consumed
     }
 
+    /// Exact mirror of upstream `a17fa40` `Stream.writeOffLocked`:
+    /// takes all that has arrived of a reset stream as read for the connection's
+    /// window and drops any segments waiting behind a gap.
+    func writeOffLocked() {
+        consumed = max(consumed, recvHigh)
+        segs.removeAll(keepingCapacity: false)
+        segBytes = 0
+    }
+
     func windowLocked(maxPacket: Int) -> UInt64 {
         guard tookAt != nil else {
             return streamWindowLimit
@@ -708,26 +715,21 @@ public final class TsubasaStream: @unchecked Sendable {
         return sendDone && recvDone
     }
 
-    /// Pre-checks whether an inbound STREAM frame would fit inside `oooCapBytes` without dropping bytes silently.
-    func canAcceptSegment(off: UInt64, length: Int) -> Bool {
-        guard length > 0 else { return true }
-        cond.lock()
-        defer { cond.unlock() }
-        if resetRecv || resetSent { return true }
-        let end = off &+ UInt64(length)
-        if end <= recvNext || off <= recvNext {
-            return true
-        }
-        return canFitOutOfOrderLocked(off: off, length: length)
-    }
-
-    /// Ingests received STREAM frame bytes. Returns `(deltaHigh, resetCode, notify, accepted)`.
+    /// Ingests received STREAM frame bytes (exact mirror of upstream `conn.go:onStreamData` + `a17fa40`).
     func ingestData(off: UInt64, data: Data, fin: Bool) -> (deltaHigh: UInt64, resetCode: UInt8?, notify: (@Sendable () -> Void)?, accepted: Bool) {
         let end = off &+ UInt64(data.count)
         cond.lock()
         if resetRecv || resetSent {
+            // Peer counted what it sent of a reset stream against the connection's window:
+            // take it as read so the connection window is never worn away (`a17fa40`).
+            var deltaHigh: UInt64 = 0
+            if end > recvHigh {
+                deltaHigh = end - recvHigh
+                recvHigh = end
+            }
+            writeOffLocked()
             cond.unlock()
-            return (0, nil, nil, true)
+            return (deltaHigh, nil, nil, true)
         }
         // A peer that has not yet heard our `fWindows` assumes `protocolInitialStreamWindow`:
         // allow that initial grace margin without falsely resetting flow control.
@@ -743,10 +745,7 @@ public final class TsubasaStream: @unchecked Sendable {
         var delivered = false
         if end > recvNext && !data.isEmpty {
             if off > recvNext {
-                guard keepSegmentLocked(off: off, data: data) else {
-                    cond.unlock()
-                    return (0, nil, nil, false)
-                }
+                keepSegmentLocked(off: off, data: data)
             } else {
                 let skip = Int(recvNext - off)
                 let slice: Data = skip == 0 ? data : Data(data[data.startIndex.advanced(by: skip)...])
@@ -791,47 +790,7 @@ public final class TsubasaStream: @unchecked Sendable {
         recvNext &+= UInt64(chunk.count)
     }
 
-    private func canFitOutOfOrderLocked(off: UInt64, length: Int) -> Bool {
-        let newEnd = off &+ UInt64(length)
-        var lo = 0
-        var hi = segs.count
-        while lo < hi {
-            let mid = (lo + hi) >> 1
-            if segs[mid].off < off {
-                lo = mid + 1
-            } else {
-                hi = mid
-            }
-        }
-        if lo > 0 {
-            let prev = segs[lo - 1]
-            if prev.off &+ UInt64(prev.data.count) >= newEnd {
-                return true
-            }
-        }
-        if lo < segs.count && segs[lo].off == off {
-            if length <= segs[lo].data.count {
-                return true
-            }
-            let delta = length - segs[lo].data.count
-            var swallowEnd = lo + 1
-            var swallowedBytes = 0
-            while swallowEnd < segs.count && (segs[swallowEnd].off &+ UInt64(segs[swallowEnd].data.count)) <= newEnd {
-                swallowedBytes += segs[swallowEnd].data.count
-                swallowEnd += 1
-            }
-            return segBytes + delta - swallowedBytes <= oooCapBytes
-        }
-        var swallowEnd = lo
-        var swallowedBytes = 0
-        while swallowEnd < segs.count && (segs[swallowEnd].off &+ UInt64(segs[swallowEnd].data.count)) <= newEnd {
-            swallowedBytes += segs[swallowEnd].data.count
-            swallowEnd += 1
-        }
-        return segBytes + length - swallowedBytes <= oooCapBytes
-    }
-
-    private func keepSegmentLocked(off: UInt64, data: Data) -> Bool {
+    private func keepSegmentLocked(off: UInt64, data: Data) {
         let newEnd = off &+ UInt64(data.count)
         var lo = 0
         var hi = segs.count
@@ -846,12 +805,12 @@ public final class TsubasaStream: @unchecked Sendable {
         if lo > 0 {
             let prev = segs[lo - 1]
             if prev.off &+ UInt64(prev.data.count) >= newEnd {
-                return true
+                return
             }
         }
         if lo < segs.count && segs[lo].off == off {
             if data.count <= segs[lo].data.count {
-                return true
+                return
             }
             let delta = data.count - segs[lo].data.count
             var swallowEnd = lo + 1
@@ -860,15 +819,12 @@ public final class TsubasaStream: @unchecked Sendable {
                 swallowedBytes += segs[swallowEnd].data.count
                 swallowEnd += 1
             }
-            if segBytes + delta - swallowedBytes > oooCapBytes {
-                return false
-            }
             segs[lo] = OutOfOrderSegment(off: off, data: data)
             if swallowEnd > lo + 1 {
                 segs.removeSubrange((lo + 1)..<swallowEnd)
             }
             segBytes += delta - swallowedBytes
-            return true
+            return
         }
         var swallowEnd = lo
         var swallowedBytes = 0
@@ -876,15 +832,11 @@ public final class TsubasaStream: @unchecked Sendable {
             swallowedBytes += segs[swallowEnd].data.count
             swallowEnd += 1
         }
-        if segBytes + data.count - swallowedBytes > oooCapBytes {
-            return false
-        }
         if swallowEnd > lo {
             segs.removeSubrange(lo..<swallowEnd)
         }
         segs.insert(OutOfOrderSegment(off: off, data: data), at: lo)
         segBytes += data.count - swallowedBytes
-        return true
     }
 }
 
@@ -1189,7 +1141,12 @@ public final class StreamConn: @unchecked Sendable {
     private var repairsIn: UInt64 = 0
     private var repairsLate: UInt64 = 0
     private var repairsOver: UInt64 = 0
-    private var closedPeer: [UInt64: ContinuousClock.Instant] = [:]
+    private struct GoneStream {
+        let at: ContinuousClock.Instant
+        var high: UInt64
+    }
+
+    private var forgotten: [UInt64: GoneStream] = [:]
 
     public init(config: StreamConfig) {
         self.cfg = config
@@ -1486,11 +1443,7 @@ public final class StreamConn: @unchecked Sendable {
     // MARK: - Inbound Packet, Report & Stripe Rebuild Handling
 
     private func recvCap() -> Int {
-        #if os(iOS)
-        return Int(cfg.connWindow) + (2 << 20)
-        #else
-        return Int(2 * cfg.connWindow) + (4 << 20)
-        #endif
+        Int(2 * cfg.connWindow) + (4 << 20)
     }
 
     private func recvNext() -> UInt64 {
@@ -1614,16 +1567,6 @@ public final class StreamConn: @unchecked Sendable {
             {
                 return
             }
-            // Pre-check per-stream OOO capacity so a packet rejected by OOO cap is dropped
-            // unacknowledged (never falsely counted as stored).
-            for f in body where f.type == .stream {
-                if let s = existingStream(for: f.id), !s.canAcceptSegment(off: f.off, length: f.data.count) {
-                    if !arr.topAt.isNil {
-                        ackNow = true
-                    }
-                    return
-                }
-            }
             var keep: Data? = nil
             if isMember {
                 guard let own = StreamWireCodec.ownPart(packet), !own.isEmpty else {
@@ -1738,6 +1681,8 @@ public final class StreamConn: @unchecked Sendable {
                     if let notify {
                         notifyByStream[f.id] = notify
                     }
+                } else {
+                    lateData(id: f.id, end: f.off &+ UInt64(f.data.count))
                 }
 
             case .open:
@@ -1792,6 +1737,7 @@ public final class StreamConn: @unchecked Sendable {
                 if let s = existingStream(for: f.id) {
                     s.withLock {
                         s.resetRecv = true
+                        s.writeOffLocked()
                     }
                     needReap = true
                     s.fail(.reset(code: f.code))
@@ -1808,7 +1754,7 @@ public final class StreamConn: @unchecked Sendable {
     }
 
     private func peerStream(for id: UInt64, now: ContinuousClock.Instant) -> TsubasaStream? {
-        if closedPeer[id] != nil {
+        if forgotten[id] != nil {
             let peerOdd = !cfg.client
             if id != 0 && ((id & 1) == 1) == peerOdd {
                 return nil
@@ -3379,6 +3325,7 @@ public final class StreamConn: @unchecked Sendable {
         let already = s.withLock { () -> Bool in
             let prev = s.resetSent
             s.resetSent = true
+            s.writeOffLocked()
             return prev
         }
         needReap = true
@@ -3397,12 +3344,12 @@ public final class StreamConn: @unchecked Sendable {
         let snapshot = allStreamsSnapshot()
         guard !snapshot.isEmpty else { return false }
         var delta: UInt64 = 0
-        var toRemove: [(id: UInt64, isPeer: Bool)] = []
+        var toRemove: [(id: UInt64, high: UInt64)] = []
         for s in snapshot {
-            let (done, c) = s.withLock { (s.finishedLocked(), s.consumedTotalLocked()) }
+            let (done, c, h) = s.withLock { (s.finishedLocked(), s.consumedTotalLocked(), s.recvHigh) }
             if done {
                 delta &+= c
-                toRemove.append((s.id, !s.local))
+                toRemove.append((s.id, h))
             }
         }
         guard !toRemove.isEmpty else { return false }
@@ -3412,15 +3359,26 @@ public final class StreamConn: @unchecked Sendable {
                 st.streams.removeValue(forKey: item.id)
             }
         }
-        for item in removed where item.isPeer {
-            closedPeer[item.id] = now
+        for item in removed {
+            forgotten[item.id] = GoneStream(at: now, high: item.high)
         }
-        if closedPeer.count > 1024 {
+        if forgotten.count > 1024 {
             let cutoff = now - .seconds(60)
-            closedPeer = closedPeer.filter { $0.value >= cutoff }
+            forgotten = forgotten.filter { $0.value.at >= cutoff }
         }
         connConsumedBase &+= delta
         return true
+    }
+
+    /// Exact mirror of upstream `a17fa40` `Conn.lateData`:
+    /// takes what arrives for a forgotten stream as read so the peer's connection window is returned.
+    private func lateData(id: UInt64, end: UInt64) {
+        guard var g = forgotten[id], end > g.high else { return }
+        let delta = end - g.high
+        connConsumedBase &+= delta
+        connRecvd &+= delta
+        g.high = end
+        forgotten[id] = g
     }
 
     private func publishIfNeeded(now: ContinuousClock.Instant, force: Bool) {

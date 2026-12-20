@@ -322,7 +322,7 @@ final class TsubasaCoreTests: XCTestCase {
     }
 
     func testSinglePathCanaryProbeReqAndVersion() throws {
-        XCTAssertEqual(TsubasaEngine.engineVersion, "3.0.0-swift")
+        XCTAssertEqual(TsubasaEngine.engineVersion, "3.0.1-swift")
 
         let psk = try XCTUnwrap(ConfigParsers.decodeHex("9f2ee840e09cbe2d00c6f3d6982347a83ef08ecc8e975dad3e9179977099a039"))
         for _ in 0..<16 {
@@ -594,10 +594,7 @@ final class TsubasaCoreTests: XCTestCase {
         defer { conn.close() }
         let s = try conn.open(addr: "example.com:443")
 
-        // Invariant: OOO capacity MUST always be >= advertised streamWindow
-        XCTAssertGreaterThanOrEqual(s.oooCapBytes, Int(cfg.streamWindow))
-
-        // Verify readChunkAndState single-lock semantics
+        // Verify readChunkAndState single-lock semantics and OOO deduplication
         let chunk = Data(repeating: 0xAB, count: 4096)
         let r1 = s.ingestData(off: 0, data: chunk, fin: false)
         XCTAssertTrue(r1.accepted)
@@ -610,29 +607,24 @@ final class TsubasaCoreTests: XCTestCase {
         XCTAssertEqual(snap.remainingReadBytes, 4096 - 1200)
         XCTAssertEqual(snap.availableWriteCapacity, cfg.sendBuffer)
 
-        // Duplicate/overlapping OOO segments (e.g. maxCopies=3 or Tail-FEC) must deduplicate without inflating segBytes.
+        // Duplicate/overlapping OOO segments must deduplicate cleanly.
         let dupChunk = Data(repeating: 0xEF, count: 65536)
         for _ in 0..<20 {
             let dupRes = s.ingestData(off: 100_000, data: dupChunk, fin: false)
             XCTAssertTrue(dupRes.accepted, "Duplicate OOO segment must be deduplicated cleanly")
         }
 
-        // Allow recvMax beyond oooCapBytes (mirrors iOS initial 8 MiB handshake window vs 4 MiB oooCap)
-        // so overflow hits oooCapBytes rather than flow-control reset, and confirm accepted=false.
-        let cap = s.oooCapBytes
-        s.withLock { s.recvMax = UInt64(cap) + 1_000_000 }
-        let bigChunk = Data(repeating: 0xCD, count: 65536)
-        var off: UInt64 = 100_000 + 65536 // leave a gap at recvNext = 4096, after the 64 KiB deduped segment
-        var stored = dupChunk.count
-        while stored + bigChunk.count <= cap {
-            let res = s.ingestData(off: off, data: bigChunk, fin: false)
-            XCTAssertTrue(res.accepted)
-            stored += bigChunk.count
-            off += UInt64(bigChunk.count)
+        // Verify a17fa40 writeOffLocked: resetting a stream with unread data credits recvHigh as consumed.
+        s.withLock {
+            s.resetSent = true
+            s.writeOffLocked()
+            XCTAssertEqual(s.consumedTotalLocked(), s.recvHigh, "writeOffLocked must credit recvHigh as consumed")
         }
-        let overflow = s.ingestData(off: off, data: bigChunk, fin: true)
-        XCTAssertFalse(overflow.accepted, "OOO overflow must report accepted=false so caller refuses to ACK")
-        XCTAssertEqual(overflow.deltaHigh, 0, "Rejected OOO segment must not advance recvHigh")
+        let lateRes = s.ingestData(off: 200_000, data: Data(repeating: 0x77, count: 4096), fin: false)
+        XCTAssertEqual(lateRes.deltaHigh, (200_000 + 4096) - (100_000 + 65536))
+        s.withLock {
+            XCTAssertEqual(s.consumedTotalLocked(), 200_000 + 4096, "Data arriving on a reset stream must advance consumed to recvHigh")
+        }
     }
 
     func testPathSetBootstrapRetryThenZeroHzIdle() {

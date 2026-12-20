@@ -28,13 +28,8 @@ func (c Config) Validate() error {
 	default:
 		return fmt.Errorf("relay config: invalid transport %q", c.Transport)
 	}
-	if c.Idle < 0 || c.Report < 0 || c.Failover < 0 || c.Autotune < 0 || c.ReorderHold < 0 || c.PortHopInterval < 0 {
+	if c.Idle < 0 || c.Report < 0 || c.Failover < 0 || c.Autotune < 0 || c.ReorderHold < 0 {
 		return fmt.Errorf("relay config: durations must not be negative")
-	}
-	if c.PortHopLo != 0 || c.PortHopHi != 0 {
-		if c.PortHopLo < 1 || c.PortHopHi > 65535 || c.PortHopHi < c.PortHopLo {
-			return fmt.Errorf("relay config: invalid port-hop range %d-%d", c.PortHopLo, c.PortHopHi)
-		}
 	}
 	if c.Workers < 0 || c.Workers > 1024 {
 		return fmt.Errorf("relay config: workers %d out of range 0..1024", c.Workers)

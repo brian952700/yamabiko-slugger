@@ -97,11 +97,7 @@ func (c *Conn) crCheck(now time.Time) {
 			cr.state, cr.outcome = crDone, "not used: the round trip differs"
 			return
 		}
-		if initRate := float64(c.cc.initCwnd) / c.minRTT.Seconds(); crRetreatShare*cr.hint.Bandwidth <= initRate {
-			cr.state, cr.outcome = crDone, "not used: remembered rate below initial window"
-			return
-		}
-		c.cc.jump(cr.hint, c.minRTT, now)
+		c.cc.jump(cr.hint, c.minRTT)
 		cr.state, cr.until, cr.jumpedAt, cr.outcome = crUnvalidated, now.Add(c.minRTT), now, "jumped"
 	case crUnvalidated:
 		if !now.Before(cr.until) {
@@ -146,10 +142,6 @@ func (c *Conn) crJudge() {
 		c.cc.retreat(crRetreatShare * cr.fate.delivered / max(cr.until.Sub(cr.jumpedAt), c.minRTT).Seconds())
 		cr.outcome = "retreated"
 	} else {
-		// Soft-gain Startup convergence: pass the remembered bandwidth so BBR
-		// tapers Startup to cssGain/cwndGain=2 near crCeiling*hint without
-		// hard-setting filled=true (allowing halved/quartered CGNAT memories
-		// to continue exponential probing up to the true bottleneck).
 		c.cc.resumeStartup(cr.hint.Bandwidth)
 		cr.outcome = "validated"
 	}
@@ -165,12 +157,10 @@ func (c *Conn) crRTT(rtt time.Duration) {
 
 // jump starts the controller at half the remembered rate, its random loss
 // made up for, pacing at that rate (gain 1) for the unvalidated round trip.
-func (b *bbr) jump(r Resume, rtt time.Duration, now time.Time) {
+func (b *bbr) jump(r Resume, rtt time.Duration) {
 	b.bw.update(b.round, crRetreatShare*r.Bandwidth)
 	if b.minRTT == 0 || rtt < b.minRTT {
-		b.minRTT, b.minAt = rtt, now
-	} else if b.minAt.IsZero() {
-		b.minAt = now
+		b.minRTT = rtt
 	}
 	if r.Loss > 0 && b.fateRuns == 0 {
 		b.lossDown, b.fateRuns = r.Loss, 1

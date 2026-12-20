@@ -555,7 +555,7 @@ between the two (see *Changed*).
   a sample as short as the one held confirms it, and the first sample after
   a pause is taken as it comes. On a path where the round trip keeps coming
   back to its shortest, nothing changes: no such pause in thirty seconds of
-  download on the real path above.
+  download on the real path above. (Found by aborkun in pull request 9.)
 
 - **A UDP datagram on a stream could be dropped, or wait, behind an
   acknowledgement.** A datagram of the largest size fills a packet. With an
@@ -564,12 +564,39 @@ between the two (see *Changed*).
   behind an acknowledgement that was only riding along nothing was sent, the
   connection's loop turning without pause until the acknowledgement came
   due. An acknowledgement that is due now goes first by itself, and one that
-  is not waits for the next packet.
+  is not waits for the next packet. (Found by aborkun in pull request 10.)
 - **The end that sends a download answered each acknowledgement its peer
-  lost.** A gap in the packets that arrive is told at once, so that what is
-  missing can be sent again; between packets that only acknowledge, a gap is
-  a lost acknowledgement, which nobody sends again. It is told now when what
-  arrives asks to be acknowledged, or something that did still waits.
+  lost.** A gap in the packets that arrive was told at once, so that what was
+  missing could be sent again; between packets that only acknowledge, a gap
+  is a lost acknowledgement, which nobody sends again. What a stream's
+  receiver reports now rides on the packets it sends anyway. In the
+  simulator, a download of 8 MB over 40 Mbit/s with the way back losing 5, 10
+  and 25 %: of the server's packets 0.56, 1.24 and 2.07 % carried nothing but
+  such an answer in 1.0.0-rc.2.5, and 0.01 % now. (Found by aborkun in pull
+  request 8.)
+
+### Fixed after the tag
+
+The archives were built again from a commit after the tag, with this fix;
+`go install` of the tag builds the code without it.
+
+- **Streams reset with data on the way no longer wear the connection's
+  window away.** A stream's reset carries no final size, and the end it is
+  sent to counted as read only what its application had read: what had
+  arrived unread, what waited behind a gap and what was still on its way had
+  been counted against the connection's window by the sending end, and were
+  never given back. A speed test, which drops its connections when it is
+  done, used up the 32 MiB in some hundreds of megabytes; after that nothing
+  was sent on any stream, new ones included, until the connection was made
+  again. 1.0.0-rc.2 to rc.2.5 have it too. Now all that arrives of a stream
+  that is reset is taken as read, also what arrives after the stream is
+  forgotten. Nothing changes on the wire: it is the receiving end's fix, so
+  downloads are mended by this yamabiko and uploads by this server, whatever
+  the other end. In the simulator (100 Mbit/s, 50 ms each way, a queue of
+  500 ms; eight streams each read for 1.5 s and then reset, round after
+  round): the connection stalled after ten rounds, 1.0.0-rc.2.5's after
+  seven; now it is whole after twelve. (Found by a user, from the stacks of a
+  client stalled after speed tests.)
 
 ## 1.0.0-rc.2.5 — 2026-12-16
 

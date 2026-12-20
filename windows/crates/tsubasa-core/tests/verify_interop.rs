@@ -23,7 +23,7 @@ use tsubasa_core::{
 
 #[test]
 fn golden_vectors_vs_go_and_split_rules() {
-    assert_eq!(TsubasaEngine::ENGINE_VERSION, "3.0.0-rust");
+    assert_eq!(TsubasaEngine::ENGINE_VERSION, "3.0.1-rust");
     let kernel = gf_kernel_name();
     println!("[INFO] Active GF(256) SIMD kernel: {kernel}");
     #[cfg(target_arch = "aarch64")]
@@ -713,10 +713,9 @@ async fn live_end_to_end_rust_vs_real_go_interopserver() {
             .await
             .expect("UDP start");
 
-        assert_eq!(
-            engine.active_stream_shard_count(),
-            0,
-            "lazy sharding: 0 StreamConn shards must exist before first TCP stream"
+        assert!(
+            !engine.has_active_stream_conn(),
+            "lazy StreamConn: no StreamConn must exist before first TCP stream"
         );
         let mut sent = HashMap::new();
         for i in 0..80u32 {
@@ -733,7 +732,7 @@ async fn live_end_to_end_rust_vs_real_go_interopserver() {
         for (k, v) in &sent {
             assert_eq!(got.get(k), Some(v));
         }
-        assert_eq!(snap.version, "3.0.0-rust");
+        assert_eq!(snap.version, "3.0.1-rust");
         assert_eq!(snap.transport, "udp+bbr");
         assert!(streams_ok, "rc.3 CAP_STREAM (1<<3) must be negotiated against Go 1.3.0-yamabiko");
         assert_eq!(snap.paths.len(), 4);
@@ -873,32 +872,30 @@ async fn live_end_to_end_rust_vs_real_go_interopserver() {
         println!("[PASS] Graceful fallback to direct IP-over-UDP packet mode when peer lacks CAP_STREAM");
     }
 
-    // E. Native Rust rc.3 Stripe-Streams <-> Real Go 1.3.0-yamabiko across 0% (4-path sharding),
+    // E. Native Rust rc.3 Stripe-Streams <-> Real Go rc.3 across 0% (single StreamConn over steady path),
     //    14% Bidirectional Loss, and 30% Bidirectional Loss!
     if !ports.tcp_echo_addr.is_empty() && !ports.tcp_bulk_addr.is_empty() {
-        // E-1: 0% Loss 4-Path Lazy Per-Flow Sharding Verification (1 lone flow -> shard 0; 4 concurrent flows -> shards 0..3)
+        // E-1: 0% Loss Single Per-Session StreamConn Verification (lazy init + 4 concurrent multiplexed streams)
         {
             let engine = TsubasaEngine::new(handle.clone());
             engine
-                .start(make_cfg("Go-Streams-4Path-0Pct", ports.udp_port, 4), Arc::new(|_| {}))
+                .start(make_cfg("Go-Streams-Steady-0Pct", ports.udp_port, 4), Arc::new(|_| {}))
                 .await
-                .expect("4-path streams start");
-            assert_eq!(engine.active_stream_shard_count(), 0);
+                .expect("steady streams start");
+            assert!(!engine.has_active_stream_conn());
 
-            // Single lone stream -> ONLY shard 0 instantiated!
+            // Single lone stream -> lazily instantiates the single StreamConn!
             let lone = engine.open_stream(&ports.tcp_echo_addr).expect("open lone");
-            assert_eq!(
-                engine.active_stream_shard_count(),
-                1,
-                "single stream must lazily use shard 0 only"
+            assert!(
+                engine.has_active_stream_conn(),
+                "single stream must lazily initialize the single per-session StreamConn"
             );
-            let lone_msg = b"rc3-single-flow-shard-0-only".to_vec();
+            let lone_msg = b"rc3-single-stream-conn-steady-path".to_vec();
             lone.write(&lone_msg).await.unwrap();
             lone.close_write();
             let got = lone.read(4096, Some(Duration::from_secs(5))).await.unwrap();
             assert_eq!(got, lone_msg);
             lone.close();
-            // Wait briefly for stream reap so active_streams drops back to 0, then open 4 concurrent streams!
             tokio::time::sleep(Duration::from_millis(50)).await;
 
             let mut concurrent = Vec::new();
@@ -910,10 +907,9 @@ async fn live_end_to_end_rust_vs_real_go_interopserver() {
                 s.write(&(stream_bytes as u32).to_be_bytes()).await.unwrap();
                 concurrent.push((k, s, stream_bytes));
             }
-            assert_eq!(
-                engine.active_stream_shard_count(),
-                4,
-                "4 concurrent streams must shard across all 4 UDP paths"
+            assert!(
+                engine.has_active_stream_conn(),
+                "4 concurrent streams must multiplex onto the single per-session StreamConn"
             );
             for (k, s, expected_len) in concurrent {
                 let mut acc = Vec::with_capacity(expected_len);
@@ -932,7 +928,7 @@ async fn live_end_to_end_rust_vs_real_go_interopserver() {
                 }
             }
             engine.stop();
-            println!("[PASS] Rust rc.3 4-path lazy per-flow sharding (1 flow -> shard 0, 4 concurrent -> 4 shards)");
+            println!("[PASS] Rust rc.3 single per-session StreamConn on steady path (1 lone + 4 concurrent multiplexed)");
         }
 
         // E-2: 14% Bidirectional Loss (4 paths): 256 KiB bidirectional upload+echo + 2 MiB bulk download!
@@ -1254,6 +1250,8 @@ async fn live_end_to_end_rust_vs_real_go_interopserver() {
     }
 
     // G. Live Full-Stack 8-Second Strict 0 Hz Idle Redline (`tx = 0, rx = 0` over 8.0s!)
+    // Uses `paths = 1` against pure upstream Go `v1.0.0-rc.3` (whose multipath `probeIdle` is 5s)
+    // to verify StreamConn + keepalive + FEC-adapt emit zero idle packets for 8 full seconds.
     if !ports.tcp_echo_addr.is_empty() {
         let target: SocketAddr = format!("127.0.0.1:{}", ports.udp_port).parse().unwrap();
         let (tap_port, tx_pkts, rx_pkts, tap_stop) = spawn_udp_counter_tap(target).await;
@@ -1261,7 +1259,7 @@ async fn live_end_to_end_rust_vs_real_go_interopserver() {
         let engine = TsubasaEngine::new(handle.clone());
         engine
             .start(
-                make_cfg("Go-8s-ZeroHz-Idle", tap_port, 4),
+                make_cfg("Go-8s-ZeroHz-Idle", tap_port, 1),
                 Arc::new(|_| {}),
             )
             .await

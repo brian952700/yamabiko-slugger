@@ -197,8 +197,8 @@ public final class TsubasaLink: @unchecked Sendable {
         return max(0, top - p.overhead - FrameCodec.streamHdr)
     }
 
-    /// Seals a stream-layer packet onto the steady single path, bypassing FEC/reordering
-    /// while respecting the calibrated forbidden drop-window.
+    /// Seals a stream-layer packet onto `pathSet.pickSteady()`, bypassing FEC/reordering
+    /// while respecting the calibrated forbidden drop-window (exact mirror of `link/link.go:733`).
     public func encodeStream(token: UInt32, packet: Data) throws -> Data {
         let p = streamParams()
         let chunks = try p.plan(appLength: packet.count)
@@ -210,29 +210,14 @@ public final class TsubasaLink: @unchecked Sendable {
         return sealOn(path: pathSet.pickSteady(), payload: plain)
     }
 
-    /// Seals a stream-layer packet pinned onto `path` when valid, open, and not dead,
-    /// falling back to `pickSteady()` otherwise. Enables zero-reordering per-flow multi-path sharding.
-    public func encodeStreamOn(path: UInt8, token: UInt32, packet: Data) throws -> Data {
-        let p = streamParams()
-        let chunks = try p.plan(appLength: packet.count)
-        guard chunks.count == 1, !chunks[0].isFrag else {
-            throw FrameError.outOfBounds
-        }
-        let plain = try FrameCodec.buildStream(token: token, data: packet, padTo: chunks[0].padTo)
-        let now: ContinuousClock.Instant = .now
-        pathSet.noteDataActivity(now: now)
-        let resolved = pathSet.resolveStreamPath(path, now: now)
-        return sealOn(path: resolved, payload: plain)
-    }
-
-    /// Seals a batch of stream-layer packets onto `path` (falling back to `pickSteady()` if dead),
-    /// resolving `streamParams()` and path state once for the entire batch.
-    public func encodeStreamBatchOn(path: UInt8, token: UInt32, packets: [Data]) -> [Data] {
+    /// Seals a batch of stream-layer packets onto `pathSet.pickSteady()`, resolving
+    /// `streamParams()` and the steady path once for the batch.
+    public func encodeStreamBatch(token: UInt32, packets: [Data]) -> [Data] {
         guard !packets.isEmpty else { return [] }
         let p = streamParams()
         let now: ContinuousClock.Instant = .now
         pathSet.noteDataActivity(now: now)
-        let resolved = pathSet.resolveStreamPath(path, now: now)
+        let path = pathSet.pickSteady()
         var out: [Data] = []
         out.reserveCapacity(packets.count)
         for pkt in packets {
@@ -241,7 +226,7 @@ public final class TsubasaLink: @unchecked Sendable {
                   let plain = try? FrameCodec.buildStream(token: token, data: pkt, padTo: chunks[0].padTo) else {
                 continue
             }
-            out.append(sealOn(path: resolved, payload: plain))
+            out.append(sealOn(path: path, payload: plain))
         }
         return out
     }

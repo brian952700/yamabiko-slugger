@@ -88,28 +88,3 @@ func UpstreamPassword(flagVal, fallback string) string {
 	}
 	return fallback
 }
-
-// ParsePortRange parses an optional UDP port-hopping range "LO-HI" (e.g.
-// "15000-15999"). Empty string returns (0, 0, nil) meaning port hopping is off.
-func ParsePortRange(s string) (int, int, error) {
-	s = strings.TrimSpace(s)
-	if s == "" || s == "none" || s == "0" {
-		return 0, 0, nil
-	}
-	loS, hiS, ok := strings.Cut(s, "-")
-	if !ok {
-		return 0, 0, fmt.Errorf("port-hop %q: want LO-HI (e.g. 15000-15999)", s)
-	}
-	lo, err := strconv.Atoi(strings.TrimSpace(loS))
-	if err != nil {
-		return 0, 0, fmt.Errorf("port-hop low %q: %w", loS, err)
-	}
-	hi, err := strconv.Atoi(strings.TrimSpace(hiS))
-	if err != nil {
-		return 0, 0, fmt.Errorf("port-hop high %q: %w", hiS, err)
-	}
-	if lo < 1 || hi > 65535 || hi < lo {
-		return 0, 0, fmt.Errorf("port-hop %q: ports must satisfy 1 <= LO <= HI <= 65535", s)
-	}
-	return lo, hi, nil
-}

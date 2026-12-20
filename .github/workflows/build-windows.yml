@@ -91,7 +91,7 @@ jobs:
           Compress-Archive -Path "windows\dist\portable\*" -DestinationPath "windows\dist\Yamabiko-Windows-x64-Portable.zip" -Force
           $isccCmd = Get-Command iscc -ErrorAction SilentlyContinue
           $isccPath = if ($isccCmd) { $isccCmd.Source } else { (Get-Item "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" -ErrorAction Stop).FullName }
-          & $isccPath /DMyAppVersion=2.2.5 /DOutputName=Yamabiko-Windows-x64-Setup "windows\installer\yamabiko.iss"
+          & $isccPath /DMyAppVersion=3.0.1 /DOutputName=Yamabiko-Windows-x64-Setup "windows\installer\yamabiko.iss"
           Get-ChildItem "windows\dist\Yamabiko-Windows-*" | Format-Table Name, Length
 
       - name: Upload Windows x64 artifacts

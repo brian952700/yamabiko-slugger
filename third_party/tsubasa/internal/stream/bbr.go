@@ -158,7 +158,7 @@ func (b *bbr) onAck(now time.Time, delivered uint64, rs rateSample, inflight int
 		b.round++
 		b.nextRoundAt = delivered
 		b.checkFullPipe(rs)
-		b.checkStartupQueueOnAck(rs.appLimited, b.roundFate.delivered)
+		b.checkStartupQueue()
 		b.roundMinRTT = 0
 		f := b.roundFate
 		b.prevRound, b.lastRound = b.lastRound, 0
@@ -241,23 +241,7 @@ func (b *bbr) onAck(now time.Time, delivered uint64, rs rateSample, inflight int
 	}
 }
 
-// checkStartupQueueOnAck guards checkStartupQueue against 5G cellular radio
-// idle/DRX scheduling jitter on tiny or application-limited rounds: only a
-// non-app-limited round delivering at least minCwndPackets*mss can declare a
-// standing bottleneck queue.
-func (b *bbr) checkStartupQueueOnAck(appLimited bool, roundDelivered float64) {
-	if b.mode != bbrStartup || b.filled || b.hold || b.minRTT == 0 || b.roundMinRTT == 0 {
-		return
-	}
-	if appLimited || roundDelivered < float64(minCwndPackets*b.mss) {
-		b.inflatedRound = 0
-		b.pacingGain = bbrHighGain
-		return
-	}
-	b.checkStartupQueue()
-}
-
-// checkStartupQueue ends startup after three rounds in a row whose every round
+// checkStartupQueue ends startup after two rounds in a row whose every round
 // trip shows a queue: the pipe is full, whatever the rate samples still say.
 // Random loss leaves round trips alone, so unlike a loss-based exit this does
 // not end startup early on a path that merely drops packets.
@@ -567,18 +551,11 @@ func (b *bbr) checkFullPipe(rs rateSample) {
 		return
 	}
 	if b.ceiling > 0 && b.bw.get() >= crCeiling*b.ceiling {
-		if b.bw.get() > 1.15*b.ceiling {
-			// Delivery exceeded the remembered ceiling (e.g. a halved /24 or
-			// quartered /16 CGNAT prefix memory on a faster link): clear the
-			// ceiling so Startup continues exponential probing to the true rate.
-			b.ceiling = 0
-		} else {
-			// Back at the rate this path carried last time: the pipe is as full as
-			// it was then, and going on doubling would only overflow its queue.
-			// ProbeBW goes on looking above it, a quarter at a time.
-			b.filled = true
-			return
-		}
+		// Back at the rate this path carried last time: the pipe is as full as
+		// it was then, and going on doubling would only overflow its queue.
+		// ProbeBW goes on looking above it, a quarter at a time.
+		b.filled = true
+		return
 	}
 	if bw := b.bw.get(); bw >= b.fullBw*1.25 {
 		b.fullBw, b.fullBwRounds = bw, 0

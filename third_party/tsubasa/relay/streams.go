@@ -23,7 +23,6 @@ import (
 	"net"
 	"net/netip"
 	"os"
-	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -76,10 +75,8 @@ const (
 
 // serverStreams is one client's stream connection on a server.
 type serverStreams struct {
-	conn     *rstream.Conn
-	cur      atomic.Pointer[serverSession] // the session the client last sent a stream packet on
-	lastPath atomic.Uint32                 // the path the client last sent this stream connection's packets on
-	hasPath  atomic.Bool
+	conn *rstream.Conn
+	cur  atomic.Pointer[serverSession] // the session the client last sent a stream packet on
 
 	// Used by the connection's goroutine alone, for SendBatch.
 	batch *batchWriter
@@ -87,31 +84,9 @@ type serverStreams struct {
 	addrs []*net.UDPAddr
 }
 
-// serverSendBuffer returns the per-stream send buffer budget based on the
-// host's GOMEMLIMIT and total active stream count. Low-RAM VPS nodes (<=256MiB)
-// get 4 MiB for 1-2 streams, 2 MiB for 3-4 streams, and 1 MiB for >=5 streams
-// to prevent OOM under high concurrency; high-RAM nodes get 8 MiB (1-4 streams)
-// and 4 MiB (>=5 streams).
-func serverSendBuffer(memLimit int64, activeStreams int) int {
-	if memLimit > 0 && memLimit <= 256<<20 {
-		switch {
-		case activeStreams <= 2:
-			return 4 << 20
-		case activeStreams <= 4:
-			return 2 << 20
-		default:
-			return 1 << 20
-		}
-	}
-	if activeStreams <= 4 {
-		return 8 << 20
-	}
-	return 4 << 20
-}
-
 // onStream hands a stream packet to its client's stream connection, starting
 // one for a token not seen before.
-func (s *Server) onStream(ctx context.Context, ss *serverSession, ev link.Event, path uint8) {
+func (s *Server) onStream(ctx context.Context, ss *serverSession, ev link.Event) {
 	if !s.cfg.Streams {
 		if up, ok := ss.upstream().(bareUpstream); ok {
 			up.bareUp(ev.Token, ev.Data) // not a stream of this server's: payload it carries, sent bare
@@ -123,17 +98,15 @@ func (s *Server) onStream(ctx context.Context, ss *serverSession, ev link.Event,
 	st := s.streamConns[k]
 	s.streamMu.Unlock()
 	if st == nil {
-		st = s.newServerStreams(ctx, k, ss, ev.Token, path)
+		st = s.newServerStreams(ctx, k, ss, ev.Token)
 	}
 	st.cur.Store(ss)
-	st.lastPath.Store(uint32(path))
-	st.hasPath.Store(true)
 	st.conn.Receive(ev.Data)
 }
 
 // newServerStreams starts the stream connection for a token not seen before
 // (or returns the one another packet just started).
-func (s *Server) newServerStreams(ctx context.Context, k streamKey, ss *serverSession, token uint32, path uint8) *serverStreams {
+func (s *Server) newServerStreams(ctx context.Context, k streamKey, ss *serverSession, token uint32) *serverStreams {
 	var addr netip.Addr
 	if peer, _ := ss.snapshot(); peer != nil {
 		addr = peer.AddrPort().Addr().Unmap()
@@ -148,41 +121,25 @@ func (s *Server) newServerStreams(ctx context.Context, k streamKey, ss *serverSe
 		}
 		st = &serverStreams{batch: newBatchWriter(s.conn)}
 		st.cur.Store(ss)
-		st.lastPath.Store(uint32(path))
-		st.hasPath.Store(true)
 		var sendBatch func([][]byte) error
 		if st.batch != nil {
 			sendBatch = func(pkts [][]byte) error { return s.sendStreamBatch(st, token, pkts) }
 		}
-		var sendBufFn func(int) int
-		sendBuf := s.cfg.StreamSendBuffer
-		if sendBuf == 0 {
-			memLimit := debug.SetMemoryLimit(-1)
-			sendBufFn = func(connStreams int) int {
-				n := max(connStreams, int(s.activeStreams.Load()))
-				if n < 1 {
-					n = 1
-				}
-				return serverSendBuffer(memLimit, n)
-			}
-			sendBuf = sendBufFn(1)
-		}
 		st.conn = rstream.New(rstream.Config{
-			Client:         false,
-			Send:           func(p []byte) error { return s.sendStream(st, token, p) },
-			SendBatch:      sendBatch,
-			MaxPacket:      func() int { return st.cur.Load().link.MaxStreamPayload() },
-			InitialRTT:     ss.link.MinRTT(),
-			Reserve:        s.streamReserve(st),
-			Arrived:        func() (uint64, uint64) { return st.cur.Load().link.Arrived() },
-			IdleTimeout:    streamIdle,
-			TailRepair:     !s.cfg.NoTailRepair,
-			StreamWindow:   s.cfg.StreamWindow,
-			ConnWindow:     s.cfg.ConnWindow,
-			SendBuffer:     sendBuf,
-			SendBufferFunc: sendBufFn,
-			Resume:         resume,
-			Logf:           s.cfg.logf,
+			Client:       false,
+			Send:         func(p []byte) error { return s.sendStream(st, token, p) },
+			SendBatch:    sendBatch,
+			MaxPacket:    func() int { return st.cur.Load().link.MaxStreamPayload() },
+			InitialRTT:   ss.link.MinRTT(),
+			Reserve:      s.streamReserve(st),
+			Arrived:      func() (uint64, uint64) { return st.cur.Load().link.Arrived() },
+			IdleTimeout:  streamIdle,
+			TailRepair:   !s.cfg.NoTailRepair,
+			StreamWindow: s.cfg.StreamWindow,
+			ConnWindow:   s.cfg.ConnWindow,
+			SendBuffer:   s.cfg.StreamSendBuffer,
+			Resume:       resume,
+			Logf:         s.cfg.logf,
 		})
 		s.streamConns[k] = st
 		go s.acceptStreams(ctx, k, st)
@@ -192,18 +149,9 @@ func (s *Server) newServerStreams(ctx context.Context, k streamKey, ss *serverSe
 	return st
 }
 
-func encodeServerStream(ss *serverSession, st *serverStreams, token uint32, p []byte) ([]byte, error) {
-	if st.hasPath.Load() {
-		if path := uint8(st.lastPath.Load()); path == 0 || ss.pathAddr(path) != nil {
-			return ss.link.EncodeStreamOn(path, token, p)
-		}
-	}
-	return ss.link.EncodeStream(token, p)
-}
-
 func (s *Server) sendStream(st *serverStreams, token uint32, p []byte) error {
 	ss := st.cur.Load()
-	w, err := encodeServerStream(ss, st, token, p)
+	w, err := ss.link.EncodeStream(token, p)
 	if err != nil {
 		return err
 	}
@@ -226,7 +174,7 @@ func (s *Server) sendStreamBatch(st *serverStreams, token uint32, pkts [][]byte)
 	st.wires, st.addrs = st.wires[:0], st.addrs[:0]
 	var firstErr error
 	for _, p := range pkts {
-		w, err := encodeServerStream(ss, st, token, p)
+		w, err := ss.link.EncodeStream(token, p)
 		if err != nil {
 			if firstErr == nil {
 				firstErr = err
@@ -264,11 +212,7 @@ func (s *Server) acceptStreams(ctx context.Context, k streamKey, st *serverStrea
 		if err != nil {
 			break
 		}
-		s.activeStreams.Add(1)
-		go func() {
-			defer s.activeStreams.Add(-1)
-			s.serveStream(ctx, str)
-		}()
+		go s.serveStream(ctx, str)
 	}
 	st.conn.Close()
 	s.streamMu.Lock()

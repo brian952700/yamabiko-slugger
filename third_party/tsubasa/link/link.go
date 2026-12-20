@@ -466,14 +466,10 @@ func (l *Link) sealOn(path uint8, pl []byte) []byte {
 	}
 	now := time.Now()
 	l.paths[path].est.OnSend(binary.BigEndian.Uint64(wire[4:12]), len(wire), now)
-	if len(pl) > 0 {
-		ft := frame.Type(pl[0])
-		if ft != frame.TypeAck {
-			// A report calls for no report back, so it says nothing about whether the
-			// path still answers: only the rest is counted as sent and awaiting one.
-			isData := ft == frame.TypeData || ft == frame.TypeFrag || ft == frame.TypeFecData || ft == frame.TypeFecDataR || ft == frame.TypeFecRepair || ft == frame.TypeStream
-			l.ps.noteSend(path, now, isData)
-		}
+	if len(pl) > 0 && frame.Type(pl[0]) != frame.TypeAck {
+		// A report calls for no report back, so it says nothing about whether the
+		// path still answers: only the rest is counted as sent and awaiting one.
+		l.ps.noteSend(path, now)
 	}
 	return wire
 }
@@ -574,7 +570,9 @@ func (l *Link) Encode(app []byte) ([][]byte, error) {
 	if l.PQPending() {
 		return nil, ErrNotReady // nothing of the application's goes out under the first keys
 	}
-	l.ps.lastData.Store(time.Now().UnixNano())
+	if l.ps.watched() {
+		l.ps.lastData.Store(time.Now().UnixNano())
+	}
 	l.pmu.RLock()
 	p := l.p
 	fecOn := l.fecOn
@@ -733,14 +731,6 @@ func (l *Link) MaxStreamPayload() int {
 // clear of the forbidden window. It bypasses FEC and the resequencing of
 // application datagrams: the stream layer repairs and orders its own.
 func (l *Link) EncodeStream(token uint32, pkt []byte) ([]byte, error) {
-	return l.EncodeStreamOn(l.ps.pickSteady(), token, pkt)
-}
-
-// EncodeStreamOn seals one stream-layer packet on the requested path when that
-// path is open and alive, falling back to pickSteady otherwise. Pinning each
-// stream connection (token) to its own path lets concurrent streams aggregate
-// per-5-tuple rate-limited paths without reordering packets within any stream.
-func (l *Link) EncodeStreamOn(path uint8, token uint32, pkt []byte) ([]byte, error) {
 	if l.PQPending() {
 		return nil, ErrNotReady
 	}
@@ -756,12 +746,10 @@ func (l *Link) EncodeStreamOn(path uint8, token uint32, pkt []byte) ([]byte, err
 	if err != nil {
 		return nil, err
 	}
-	now := time.Now()
-	l.ps.lastData.Store(now.UnixNano())
-	if !l.ps.isPathUsable(path, now) {
-		path = l.ps.pickSteady()
+	if l.ps.watched() {
+		l.ps.lastData.Store(time.Now().UnixNano())
 	}
-	return l.sealOn(path, f), nil
+	return l.sealOn(l.ps.pickSteady(), f), nil
 }
 
 // tryEmbedLocked attaches the front pending repair to a source as a FECDATAR,
@@ -1370,7 +1358,7 @@ func (l *Link) decode(wire []byte) ([]Event, arrival, error) {
 		}
 		l.rmu.Unlock()
 		l.pathHeard(pk.Path)
-		if traffic {
+		if traffic && multi {
 			// The peer's traffic makes this a link in use as much as this end's
 			// own does: what this end sends back for it -- repairs, requests for
 			// repairs, how much redundancy to add -- should go on good paths too.

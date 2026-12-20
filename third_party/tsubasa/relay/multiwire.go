@@ -3,8 +3,6 @@
 package relay
 
 import (
-	"crypto/rand"
-	"encoding/binary"
 	"net"
 	"os"
 	"sync"
@@ -13,36 +11,6 @@ import (
 
 	"github.com/AFK-in-RL/tsubasa/crypto"
 )
-
-// portHopConfig configures zero-drop background UDP port rotation across
-// multiWire's paths. Each hop opens a new UDP socket to a fresh random port in
-// [lo, hi], swaps it atomically into place, and drains the old socket for
-// retiredFor before closing so no in-flight replies are dropped.
-type portHopConfig struct {
-	base     *net.UDPAddr
-	lo, hi   int
-	interval time.Duration
-	dialPath func(addr *net.UDPAddr) (wireConn, error)
-	logf     func(format string, args ...any)
-}
-
-func randomPortIn(lo, hi int) int {
-	if hi <= lo {
-		return lo
-	}
-	var b [2]byte
-	_, _ = rand.Read(b[:])
-	return lo + int(binary.BigEndian.Uint16(b[:]))%(hi-lo+1)
-}
-
-func hopUDPAddr(base *net.UDPAddr, lo, hi int) *net.UDPAddr {
-	if base == nil || lo <= 0 || hi < lo {
-		return base
-	}
-	cp := *base
-	cp.Port = randomPortIn(lo, hi)
-	return &cp
-}
 
 // multiWire is several wires to one server used as one: each is a path of the
 // session (link.OpenPaths), on a socket and so a flow of its own. A datagram
@@ -99,43 +67,6 @@ func newMultiWire(first wireConn, more []wireConn) *multiWire {
 		m.set(uint8(i+1), w)
 	}
 	return m
-}
-
-func (m *multiWire) startPortHop(hop portHopConfig, nPaths int) {
-	if hop.lo <= 0 || hop.hi < hop.lo || hop.interval <= 0 || hop.dialPath == nil || nPaths <= 0 {
-		return
-	}
-	go m.hopLoop(hop, min(nPaths, len(m.paths)))
-}
-
-func (m *multiWire) hopLoop(hop portHopConfig, nPaths int) {
-	nextPath := 0
-	for {
-		var rb [1]byte
-		_, _ = rand.Read(rb[:])
-		frac := 0.75 + 0.50*float64(rb[0])/255.0
-		wait := time.Duration(float64(hop.interval) * frac)
-		if wait < 5*time.Second {
-			wait = 5 * time.Second
-		}
-		t := time.NewTimer(wait)
-		select {
-		case <-m.closed:
-			t.Stop()
-			return
-		case <-t.C:
-		}
-		idx := nextPath % nPaths
-		nextPath++
-		dst := hopUDPAddr(hop.base, hop.lo, hop.hi)
-		nw, err := hop.dialPath(dst)
-		if err != nil {
-			continue
-		}
-		if m.set(uint8(idx), nw) && hop.logf != nil {
-			hop.logf("port-hop: path %d -> %s", idx, dst)
-		}
-	}
 }
 
 // set makes w the wire of a path: of one more path, or in place of the wire

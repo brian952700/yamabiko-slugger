@@ -16,16 +16,9 @@ use crate::transport::{
 use crate::wire::{DropWindow, ProbeSpec, SizingParams, SizingPolicy};
 use parking_lot::Mutex;
 use rand::Rng;
-use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
-
-#[derive(Clone)]
-struct StreamShard {
-    path: u8,
-    conn: Arc<StreamConn>,
-}
 
 /// `rc.3` clean-path FEC rest/widen state (`relay/calm.go`).
 #[derive(Default)]
@@ -149,9 +142,8 @@ struct CoreState {
     transport: ActiveTransport,
     link: Option<Arc<TsubasaLink>>,
     calibrator: Option<Arc<SizeWindowCalibrator>>,
-    stream_shards: HashMap<u8, StreamShard>,
-    stream_by_token: HashMap<u32, Arc<StreamConn>>,
-    stream_rr: usize,
+    stream_conn: Option<Arc<StreamConn>>,
+    stream_token: u32,
     stream_server: String,
     tcp_bridge: Option<Arc<LocalTCPBridge>>,
     have_calib: bool,
@@ -201,9 +193,8 @@ impl Default for CoreState {
             transport: ActiveTransport::None,
             link: None,
             calibrator: None,
-            stream_shards: HashMap::new(),
-            stream_by_token: HashMap::new(),
-            stream_rr: 0,
+            stream_conn: None,
+            stream_token: 0,
             stream_server: String::new(),
             tcp_bridge: None,
             have_calib: false,
@@ -251,8 +242,7 @@ pub struct TsubasaEngine {
 }
 
 impl TsubasaEngine {
-    pub const ENGINE_VERSION: &'static str = "3.0.0-rust";
-    const MAX_STREAM_SHARDS: usize = 4;
+    pub const ENGINE_VERSION: &'static str = "3.0.1-rust";
 
     #[inline]
     fn note_tx_locked(st: &mut CoreState, now: Instant) {
@@ -380,26 +370,24 @@ impl TsubasaEngine {
     }
 
     pub fn stop(&self) {
-        let (old_tr, old_cal, old_timer, old_shards, old_br) = {
+        let (old_tr, old_cal, old_timer, old_sc, old_br) = {
             let mut st = self.state.lock();
             st.running = false;
             st.reconnecting = false;
             let tr = std::mem::replace(&mut st.transport, ActiveTransport::None);
             let cal = st.calibrator.take();
             let tm = st.timer_stop.take();
-            let shards: Vec<Arc<StreamConn>> =
-                st.stream_shards.drain().map(|(_, sh)| sh.conn).collect();
-            st.stream_by_token.clear();
-            st.stream_rr = 0;
+            let sc = st.stream_conn.take();
+            st.stream_token = 0;
             let br = st.tcp_bridge.take();
             st.stream_server.clear();
             st.link = None;
-            (tr, cal, tm, shards, br)
+            (tr, cal, tm, sc, br)
         };
         if let Some(br) = old_br {
             br.stop();
         }
-        for sc in old_shards {
+        if let Some(sc) = old_sc {
             sc.close();
         }
         if let Some(cal) = old_cal {
@@ -428,174 +416,57 @@ impl TsubasaEngine {
                 .is_some_and(|l| l.has_capability(CAP_STREAM))
     }
 
-    /// Number of lazily instantiated `StreamConn` shards currently alive (`0..=4`).
-    pub fn active_stream_shard_count(&self) -> usize {
+    /// Reports whether a live `StreamConn` has been lazily created for this tunnel session.
+    pub fn has_active_stream_conn(&self) -> bool {
         self.state
             .lock()
-            .stream_shards
-            .values()
-            .filter(|sh| !sh.conn.is_closed())
-            .count()
+            .stream_conn
+            .as_ref()
+            .is_some_and(|sc| !sc.is_closed())
     }
 
-    /// Opens a reliable `rc.3` Stripe-Stream directly to `addr` (`"host:port"`).
-    /// - 0 open streams -> uses/creates shard 0 only (single-flow zero-reordering fast path).
-    /// - Concurrent open streams -> round-robins across alive UDP paths `0..min(4, path_count)`.
+    /// Opens a reliable `rc.3` Stripe-Stream directly to `addr` (`"host:port"`)
+    /// over the single per-session `StreamConn` (`relay/streams.go:449`).
     pub fn open_stream(&self, addr: &str) -> Result<TsubasaStream, StreamError> {
-        let Some(conn) = self.ensure_stream_conn_for_new_flow() else {
+        let Some(conn) = self.ensure_stream_conn() else {
             return Err(StreamError::Unavailable);
         };
         conn.open(addr)
     }
 
-    fn aggregate_shard_stats_locked(st: &CoreState) -> Option<StreamStats> {
-        let mut iter = st
-            .stream_shards
-            .values()
-            .filter(|sh| !sh.conn.is_closed())
-            .map(|sh| sh.conn.stats());
-        let first = iter.next()?;
-        let mut acc = first;
-        let mut srtt_sum = if first.srtt_ms > 0.0 { first.srtt_ms } else { 0.0 };
-        let mut srtt_n = usize::from(first.srtt_ms > 0.0);
-        let mut loss_sum = if first.loss_rate >= 0.0 { first.loss_rate } else { 0.0 };
-        let mut loss_n = usize::from(first.loss_rate >= 0.0);
-        let mut count = 1usize;
-
-        for s in iter {
-            count += 1;
-            if s.srtt_ms > 0.0 {
-                srtt_sum += s.srtt_ms;
-                srtt_n += 1;
-            }
-            if s.min_rtt_ms > 0.0 && (acc.min_rtt_ms <= 0.0 || s.min_rtt_ms < acc.min_rtt_ms) {
-                acc.min_rtt_ms = s.min_rtt_ms;
-            }
-            acc.bandwidth_bps += s.bandwidth_bps;
-            acc.cwnd = acc.cwnd.saturating_add(s.cwnd);
-            acc.inflight = acc.inflight.saturating_add(s.inflight);
-            acc.streams = acc.streams.saturating_add(s.streams);
-            acc.tail_repairs = acc.tail_repairs.wrapping_add(s.tail_repairs);
-            acc.tail_rebuilt = acc.tail_rebuilt.wrapping_add(s.tail_rebuilt);
-            acc.repairs = acc.repairs.wrapping_add(s.repairs);
-            acc.repaired = acc.repaired.wrapping_add(s.repaired);
-            acc.rebuilt = acc.rebuilt.wrapping_add(s.rebuilt);
-            acc.stripes = acc.stripes.wrapping_add(s.stripes);
-            acc.stripe_packets = acc.stripe_packets.wrapping_add(s.stripe_packets);
-            acc.repairs_in = acc.repairs_in.wrapping_add(s.repairs_in);
-            acc.repairs_late = acc.repairs_late.wrapping_add(s.repairs_late);
-            acc.repairs_over = acc.repairs_over.wrapping_add(s.repairs_over);
-            acc.lost = acc.lost.wrapping_add(s.lost);
-            acc.ptos = acc.ptos.wrapping_add(s.ptos);
-            acc.spurious = acc.spurious.wrapping_add(s.spurious);
-            if s.loss_rate >= 0.0 {
-                loss_sum += s.loss_rate;
-                loss_n += 1;
-            }
-            acc.packet_loss += s.packet_loss;
-            acc.pacing_rate_bps += s.pacing_rate_bps;
-            acc.loss_factor = acc.loss_factor.max(s.loss_factor);
-            acc.knee_bps += s.knee_bps;
-            acc.overdriven = acc.overdriven || s.overdriven;
-            acc.filled = acc.filled || s.filled;
-            acc.flushes = acc.flushes.wrapping_add(s.flushes);
-            acc.sent_bytes = acc.sent_bytes.wrapping_add(s.sent_bytes);
-            acc.sent_packets = acc.sent_packets.wrapping_add(s.sent_packets);
-            acc.lost_bytes = acc.lost_bytes.wrapping_add(s.lost_bytes);
-            acc.delivered_bytes = acc.delivered_bytes.wrapping_add(s.delivered_bytes);
-            acc.datagrams_sent = acc.datagrams_sent.wrapping_add(s.datagrams_sent);
-            acc.datagrams_dropped = acc.datagrams_dropped.wrapping_add(s.datagrams_dropped);
-            acc.datagrams_recv = acc.datagrams_recv.wrapping_add(s.datagrams_recv);
-            acc.datagrams_overrun = acc.datagrams_overrun.wrapping_add(s.datagrams_overrun);
-        }
-
-        acc.srtt_ms = if srtt_n > 0 {
-            srtt_sum / (srtt_n as f64)
-        } else {
-            0.0
-        };
-        acc.loss_rate = if loss_n > 0 {
-            loss_sum / (loss_n as f64)
-        } else {
-            -1.0
-        };
-        acc.packet_loss /= count as f64;
-        Some(acc)
-    }
-
     pub fn stream_stats(&self) -> Option<StreamStats> {
-        let st = self.state.lock();
-        Self::aggregate_shard_stats_locked(&st)
+        self.state
+            .lock()
+            .stream_conn
+            .as_ref()
+            .filter(|sc| !sc.is_closed())
+            .map(|sc| sc.stats())
     }
 
-    fn ensure_stream_conn_for_new_flow(&self) -> Option<Arc<StreamConn>> {
+    /// Returns the single `StreamConn` for the current server, starting one lazily
+    /// if none exists or the previous one closed / belonged to another server (`relay/streams.go:478`).
+    fn ensure_stream_conn(&self) -> Option<Arc<StreamConn>> {
         let (conn, old_to_close) = {
             let mut st = self.state.lock();
             if !st.running {
                 return None;
             }
-            let ActiveTransport::Udp(ref wire) = st.transport else {
+            if !matches!(st.transport, ActiveTransport::Udp(_)) {
                 return None;
-            };
-            let shard_cap = wire.path_count().clamp(1, Self::MAX_STREAM_SHARDS);
+            }
             let link = Arc::clone(st.link.as_ref()?);
             if !link.has_capability(CAP_STREAM) {
                 return None;
             }
             let server = st.config.as_ref()?.server.clone();
 
-            let mut old_closed = Vec::new();
-            if st.stream_server != server {
-                old_closed.extend(st.stream_shards.drain().map(|(_, sh)| sh.conn));
-                st.stream_by_token.clear();
-                st.stream_rr = 0;
-                st.stream_server = server;
-            } else {
-                st.stream_shards.retain(|_, sh| !sh.conn.is_closed());
-                st.stream_by_token.retain(|_, sc| !sc.is_closed());
-            }
-
-            let active_streams: usize = st
-                .stream_shards
-                .values()
-                .map(|sh| sh.conn.open_stream_count())
-                .sum();
-
-            // Lone flow uses shard 0 (if alive); concurrent flows round-robin across alive paths.
-            let target_path: u8 = if active_streams == 0 || shard_cap == 1 {
-                let mut picked = 0u8;
-                for p in 0..(shard_cap as u8) {
-                    if link.is_path_usable(p) {
-                        picked = p;
-                        break;
-                    }
-                }
-                st.stream_rr = (picked as usize + 1) % shard_cap;
-                picked
-            } else {
-                let start_rr = st.stream_rr % shard_cap;
-                let mut picked = start_rr as u8;
-                for off in 0..shard_cap {
-                    let cand = ((start_rr + off) % shard_cap) as u8;
-                    if link.is_path_usable(cand) {
-                        picked = cand;
-                        break;
-                    }
-                }
-                st.stream_rr = (picked as usize + 1) % shard_cap;
-                picked
-            };
-
-            if let Some(existing) = st.stream_shards.get(&target_path) {
-                if !existing.conn.is_closed() {
-                    return Some(Arc::clone(&existing.conn));
+            if let Some(ref existing) = st.stream_conn {
+                if !existing.is_closed() && st.stream_server == server {
+                    return Some(Arc::clone(existing));
                 }
             }
-
-            let mut token: u32 = rand::thread_rng().gen_range(1..=u32::MAX);
-            while token == 0 || st.stream_by_token.contains_key(&token) {
-                token = token.wrapping_add(1).max(1);
-            }
+            let old = st.stream_conn.take();
+            let token: u32 = rand::thread_rng().gen_range(1..=u32::MAX);
             let init_rtt = link.min_rtt_s();
             let init_mss = link.max_stream_payload();
 
@@ -609,7 +480,7 @@ impl TsubasaEngine {
                 Arc::new(move |pkt: &[u8]| {
                     weak_send
                         .upgrade()
-                        .is_some_and(|eng| eng.send_stream_packet_on(target_path, token, pkt))
+                        .is_some_and(|eng| eng.send_stream_packet(token, pkt))
                 }),
                 Arc::new(move || {
                     weak_mp
@@ -620,7 +491,7 @@ impl TsubasaEngine {
             sc_cfg.send_batch = Some(Arc::new(move |pkts: &[Vec<u8>]| {
                 weak_batch
                     .upgrade()
-                    .is_some_and(|eng| eng.send_stream_batch_on(target_path, token, pkts))
+                    .is_some_and(|eng| eng.send_stream_batch(token, pkts))
             }));
             sc_cfg.arrived = Some(Arc::new(move || {
                 weak_arr
@@ -635,17 +506,12 @@ impl TsubasaEngine {
             sc_cfg.log = Some(Arc::new(move |msg: String| logger_ref.log(msg)));
 
             let sc = StreamConn::new(sc_cfg, &self.rt);
-            st.stream_shards.insert(
-                target_path,
-                StreamShard {
-                    path: target_path,
-                    conn: Arc::clone(&sc),
-                },
-            );
-            st.stream_by_token.insert(token, Arc::clone(&sc));
-            (sc, old_closed)
+            st.stream_conn = Some(Arc::clone(&sc));
+            st.stream_token = token;
+            st.stream_server = server;
+            (sc, old)
         };
-        for old in old_to_close {
+        if let Some(old) = old_to_close {
             old.close();
         }
         Some(conn)
@@ -664,7 +530,7 @@ impl TsubasaEngine {
         link.map_or((0, 0), |l| l.arrived())
     }
 
-    fn send_stream_packet_on(&self, path: u8, token: u32, pkt: &[u8]) -> bool {
+    fn send_stream_packet(&self, token: u32, pkt: &[u8]) -> bool {
         let now = Instant::now();
         let (link, wire) = {
             let mut st = self.state.lock();
@@ -683,13 +549,13 @@ impl TsubasaEngine {
             st.bytes_up = st.bytes_up.wrapping_add(pkt.len() as u64);
             (link, wire)
         };
-        let Ok(sealed) = link.encode_stream_on(path, token, pkt) else {
+        let Ok(sealed) = link.encode_stream(token, pkt) else {
             return false;
         };
         wire.send(&sealed)
     }
 
-    fn send_stream_batch_on(&self, path: u8, token: u32, pkts: &[Vec<u8>]) -> bool {
+    fn send_stream_batch(&self, token: u32, pkts: &[Vec<u8>]) -> bool {
         if pkts.is_empty() {
             return true;
         }
@@ -714,7 +580,7 @@ impl TsubasaEngine {
         };
         let mut all_ok = true;
         for pkt in pkts {
-            match link.encode_stream_on(path, token, pkt) {
+            match link.encode_stream(token, pkt) {
                 Ok(sealed) => {
                     if !wire.send(&sealed) {
                         all_ok = false;
@@ -835,7 +701,10 @@ impl TsubasaEngine {
                 st.link.clone(),
                 st.bytes_up,
                 st.bytes_down,
-                Self::aggregate_shard_stats_locked(&st),
+                st.stream_conn
+                    .as_ref()
+                    .filter(|sc| !sc.is_closed())
+                    .map(|sc| sc.stats()),
             )
         };
         let Some(link) = link.filter(|_| running) else {
@@ -1000,7 +869,7 @@ impl TsubasaEngine {
             .map(u32::from)
             .unwrap_or(0x0101_0101);
 
-        let (old_tr, old_cal, streams_to_ping, streams_to_close) = {
+        let (old_tr, old_cal, stream_to_ping, stream_to_close) = {
             let mut st = self.state.lock();
             let now = Instant::now();
             let old_t = std::mem::replace(&mut st.transport, ActiveTransport::Udp(Arc::clone(&wire)));
@@ -1039,27 +908,26 @@ impl TsubasaEngine {
                 ));
             }
 
-            let mut to_ping = Vec::new();
-            let mut to_close = Vec::new();
-            if has_streams && st.stream_server == cfg.server {
-                st.stream_shards.retain(|_, sh| !sh.conn.is_closed());
-                st.stream_by_token.retain(|_, sc| !sc.is_closed());
-                for sh in st.stream_shards.values() {
-                    let _ = sh.path;
-                    to_ping.push(Arc::clone(&sh.conn));
+            let (to_ping, to_close) = if has_streams && st.stream_server == cfg.server {
+                if st.stream_conn.as_ref().is_some_and(|sc| !sc.is_closed()) {
+                    (st.stream_conn.clone(), None)
+                } else {
+                    st.stream_conn = None;
+                    st.stream_token = 0;
+                    (None, None)
                 }
             } else {
-                to_close.extend(st.stream_shards.drain().map(|(_, sh)| sh.conn));
-                st.stream_by_token.clear();
-                st.stream_rr = 0;
+                let old_sc = st.stream_conn.take();
+                st.stream_token = 0;
                 st.stream_server.clear();
-            }
+                (None, old_sc)
+            };
             (old_t, prev_c, to_ping, to_close)
         };
         if let Some(c) = old_cal {
             c.stop();
         }
-        for sc in streams_to_close {
+        if let Some(sc) = stream_to_close {
             sc.close();
         }
         *self.reorder.lock() = rb;
@@ -1094,8 +962,8 @@ impl TsubasaEngine {
             self.state.lock().announced_harq_link_id = link.id();
         }
 
-        // Rebind all surviving StreamConn shard tokens to the new UDP session immediately!
-        for sc in streams_to_ping {
+        // Rebind surviving StreamConn token to the new UDP session immediately (`relay/streams.go:605`).
+        if let Some(sc) = stream_to_ping {
             sc.ping();
         }
 
@@ -1175,15 +1043,13 @@ impl TsubasaEngine {
             .map_err(|e| TsubasaEngineError::InvalidConfig(e.to_string()))?,
         );
 
-        let (old_tr, old_cal, old_shards, old_br) = {
+        let (old_tr, old_cal, old_sc, old_br) = {
             let mut st = self.state.lock();
             let now = Instant::now();
             let old_t = std::mem::replace(&mut st.transport, ActiveTransport::Stream(Arc::clone(&stream)));
             let prev_c = st.calibrator.take();
-            let prev_shards: Vec<Arc<StreamConn>> =
-                st.stream_shards.drain().map(|(_, sh)| sh.conn).collect();
-            st.stream_by_token.clear();
-            st.stream_rr = 0;
+            let prev_sc = st.stream_conn.take();
+            st.stream_token = 0;
             let prev_br = st.tcp_bridge.take();
             st.stream_server.clear();
             st.link = Some(Arc::clone(&link));
@@ -1193,12 +1059,12 @@ impl TsubasaEngine {
             st.tx_unanswered_since = None;
             st.all_dead_since = None;
             st.consecutive_dead_udps = 0;
-            (old_t, prev_c, prev_shards, prev_br)
+            (old_t, prev_c, prev_sc, prev_br)
         };
         if let Some(br) = old_br {
             br.stop();
         }
-        for sc in old_shards {
+        if let Some(sc) = old_sc {
             sc.close();
         }
         if let Some(c) = old_cal {
@@ -1240,14 +1106,15 @@ impl TsubasaEngine {
     }
 
     fn handle_inbound_batch(&self, batch: Vec<Vec<u8>>, is_stream: bool) {
-        let (link, transport, running, calibrator, token_map) = {
+        let (link, transport, running, calibrator, stream_conn, stream_token) = {
             let st = self.state.lock();
             (
                 st.link.clone(),
                 st.transport.clone(),
                 st.running,
                 st.calibrator.clone(),
-                st.stream_by_token.clone(),
+                st.stream_conn.clone(),
+                st.stream_token,
             )
         };
         if !running || batch.is_empty() {
@@ -1261,7 +1128,7 @@ impl TsubasaEngine {
         let mut saw_data = false;
         let mut saw_stream_ka = false;
         let mut stream_bytes_down = 0u64;
-        let mut stream_packets_by_tok: HashMap<u32, Vec<Vec<u8>>> = HashMap::new();
+        let mut stream_packets: Vec<Vec<u8>> = Vec::new();
         let mut to_deliver = Vec::with_capacity(batch.len());
         let mut ordered = Vec::new();
 
@@ -1288,9 +1155,9 @@ impl TsubasaEngine {
                     LinkEvent::Stream { token, data } => {
                         saw_progress = true;
                         saw_data = true;
-                        if token_map.contains_key(&token) {
+                        if stream_conn.is_some() && token == stream_token {
                             stream_bytes_down = stream_bytes_down.wrapping_add(data.len() as u64);
-                            stream_packets_by_tok.entry(token).or_default().push(data);
+                            stream_packets.push(data);
                         }
                     }
                     LinkEvent::FecCfg {
@@ -1356,9 +1223,9 @@ impl TsubasaEngine {
                 st.consecutive_dead_udps = 0;
             }
         }
-        for (tok, pkts) in stream_packets_by_tok {
-            if let Some(sc) = token_map.get(&tok) {
-                sc.receive_batch(pkts);
+        if !stream_packets.is_empty() {
+            if let Some(sc) = stream_conn {
+                sc.receive_batch(stream_packets);
             }
         }
         if is_stream {

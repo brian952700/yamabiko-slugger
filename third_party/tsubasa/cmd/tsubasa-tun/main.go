@@ -32,6 +32,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"strings"
 	"syscall"
 	"time"
@@ -72,8 +73,6 @@ func main() {
 	lookName := flag.String("look-name", "", "client: "+"with -look quic: the server name the handshake asks for, the name of the site the server's -look-site is")
 	lookSite := flag.String("look-site", "", "server: "+"with -look quic: the real site, host:port (UDP, as for HTTP/3), that flights which are not handshakes of this build are carried to, so that whoever probes the port talks to that site; it is sent at most three times what it sent. Over fake-TCP the same host:port over TCP, where a stranger's connection, its SYN not a client's, is carried. Empty: such flights get no answer, and a stranger's SYN none")
 	obfsPrefix := flag.String("obfs-prefix", "none", "obfs prefix for this node's egress: none|tls|quic|dtls (the peer decodes any, so it need NOT match)")
-	portHop := flag.String("port-hop", "", "client (UDP): optional destination port-hopping range LO-HI (e.g. 15000-15999)")
-	portHopInterval := flag.Duration("port-hop-interval", 120*time.Second, "client (UDP): average interval between port hops")
 	paths := flag.Int("paths", 1, "client: sockets to open to the server, each a path of the one session with a source port of its own. Routers send different source ports over different links, which lose differently: each end measures every path and sends on those that lose least. 1 = one path. UDP transport only")
 	reorder := flag.Bool("reorder", true, "resequence the received inner stream so path reordering doesn't make the inner TCP false-retransmit (each end, for what it receives; in-order traffic is unaffected)")
 	reorderHold := flag.Duration("reorder-hold", 0, "how long the receiver holds the datagrams behind a missing one before giving the gap up (0 = the default, 40ms)")
@@ -155,10 +154,6 @@ func main() {
 	if err != nil {
 		log.Fatalf("tsubasa-tun: %v", err)
 	}
-	hopLo, hopHi, err := relay.ParsePortRange(*portHop)
-	if err != nil {
-		log.Fatalf("tsubasa-tun: %v", err)
-	}
 
 	var psk []byte
 	if pw != "" {
@@ -169,8 +164,6 @@ func main() {
 		FEC: relay.FECConfig{Enabled: *fecOn, MaxGen: *fecGen, MinRedundancy: *fecMin, ResidualTarget: *fecTarget, HARQ: *harq},
 		CC:  *ccOn, Measure: *report > 0 || *ccOn || *autotune > 0, Report: *report,
 		Autotune: *autotune, Obfs: *obfsOn, ObfsPrefix: *obfsPrefix, Look: *look,
-		PortHopLo: hopLo, PortHopHi: hopHi, PortHopInterval: *portHopInterval,
-		TCPMasquerade: *tcpMasquerade,
 		Reorder: *reorder, ReorderHold: *reorderHold, Transport: *transport, Idle: *idle,
 	}
 	if *mode != "server" {
@@ -181,6 +174,10 @@ func main() {
 		cfg.Streams = *streams
 		cfg.NoTailRepair = !*tailRepair
 		cfg.LookTarget = *lookSite
+		cfg.TCPMasquerade = *tcpMasquerade
+		if lim := debug.SetMemoryLimit(-1); lim/32 < (8 << 20) {
+			cfg.StreamSendBuffer = int(max(lim/32, 64<<10))
+		}
 		if cfg.MaxRate, err = relay.ParseRate(*maxRate); err != nil {
 			log.Fatalf("tsubasa-tun: -max-rate: %v", err)
 		}

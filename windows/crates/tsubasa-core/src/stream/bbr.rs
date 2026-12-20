@@ -11,8 +11,8 @@ pub struct StreamResume {
 }
 
 /// BBR congestion controller with HyStart++ queue exit, uncapped random-loss compensation,
-/// policer `knee` detection (`judge_cycle`), `probe_rtt_min`, Careful Resume, and 5G slow-start
-/// anti-jitter guard (`tsubasa/internal/stream/bbr.go`).
+/// policer `knee` detection (`judge_cycle`), `probe_rtt_min`, and Careful Resume
+/// (`tsubasa/internal/stream/bbr.go`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BbrMode {
     Startup,
@@ -254,7 +254,7 @@ impl StreamBBR {
             self.round = self.round.wrapping_add(1);
             self.next_round_at = delivered;
             self.check_full_pipe(rs);
-            self.check_startup_queue(rs, self.round_fate.delivered);
+            self.check_startup_queue();
             self.round_min_rtt = 0.0;
             let f = self.round_fate;
             self.prev_round = self.last_round;
@@ -351,20 +351,14 @@ impl StreamBBR {
         }
     }
 
-    /// HyStart++ queue exit with preserved `!rs.app_limited && round_delivered >= 4 * mss`
-    /// 5G cellular slow-start anti-jitter guard.
-    fn check_startup_queue(&mut self, rs: RateSample, round_delivered: f64) {
+    /// HyStart++ queue exit (`tsubasa/internal/stream/bbr.go:248-266`).
+    fn check_startup_queue(&mut self) {
         if self.mode != BbrMode::Startup
             || self.filled
             || self.hold
             || self.min_rtt <= 0.0
             || self.round_min_rtt <= 0.0
         {
-            return;
-        }
-        if rs.app_limited || round_delivered < (Self::MIN_CWND_PACKETS * self.mss) as f64 {
-            self.inflated_round = 0;
-            self.pacing_gain = Self::HIGH_GAIN;
             return;
         }
         let limit = self.min_rtt * Self::STARTUP_QUEUE_RTT + 0.002;
@@ -925,42 +919,32 @@ mod tests {
         assert!(b.filled && near(b.bandwidth(), 9e6));
     }
 
+    /// Port of upstream `TestStartupEndsOnAQueueNotOnLoss` (`bbr_test.go:103`).
     #[test]
-    fn startup_5g_guard_ignores_app_limited_or_tiny_round_jitter() {
+    fn startup_queue_exits_after_three_inflated_rounds() {
         let t0 = Instant::now();
         let mut b = StreamBBR::new(1200, t0);
-        let mut now = t0;
-        let mut delivered = 1200u64;
-        b.on_ack(
-            now,
-            delivered,
-            RateSample {
-                rate: 5e6,
-                prior_delivered: 0,
-                app_limited: false,
-                rtt: 0.040,
-            },
-            12_000,
-        );
-        // 4 rounds of inflated RTT (120ms > 40ms*1.25 + 2ms), but app_limited=true or < 4*mss delivered:
-        for i in 0..4 {
-            now += Duration::from_millis(50);
-            let prior = delivered;
-            b.fate_of(StreamBBR::PHASE_UNCOUNTED, 2400.0, 0.0); // < 4 * 1200
-            delivered += 2400;
-            b.on_ack(
-                now,
-                delivered,
-                RateSample {
-                    rate: 5e6,
-                    prior_delivered: prior,
-                    app_limited: i % 2 == 0,
-                    rtt: 0.120,
-                },
-                12_000,
-            );
+        b.min_rtt = 0.100;
+        let round = |b: &mut StreamBBR, rtt: f64| {
+            b.round_min_rtt = rtt;
+            b.check_startup_queue();
+        };
+        for _ in 0..6 {
+            round(&mut b, 0.101);
         }
-        assert!(!b.filled, "5G startup guard must prevent premature exit on tiny/app-limited rounds");
+        assert!(!b.filled && near(b.pacing_gain, StreamBBR::HIGH_GAIN));
+
+        round(&mut b, 0.140);
+        assert!(!b.filled && near(b.pacing_gain, StreamBBR::CSS_GAIN));
+
+        round(&mut b, 0.101);
         assert!(near(b.pacing_gain, StreamBBR::HIGH_GAIN));
+
+        round(&mut b, 0.140);
+        round(&mut b, 0.140);
+        assert!(!b.filled, "startup must not end after two inflated rounds");
+
+        round(&mut b, 0.140);
+        assert!(b.filled, "startup must end after three consecutive inflated rounds");
     }
 }

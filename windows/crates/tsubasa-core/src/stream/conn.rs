@@ -266,6 +266,14 @@ impl StreamMutableState {
         self.consumed
     }
 
+    /// Takes all bytes that have arrived on a reset stream as read for the
+    /// connection's window, and drops out-of-order segments (`stream.go:275`).
+    #[inline]
+    fn write_off_locked(&mut self) {
+        self.consumed = self.consumed.max(self.recv_high);
+        self.segs.clear();
+    }
+
     fn window(&self, stream_window: u64, max_pkt: usize) -> u64 {
         if self.took_at.is_none() {
             return stream_window;
@@ -548,7 +556,9 @@ impl TsubasaStream {
                 let mut st = self.inner.state.lock();
                 if !st.read_q.is_empty() {
                     let out = st.read_q.read(max_bytes);
-                    st.consumed = st.consumed.wrapping_add(out.len() as u64);
+                    if !st.reset_recv && !st.reset_sent {
+                        st.consumed = st.consumed.wrapping_add(out.len() as u64);
+                    }
                     need_signal = self.should_signal_window_locked(&st);
                     Some(Ok(out))
                 } else if st.fin_recv && st.recv_next >= st.recv_fin_off {
@@ -711,7 +721,9 @@ impl TsubasaStream {
         loop {
             if !st.read_q.is_empty() {
                 let out = st.read_q.read(max_bytes);
-                st.consumed = st.consumed.wrapping_add(out.len() as u64);
+                if !st.reset_recv && !st.reset_sent {
+                    st.consumed = st.consumed.wrapping_add(out.len() as u64);
+                }
                 let sig = self.should_signal_window_locked(&st);
                 drop(st);
                 if sig {
@@ -790,7 +802,9 @@ impl TsubasaStream {
             let mut st = self.inner.state.lock();
             if !st.read_q.is_empty() {
                 let out = st.read_q.read(max_bytes);
-                st.consumed = st.consumed.wrapping_add(out.len() as u64);
+                if !st.reset_recv && !st.reset_sent {
+                    st.consumed = st.consumed.wrapping_add(out.len() as u64);
+                }
                 need_signal = self.should_signal_window_locked(&st);
                 NonBlockingReadResult::Data(out)
             } else if st.fin_recv && st.recv_next >= st.recv_fin_off {
@@ -824,11 +838,11 @@ impl TsubasaStream {
             let mut st = self.inner.state.lock();
             st.write_closed = true;
             st.read_closed = true;
-            let qlen = st.read_q.len() as u64;
-            st.consumed = st.consumed.wrapping_add(qlen);
+            if !st.reset_recv && !st.reset_sent {
+                let qlen = st.read_q.len() as u64;
+                st.consumed = st.consumed.wrapping_add(qlen);
+            }
             st.read_q.reset();
-            st.segs.clear();
-            st.segs.shrink_to_fit();
             st.dg_in.clear();
             st.observer = None;
             self.inner.cond.notify_all();
@@ -910,7 +924,15 @@ impl TsubasaStream {
         let end = off.wrapping_add(data.len() as u64);
         let mut st = self.inner.state.lock();
         if st.reset_recv || st.reset_sent {
-            return (0, None, None);
+            // The peer counted what it sent of a reset stream against the
+            // connection's window: taken as read, it is given back (`conn.go:890`).
+            let mut delta_high = 0u64;
+            if end > st.recv_high {
+                delta_high = end - st.recv_high;
+                st.recv_high = end;
+            }
+            st.write_off_locked();
+            return (delta_high, None, None);
         }
         let slack =
             StreamConfig::PROTOCOL_INITIAL_STREAM_WINDOW.max(cfg_stream_win) - cfg_stream_win;
@@ -972,6 +994,12 @@ impl TsubasaStream {
 }
 
 // MARK: - StreamConn (`rc.3` Stripe-Streams + BBR + 1ms Pacing Quantum + 0 Hz Idle)
+
+#[derive(Clone, Copy)]
+struct GoneStream {
+    at: Instant,
+    high: u64,
+}
 
 #[derive(Clone, Copy)]
 struct CtrlFrame {
@@ -1340,7 +1368,7 @@ struct StreamConnLoop {
     repairs_late: u64,
     repairs_over: u64,
 
-    closed_peer: HashMap<u64, Instant>,
+    forgotten: HashMap<u64, GoneStream>,
 }
 
 impl StreamConnLoop {
@@ -1474,7 +1502,7 @@ impl StreamConnLoop {
             repairs_in: 0,
             repairs_late: 0,
             repairs_over: 0,
-            closed_peer: HashMap::new(),
+            forgotten: HashMap::new(),
         }
     }
 }
@@ -1755,7 +1783,7 @@ impl StreamConnLoop {
             self.cc
                 .retreat(StreamBBR::CR_RETREAT_SHARE * self.cr.fate.delivered / dur_s);
         } else {
-            self.cc.resume_startup(0.0);
+            self.cc.resume_startup(self.cr.hint.bandwidth_bps);
         }
         self.cr.state = CrState::Done;
     }
@@ -2170,7 +2198,7 @@ impl StreamConnLoop {
         if id == 0 || ((id % 2 == 1) != peer_odd) || st.closed {
             return None;
         }
-        if self.closed_peer.contains_key(&id) {
+        if self.forgotten.contains_key(&id) {
             return None;
         }
         let peer_count = st
@@ -2256,6 +2284,8 @@ impl StreamConnLoop {
                         if let Some(cb) = notify {
                             cb();
                         }
+                    } else {
+                        self.late_data(f.id, f.off.wrapping_add(f.data.len() as u64));
                     }
                 }
                 StreamFrameType::Open => {
@@ -2320,6 +2350,7 @@ impl StreamConnLoop {
                         {
                             let mut st = s.inner.state.lock();
                             st.reset_recv = true;
+                            st.write_off_locked();
                         }
                         s.fail(StreamError::Reset(f.code));
                     }
@@ -3857,6 +3888,7 @@ impl StreamConnLoop {
             let mut st = s.inner.state.lock();
             let was = st.reset_sent;
             st.reset_sent = true;
+            st.write_off_locked();
             was
         };
         if !already {
@@ -3877,20 +3909,31 @@ impl StreamConnLoop {
         for (&id, s) in &sh.streams {
             let st = s.inner.state.lock();
             if st.finished() {
-                to_remove.push((id, s.inner.local, st.consumed_total()));
+                to_remove.push((id, st.consumed_total(), st.recv_high));
             }
         }
-        for (id, local, consumed) in to_remove {
+        for (id, consumed, high) in to_remove {
             self.conn_consumed_base = self.conn_consumed_base.wrapping_add(consumed);
             sh.streams.remove(&id);
-            if !local {
-                self.closed_peer.insert(id, now);
-            }
+            self.forgotten.insert(id, GoneStream { at: now, high });
         }
-        if self.closed_peer.len() > 1024 {
+        if self.forgotten.len() > 1024 {
             let max_age = Duration::from_secs(60);
-            self.closed_peer
-                .retain(|_, &mut at| now.saturating_duration_since(at) <= max_age);
+            self.forgotten
+                .retain(|_, g| now.saturating_duration_since(g.at) <= max_age);
+        }
+    }
+
+    /// Takes data arriving for a forgotten stream past its last received offset
+    /// as read, giving the connection's window back (`conn.go:1719`).
+    fn late_data(&mut self, id: u64, end: u64) {
+        if let Some(g) = self.forgotten.get_mut(&id) {
+            if end > g.high {
+                let delta = end - g.high;
+                self.conn_consumed_base = self.conn_consumed_base.wrapping_add(delta);
+                self.conn_recvd = self.conn_recvd.wrapping_add(delta);
+                g.high = end;
+            }
         }
     }
 
@@ -4217,5 +4260,194 @@ mod tests {
         assert!(frames
             .iter()
             .any(|f| f.frame_type == StreamFrameType::Windows && f.id == (4 << 20) && f.max == (6 << 20)));
+    }
+
+    /// Port of upstream `TestLateDataForAForgottenStreamIsTakenAsRead` (`window_test.go:269`).
+    #[test]
+    fn late_data_for_forgotten_stream_is_taken_as_read() {
+        let cfg = Arc::new(StreamConfig::new(Arc::new(|_| true), Arc::new(|| 1300)));
+        let shared = Arc::new(Mutex::new(SharedState {
+            streams: HashMap::new(),
+            next_id: 1,
+            peer_window: StreamConfig::PROTOCOL_INITIAL_STREAM_WINDOW,
+            closed: false,
+            stats: StreamStats::default(),
+            inbound: VecDeque::new(),
+            accept_q: VecDeque::new(),
+            dg_out: VecDeque::new(),
+            dg_sent: 0,
+            dg_dropped: 0,
+            ping_pending: false,
+        }));
+        let mut driver = StreamConnLoop::new(
+            cfg,
+            shared,
+            Arc::new(Notify::new()),
+            Arc::new(Notify::new()),
+            Arc::new(AtomicU32::new(0)),
+        );
+        driver.forgotten.insert(
+            4,
+            GoneStream {
+                at: Instant::now(),
+                high: 1000,
+            },
+        );
+        for (end, want) in [(900u64, 0u64), (1500, 500), (1500, 500), (1600, 600)] {
+            driver.late_data(4, end);
+            assert_eq!(
+                driver.conn_consumed_base, want,
+                "after data to {end}: {} taken as read, want {want}",
+                driver.conn_consumed_base
+            );
+            assert_eq!(driver.conn_recvd, want);
+        }
+        driver.late_data(6, 5000); // unknown stream
+        assert_eq!(
+            driver.conn_consumed_base, 600,
+            "data for an unknown stream must not be taken as read"
+        );
+    }
+
+    /// Port of upstream `TestResetStreamsDoNotWearTheConnectionsWindowAway` (`window_test.go:219`).
+    #[test]
+    fn reset_streams_do_not_wear_connections_window_away() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            let (c2s_tx, mut c2s_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+            let (s2c_tx, mut s2c_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+
+            let mut cl_cfg = StreamConfig::new(
+                Arc::new(move |pkt: &[u8]| c2s_tx.send(pkt.to_vec()).is_ok()),
+                Arc::new(|| 1300),
+            );
+            cl_cfg.initial_rtt_s = 0.020;
+            cl_cfg.conn_window = 2 << 20;
+            cl_cfg.stream_window = 1 << 20;
+            cl_cfg.idle_timeout_s = 0.0;
+            cl_cfg.keepalive_s = 0.0;
+
+            let mut sv_cfg = StreamConfig::new(
+                Arc::new(move |pkt: &[u8]| s2c_tx.send(pkt.to_vec()).is_ok()),
+                Arc::new(|| 1300),
+            );
+            sv_cfg.client = false;
+            sv_cfg.initial_rtt_s = 0.020;
+            sv_cfg.conn_window = 2 << 20;
+            sv_cfg.stream_window = 1 << 20;
+            sv_cfg.idle_timeout_s = 0.0;
+            sv_cfg.keepalive_s = 0.0;
+
+            let cl = StreamConn::new(cl_cfg, &tokio::runtime::Handle::current());
+            let sv = StreamConn::new(sv_cfg, &tokio::runtime::Handle::current());
+
+            // 5% bidirectional packet loss forwarders so some data is rebuilt after reset/reap.
+            let sv_in = Arc::clone(&sv);
+            tokio::spawn(async move {
+                let mut seq = 0u64;
+                while let Some(first) = c2s_rx.recv().await {
+                    let mut batch = Vec::with_capacity(16);
+                    seq += 1;
+                    if seq % 20 != 0 {
+                        batch.push(first);
+                    }
+                    while let Ok(pkt) = c2s_rx.try_recv() {
+                        seq += 1;
+                        if seq % 20 != 0 {
+                            batch.push(pkt);
+                        }
+                    }
+                    tokio::task::yield_now().await;
+                    if !batch.is_empty() {
+                        sv_in.receive_batch(batch);
+                    }
+                }
+            });
+
+            let cl_in = Arc::clone(&cl);
+            tokio::spawn(async move {
+                let mut seq = 0u64;
+                while let Some(first) = s2c_rx.recv().await {
+                    let mut batch = Vec::with_capacity(16);
+                    seq += 1;
+                    if seq % 20 != 7 {
+                        batch.push(first);
+                    }
+                    while let Ok(pkt) = s2c_rx.try_recv() {
+                        seq += 1;
+                        if seq % 20 != 7 {
+                            batch.push(pkt);
+                        }
+                    }
+                    tokio::task::yield_now().await;
+                    if !batch.is_empty() {
+                        cl_in.receive_batch(batch);
+                    }
+                }
+            });
+
+            // Server blasts 64 KiB chunks on every accepted stream until reset/closed.
+            let sv_accept = Arc::clone(&sv);
+            tokio::spawn(async move {
+                while let Ok(ss) = sv_accept.accept(None).await {
+                    tokio::spawn(async move {
+                        let _ = ss.read(2, Some(Duration::from_secs(3))).await;
+                        let buf = vec![0xABu8; 64 << 10];
+                        while ss.write(&buf).await.is_ok() {}
+                        ss.close();
+                    });
+                }
+            });
+
+            async fn read_and_reset(cl: Arc<StreamConn>, dur: Duration, most: usize) -> usize {
+                let Ok(s) = cl.open("x:1") else {
+                    return 0;
+                };
+                let _ = s.write(b"go").await;
+                let deadline = Instant::now() + dur;
+                let mut total = 0usize;
+                while total < most {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    let want = (most - total).min(64 << 10);
+                    match s.read(want, Some(rem)).await {
+                        Ok(chunk) if !chunk.is_empty() => total += chunk.len(),
+                        _ => break,
+                    }
+                }
+                s.reset(1);
+                s.close();
+                total
+            }
+
+            for round in 1..=6usize {
+                let mut tasks = Vec::with_capacity(4);
+                for _ in 0..4 {
+                    tasks.push(tokio::spawn(read_and_reset(
+                        Arc::clone(&cl),
+                        Duration::from_millis(200),
+                        usize::MAX,
+                    )));
+                }
+                for t in tasks {
+                    let _ = t.await;
+                }
+                let got = read_and_reset(Arc::clone(&cl), Duration::from_secs(3), 64 << 10).await;
+                assert!(
+                    got >= (64 << 10),
+                    "after {round} rounds of reset streams a new stream read only {got} bytes in 3s"
+                );
+            }
+
+            cl.close();
+            sv.close();
+        });
     }
 }

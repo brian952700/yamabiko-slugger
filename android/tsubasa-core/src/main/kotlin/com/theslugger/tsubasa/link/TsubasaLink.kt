@@ -208,8 +208,8 @@ class TsubasaLink(
     }
 
     /**
-     * Seals a stream-layer packet onto the steady single path, bypassing FEC/reordering
-     * while respecting the calibrated forbidden drop-window.
+     * Seals a stream-layer packet onto the steady single path (`pickSteady`), bypassing
+     * FEC/reordering while respecting the calibrated forbidden drop-window.
      */
     fun encodeStream(token: Long, packet: ByteArray): ByteArray {
         val p = streamParams()
@@ -220,23 +220,6 @@ class TsubasaLink(
         val plain = FrameCodec.buildStream(token, packet, chunks[0].padTo)
         pathSet.noteDataActivity()
         return sealOn(pathSet.pickSteady(), plain)
-    }
-
-    /**
-     * Seals a stream-layer packet onto [path] (when open and responsive, else steady path)
-     * for 4-path per-flow StreamConn sharding.
-     */
-    fun encodeStreamOn(path: Int, token: Long, packet: ByteArray): ByteArray {
-        val p = streamParams()
-        val chunks = p.plan(packet.size)
-        if (chunks.size != 1 || chunks[0].isFrag) {
-            throw FrameException("frame: out of bounds")
-        }
-        val plain = FrameCodec.buildStream(token, packet, chunks[0].padTo)
-        val now = System.nanoTime()
-        pathSet.noteDataActivity(now)
-        val target = pathSet.resolveStreamPath(path, now)
-        return sealOn(target, plain)
     }
 
     fun allPathsDead(): Boolean = pathSet.allPathsDead()
@@ -338,16 +321,7 @@ class TsubasaLink(
         }
         estimators[path].onSend(ctr, wire.size, now)
         if (payload.isNotEmpty() && payload[0] != FrameType.ACK.code) {
-            val isData = when (payload[0]) {
-                FrameType.DATA.code,
-                FrameType.FRAG.code,
-                FrameType.FEC_DATA.code,
-                FrameType.FEC_DATA_R.code,
-                FrameType.FEC_REPAIR.code,
-                FrameType.STREAM.code -> true
-                else -> false
-            }
-            pathSet.noteSend(path, now, isData)
+            pathSet.noteSend(path, now)
         }
         return wire
     }

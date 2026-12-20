@@ -52,10 +52,6 @@ type Config struct {
 	// it. (What is sent and not yet at the far end is bounded by the far
 	// end's windows.)
 	SendBuffer int
-	// SendBufferFunc, when set, dynamically computes the per-stream send buffer
-	// limit from the connection's active stream count (e.g., to stay within low
-	// GOMEMLIMIT budgets under high concurrency).
-	SendBufferFunc func(activeStreams int) int
 	// MaxAckDelay is how long a receiver may hold an acknowledgement back.
 	MaxAckDelay time.Duration
 	// MaxStreams bounds the streams the peer may have open at once.
@@ -170,11 +166,10 @@ type Conn struct {
 	closeO sync.Once
 	accept chan *Stream
 
-	mu          sync.Mutex // guards streams, nextID, closed
-	streams     map[uint64]*Stream
-	streamCount atomic.Int32
-	nextID      uint64
-	closed      bool
+	mu      sync.Mutex // guards streams, nextID, closed
+	streams map[uint64]*Stream
+	nextID  uint64
+	closed  bool
 
 	// Everything below belongs to the connection's goroutine.
 	pn       uint64
@@ -284,9 +279,16 @@ type Conn struct {
 	// the peer's repairs: arrived; for a stripe already whole; held by a stripe beyond its need when it became whole
 	repairsIn, repairsLate, repairsOver uint64
 
-	snap             Stats                // published by the loop under mu, for Stats
-	connConsumedBase uint64               // what streams since forgotten had consumed
-	closedPeer       map[uint64]time.Time // peer streams forgotten lately: late packets for them are ignored
+	snap             Stats                 // published by the loop under mu, for Stats
+	connConsumedBase uint64                // what streams since forgotten had consumed
+	forgotten        map[uint64]goneStream // streams forgotten lately
+}
+
+// goneStream is a stream forgotten lately: a peer's is not opened again by a
+// late packet, and what still arrives for any is taken as read.
+type goneStream struct {
+	at   time.Time
+	high uint64 // its highest offset received
 }
 
 type ctrlFrame struct {
@@ -350,7 +352,7 @@ func newConn(cfg Config) *Conn {
 		peerWindow:  defaultStreamWindow,
 		windowsDue:  cfg.StreamWindow != defaultStreamWindow || cfg.ConnWindow != defaultConnWindow,
 		connRecvMax: cfg.ConnWindow,
-		closedPeer:  make(map[uint64]time.Time),
+		forgotten:   make(map[uint64]goneStream),
 		pingReq:     make(chan struct{}, 1),
 		dumpReq:     make(chan chan string),
 		lastRecv:    time.Now(),
@@ -471,15 +473,6 @@ func (c *Conn) dump(now time.Time) string {
 // Done is closed when the connection is.
 func (c *Conn) Done() <-chan struct{} { return c.done }
 
-func (c *Conn) sendBufferLimit() int {
-	if c.cfg.SendBufferFunc != nil {
-		if n := c.cfg.SendBufferFunc(int(c.streamCount.Load())); n > 0 {
-			return n
-		}
-	}
-	return c.cfg.SendBuffer
-}
-
 // Open starts a stream to addr (the far end connects there). Data written to it
 // goes out at once, in the same packet as the request when it is there in time:
 // nothing waits for the far end to answer.
@@ -495,7 +488,6 @@ func (c *Conn) Open(addr string) (*Stream, error) {
 	s := newStream(c, c.nextID, addr, true)
 	c.nextID += 2
 	c.streams[s.id] = s
-	c.streamCount.Store(int32(len(c.streams)))
 	c.mu.Unlock()
 	c.signal()
 	return s, nil
@@ -796,6 +788,8 @@ func (c *Conn) onFrames(frames []frame, now time.Time) {
 		case fStream:
 			if s := c.peerStream(f.id); s != nil {
 				c.onStreamData(s, f.off, f.data, f.fin)
+			} else {
+				c.lateData(f.id, f.off+uint64(len(f.data)))
 			}
 		case fOpen:
 			if s := c.peerStream(f.id); s != nil {
@@ -847,6 +841,7 @@ func (c *Conn) onFrames(frames []frame, now time.Time) {
 			if s := c.stream(f.id); s != nil {
 				s.mu.Lock()
 				s.resetRecv = true
+				s.writeOffLocked()
 				s.mu.Unlock()
 				s.fail(ErrReset)
 			}
@@ -871,7 +866,7 @@ func (c *Conn) peerStream(id uint64) *Stream {
 	if id == 0 || (id%2 == 1) != peerOdd || c.closed {
 		return nil // ours and gone, or not a number the peer may use
 	}
-	if _, gone := c.closedPeer[id]; gone {
+	if _, gone := c.forgotten[id]; gone {
 		return nil // finished here; this is a late copy
 	}
 	n := 0
@@ -885,7 +880,6 @@ func (c *Conn) peerStream(id uint64) *Stream {
 	}
 	s := newStream(c, id, "", false)
 	c.streams[id] = s
-	c.streamCount.Store(int32(len(c.streams)))
 	return s
 }
 
@@ -894,6 +888,13 @@ func (c *Conn) onStreamData(s *Stream, off uint64, data []byte, fin bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.resetRecv || s.resetSent {
+		// The peer counted what it sent of a stream that is reset against the
+		// connection's window: taken as read, it is given back.
+		if end > s.recvHigh {
+			c.connRecvd += end - s.recvHigh
+			s.recvHigh = end
+		}
+		s.writeOffLocked()
 		return
 	}
 	// A peer that has not heard this end's windows takes them for the usual
@@ -1680,6 +1681,7 @@ func (c *Conn) resetStream(s *Stream, code byte) {
 	s.mu.Lock()
 	already := s.resetSent
 	s.resetSent = true
+	s.writeOffLocked()
 	s.mu.Unlock()
 	if !already {
 		c.ctrl = append(c.ctrl, ctrlFrame{typ: fReset, id: s.id, code: code})
@@ -1694,23 +1696,33 @@ func (c *Conn) reap() {
 	for id, s := range c.streams {
 		s.mu.Lock()
 		done := s.finished()
-		consumed := s.consumedTotal()
+		consumed, high := s.consumedTotal(), s.recvHigh
 		s.mu.Unlock()
 		if done {
 			c.connConsumedBase += consumed
 			delete(c.streams, id)
-			c.streamCount.Store(int32(len(c.streams)))
-			if !s.local {
-				c.closedPeer[id] = time.Now()
+			c.forgotten[id] = goneStream{time.Now(), high}
+		}
+	}
+	if len(c.forgotten) > 1024 {
+		cut := time.Now().Add(-time.Minute)
+		for id, g := range c.forgotten {
+			if g.at.Before(cut) {
+				delete(c.forgotten, id)
 			}
 		}
 	}
-	if len(c.closedPeer) > 1024 {
-		cut := time.Now().Add(-time.Minute)
-		for id, at := range c.closedPeer {
-			if at.Before(cut) {
-				delete(c.closedPeer, id)
-			}
-		}
+}
+
+// lateData takes what arrives for a stream forgotten here as read: the peer
+// counted it against the connection's window, and is given it back.
+func (c *Conn) lateData(id, end uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if g, ok := c.forgotten[id]; ok && end > g.high {
+		c.connConsumedBase += end - g.high
+		c.connRecvd += end - g.high
+		g.high = end
+		c.forgotten[id] = g
 	}
 }

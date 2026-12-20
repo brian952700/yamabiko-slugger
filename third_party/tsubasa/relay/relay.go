@@ -65,12 +65,9 @@ type Config struct {
 	Failover   time.Duration  // Client: fail over to the next server after this much inbound silence (0 -> 5s)
 	Workers    int            // Server: parallel receive workers via SO_REUSEPORT (Linux; <=1 -> single)
 	Autotune   time.Duration  // Client: sweep CC/FEC configs by scorecard, re-tune this often (0 = off)
-	Obfs            bool   // wrap the wire in the PSK-keyed obfuscation layer (set on both ends)
-	ObfsPrefix      string // obfs prefix: "" / "none" (random), "tls", "quic" (RFC 9000 1-RTT), or "dtls" (DTLS 1.2)
-	PortHopLo       int    // Client (UDP): optional port-hopping range low bound (0 = off)
-	PortHopHi       int    // Client (UDP): optional port-hopping range high bound
-	PortHopInterval time.Duration
-	TCPMasquerade   string // Server (TCP/TLS): optional HTTP reverse-proxy target URL for non-tsubasa probes
+	Obfs          bool   // wrap the wire in the PSK-keyed obfuscation layer (set on both ends)
+	ObfsPrefix    string // obfs prefix: "" / "none" (random), "tls", "quic", or "dtls"
+	TCPMasquerade string // Server (TCP/TLS): optional HTTP reverse-proxy target URL for non-tsubasa probes
 	// Look is how the wire looks to someone watching it. "": as Obfs says. "quic":
 	// a session opens as a browser's QUIC handshake and every packet after is a
 	// QUIC short-header packet; it takes the obfuscation's place, and both ends
@@ -193,7 +190,6 @@ const ackInterval = 20 * time.Millisecond
 const (
 	pathTick        = 10 * time.Millisecond
 	pathAckInterval = link.ReportEvery // what the link takes a silence against: no longer than that
-	serverQuietIdle = 5 * time.Second
 )
 
 // ackEvery is how often this end reports what it has received.
@@ -562,9 +558,8 @@ type Server struct {
 	singleOnce sync.Once
 	born       atomic.Uint64 // counts the sessions made, for serverSession.born
 
-	streamMu      sync.Mutex
-	streamConns   map[streamKey]*serverStreams                             // each client's stream connection (Streams)
-	activeStreams atomic.Int32
+	streamMu    sync.Mutex
+	streamConns map[streamKey]*serverStreams                             // each client's stream connection (Streams)
 	rateOnce    sync.Once                                                // sets rateLine up
 	rateLine    *rateLine                                                // MaxRate's, its stream connections' together
 	streamDial  func(ctx context.Context, addr string) (net.Conn, error) // tests: in place of dialStreamTarget
@@ -1030,7 +1025,7 @@ func (s *Server) handle(ctx context.Context, pkt []byte, addr *net.UDPAddr, key 
 				}
 			}
 		case link.EventStream:
-			s.onStream(ctx, ss, ev, path)
+			s.onStream(ctx, ss, ev)
 		}
 	}
 }
@@ -1184,7 +1179,6 @@ func (s *Server) adopt(ctx context.Context, sess *crypto.Session, key *serverKey
 		s.cfg.logf("link: %v", err)
 		return
 	}
-	l.SetQuietIdle(serverQuietIdle)
 	l.JudgeOn(cfg.judgeOn)
 	if cfg.FEC.Enabled {
 		l.EnableFEC(cfg.FEC.maxGen(), cfg.FEC.minR())
@@ -1354,7 +1348,7 @@ func (s *Server) fecLoops(ctx context.Context, ss *serverSession) {
 					break
 				}
 			}
-			if !announced && !ss.link.PQPending() {
+			if !announced {
 				announced = true
 				_, _ = s.writeTo(ss, ss.link.EncodeFecKeep(s.cfg.FEC.minR(), false), peer)
 			}
@@ -1387,7 +1381,7 @@ func (s *Server) fecLoops(ctx context.Context, ss *serverSession) {
 		case <-adapt.C:
 			adapt.Reset(jittered(s.cfg.FEC.adaptInterval()))
 			peer, _ := ss.snapshot()
-			if peer == nil || ss.link.PQPending() {
+			if peer == nil {
 				continue
 			}
 			if !reported.due(ss.link) {
@@ -2725,11 +2719,7 @@ func dialHandshake(addr *net.UDPAddr, cfg Config, obf *obfs.Obfuscator) (wireCon
 		}
 		wc = fc
 	} else {
-		dialDst := addr
-		if cfg.PortHopLo > 0 && cfg.PortHopHi >= cfg.PortHopLo {
-			dialDst = hopUDPAddr(addr, cfg.PortHopLo, cfg.PortHopHi)
-		}
-		udp, derr := cfg.dialUDP(dialDst)
+		udp, derr := cfg.dialUDP(addr)
 		if derr != nil {
 			return nil, nil, derr
 		}
@@ -2811,17 +2801,12 @@ func dialHandshake(addr *net.UDPAddr, cfg Config, obf *obfs.Obfuscator) (wireCon
 		l.SetDiag(cfg.Diag)
 	}
 	_ = tun.SetReadDeadline(time.Time{})
-	useHop := cfg.Transport != "faketcp" && cfg.carry == nil && cfg.PortHopLo > 0 && cfg.PortHopHi >= cfg.PortHopLo
 	if n := cfg.paths(); n > 1 {
 		// The session is made; the other paths are sockets of their own to the same
 		// server, which learns each from the first packet it authenticates on it.
 		var raws []wireConn
 		for i := 1; i < n; i++ {
-			dst := addr
-			if useHop {
-				dst = hopUDPAddr(addr, cfg.PortHopLo, cfg.PortHopHi)
-			}
-			udp, derr := cfg.dialUDP(dst)
+			udp, derr := cfg.dialUDP(addr)
 			if derr != nil {
 				for _, w := range raws {
 					w.Close()
@@ -2864,27 +2849,6 @@ func dialHandshake(addr *net.UDPAddr, cfg Config, obf *obfs.Obfuscator) (wireCon
 		// One wire, as itself; and a place for the paths a client may come to
 		// add (explore).
 		tun = newMultiWire(tun, nil)
-	}
-	if mw, ok := tun.(*multiWire); ok && useHop {
-		interval := cfg.PortHopInterval
-		if interval <= 0 {
-			interval = 120 * time.Second
-		}
-		mw.startPortHop(portHopConfig{
-			base:     addr,
-			lo:       cfg.PortHopLo,
-			hi:       cfg.PortHopHi,
-			interval: interval,
-			dialPath: func(dst *net.UDPAddr) (wireConn, error) {
-				udp, derr := cfg.dialUDP(dst)
-				if derr != nil {
-					return nil, derr
-				}
-				setUDPBuffers(udp)
-				return wrapWire(udp, cfg, obf), nil
-			},
-			logf: cfg.logf,
-		}, cfg.paths())
 	}
 	return tun, l, nil
 }

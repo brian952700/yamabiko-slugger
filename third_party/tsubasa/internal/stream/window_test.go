@@ -3,7 +3,10 @@
 package stream
 
 import (
+	"context"
+	"fmt"
 	"io"
+	"sync"
 	"testing"
 	"time"
 )
@@ -206,5 +209,75 @@ func TestAStreamsWindowIsFourTimesWhatItsReaderTakes(t *testing.T) {
 	}
 	if s.readerPace(now.Add(rtt), 0); s.window() != w {
 		t.Fatal("with no round trip known the window moved")
+	}
+}
+
+// Streams reset with data on the way to them, as a speed test drops the
+// connections it is done with, give the connection's window back: it is not
+// worn away until nothing more is sent on any stream. (The loss puts some of
+// that data behind the reset, rebuilt after the stream is forgotten.)
+func TestResetStreamsDoNotWearTheConnectionsWindowAway(t *testing.T) {
+	timed(t, 1, func() string {
+		cl, sv, _, _ := pair(t, pathSpec{rate: 100e6 / 8, delay: 50 * time.Millisecond, loss: 0.05, queueLimit: 500 * time.Millisecond}, func(c *Config) {
+			c.ConnWindow = 8 << 20
+		})
+		go func() {
+			for {
+				ss, err := sv.Accept(context.Background())
+				if err != nil {
+					return
+				}
+				go func() {
+					_, _ = ss.Read(make([]byte, 2))
+					for buf := make([]byte, 64<<10); ; {
+						if _, err := ss.Write(buf); err != nil {
+							return
+						}
+					}
+				}()
+			}
+		}()
+		read := func(d time.Duration, most int64) int64 {
+			s, err := cl.Open("x:1")
+			if err != nil {
+				return 0
+			}
+			defer s.Close()
+			_, _ = s.Write([]byte("go"))
+			_ = s.SetReadDeadline(time.Now().Add(d))
+			n, _ := io.CopyN(io.Discard, s, most)
+			s.Reset(1)
+			return n
+		}
+		for round := 1; round <= 6; round++ {
+			var wg sync.WaitGroup
+			for range 4 {
+				wg.Add(1)
+				go func() { defer wg.Done(); read(time.Second, 1<<40) }()
+			}
+			wg.Wait()
+			if n := read(3*time.Second, 64<<10); n < 64<<10 {
+				return fmt.Sprintf("after %d rounds of reset streams a new stream read %d bytes in 3 s", round, n)
+			}
+		}
+		return ""
+	})
+}
+
+// What arrives for a stream already forgotten, past what had arrived of it, is
+// taken as read: data reordered behind a reset still counts for the window.
+func TestLateDataForAForgottenStreamIsTakenAsRead(t *testing.T) {
+	c := New(Config{Send: func([]byte) error { return nil }, MaxPacket: func() int { return 1300 }})
+	defer c.Close()
+	c.forgotten[4] = goneStream{time.Now(), 1000}
+	for _, x := range []struct{ end, want uint64 }{{900, 0}, {1500, 500}, {1500, 500}, {1600, 600}} {
+		c.lateData(4, x.end)
+		if c.connConsumedBase != x.want {
+			t.Fatalf("after data to %d: %d taken as read, want %d", x.end, c.connConsumedBase, x.want)
+		}
+	}
+	c.lateData(6, 5000) // a stream this end never had
+	if c.connConsumedBase != 600 {
+		t.Fatalf("data for an unknown stream was taken as read: %d", c.connConsumedBase)
 	}
 }

@@ -10,9 +10,8 @@ import kotlin.random.Random
  * - Cycle-matched `knee` policer/limiter detection & exponential probing (`judgeCycle`)
  * - `probeRTTMin` + `stale && appLimited` standing-queue immunity
  * - Startup policer `overrun()` reset
- * - Yamabiko 5G cellular slow-start anti-jitter guard (`!rs.appLimited && roundDelivered >= 4 * mss`)
  *
- * Bit-for-bit aligned with `tsubasa/internal/stream/bbr.go` (`rc.3`) + Yamabiko 5G guard.
+ * Bit-for-bit aligned with `tsubasa/internal/stream/bbr.go` (`rc.3`).
  */
 internal class StreamBBR(mssRaw: Int, nowNanos: Long = System.nanoTime()) {
     enum class Mode(val wireName: String) {
@@ -206,7 +205,7 @@ internal class StreamBBR(mssRaw: Int, nowNanos: Long = System.nanoTime()) {
             round += 1L
             nextRoundAt = delivered
             checkFullPipe(rs)
-            checkStartupQueue(rs, roundFate.delivered)
+            checkStartupQueue()
             roundMinRTT = 0.0
             val fDelivered = roundFate.delivered
             val fLost = roundFate.lost
@@ -290,17 +289,10 @@ internal class StreamBBR(mssRaw: Int, nowNanos: Long = System.nanoTime()) {
     }
 
     /**
-     * HyStart++ conservative slow-start queue check with Yamabiko's 5G cellular anti-jitter guard:
-     * ignores app-limited or tiny (`< 4 * mss`) rounds so radio scheduling jitter on sparse packets
-     * never prematurely aborts Startup.
+     * Ends startup after consecutive rounds whose shortest RTT sample shows a queue (`bbr.go:248`).
      */
-    private fun checkStartupQueue(rs: RateSample, roundDelivered: Double) {
+    private fun checkStartupQueue() {
         if (mode != Mode.STARTUP || filled || hold || minRTT <= 0.0 || roundMinRTT <= 0.0) return
-        if (rs.appLimited || roundDelivered < (MIN_CWND_PACKETS * mss).toDouble()) {
-            inflatedRound = 0
-            pacingGain = HIGH_GAIN
-            return
-        }
         val limit = minRTT * STARTUP_QUEUE_RTT + 0.002
         if (roundMinRTT > limit) {
             inflatedRound += 1
@@ -360,30 +352,6 @@ internal class StreamBBR(mssRaw: Int, nowNanos: Long = System.nanoTime()) {
                 return
             }
         }
-    }
-
-    fun undoLost(phase: Int, bytes: Int) {
-        if (bytes <= 0) return
-        val b = bytes.toDouble()
-        val roundUndo = minOf(roundFate.lost, b)
-        roundFate.lost -= roundUndo
-        roundFate.delivered += roundUndo
-        if (phase !in 0..2) return
-        val bucket = fate[phase]
-        val bucketUndo = minOf(bucket.lost, b)
-        bucket.lost -= bucketUndo
-        bucket.delivered += bucketUndo
-        val rem = b - bucketUndo
-        if (rem > 0.0) {
-            if (phase == 0 && fateRuns > 0) {
-                val scale = if (fateRuns == 1) 1.0 else 0.25
-                lossDown = maxOf(0.0, lossDown - (rem / FATE_MIN_BYTES) * scale)
-            } else if (phase == 1 && cruiseRuns > 0) {
-                val scale = if (cruiseRuns == 1) 1.0 else 0.25
-                lossUp = maxOf(0.0, lossUp - (rem / FATE_MIN_BYTES) * scale)
-            }
-        }
-        congested = cruiseRuns > 0 && fateRuns > 0 && lossUp > lossDown + maxOf(0.02, lossDown / 2.0)
     }
 
     private fun foldFate() {

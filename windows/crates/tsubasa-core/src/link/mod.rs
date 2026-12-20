@@ -412,26 +412,33 @@ pub struct PathStat {
     pub received: u64,
 }
 
+/// Reports whether a loss of `la` measured on `na` packets is statistically lower than
+/// `lb` on `nb` packets beyond half the absolute margin and two standard errors (`link/paths.go:314`).
+pub fn less_loss(la: f64, na: f64, lb: f64, nb: f64) -> bool {
+    lb - la
+        > PathSet::LOSS_MARGIN_ABS / 2.0
+            + 2.0 * (la * (1.0 - la) / na + lb * (1.0 - lb) / nb).sqrt()
+}
+
 #[derive(Clone, Default)]
 struct PathSend {
     open: bool,
+    judged: bool,
     probe_not_before: Option<Instant>,
     last_probe: Option<Instant>,
     acked_sent: u64,
     sent: u64,
     last_send: Option<Instant>,
-    last_data_send: Option<Instant>,
     unacked_since: Option<Instant>,
-    bootstrap_probes: u8,
 }
 
 struct PathSetState {
     send: Vec<PathSend>,
     active: Vec<u8>,
     steady: u8,
-    last_steady_switch: Option<Instant>,
     turn: u32,
     multi: bool,
+    carry: usize,
     heard: [bool; MAX_PATHS],
     last_eval: Option<Instant>,
     last_data: Option<Instant>,
@@ -449,15 +456,16 @@ impl PathSet {
     const DEAD_PACKETS: u64 = 30;
     const DEAD_AFTER_S: f64 = 2.0;
     const PROBE_BUSY_S: f64 = 0.100;
+    const PROBE_IDLE_S: f64 = 30.0;
     const PROBE_DEAD_S: f64 = 1.0;
     const PROBE_NEW_S: f64 = 0.050;
+    const PROBE_SLACK_S: f64 = 0.003;
     const PROBE_STAGGER_MS: u64 = 50;
     const JOIN_SAMPLES: f64 = 60.0;
+    const JUDGE_SAMPLES: f64 = 800.0;
     const JOIN_DOUBT: f64 = 1.5;
     const BUSY_FOR_S: f64 = 2.0;
     const EVAL_EVERY_S: f64 = 0.250;
-    const DATA_SAMPLE_WINDOW_S: f64 = 15.0;
-    const STEADY_COOLDOWN_S: f64 = 10.0;
 
     fn new() -> Self {
         let mut send = vec![PathSend::default(); MAX_PATHS];
@@ -467,14 +475,25 @@ impl PathSet {
                 send,
                 active: vec![0],
                 steady: 0,
-                last_steady_switch: None,
                 turn: 0,
                 multi: false,
+                carry: 0,
                 heard: [false; MAX_PATHS],
                 last_eval: None,
                 last_data: None,
             }),
         }
+    }
+
+    fn several_locked(st: &mut PathSetState) {
+        if st.multi {
+            return;
+        }
+        for s in &mut st.send {
+            s.acked_sent = s.sent;
+            s.unacked_since = None;
+        }
+        st.multi = true;
     }
 
     fn open_paths(&self, count: usize, now: Instant) {
@@ -486,8 +505,12 @@ impl PathSet {
                 st.send[i].probe_not_before =
                     Some(now + Duration::from_millis((i as u64) * Self::PROBE_STAGGER_MS));
             }
-            st.multi = true;
+            Self::several_locked(&mut st);
         }
+    }
+
+    fn set_carry(&self, n: usize) {
+        self.state.lock().carry = n;
     }
 
     fn all_paths_dead(&self, now: Instant) -> bool {
@@ -517,25 +540,9 @@ impl PathSet {
         st.active[(st.turn as usize) % st.active.len()]
     }
 
-    /// Single lowest-loss / lowest-RTT active path dedicated to `StreamConn`,
-    /// avoiding cross-path delay jitter that disrupts BBR & reordering detection.
+    /// Single lowest-loss / lowest-RTT active path dedicated to `StreamConn` (`link/paths.go:231`).
     fn pick_steady(&self) -> u8 {
         self.state.lock().steady
-    }
-
-    fn resolve_stream_path(&self, preferred: u8, now: Instant) -> u8 {
-        let st = self.state.lock();
-        let idx = preferred as usize;
-        if idx < st.send.len() && st.send[idx].open && !Self::dead_locked(&st.send[idx], now) {
-            return preferred;
-        }
-        st.steady
-    }
-
-    fn is_path_usable(&self, path: u8, now: Instant) -> bool {
-        let st = self.state.lock();
-        let idx = path as usize;
-        idx < st.send.len() && st.send[idx].open && !Self::dead_locked(&st.send[idx], now)
     }
 
     fn active_ids(&self) -> Vec<u8> {
@@ -547,18 +554,15 @@ impl PathSet {
         st.last_data = Some(now);
     }
 
-    fn note_send(&self, path: u8, now: Instant, is_data: bool) {
+    fn note_send(&self, path: u8, now: Instant) {
         let mut st = self.state.lock();
         let s = &mut st.send[path as usize];
-        let after_idle = s
+        let after_pause = s
             .last_send
-            .is_some_and(|prev| now.saturating_duration_since(prev) >= Duration::from_secs(5));
+            .is_some_and(|prev| now.saturating_duration_since(prev).as_secs_f64() > Self::BUSY_FOR_S);
         s.sent = s.sent.wrapping_add(1);
         s.last_send = Some(now);
-        if is_data {
-            s.last_data_send = Some(now);
-        }
-        if s.unacked_since.is_none() || after_idle {
+        if s.unacked_since.is_none() || after_pause {
             s.unacked_since = Some(now);
         }
     }
@@ -573,7 +577,7 @@ impl PathSet {
         }
         st.heard[path as usize] = true;
         st.send[path as usize].open = true;
-        st.multi = true;
+        Self::several_locked(&mut st);
         true
     }
 
@@ -610,22 +614,18 @@ impl PathSet {
             }
             let id = i as u8;
             let on = st.active.contains(&id);
-            let is_dead = Self::dead_locked(&st.send[i], now);
-            if !busy {
-                // Strict 0 Hz idle gear: only allow up to 3 initial bootstrap probes for newly
-                // opened standby paths (1..n) before their first ACK arrives.
-                if i == 0 || st.send[i].acked_sent > 0 || st.send[i].bootstrap_probes >= 3 {
-                    continue;
-                }
-            }
-            let every = if is_dead {
+            let every = if Self::dead_locked(&st.send[i], now) {
                 Self::PROBE_DEAD_S
-            } else if busy && !on && estimators[i].loss_samples() < Self::JOIN_SAMPLES {
+            } else if busy
+                && !on
+                && (estimators[i].loss_samples() < Self::JOIN_SAMPLES
+                    || (st.carry > 0 && !st.send[i].judged))
+            {
                 Self::PROBE_NEW_S
             } else if busy {
                 Self::PROBE_BUSY_S
             } else {
-                0.250
+                Self::PROBE_IDLE_S
             };
 
             let mut last = st.send[i].last_probe;
@@ -636,11 +636,10 @@ impl PathSet {
                     }
                 }
             }
-            if last.is_none_or(|t| now.saturating_duration_since(t).as_secs_f64() >= every) {
+            if last.is_none_or(|t| {
+                now.saturating_duration_since(t).as_secs_f64() >= every - Self::PROBE_SLACK_S
+            }) {
                 st.send[i].last_probe = Some(now);
-                if !busy {
-                    st.send[i].bootstrap_probes = st.send[i].bootstrap_probes.saturating_add(1);
-                }
                 due.push(id);
             }
         }
@@ -678,9 +677,126 @@ impl PathSet {
             && now.saturating_duration_since(since).as_secs_f64() > Self::DEAD_AFTER_S
     }
 
-    fn has_recent_data_locked(s: &PathSend, now: Instant) -> bool {
-        s.last_data_send
-            .is_some_and(|t| now.saturating_duration_since(t).as_secs_f64() < Self::DATA_SAMPLE_WINDOW_S)
+    fn clearly_better(a: &Cand, b: &Cand) -> bool {
+        if a.n < Self::JOIN_SAMPLES || b.n < Self::JOIN_SAMPLES {
+            return false;
+        }
+        if less_loss(a.loss, a.n, b.loss, b.n) {
+            return true;
+        }
+        a.loss <= b.loss + Self::LOSS_MARGIN_ABS / 2.0 && a.rtt + Self::RTT_JOIN_S < b.rtt
+    }
+
+    /// Upstream `choose` (`link/paths.go:341-407`).
+    fn choose(cands: &[Cand], current: &[u8], carry: usize) -> Vec<u8> {
+        let mut measured: Vec<Cand> = cands
+            .iter()
+            .copied()
+            .filter(|c| c.known && !c.dead)
+            .collect();
+        if measured.is_empty() {
+            let keep: Vec<u8> = cands
+                .iter()
+                .filter(|c| !c.dead && current.contains(&c.id))
+                .map(|c| c.id)
+                .collect();
+            if !keep.is_empty() {
+                return keep;
+            }
+            if let Some(first) = cands.iter().find(|c| !c.dead) {
+                return vec![first.id];
+            }
+            return current.to_vec();
+        }
+        measured.sort_by(|a, b| {
+            a.loss
+                .total_cmp(&b.loss)
+                .then_with(|| a.rtt.total_cmp(&b.rtt))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let best = measured[0];
+        let margin = Self::LOSS_MARGIN_ABS.max(Self::LOSS_MARGIN_REL * best.loss);
+        if carry > 0 {
+            let mut held = Vec::new();
+            for c in cands {
+                if !c.known && !c.dead && current.contains(&c.id) && held.len() < carry {
+                    held.push(c.id);
+                }
+            }
+            return Self::choose_few(&measured, &held, current, margin, carry);
+        }
+        let mut out = vec![best.id];
+        for c in &measured[1..] {
+            let is_cur = current.contains(&c.id);
+            let loss_limit = if is_cur { 2.0 * margin } else { margin };
+            let rtt_limit = if is_cur {
+                Self::RTT_STAY_S
+            } else {
+                Self::RTT_JOIN_S
+            };
+            if c.at_best() <= best.loss + loss_limit && c.rtt <= best.rtt + rtt_limit {
+                out.push(c.id);
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// Upstream `chooseFew` (`link/paths.go:416-457`).
+    fn choose_few(
+        measured: &[Cand],
+        held: &[u8],
+        current: &[u8],
+        margin: f64,
+        carry: usize,
+    ) -> Vec<u8> {
+        let slots = carry.saturating_sub(held.len());
+        let mut kept: Vec<Cand> = Vec::new();
+        let mut rest: Vec<Cand> = Vec::new();
+        for &c in measured {
+            if current.contains(&c.id) {
+                kept.push(c);
+            } else {
+                rest.push(c);
+            }
+        }
+        if kept.len() > slots {
+            kept.truncate(slots);
+        }
+        for c in rest {
+            if kept.len() < slots {
+                if kept.is_empty()
+                    || (c.at_best() <= kept[0].loss + margin
+                        && c.rtt <= kept[0].rtt + Self::RTT_JOIN_S)
+                {
+                    kept.push(c);
+                }
+                continue;
+            }
+            if !c.judged || kept.is_empty() {
+                continue;
+            }
+            let mut out_idx: Option<usize> = None;
+            for (i, k) in kept.iter().enumerate() {
+                if Self::clearly_better(&c, k)
+                    && out_idx.is_none_or(|oi| {
+                        k.loss > kept[oi].loss
+                            || (k.loss == kept[oi].loss && k.rtt > kept[oi].rtt)
+                    })
+                {
+                    out_idx = Some(i);
+                }
+            }
+            if let Some(oi) = out_idx {
+                kept[oi] = c;
+            }
+        }
+        let mut out = held.to_vec();
+        for c in kept {
+            out.push(c.id);
+        }
+        out.sort();
+        out
     }
 
     fn evaluate_locked(st: &mut PathSetState, estimators: &[PathEstimator], now: Instant) {
@@ -702,12 +818,15 @@ impl PathSet {
         st.last_eval = Some(now);
 
         let mut cands = Vec::new();
-        for (i, s) in st.send.iter().enumerate() {
+        for (i, s) in st.send.iter_mut().enumerate() {
             if !s.open {
                 continue;
             }
             let (loss, loss_known) = estimators[i].loss();
             let samples = estimators[i].loss_samples();
+            if samples >= Self::JUDGE_SAMPLES {
+                s.judged = true;
+            }
             cands.push(Cand {
                 id: i as u8,
                 loss,
@@ -715,127 +834,41 @@ impl PathSet {
                 known: loss_known && samples >= Self::JOIN_SAMPLES,
                 rtt: estimators[i].min_rtt_s(),
                 dead: Self::dead_locked(s, now),
-                has_data: Self::has_recent_data_locked(s, now),
+                judged: s.judged,
             });
         }
 
-        let mut measured: Vec<&Cand> = cands.iter().filter(|c| c.known && !c.dead).collect();
-        if measured.is_empty() {
-            let keep: Vec<u8> = cands
-                .iter()
-                .filter(|c| !c.dead && st.active.contains(&c.id))
-                .map(|c| c.id)
-                .collect();
-            if !keep.is_empty() {
-                st.active = keep;
-            } else if let Some(first) = cands.iter().find(|c| !c.dead) {
-                st.active = vec![first.id];
-            }
-            Self::steady_locked(st, &cands, now);
-            return;
-        }
-        measured.sort_by(|a, b| {
-            a.loss
-                .total_cmp(&b.loss)
-                .then_with(|| a.rtt.total_cmp(&b.rtt))
-                .then_with(|| a.id.cmp(&b.id))
-        });
-        // Compare data-carrying paths against the best data-carrying path so idle 46B keepalive
-        // paths (0% loss) never evict a live path carrying real data traffic.
-        let data_best = measured.iter().copied().find(|c| c.has_data);
-        let best = measured[0];
-        let mut out = vec![best.id];
-        for c in &measured[1..] {
-            let is_cur = st.active.contains(&c.id);
-            let reference = if c.has_data {
-                data_best.unwrap_or(best)
-            } else {
-                best
-            };
-            let ref_margin = Self::LOSS_MARGIN_ABS.max(Self::LOSS_MARGIN_REL * reference.loss);
-            let loss_limit = if is_cur { 2.0 * ref_margin } else { ref_margin };
-            let rtt_limit = if is_cur {
-                Self::RTT_STAY_S
-            } else {
-                Self::RTT_JOIN_S
-            };
-            if c.id == reference.id
-                || (c.at_best() <= reference.loss + loss_limit
-                    && c.rtt <= reference.rtt + rtt_limit)
-            {
-                out.push(c.id);
-            }
-        }
-        if data_best.is_none() {
-            for c in &cands {
-                if c.has_data && !c.dead && st.active.contains(&c.id) && !out.contains(&c.id) {
-                    out.push(c.id);
-                }
-            }
-        }
-        out.sort();
-        st.active = out;
-        Self::steady_locked(st, &cands, now);
+        let next = Self::choose(&cands, &st.active, st.carry);
+        st.active = next;
+        Self::steady_locked(st, &cands);
     }
 
-    fn steady_locked(st: &mut PathSetState, cands: &[Cand], now: Instant) {
-        let cur = cands.iter().find(|c| c.id == st.steady);
-        let cur_dead = cur.is_none_or(|c| c.dead);
-        if !cur_dead {
-            if st.active.contains(&st.steady) {
-                return;
-            }
-            if st
-                .last_steady_switch
-                .is_some_and(|t| now.saturating_duration_since(t).as_secs_f64() < Self::STEADY_COOLDOWN_S)
-            {
-                return;
-            }
+    /// Upstream `steadyLocked` (`link/paths.go:238-253`): keep current steady path while active,
+    /// else pick active known candidate with lowest loss, then shortest RTT.
+    fn steady_locked(st: &mut PathSetState, cands: &[Cand]) {
+        if st.active.contains(&st.steady) {
+            return;
         }
-        // Never allow a keepalive-only (no data samples) path to evict a live data-carrying steady path.
-        let require_data = !cur_dead && cur.is_some_and(|c| c.has_data);
-        let mut best: Option<u8> = None;
+        let mut best = st.active[0];
         let mut best_cand: Option<&Cand> = None;
         for c in cands {
-            if !st.active.contains(&c.id) || c.dead || !c.known {
-                continue;
-            }
-            if require_data && !c.has_data {
+            if !st.active.contains(&c.id) || !c.known {
                 continue;
             }
             let is_better = match best_cand {
                 None => true,
-                Some(bc) => {
-                    (c.has_data != bc.has_data && c.has_data)
-                        || (c.has_data == bc.has_data
-                            && (c.loss < bc.loss || (c.loss == bc.loss && c.rtt < bc.rtt)))
-                }
+                Some(bc) => c.loss < bc.loss || (c.loss == bc.loss && c.rtt < bc.rtt),
             };
             if is_better {
-                best = Some(c.id);
+                best = c.id;
                 best_cand = Some(c);
             }
         }
-        let chosen = match best {
-            Some(id) => id,
-            None => {
-                if require_data {
-                    return;
-                }
-                cands
-                    .iter()
-                    .find(|c| st.active.contains(&c.id) && !c.dead)
-                    .map(|c| c.id)
-                    .unwrap_or(st.active[0])
-            }
-        };
-        if chosen != st.steady {
-            st.steady = chosen;
-            st.last_steady_switch = Some(now);
-        }
+        st.steady = best;
     }
 }
 
+#[derive(Clone, Copy)]
 struct Cand {
     id: u8,
     loss: f64,
@@ -843,7 +876,7 @@ struct Cand {
     known: bool,
     rtt: f64,
     dead: bool,
-    has_data: bool,
+    judged: bool,
 }
 
 impl Cand {
@@ -1098,8 +1131,8 @@ impl TsubasaLink {
         self.session.peer_announced(cap)
     }
 
-    pub fn is_path_usable(&self, path: u8) -> bool {
-        self.path_set.is_path_usable(path, Instant::now())
+    pub fn set_carry(&self, n: usize) {
+        self.path_set.set_carry(n);
     }
 
     pub fn arrived(&self) -> (u64, u64) {
@@ -1142,8 +1175,8 @@ impl TsubasaLink {
         top.saturating_sub(p.overhead + FrameCodec::STREAM_HDR)
     }
 
-    /// Seals a stream-layer packet onto the steady single path, bypassing FEC/reordering
-    /// while respecting the calibrated forbidden drop-window.
+    /// Seals a stream-layer packet onto the steady single path (`link/link.go:733`),
+    /// bypassing FEC/reordering while respecting the calibrated forbidden drop-window.
     pub fn encode_stream(&self, token: u32, pkt: &[u8]) -> Result<Vec<u8>, FrameError> {
         let p = self.stream_params();
         let chunks = p.plan(pkt.len()).map_err(|_| FrameError::OutOfBounds)?;
@@ -1153,26 +1186,6 @@ impl TsubasaLink {
         let plain = FrameCodec::build_stream(token, pkt, chunks[0].pad_to)?;
         self.path_set.note_data_activity(Instant::now());
         Ok(self.seal_on(self.path_set.pick_steady(), &plain))
-    }
-
-    /// Seals a stream-layer packet onto `preferred_path` (4-path per-flow sharding),
-    /// automatically falling back to `pick_steady()` if `preferred_path` is closed or dead.
-    pub fn encode_stream_on(
-        &self,
-        preferred_path: u8,
-        token: u32,
-        pkt: &[u8],
-    ) -> Result<Vec<u8>, FrameError> {
-        let p = self.stream_params();
-        let chunks = p.plan(pkt.len()).map_err(|_| FrameError::OutOfBounds)?;
-        if chunks.len() != 1 || chunks[0].is_frag {
-            return Err(FrameError::OutOfBounds);
-        }
-        let plain = FrameCodec::build_stream(token, pkt, chunks[0].pad_to)?;
-        let now = Instant::now();
-        self.path_set.note_data_activity(now);
-        let chosen = self.path_set.resolve_stream_path(preferred_path, now);
-        Ok(self.seal_on(chosen, &plain))
     }
 
     pub fn all_paths_dead(&self) -> bool {
@@ -1288,18 +1301,7 @@ impl TsubasaLink {
         self.estimators[path as usize].on_send(ctr, wire.len(), now);
         if let Some(&first) = payload.first() {
             if first != FrameType::Ack as u8 {
-                let is_data = matches!(
-                    FrameType::from_u8(first),
-                    Some(
-                        FrameType::Data
-                            | FrameType::Frag
-                            | FrameType::FecData
-                            | FrameType::FecDataR
-                            | FrameType::FecRepair
-                            | FrameType::Stream
-                    )
-                );
-                self.path_set.note_send(path, now, is_data);
+                self.path_set.note_send(path, now);
             }
         }
         wire
@@ -2728,104 +2730,162 @@ mod tests {
     }
 
     #[test]
-    fn path_set_prevents_keepalive_ping_pong_and_enforces_cooldown() {
-        let ps = PathSet::new();
-        let ests: Vec<PathEstimator> = (0..MAX_PATHS).map(|_| PathEstimator::new()).collect();
-        let base = Instant::now();
-        let mut now = base + Duration::from_secs(1);
-        ps.open_paths(4, now);
-
-        let mut next_num = [0u64; 4];
-        let mut recv_pkts = [0u64; 4];
-        let mut recv_bytes = [0u64; 4];
-
-        let mut feed_path = |path: usize, count: usize, drop_every: usize, is_data: bool, t: Instant| {
-            if is_data {
-                ps.note_data_activity(t);
-            }
-            let pkt_bytes = if is_data { 1360usize } else { 46usize };
-            if next_num[path] == 0 {
-                next_num[path] = 1;
-                recv_pkts[path] = 1;
-                recv_bytes[path] = pkt_bytes as u64;
-                let seed_send = t - Duration::from_millis(50);
-                ests[path].on_send(1, pkt_bytes, seed_send);
-                ps.note_send(path as u8, seed_send, is_data);
-                let seed_ack = t - Duration::from_millis(10);
-                ests[path].on_ack(
-                    AckReport {
-                        ctr: 1,
-                        number: 1,
-                        packets: 1,
-                        bytes: pkt_bytes as u64,
-                        recv_at_micros: seed_ack.duration_since(base).as_micros() as u64,
-                        hold_micros: 0,
-                    },
-                    seed_ack,
-                );
-            }
-            for i in 0..count {
-                next_num[path] += 1;
-                let ctr = next_num[path];
-                let st = t + Duration::from_micros((i as u64) * 100);
-                ests[path].on_send(ctr, pkt_bytes, st);
-                ps.note_send(path as u8, st, is_data);
-                if drop_every == 0 || (i % drop_every) != 0 {
-                    recv_pkts[path] += 1;
-                    recv_bytes[path] += pkt_bytes as u64;
-                }
-            }
-            let last_ctr = next_num[path];
-            let ack_t = t + Duration::from_micros((count as u64) * 100) + Duration::from_millis(20);
-            ests[path].on_ack(
-                AckReport {
-                    ctr: last_ctr,
-                    number: last_ctr,
-                    packets: recv_pkts[path],
-                    bytes: recv_bytes[path],
-                    recv_at_micros: ack_t.duration_since(base).as_micros() as u64,
-                    hold_micros: 0,
-                },
-                ack_t,
-            );
-            ps.path_acked(path as u8, &ests, ack_t);
+    fn choose_active_paths_matches_upstream() {
+        let k = |id: u8, loss: f64, rtt_ms: f64| Cand {
+            id,
+            loss,
+            n: 1e9,
+            known: true,
+            rtt: rtt_ms / 1000.0,
+            dead: false,
+            judged: true,
+        };
+        let few = |id: u8, loss: f64, rtt_ms: f64| Cand {
+            id,
+            loss,
+            n: 200.0,
+            known: true,
+            rtt: rtt_ms / 1000.0,
+            dead: false,
+            judged: false,
+        };
+        let unmeas = |id: u8, dead: bool| Cand {
+            id,
+            loss: 0.0,
+            n: 0.0,
+            known: false,
+            rtt: 0.050,
+            dead,
+            judged: false,
         };
 
-        // 1. Path 0 carries real data (10% loss); Paths 1-3 carry only 46B keepalives (0% loss).
-        feed_path(0, 80, 10, true, now);
-        for p in 1..4 {
-            feed_path(p, 80, 0, false, now + Duration::from_millis(300));
+        assert_eq!(
+            PathSet::choose(&[unmeas(0, false), unmeas(1, false), unmeas(2, false)], &[0], 0),
+            vec![0]
+        );
+        assert_eq!(
+            PathSet::choose(&[unmeas(0, true), unmeas(1, false), unmeas(2, false)], &[0], 0),
+            vec![1]
+        );
+        assert_eq!(
+            PathSet::choose(&[unmeas(0, true), unmeas(1, true)], &[0], 0),
+            vec![0]
+        );
+        assert_eq!(
+            PathSet::choose(&[k(0, 0.150, 50.0), k(1, 0.155, 52.0), k(2, 0.160, 49.0)], &[0], 0),
+            vec![0, 1, 2]
+        );
+        assert_eq!(
+            PathSet::choose(&[k(0, 0.16, 50.0), k(1, 0.32, 50.0), k(2, 0.15, 50.0)], &[0, 1, 2], 0),
+            vec![0, 2]
+        );
+        assert_eq!(
+            PathSet::choose(&[k(0, 0.30, 50.0), k(1, 0.10, 50.0)], &[0], 0),
+            vec![1]
+        );
+        assert_eq!(
+            PathSet::choose(&[k(0, 0.10, 50.0), k(1, 0.145, 50.0)], &[0, 1], 0),
+            vec![0, 1]
+        );
+        assert_eq!(
+            PathSet::choose(&[k(0, 0.10, 50.0), k(1, 0.145, 50.0)], &[0], 0),
+            vec![0]
+        );
+        assert_eq!(
+            PathSet::choose(&[k(0, 0.10, 50.0), k(1, 0.16, 50.0)], &[0, 1], 0),
+            vec![0]
+        );
+        assert_eq!(
+            PathSet::choose(&[k(0, 0.10, 50.0), few(1, 0.14, 50.0)], &[0], 0),
+            vec![0, 1]
+        );
+        assert_eq!(
+            PathSet::choose(&[k(0, 0.10, 50.0), k(1, 0.14, 50.0)], &[0], 0),
+            vec![0]
+        );
+    }
+
+    #[test]
+    fn steady_path_stays_while_active_and_switches_when_dropped() {
+        let ps = PathSet::new();
+        let mut cands = vec![
+            Cand { id: 0, loss: 0.05, n: 1000.0, known: true, rtt: 0.230, dead: false, judged: true },
+            Cand { id: 1, loss: 0.02, n: 1000.0, known: true, rtt: 0.235, dead: false, judged: true },
+            Cand { id: 2, loss: 0.02, n: 1000.0, known: true, rtt: 0.221, dead: false, judged: true },
+            Cand { id: 3, loss: 0.01, n: 10.0, known: false, rtt: 0.200, dead: false, judged: false },
+        ];
+        {
+            let mut st = ps.state.lock();
+            st.steady = 9;
+            st.active = vec![1, 2];
+            PathSet::steady_locked(&mut st, &cands);
         }
-        assert_eq!(ps.pick_steady(), 0, "keepalive-only paths must not evict data steady path");
-        assert!(ps.active_ids().contains(&0), "data Path 0 must remain active");
+        assert_eq!(ps.pick_steady(), 2, "must pick lowest loss then shortest RTT");
 
-        // 2. Data-proven Path 1 (0% loss) takes over from degraded Path 0 (20% loss).
-        now += Duration::from_secs(1);
-        feed_path(0, 120, 5, true, now);
-        feed_path(1, 120, 0, true, now + Duration::from_millis(300));
-        assert_eq!(ps.pick_steady(), 1, "data-proven Path 1 should become steady");
-
-        // 3. Within < 10s cooldown (+4s), Path 1 degrades while Path 0 recovers (both alive): must hold Path 1.
-        now += Duration::from_secs(4);
-        feed_path(0, 300, 0, true, now);
-        feed_path(1, 300, 4, true, now + Duration::from_millis(300));
-        assert_eq!(ps.pick_steady(), 1, "must hold steady path during 10s cooldown");
-
-        // 4. After >= 10s cooldown (+7s more => +11s total), steady switches cleanly back to Path 0.
-        now += Duration::from_secs(7);
-        feed_path(0, 160, 0, true, now);
-        feed_path(1, 160, 4, true, now + Duration::from_millis(300));
-        assert_eq!(ps.pick_steady(), 0, "must switch after 10s cooldown elapses");
-
-        // 5. Dead steady path immediately fails over even within < 10s cooldown.
-        now += Duration::from_secs(1);
-        ps.note_data_activity(now);
-        for _ in 0..PathSet::DEAD_PACKETS {
-            ps.note_send(0, now, true);
+        // Path 1 improves slightly, but path 2 is still active -> stays on 2.
+        cands[1].loss = 0.015;
+        {
+            let mut st = ps.state.lock();
+            st.active = vec![1, 2];
+            PathSet::steady_locked(&mut st, &cands);
         }
-        let after_dead = now + Duration::from_secs_f64(PathSet::DEAD_AFTER_S + 1.0);
-        ps.note_data_activity(after_dead);
-        feed_path(1, 80, 0, true, after_dead);
-        assert_ne!(ps.pick_steady(), 0, "dead steady path must fail over immediately");
+        assert_eq!(ps.pick_steady(), 2, "must stay on steady path while active");
+
+        // Path 2 dropped from active -> switches immediately to best active (1), no cooldown.
+        {
+            let mut st = ps.state.lock();
+            st.active = vec![0, 1];
+            PathSet::steady_locked(&mut st, &cands);
+        }
+        assert_eq!(ps.pick_steady(), 1, "must switch immediately once steady leaves active");
+    }
+
+    #[test]
+    fn clearly_better_with_carry_limit_matches_upstream() {
+        let in_use = Cand {
+            id: 0,
+            loss: 0.24,
+            n: 5000.0,
+            known: true,
+            rtt: 0.100,
+            dead: false,
+            judged: true,
+        };
+        let cases = [
+            (Cand { id: 1, loss: 0.195, n: 1000.0, known: true, rtt: 0.100, dead: false, judged: true }, 1u8),
+            (Cand { id: 1, loss: 0.195, n: 300.0, known: true, rtt: 0.100, dead: false, judged: false }, 0u8),
+            (Cand { id: 1, loss: 0.215, n: 900.0, known: true, rtt: 0.100, dead: false, judged: true }, 0u8),
+            (Cand { id: 1, loss: 0.24, n: 2000.0, known: true, rtt: 0.080, dead: false, judged: true }, 1u8),
+            (Cand { id: 1, loss: 0.24, n: 2000.0, known: true, rtt: 0.090, dead: false, judged: true }, 0u8),
+            (Cand { id: 1, loss: 0.27, n: 2000.0, known: true, rtt: 0.060, dead: false, judged: true }, 0u8),
+        ];
+        for (other, want) in cases {
+            assert_eq!(PathSet::choose(&[in_use, other], &[0], 1), vec![want]);
+        }
+    }
+
+    #[test]
+    fn path_set_idle_probes_follow_30s_interval() {
+        let ps = PathSet::new();
+        let ests: Vec<PathEstimator> = (0..MAX_PATHS).map(|_| PathEstimator::new()).collect();
+        let t0 = Instant::now();
+        ps.open_paths(2, t0);
+        ps.note_data_activity(t0);
+
+        // During busy window (t0 + 200ms), probes fire on path 1 (probe_new = 50ms) and path 0 (probe_busy = 100ms).
+        let busy_t = t0 + Duration::from_millis(200);
+        let due1 = ps.due_probes(&ests, busy_t);
+        assert_eq!(due1, vec![0, 1]);
+
+        // Once idle (> 2s since last data), no probes fire for < 30s (`PROBE_IDLE_S = 30s`).
+        let idle_10s = busy_t + Duration::from_secs(10);
+        assert!(ps.due_probes(&ests, idle_10s).is_empty());
+
+        let idle_29s = busy_t + Duration::from_secs(29);
+        assert!(ps.due_probes(&ests, idle_29s).is_empty());
+
+        // At >= 30s since last probe, idle probes resume.
+        let idle_30s = busy_t + Duration::from_secs(30);
+        assert_eq!(ps.due_probes(&ests, idle_30s), vec![0, 1]);
     }
 }

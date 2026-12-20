@@ -37,9 +37,8 @@ type pathMemory struct {
 }
 
 const (
-	pathMemoryLife  = time.Hour // a path's rate is not trusted longer than this
-	pathMemoryMax   = 4096 * 3  // three widths of up to 4096 clients
-	pathMemoryMinBw = 512 << 10 // ignore tiny/app-limited samples (<~4.1 Mbps) so stalled exits never poison CGNAT prefixes
+	pathMemoryLife = time.Hour // a path's rate is not trusted longer than this
+	pathMemoryMax  = 4096 * 3  // three widths of up to 4096 clients
 )
 
 // pathMemoryEvery is how often a live connection's measures are kept (a
@@ -91,7 +90,7 @@ func (s *Server) recallPath(key *serverKey, a netip.Addr, now time.Time) (r *rst
 // rememberPath keeps what a stream connection has measured, once it has
 // measured the path (startup has seen the pipe full), at every width.
 func (s *Server) rememberPath(key *serverKey, a netip.Addr, st rstream.Stats, now time.Time) {
-	if !st.Filled || st.Bandwidth < pathMemoryMinBw || st.MinRTT <= 0 {
+	if !st.Filled || st.Bandwidth <= 0 || st.MinRTT <= 0 {
 		return
 	}
 	keys := pathKeys(key, a)
@@ -100,14 +99,8 @@ func (s *Server) rememberPath(key *serverKey, a netip.Addr, st rstream.Stats, no
 	if s.pathMem == nil {
 		s.pathMem = make(map[pathKey]pathMemory)
 	}
-	for i, k := range keys {
-		if prev, ok := s.pathMem[k]; ok {
-			// On shared CGNAT prefixes (/24, /16, IPv6 /48, /32), never let a
-			// slower session overwrite a higher non-expired measurement.
-			if i > 0 && now.Sub(prev.at) <= pathMemoryLife && st.Bandwidth < prev.r.Bandwidth {
-				continue
-			}
-		} else if len(s.pathMem) >= pathMemoryMax {
+	for _, k := range keys {
+		if _, ok := s.pathMem[k]; !ok && len(s.pathMem) >= pathMemoryMax {
 			for old, m := range s.pathMem { // full: drop what is past trusting, or one at random
 				if now.Sub(m.at) > pathMemoryLife || len(s.pathMem) >= pathMemoryMax {
 					delete(s.pathMem, old)

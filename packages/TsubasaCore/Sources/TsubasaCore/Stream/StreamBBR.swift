@@ -184,7 +184,7 @@ final class StreamBBR {
             round &+= 1
             nextRoundAt = delivered
             checkFullPipe(rs)
-            checkStartupQueue(rs, roundDelivered: roundFate.delivered)
+            checkStartupQueue()
             roundMinRTT = 0
 
             let f = roundFate
@@ -264,15 +264,8 @@ final class StreamBBR {
         }
     }
 
-    private func checkStartupQueue(_ rs: RateSample, roundDelivered: Double) {
+    private func checkStartupQueue() {
         guard mode == .startup, !filled, !hold, minRTT > 0, roundMinRTT > 0 else { return }
-        // Preserve 5G cellular slow-start anti-jitter guard: ignore round RTT spikes while
-        // app-limited or when fewer than 4 * MSS bytes were delivered in the round.
-        if rs.appLimited || roundDelivered < Double(Self.minCwndPackets * mss) {
-            inflatedRound = 0
-            pacingGain = Self.highGain
-            return
-        }
         let limit = minRTT * Self.startupQueueRTT + 0.002
         if roundMinRTT > limit {
             inflatedRound += 1

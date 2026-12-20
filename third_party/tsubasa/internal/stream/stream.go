@@ -94,10 +94,8 @@ func (s *Stream) Write(p []byte) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for len(p) > 0 {
-		limit := s.c.sendBufferLimit()
-		for s.err == nil && !s.writeClosed && s.sendQ.len() >= limit {
+		for s.err == nil && !s.writeClosed && s.sendQ.len() >= s.c.cfg.SendBuffer {
 			s.cond.Wait()
-			limit = s.c.sendBufferLimit()
 		}
 		if s.err != nil {
 			return n, s.err
@@ -105,10 +103,7 @@ func (s *Stream) Write(p []byte) (int, error) {
 		if s.writeClosed {
 			return n, net.ErrClosed
 		}
-		take := limit - s.sendQ.len()
-		if take <= 0 {
-			continue
-		}
+		take := s.c.cfg.SendBuffer - s.sendQ.len()
 		if take > len(p) {
 			take = len(p)
 		}
@@ -133,7 +128,9 @@ func (s *Stream) Read(p []byte) (int, error) {
 	for {
 		if s.readQ.len() > 0 {
 			n := s.readQ.read(p)
-			s.consumed += uint64(n)
+			if !s.resetRecv && !s.resetSent { // a reset stream's was counted when it was reset
+				s.consumed += uint64(n)
+			}
 			if s.recvLimit() >= s.recvMax+s.window()/windowStep {
 				s.c.signal() // time to let the peer send more
 			}
@@ -171,7 +168,9 @@ func (s *Stream) Close() error {
 	s.mu.Lock()
 	s.writeClosed = true
 	s.readClosed = true
-	s.consumed += uint64(s.readQ.len())
+	if !s.resetRecv && !s.resetSent {
+		s.consumed += uint64(s.readQ.len())
+	}
 	s.readQ.reset()
 	s.cond.Broadcast()
 	s.mu.Unlock()
@@ -270,6 +269,13 @@ func (s *Stream) takeBytes(b []byte, n uint64) []byte {
 }
 
 func (s *Stream) consumedTotal() uint64 { return s.consumed }
+
+// writeOffLocked takes all that has arrived of a stream that is reset as read,
+// for the connection's window, and drops what waited behind a gap.
+func (s *Stream) writeOffLocked() {
+	s.consumed = max(s.consumed, s.recvHigh)
+	s.segs = nil
+}
 
 // recvLimit is how far the peer may send: the stream's window beyond what
 // the application has read, and beyond that what has arrived ahead of a

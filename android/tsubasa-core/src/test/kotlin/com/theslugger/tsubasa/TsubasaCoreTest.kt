@@ -654,13 +654,13 @@ class TsubasaCoreTest {
                     reorder = true
                 )
                 eng.start(cfg) {}
-                assertTrue(eng.streamsAvailable, "rc.3 CapStream (1<<3) must be negotiated against Go 1.3.0-yamabiko server")
+                assertTrue(eng.streamsAvailable, "rc.3 CapStream (1<<3) must be negotiated against Go server")
                 assertEquals("udp+bbr", eng.telemetrySnapshot().transport)
-                assertEquals(0, eng.activeStreamShardCount(), "0 flows must allocate 0 StreamConn shards")
+                assertFalse(eng.hasActiveStreamConn(), "0 flows must allocate 0 StreamConn")
 
                 // A1. 1-RTT echo over 14% bidirectional loss
                 val echoStream = eng.openStream(tcpEchoAddr)
-                assertEquals(1, eng.activeStreamShardCount(), "Single flow must lazily allocate shard 0 only")
+                assertTrue(eng.hasActiveStreamConn(), "First flow must lazily allocate single StreamConn")
                 val msg = "hello-kotlin-rc3-stripe-streams-over-14pct-bidir-loss!".toByteArray()
                 echoStream.write(msg)
                 echoStream.closeWrite()
@@ -763,12 +763,12 @@ class TsubasaCoreTest {
                 }
             }
 
-            // A4. 4-Path Per-Flow Sharded StreamConn Pool Verification against Go 1.3.0-yamabiko!
-            val shardEng = com.theslugger.tsubasa.transport.TsubasaEngine()
+            // A4. Single-StreamConn Multiplexed Concurrent Flows Verification against Go server!
+            val multiEng = com.theslugger.tsubasa.transport.TsubasaEngine()
             try {
-                shardEng.start(
+                multiEng.start(
                     com.theslugger.tsubasa.transport.TunnelConfig(
-                        name = "Go-4Path-Shards",
+                        name = "Go-SingleConn-Concurrent",
                         server = "127.0.0.1:$lossyPort",
                         pskHex = pskHex,
                         transport = "udp",
@@ -784,11 +784,11 @@ class TsubasaCoreTest {
                         reorder = true
                     )
                 ) {}
-                assertEquals(0, shardEng.activeStreamShardCount())
-                // Open 4 concurrent streams over 14% bidir loss -> must distribute across all 4 independent path shards!
-                val concurrent = (0 until 4).map { shardEng.openStream(tcpEchoAddr) }
-                assertEquals(4, shardEng.activeStreamShardCount(), "4 concurrent flows must allocate 4 path shards")
-                assertEquals(4, shardEng.activeStreamShardTokens().distinct().size, "Each shard must have a distinct u32 token")
+                assertFalse(multiEng.hasActiveStreamConn())
+                // Open 4 concurrent streams over 14% bidir loss -> all 4 multiplex on the single StreamConn (1 token, encodeStream -> pickSteady)!
+                val concurrent = (0 until 4).map { multiEng.openStream(tcpEchoAddr) }
+                assertTrue(multiEng.hasActiveStreamConn(), "Concurrent flows must share a single StreamConn")
+                assertTrue(multiEng.activeStreamToken() != 0L, "Single StreamConn must have a non-zero u32 token")
                 val workerErr = java.util.concurrent.atomic.AtomicReference<Throwable?>(null)
                 val workers = concurrent.mapIndexed { idx, st ->
                     Thread {
@@ -803,9 +803,9 @@ class TsubasaCoreTest {
                             }
                             st.closeWrite()
                             val eof = st.read(maxBytes = 1024, timeoutSeconds = 8.0)
-                            assertEquals(0, eof.size, "Expected clean EOF after closeWrite on shard $idx")
+                            assertEquals(0, eof.size, "Expected clean EOF after closeWrite on stream $idx")
                             st.close()
-                            assertContentEquals(data, acc.toByteArray(), "Shard $idx echo mismatch")
+                            assertContentEquals(data, acc.toByteArray(), "Stream $idx echo mismatch")
                         } catch (t: Throwable) {
                             workerErr.compareAndSet(null, t)
                         }
@@ -813,9 +813,9 @@ class TsubasaCoreTest {
                 }
                 for (w in workers) w.join(20_000)
                 workerErr.get()?.let { throw it }
-                println("  [GO-INTEROP] 4-path concurrent sharded rc.3 Stripe-Streams (4x64 KiB over 14% bidir loss): 4/4 shards byte-exact!")
+                println("  [GO-INTEROP] Single-StreamConn 4x64 KiB concurrent rc.3 Stripe-Streams over 14% bidir loss: 4/4 byte-exact!")
             } finally {
-                shardEng.stop()
+                multiEng.stop()
             }
 
             // A5. Graceful Fallback to Direct IP-over-UDP Packet Mode when Server Lacks CapStream (`no_stream_port`)!
@@ -1635,15 +1635,15 @@ class TsubasaCoreTest {
         assertEquals(0.190, bbr.minRTT, 1e-6)
     }
 
-    // MARK: - v2.2.8 Regression & Sync Tests
+    // MARK: - v3.0.1 Upstream rc.3 Alignment & Regression Tests
 
     @Test
-    fun engineVersionIs300Kotlin() {
-        assertEquals("3.0.0-kotlin", com.theslugger.tsubasa.transport.TsubasaEngine.ENGINE_VERSION)
+    fun engineVersionIs301Kotlin() {
+        assertEquals("3.0.1-kotlin", com.theslugger.tsubasa.transport.TsubasaEngine.ENGINE_VERSION)
     }
 
     @Test
-    fun streamBBRRc3ProbeCycleKneeAndSpuriousLossUndo() {
+    fun streamBBRRc3ProbeCycleKneeDetection() {
         var now = 1_000_000_000L
         val bbr = com.theslugger.tsubasa.stream.StreamBBR(1200, now)
         var delivered = 0L
@@ -1735,49 +1735,59 @@ class TsubasaCoreTest {
             if (bbr.knee > 0.0) break
         }
         assertTrue(bbr.knee > 0.0 && bbr.knee < bw, "judgeCycle must detect policer knee (< $bw), got knee=${bbr.knee}")
-
-        // 2. Spurious loss rollback via undoLost clears false congested lock
-        val b2 = com.theslugger.tsubasa.stream.StreamBBR(1200, now)
-        b2.fateOf(0, 70_000, lost = false)
-        assertFalse(b2.isCongested)
-        for (i in 0 until 10) b2.fateOf(1, 1200, lost = true)
-        b2.fateOf(1, 60_000, lost = false)
-        assertTrue(b2.isCongested, "Expected congested=true after false loss burst")
-        for (i in 0 until 10) b2.undoLost(1, 1200)
-        assertFalse(b2.isCongested, "undoLost must clear false congested lock")
     }
 
     @Test
-    fun pathSetPreventsKeepalivePingPongAndEnforcesSteadyCooldown() {
+    fun pathSetMatchesUpstreamChooseSteadyLockedAndEncodeStream() {
+        // 1. Verify upstream PathSet constants
+        assertEquals(30L, com.theslugger.tsubasa.link.PathSet.DEAD_PACKETS)
+        assertEquals(2.0, com.theslugger.tsubasa.link.PathSet.DEAD_AFTER_SECONDS, 1e-9)
+        assertEquals(0.050, com.theslugger.tsubasa.link.PathSet.PROBE_NEW_SECONDS, 1e-9)
+        assertEquals(0.100, com.theslugger.tsubasa.link.PathSet.PROBE_BUSY_SECONDS, 1e-9)
+        assertEquals(1.0, com.theslugger.tsubasa.link.PathSet.PROBE_DEAD_SECONDS, 1e-9)
+        assertEquals(30.0, com.theslugger.tsubasa.link.PathSet.PROBE_IDLE_SECONDS, 1e-9)
+        assertEquals(60.0, com.theslugger.tsubasa.link.PathSet.JOIN_SAMPLES, 1e-9)
+
+        // 2. Verify clearlyBetter & lessLoss (`link/paths.go:296-316`)
+        val cGood = com.theslugger.tsubasa.link.PathSet.Candidate(id = 1, loss = 0.01, n = 100.0, known = true, rtt = 0.040, dead = false)
+        val cBad = com.theslugger.tsubasa.link.PathSet.Candidate(id = 0, loss = 0.20, n = 100.0, known = true, rtt = 0.040, dead = false)
+        val cSmall = com.theslugger.tsubasa.link.PathSet.Candidate(id = 2, loss = 0.0, n = 20.0, known = false, rtt = 0.020, dead = false)
+        assertTrue(com.theslugger.tsubasa.link.PathSet.clearlyBetter(cGood, cBad))
+        assertFalse(com.theslugger.tsubasa.link.PathSet.clearlyBetter(cBad, cGood))
+        assertFalse(com.theslugger.tsubasa.link.PathSet.clearlyBetter(cSmall, cBad), "Fewer than JOIN_SAMPLES must not be clearlyBetter")
+        val cFaster = com.theslugger.tsubasa.link.PathSet.Candidate(id = 3, loss = 0.01, n = 100.0, known = true, rtt = 0.020, dead = false)
+        assertTrue(com.theslugger.tsubasa.link.PathSet.clearlyBetter(cFaster, cGood), "RTT improvement > 15ms with same loss is clearlyBetter")
+
+        // 3. Verify steadyLocked: keeps steady path while active, switches immediately when evicted or dead (no cooldown)
         val ps = com.theslugger.tsubasa.link.PathSet()
         val ests = Array(com.theslugger.tsubasa.crypto.TsubasaCrypto.MAX_PATHS) {
             com.theslugger.tsubasa.link.PathEstimator(minLossPackets = 20.0)
         }
         var now = 10_000_000_000L
-        ps.openPaths(4, now)
+        ps.openPaths(4)
 
         val nextNum = LongArray(4)
         val recvPkts = LongArray(4)
         val recvBytes = LongArray(4)
-        fun feedPath(path: Int, count: Int, dropEvery: Int, isData: Boolean, tNanos: Long) {
-            if (isData) ps.noteDataActivity(tNanos)
-            val pktBytes = if (isData) 1360 else 46
+        fun feedPath(path: Int, count: Int, dropEvery: Int, rttMs: Long, tNanos: Long) {
+            ps.noteDataActivity(tNanos)
+            val pktBytes = 1200
             if (nextNum[path] == 0L) {
                 nextNum[path] = 1L
                 recvPkts[path] = 1L
                 recvBytes[path] = pktBytes.toLong()
-                ests[path].onSend(1L, pktBytes, tNanos - 50_000_000L)
-                ps.noteSend(path, tNanos - 50_000_000L, isData = isData)
+                ests[path].onSend(1L, pktBytes, tNanos - rttMs * 1_000_000L)
+                ps.noteSend(path, tNanos - rttMs * 1_000_000L)
                 ests[path].onAck(
                     com.theslugger.tsubasa.link.PathEstimator.AckReport(
                         ctr = 1L,
                         number = 1L,
                         packets = 1L,
                         bytes = pktBytes.toLong(),
-                        recvAtMicros = (tNanos - 30_000_000L) / 1000L,
+                        recvAtMicros = tNanos / 1000L,
                         holdMicros = 0L
                     ),
-                    tNanos - 10_000_000L
+                    tNanos
                 )
             }
             for (i in 0 until count) {
@@ -1785,14 +1795,14 @@ class TsubasaCoreTest {
                 val ctr = nextNum[path]
                 val t = tNanos + i * 100_000L
                 ests[path].onSend(ctr, pktBytes, t)
-                ps.noteSend(path, t, isData = isData)
+                ps.noteSend(path, t)
                 if (dropEvery <= 0 || (i % dropEvery) != 0) {
                     recvPkts[path] += 1L
                     recvBytes[path] += pktBytes.toLong()
                 }
             }
             val lastCtr = nextNum[path]
-            val ackTime = tNanos + count * 100_000L + 20_000_000L
+            val ackTime = tNanos + count * 100_000L + rttMs * 1_000_000L
             ests[path].onAck(
                 com.theslugger.tsubasa.link.PathEstimator.AckReport(
                     ctr = lastCtr,
@@ -1807,48 +1817,67 @@ class TsubasaCoreTest {
             ps.pathAcked(path, ests, ackTime)
         }
 
-        // 1. Path 0 carries real data with 10% loss; Paths 1-3 carry ONLY 46B keepalives with 0% loss.
-        feedPath(0, 40, dropEvery = 10, isData = true, tNanos = now)
-        for (p in 1..3) {
-            feedPath(p, 40, dropEvery = 0, isData = false, tNanos = now + 300_000_000L)
-        }
-        assertEquals(0, ps.pickSteady(), "Keepalive-only idle paths must NOT evict live data-carrying steady path")
-        assertTrue(ps.activeIDs().contains(0), "Data-carrying Path 0 must remain in active set")
+        // Path 0 has 20% loss, Path 1 has 0% loss -> Path 0 is evicted from active and steady switches 0 -> 1 immediately
+        feedPath(0, 80, dropEvery = 5, rttMs = 30L, tNanos = now)
+        feedPath(1, 80, dropEvery = 0, rttMs = 30L, tNanos = now + 300_000_000L)
+        assertEquals(1, ps.pickSteady(), "Steady path must switch to clean Path 1 when Path 0 leaves active")
 
-        // 2. Once Path 1 carries real data with 0% loss while Path 0 has ~15% loss, steady switches 0 -> 1.
+        // Immediately (+1s, no 10s cooldown): Path 1 degrades to 25% loss while Path 0 recovers to 0% -> steady switches 1 -> 0
         now += 1_000_000_000L
-        feedPath(0, 60, dropEvery = 5, isData = true, tNanos = now)
-        feedPath(1, 60, dropEvery = 0, isData = true, tNanos = now + 300_000_000L)
-        assertEquals(1, ps.pickSteady(), "Data-proven Path 1 should take over steady from degraded Path 0")
+        feedPath(0, 300, dropEvery = 0, rttMs = 30L, tNanos = now)
+        feedPath(1, 300, dropEvery = 4, rttMs = 30L, tNanos = now + 300_000_000L)
+        assertEquals(0, ps.pickSteady(), "Steady path must switch back immediately without artificial cooldown")
 
-        // 3. Within < 10s cooldown (+4s), Path 1 degrades to 20% loss while Path 0 recovers to 0% (both alive):
-        //    steady MUST stay on 1 until >= 10s cooldown elapses!
-        now += 4_000_000_000L
-        feedPath(0, 200, dropEvery = 0, isData = true, tNanos = now)
-        feedPath(1, 200, dropEvery = 4, isData = true, tNanos = now + 300_000_000L)
-        assertEquals(1, ps.pickSteady(), "Steady path must respect >=10s cooldown when current path is alive")
-
-        // 4. After >= 10s cooldown (+7s more => +11s total), steady switches cleanly back to Path 0.
-        now += 7_000_000_000L
-        feedPath(0, 80, dropEvery = 0, isData = true, tNanos = now)
-        feedPath(1, 80, dropEvery = 4, isData = true, tNanos = now + 300_000_000L)
-        assertEquals(0, ps.pickSteady(), "Steady path should switch after >=10s cooldown expires")
-
-        // 5. Immediately (+1s, well inside 10s cooldown), Path 0 goes DEAD -> must switch away immediately!
+        // Path 0 goes dead (>= 30 unacked packets for > 2s) -> steady fails over to Path 1
         now += 1_000_000_000L
         ps.noteDataActivity(now)
         for (i in 0 until com.theslugger.tsubasa.link.PathSet.DEAD_PACKETS.toInt()) {
-            ps.noteSend(0, now, isData = true)
+            ps.noteSend(0, now)
         }
-        val afterDead = now + ((com.theslugger.tsubasa.link.PathSet.DEAD_AFTER_SECONDS + 1.0) * 1e9).toLong()
+        val afterDead = now + ((com.theslugger.tsubasa.link.PathSet.DEAD_AFTER_SECONDS + 0.5) * 1e9).toLong()
         ps.noteDataActivity(afterDead)
-        feedPath(1, 30, dropEvery = 0, isData = true, tNanos = afterDead)
-        assertTrue(ps.pickSteady() != 0, "Dead steady path must fail over immediately, bypassing 10s cooldown")
+        feedPath(1, 80, dropEvery = 0, rttMs = 30L, tNanos = afterDead)
+        assertTrue(ps.pickSteady() != 0, "Dead steady path must fail over immediately")
+
+        // 4. TsubasaLink.encodeStream strictly uses pickSteady() (path 0 by default) across multiple packets
+        val psk = TsubasaCrypto.randomBytes(32)
+        val initiator = com.theslugger.tsubasa.crypto.TsubasaInitiator(psk, TsubasaCrypto.CAP_STREAM)
+        val responder = com.theslugger.tsubasa.crypto.TsubasaResponder(psk, TsubasaCrypto.CAP_STREAM)
+        val accepted = responder.accept(initiator.makeHello())
+        val cliLink = com.theslugger.tsubasa.link.TsubasaLink(initiator.finish(accepted.response))
+        val srvLink = com.theslugger.tsubasa.link.TsubasaLink(accepted.session)
+        cliLink.openPaths(4)
+        srvLink.openPaths(4)
+        for (seq in 0 until 8) {
+            val sealed = cliLink.encodeStream(0xCAFEBABEL, "pkt-$seq".toByteArray())
+            val opened = accepted.session.openPacket(sealed)
+            assertEquals(0, opened.header.path, "encodeStream must keep all packets on steady path 0")
+        }
     }
 
     @Test
-    fun streamConnWindowsAdvertisementOooCapAndTallySpuriousLossRollback() {
-        // 1. Android fWindows(6 MiB, 16 MiB) advertisement on first packet + oooCap >= streamWindow
+    fun streamConnDefaultRc3WindowsAndCustomWindowsAdvertisement() {
+        // 1. Default StreamConfig uses upstream rc.3 windows (8 MiB / 32 MiB) and does NOT advertise fWindows
+        val defaultConn = com.theslugger.tsubasa.stream.StreamConn(
+            com.theslugger.tsubasa.stream.StreamConfig(
+                send = { true },
+                maxPacket = { 1200 },
+                idleTimeoutSeconds = 0.0,
+                keepaliveSeconds = 0.0
+            )
+        )
+        try {
+            assertEquals(8L shl 20, defaultConn.cfg.streamWindow)
+            assertEquals(32L shl 20, defaultConn.cfg.connWindow)
+            assertEquals(8 shl 20, defaultConn.cfg.sendBuffer)
+            defaultConn.runOnLoopForTest {
+                assertFalse(defaultConn.windowsDue, "Default 8 MiB / 32 MiB windows must not trigger fWindows")
+            }
+        } finally {
+            defaultConn.close()
+        }
+
+        // 2. Non-default windows advertise via fWindows on first packet
         lateinit var clientConn: com.theslugger.tsubasa.stream.StreamConn
         lateinit var serverConn: com.theslugger.tsubasa.stream.StreamConn
         serverConn = com.theslugger.tsubasa.stream.StreamConn(
@@ -1881,7 +1910,6 @@ class TsubasaCoreTest {
         )
         try {
             val s = clientConn.open("window.test:443")
-            assertTrue(s.oooCap.toLong() >= clientConn.cfg.streamWindow, "oooCap must be >= 6 MiB streamWindow")
             s.write("ping-windows".toByteArray())
             s.closeWrite()
             val echoed = s.read(1024, 3.0)
@@ -1889,12 +1917,12 @@ class TsubasaCoreTest {
             s.close()
 
             serverConn.runOnLoopForTest {
-                assertEquals(6L shl 20, serverConn.peerStreamWindow, "Server must learn Android 6 MiB streamWindow via fWindows")
-                assertEquals(16L shl 20, serverConn.connPeerMax, "Server must learn Android 16 MiB connWindow via fWindows")
+                assertEquals(6L shl 20, serverConn.peerStreamWindow, "Server must learn client 6 MiB streamWindow via fWindows")
+                assertEquals(16L shl 20, serverConn.connPeerMax, "Server must learn client 16 MiB connWindow via fWindows")
             }
             clientConn.runOnLoopForTest {
-                assertEquals(12L shl 20, clientConn.peerStreamWindow, "Client must learn Server 12 MiB streamWindow via fWindows")
-                assertEquals(24L shl 20, clientConn.connPeerMax, "Client must learn Server 24 MiB connWindow via fWindows")
+                assertEquals(12L shl 20, clientConn.peerStreamWindow, "Client must learn server 12 MiB streamWindow via fWindows")
+                assertEquals(24L shl 20, clientConn.connPeerMax, "Client must learn server 24 MiB connWindow via fWindows")
             }
         } finally {
             clientConn.close()
@@ -2118,33 +2146,36 @@ class TsubasaCoreTest {
     }
 
     @Test
-    fun streamBBRRc3UncappedLossKneeProbeRTTMinAnd5GStartupGuard() {
+    fun streamBBRRc3StartupQueueUncappedLossAndStandingQueueImmunity() {
         var now = 1_000_000_000L
         val mss = 1200
 
-        // 1. Preserved 5G slow-start anti-jitter guard: appLimited OR roundDelivered < 4*mss must NOT exit STARTUP on RTT spikes!
-        val bbr5g = com.theslugger.tsubasa.stream.StreamBBR(mss, now)
+        // 1. Upstream checkStartupQueue (`bbr.go:248-266`):
+        //    1-2 inflated rounds (> 1.25 * minRTT + 2ms) drop pacingGain to CSS_GAIN,
+        //    a normal round restores HIGH_GAIN, and 3 consecutive inflated rounds end STARTUP.
+        val bbrQCheck = com.theslugger.tsubasa.stream.StreamBBR(mss, now)
         var del = 0L
-        // Establish minRTT = 20ms
+        // Round 1: establish minRTT = 20ms
         now += 20_000_000L
         del += 10_000L
-        bbr5g.onAck(now, del, com.theslugger.tsubasa.stream.StreamBBR.RateSample(rate = 500_000.0, priorDelivered = 0L, appLimited = true, rtt = 0.020), inflight = 4800)
-        // 10 rounds of high RTT (80ms = 4x minRTT) while appLimited=true -> must stay in STARTUP!
-        for (r in 0 until 10) {
-            val prior = del
-            del += 20_000L
-            now += 80_000_000L
-            bbr5g.onAck(now, del, com.theslugger.tsubasa.stream.StreamBBR.RateSample(rate = 500_000.0 * (r + 2), priorDelivered = prior, appLimited = true, rtt = 0.080), inflight = 20_000)
+        bbrQCheck.onAck(now, del, com.theslugger.tsubasa.stream.StreamBBR.RateSample(rate = 500_000.0, priorDelivered = 0L, appLimited = false, rtt = 0.020), inflight = 4800)
+        assertEquals(2.885, bbrQCheck.currentPacingGain, 1e-6)
+        // Inflated round 1 (80ms > 27ms) -> CSS_GAIN
+        var prior = del; del += 20_000L; now += 80_000_000L
+        bbrQCheck.onAck(now, del, com.theslugger.tsubasa.stream.StreamBBR.RateSample(rate = 1_000_000.0, priorDelivered = prior, appLimited = false, rtt = 0.080), inflight = 20_000)
+        assertFalse(bbrQCheck.filled)
+        assertTrue(bbrQCheck.currentPacingGain < 2.0, "1 inflated round must enter CSS_GAIN, got ${bbrQCheck.currentPacingGain}")
+        // Normal round (20ms) -> resets back to HIGH_GAIN
+        prior = del; del += 20_000L; now += 20_000_000L
+        bbrQCheck.onAck(now, del, com.theslugger.tsubasa.stream.StreamBBR.RateSample(rate = 2_000_000.0, priorDelivered = prior, appLimited = false, rtt = 0.020), inflight = 20_000)
+        assertFalse(bbrQCheck.filled)
+        assertEquals(2.885, bbrQCheck.currentPacingGain, 1e-6)
+        // 3 consecutive inflated rounds -> exits STARTUP (`filled = true`)
+        for (r in 0 until 3) {
+            prior = del; del += 20_000L; now += 80_000_000L
+            bbrQCheck.onAck(now, del, com.theslugger.tsubasa.stream.StreamBBR.RateSample(rate = 4_000_000.0 * (r + 1), priorDelivered = prior, appLimited = false, rtt = 0.080), inflight = 20_000)
         }
-        assertFalse(bbr5g.filled, "5G guard: appLimited RTT jitter must not exit STARTUP")
-        // Also 10 rounds of non-appLimited tiny deliveries (< 4*mss = 2400B) with 80ms RTT -> must stay in STARTUP!
-        for (r in 0 until 10) {
-            val prior = del
-            del += 2400L // < 4 * 1200
-            now += 80_000_000L
-            bbr5g.onAck(now, del, com.theslugger.tsubasa.stream.StreamBBR.RateSample(rate = 8_000_000.0 * (r + 2), priorDelivered = prior, appLimited = false, rtt = 0.080), inflight = 2400)
-        }
-        assertFalse(bbr5g.filled, "5G guard: roundDelivered < 4*mss RTT jitter must not exit STARTUP")
+        assertTrue(bbrQCheck.filled, "3 consecutive inflated RTT rounds must exit STARTUP per upstream bbr.go:259")
 
         // 2. Uncapped random-loss compensation: 40% random loss -> lossFactor = 1 / (1 - 0.40) = 1.6667 (> old 1.33x cap!)
         val bbrLoss = com.theslugger.tsubasa.stream.StreamBBR(mss, now)
@@ -2159,9 +2190,9 @@ class TsubasaCoreTest {
         var dQ = 0L
         for (r in 0 until 8) {
             now += 50_000_000L
-            val prior = dQ
+            val priorQ = dQ
             dQ += 250_000L
-            bbrQ.onAck(now, dQ, com.theslugger.tsubasa.stream.StreamBBR.RateSample(rate = 5_000_000.0, priorDelivered = prior, appLimited = false, rtt = 0.050), inflight = 200_000)
+            bbrQ.onAck(now, dQ, com.theslugger.tsubasa.stream.StreamBBR.RateSample(rate = 5_000_000.0, priorDelivered = priorQ, appLimited = false, rtt = 0.050), inflight = 200_000)
         }
         assertEquals(com.theslugger.tsubasa.stream.StreamBBR.Mode.PROBE_BW, bbrQ.mode)
         now += 12_000_000_000L // > 10s stale
@@ -2242,5 +2273,168 @@ class TsubasaCoreTest {
             maxDelay = maxOf(maxDelay, d)
         }
         assertTrue(maxDelay - minDelay >= 10_000L, "Expected wide ±30% jitter spread, got [$minDelay, $maxDelay]ms")
+    }
+
+    // MARK: - Upstream a17fa40 ("reset streams no longer wear the window away") Ported Tests
+
+    @Test
+    fun testLateDataForAForgottenStreamIsTakenAsRead() {
+        val c = com.theslugger.tsubasa.stream.StreamConn(
+            com.theslugger.tsubasa.stream.StreamConfig(
+                send = { true },
+                maxPacket = { 1300 },
+                idleTimeoutSeconds = 0.0,
+                keepaliveSeconds = 0.0
+            )
+        )
+        try {
+            c.runOnLoopForTest {
+                c.forgotten[4L] = com.theslugger.tsubasa.stream.StreamConn.GoneStream(System.nanoTime(), 1000L)
+                for ((end, want) in listOf(900L to 0L, 1500L to 500L, 1500L to 500L, 1600L to 600L)) {
+                    c.lateData(4L, end)
+                    assertEquals(want, c.connConsumedBase, "after data to $end: ${c.connConsumedBase} taken as read, want $want")
+                    assertEquals(want, c.connRecvd, "after data to $end: connRecvd=${c.connRecvd}, want $want")
+                }
+                c.lateData(6L, 5000L) // a stream this end never had
+                assertEquals(600L, c.connConsumedBase, "data for an unknown stream was taken as read: ${c.connConsumedBase}")
+                assertEquals(600L, c.connRecvd, "data for an unknown stream changed connRecvd: ${c.connRecvd}")
+            }
+        } finally {
+            c.close()
+        }
+    }
+
+    @Test
+    fun testResetStreamsDoNotWearTheConnectionsWindowAway() {
+        // Port of upstream `TestResetStreamsDoNotWearTheConnectionsWindowAway` (`window_test.go:219-265`):
+        // Repeatedly open 4 concurrent streams against a server flooding 64 KiB chunks, read briefly over
+        // a 5%-loss delayed link, then reset every stream with data still in flight & behind gaps.
+        // Without a17fa40's writeOffLocked + forgotten/lateData, the 8 MiB connection window drains to 0
+        // and subsequent streams stall; with a17fa40, every round's probe stream reads 64 KiB cleanly.
+        val wireExec = java.util.concurrent.Executors.newScheduledThreadPool(2) { r ->
+            Thread(r, "reset-window-wire").apply { isDaemon = true }
+        }
+        val rngC2S = kotlin.random.Random(20261220L)
+        val rngS2C = kotlin.random.Random(20261221L)
+        lateinit var clientConn: com.theslugger.tsubasa.stream.StreamConn
+        lateinit var serverConn: com.theslugger.tsubasa.stream.StreamConn
+
+        fun forwardWithLoss(pkt: ByteArray, rng: kotlin.random.Random, deliver: (ByteArray) -> Unit) {
+            val drop: Boolean
+            synchronized(rng) { drop = rng.nextDouble() < 0.05 }
+            if (drop) return
+            val copy = pkt.copyOf()
+            try {
+                wireExec.schedule({ deliver(copy) }, 15L, java.util.concurrent.TimeUnit.MILLISECONDS)
+            } catch (_: Exception) {}
+        }
+
+        val serverThreads = java.util.Collections.synchronizedList(ArrayList<Thread>())
+        serverConn = com.theslugger.tsubasa.stream.StreamConn(
+            com.theslugger.tsubasa.stream.StreamConfig(
+                send = { pkt ->
+                    forwardWithLoss(pkt, rngS2C) { clientConn.receive(it) }
+                    true
+                },
+                maxPacket = { 1200 },
+                connWindow = 8L shl 20,
+                initialRTTSeconds = 0.030,
+                tailRepair = true,
+                idleTimeoutSeconds = 0.0,
+                keepaliveSeconds = 0.0,
+                client = false,
+                onAccept = { ss ->
+                    val t = Thread {
+                        try {
+                            ss.read(maxBytes = 2, timeoutSeconds = 5.0)
+                            val buf = ByteArray(64 shl 10) { 0x5A }
+                            while (!serverConn.isClosed) {
+                                ss.write(buf)
+                            }
+                        } catch (_: Exception) {
+                        } finally {
+                            ss.close()
+                        }
+                    }.apply { isDaemon = true; start() }
+                    serverThreads.add(t)
+                }
+            )
+        )
+        clientConn = com.theslugger.tsubasa.stream.StreamConn(
+            com.theslugger.tsubasa.stream.StreamConfig(
+                send = { pkt ->
+                    forwardWithLoss(pkt, rngC2S) { serverConn.receive(it) }
+                    true
+                },
+                maxPacket = { 1200 },
+                connWindow = 8L shl 20,
+                initialRTTSeconds = 0.030,
+                tailRepair = true,
+                idleTimeoutSeconds = 0.0,
+                keepaliveSeconds = 0.0,
+                client = true
+            )
+        )
+
+        fun readAndReset(durationMs: Long, mostBytes: Long): Long {
+            val s = try {
+                clientConn.open("x:1")
+            } catch (_: Exception) {
+                return 0L
+            }
+            var total = 0L
+            try {
+                s.write("go".toByteArray())
+                val deadline = System.nanoTime() + durationMs * 1_000_000L
+                while (total < mostBytes) {
+                    val remSec = (deadline - System.nanoTime()) * 1e-9
+                    if (remSec <= 0.0) break
+                    val want = minOf(32768L, mostBytes - total).toInt()
+                    val chunk = try {
+                        s.read(maxBytes = want, timeoutSeconds = remSec)
+                    } catch (_: Exception) {
+                        break
+                    }
+                    if (chunk.isEmpty()) break
+                    total += chunk.size.toLong()
+                }
+                s.reset(1)
+            } finally {
+                s.close()
+            }
+            return total
+        }
+
+        try {
+            var grandTotal = 0L
+            for (round in 1..6) {
+                val roundBytes = java.util.concurrent.atomic.AtomicLong(0L)
+                val latch = java.util.concurrent.CountDownLatch(4)
+                for (w in 0 until 4) {
+                    Thread {
+                        try {
+                            roundBytes.addAndGet(readAndReset(durationMs = 500L, mostBytes = 1L shl 40))
+                        } finally {
+                            latch.countDown()
+                        }
+                    }.apply { isDaemon = true; start() }
+                }
+                assertTrue(latch.await(15, java.util.concurrent.TimeUnit.SECONDS), "Round $round workers timed out")
+                grandTotal += roundBytes.get()
+                val probe = readAndReset(durationMs = 3000L, mostBytes = 64L shl 10)
+                assertTrue(
+                    probe >= (64L shl 10),
+                    "after $round rounds of reset streams a new stream read $probe bytes in 3 s (want >= 65536)"
+                )
+            }
+            assertTrue(
+                grandTotal > (8L shl 20),
+                "Expected reset rounds to exceed the 8 MiB connection window, total read=$grandTotal"
+            )
+        } finally {
+            clientConn.close()
+            serverConn.close()
+            wireExec.shutdownNow()
+        }
     }
 }
