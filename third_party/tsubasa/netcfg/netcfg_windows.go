@@ -60,6 +60,10 @@ func SetupTun(name, addr string, mtu int) error {
 	if err := validateMTU(mtu); err != nil {
 		return err
 	}
+	addr, v6, err := tunAddrs4(addr)
+	if err != nil {
+		return err
+	}
 	addr = strings.TrimSpace(addr)
 	ip, ipnet, err := net.ParseCIDR(addr)
 	if err != nil {
@@ -81,6 +85,13 @@ func SetupTun(name, addr string, mtu int) error {
 	}
 	if err := netshRun("interface", "ipv4", "set", "subinterface", name, "mtu="+strconv.Itoa(mtu), "store=active"); err != nil {
 		return err
+	}
+	if v6.IsValid() {
+		for _, args := range windowsTun6Commands(name, v6, mtu) {
+			if err := netshRun(args...); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
@@ -139,27 +150,21 @@ func (r *winRouter) commit() (func(), error) {
 // SetupRoutes routes each CIDR through the tunnel; for a full tunnel it pins the
 // server IPs via the existing default gateway first.
 func SetupRoutes(cidrs []string, tunName string, servers []*net.UDPAddr) (func(), error) {
-	cidrs, err := normalizeIPv4CIDRs(cidrs)
-	if err != nil {
-		return nil, err
-	}
-	pins, err := requiredServerPins(cidrs, servers)
-	if err != nil {
-		return nil, err
-	}
 	tunIdx, err := winIfIndex(tunName)
 	if err != nil {
 		return nil, err
 	}
-	var gw, wi string
-	if len(pins) > 0 {
-		gateway, wanIdx, err := winDefaultGateway(uint32(tunIdx))
-		if err != nil {
-			return nil, fmt.Errorf("tunnel routes need a default route to pin server IPs: %w", err)
+	out := func(family uint16) func() (string, string, error) {
+		return func() (string, string, error) {
+			gw, idx, err := winDefaultGatewayOf(uint32(tunIdx), family)
+			return gw, strconv.Itoa(idx), err
 		}
-		gw, wi = gateway, strconv.Itoa(wanIdx)
 	}
-	r := &winRouter{tun: tunName, routes: tunnelRouteSpecs(cidrs, pins, strconv.Itoa(tunIdx), wi, gw)}
+	routes, err := routesOfBothFamilies(cidrs, servers, strconv.Itoa(tunIdx), out(windows.AF_INET), out(windows.AF_INET6), nil)
+	if err != nil {
+		return nil, err
+	}
+	r := &winRouter{tun: tunName, routes: routes}
 	return r.commit()
 }
 

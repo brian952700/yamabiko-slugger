@@ -102,6 +102,7 @@ func (c *Conn) crCheck(now time.Time) {
 	case crUnvalidated:
 		if !now.Before(cr.until) {
 			cr.state, cr.lastPN = crValidating, c.pn
+			c.crJudge() // a short burst is all accounted for by now, and nothing else would judge it
 		}
 	}
 }

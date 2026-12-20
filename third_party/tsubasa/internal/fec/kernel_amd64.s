@@ -27,7 +27,7 @@ TEXT ·mulAddAVX2(SB), NOSPLIT, $0-32
 	VBROADCASTI128 (AX), Y0
 	VBROADCASTI128 16(AX), Y1
 	MOVQ $0x0f0f0f0f0f0f0f0f, DX
-	MOVQ DX, X2
+	VMOVQ DX, X2
 	VPBROADCASTQ X2, Y2
 
 addloop:
@@ -56,7 +56,7 @@ TEXT ·mulAVX2(SB), NOSPLIT, $0-32
 	VBROADCASTI128 (AX), Y0
 	VBROADCASTI128 16(AX), Y1
 	MOVQ $0x0f0f0f0f0f0f0f0f, DX
-	MOVQ DX, X2
+	VMOVQ DX, X2
 	VPBROADCASTQ X2, Y2
 
 mulloop:
@@ -79,11 +79,10 @@ mulloop:
 
 // func mulAddGFNI(m uint64, dst, src *byte, n int)
 TEXT ·mulAddGFNI(SB), NOSPLIT, $0-32
-	MOVQ m+0(FP), X0
+	VPBROADCASTQ m+0(FP), Y0
 	MOVQ dst+8(FP), DI
 	MOVQ src+16(FP), SI
 	MOVQ n+24(FP), CX
-	VPBROADCASTQ X0, Y0
 
 gaddloop:
 	VMOVDQU        (SI), Y1
@@ -99,11 +98,10 @@ gaddloop:
 
 // func mulGFNI(m uint64, dst, src *byte, n int)
 TEXT ·mulGFNI(SB), NOSPLIT, $0-32
-	MOVQ m+0(FP), X0
+	VPBROADCASTQ m+0(FP), Y0
 	MOVQ dst+8(FP), DI
 	MOVQ src+16(FP), SI
 	MOVQ n+24(FP), CX
-	VPBROADCASTQ X0, Y0
 
 gmulloop:
 	VMOVDQU        (SI), Y1

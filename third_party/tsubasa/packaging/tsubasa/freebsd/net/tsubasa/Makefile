@@ -1,6 +1,7 @@
 PORTNAME=	tsubasa
+# The port fetches the module by Go's version of the release, {{VERSION}}.
 DISTVERSIONPREFIX=	v
-DISTVERSION=	{{VERSION}}
+DISTVERSION=	{{VERSION_GO}}
 CATEGORIES=	net
 
 MAINTAINER=	{{MAINTAINER}}
@@ -18,7 +19,7 @@ USE_RC_SUBR=	tsubasa_tun
 GO_MODULE=	github.com/AFK-in-RL/tsubasa
 GO_TARGET=	./cmd/tsubasa-client ./cmd/tsubasa-server ./cmd/tsubasa-middle \
 		./cmd/tsubasa-tun
-GO_LDFLAGS=	-s -w -X ${GO_MODULE}/version.Version=${DISTVERSION}
+GO_LDFLAGS=	-s -w -X ${GO_MODULE}/version.Version={{VERSION}}
 
 PLIST_FILES=	bin/tsubasa-client bin/tsubasa-middle bin/tsubasa-server \
 		bin/tsubasa-tun

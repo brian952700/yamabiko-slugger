@@ -130,6 +130,9 @@ func startStreamPulse(every time.Duration, done <-chan struct{}, l *link.Link, s
 	return p
 }
 
+// heardAt is when the peer was last heard from (tunHub.reclaim).
+func (p *streamPulse) heardAt() time.Time { return time.Unix(0, p.lastRX.Load()) }
+
 // heard notes a message that decoded, and whether the peer sends keepalives.
 func (p *streamPulse) heard(evs []link.Event) {
 	p.lastRX.Store(time.Now().UnixNano())
@@ -425,7 +428,7 @@ func (s *StreamServer) serveHub(sc *streamconn.Conn, l *link.Link, key *serverKe
 	var innerAddrs []netip.Addr
 	defer func() {
 		for _, ip := range innerAddrs {
-			s.hub.unregister(ip, sc)
+			s.hub.unregister(ip, pulse)
 		}
 	}()
 	buf := make([]byte, maxDatagram)
@@ -445,6 +448,11 @@ func (s *StreamServer) serveHub(sc *streamconn.Conn, l *link.Link, key *serverKe
 					_ = sc.WriteMsg(w)
 				}
 			}
+			if ev.Type == link.EventKeepalive {
+				for _, ip := range innerAddrs { // as a session over UDP does (relay.go)
+					s.hub.reclaim(ip, pulse, deliver, time.Now().Add(-s.cfg.failover()/2))
+				}
+			}
 			if ev.Type != link.EventData {
 				continue
 			}
@@ -454,9 +462,9 @@ func (s *StreamServer) serveHub(sc *streamconn.Conn, l *link.Link, key *serverKe
 			if src, _, ok := innerIPs(ev.Data); ok &&
 				!hasAddr(innerAddrs, src) && len(innerAddrs) < maxInnerAddrs {
 				innerAddrs = append(innerAddrs, src)
-				s.hub.register(src, sc, deliver)
+				s.hub.register(src, pulse, deliver)
 			}
-			_ = s.hub.writeToDevice(ev.Data)
+			_ = s.hub.fromClient(pulse, ev.Data, s.cfg.ClientToClient, s.cfg.logf)
 		}
 	}
 }

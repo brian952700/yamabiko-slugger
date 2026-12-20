@@ -12,7 +12,6 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
-	"strings"
 
 	"golang.org/x/sys/unix"
 )
@@ -35,7 +34,11 @@ func SetupTun(name, addr string, mtu int) error {
 	if err := validateMTU(mtu); err != nil {
 		return err
 	}
-	p, err := netip.ParsePrefix(strings.TrimSpace(addr))
+	addr, v6, err := tunAddrs4(addr)
+	if err != nil {
+		return err
+	}
+	p, err := netip.ParsePrefix(addr)
 	if err != nil {
 		return fmt.Errorf("netcfg: tun-addr %q: %w", addr, err)
 	}
@@ -51,11 +54,18 @@ func SetupTun(name, addr string, mtu int) error {
 	// route for IPv6 cannot name it ("network is unreachable"): SinkIPv6
 	// makes one. Where the system has IPv6 off, there is nothing to sink.
 	_, _ = run("ifconfig", name, "inet6", "fe80::1%"+name, "prefixlen", "64")
-	if p.Bits() == 32 {
-		return nil
+	if v6.IsValid() {
+		if _, err := run("ifconfig", bsdTun6Args(name, v6)...); err != nil {
+			return err
+		}
 	}
-	if err := ribWrite(routeSpec{prefix: p.Masked().String(), iface: name}, false); err != nil && !errors.Is(err, unix.EEXIST) {
-		return err
+	for _, net := range []netip.Prefix{p, v6} {
+		if !net.IsValid() || net.Bits() == net.Addr().BitLen() {
+			continue
+		}
+		if err := ribWrite(routeSpec{prefix: net.Masked().String(), iface: name}, false); err != nil && !errors.Is(err, unix.EEXIST) {
+			return err
+		}
 	}
 	return nil
 }

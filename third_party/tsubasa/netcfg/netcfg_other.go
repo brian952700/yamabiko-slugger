@@ -23,6 +23,7 @@ func SetupSplitRoutes([]string, string, []*net.UDPAddr) (func(), error) {
 func SinkIPv6(string) (func(), error)               { return nil, errUnsupported }
 func SetupDNS(string, []netip.Addr) (func(), error) { return nil, errUnsupported }
 func NewHostRoutes(string) (*HostRoutes, error)     { return nil, errUnsupported }
+func NewRangeRoutes(string) (*RangeRoutes, error)   { return nil, errUnsupported }
 
 // SetupLANGateway is Linux's alone for now.
 func SetupLANGateway([]string, string, netip.Addr) (func(), error) {

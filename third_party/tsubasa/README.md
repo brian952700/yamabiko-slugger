@@ -130,7 +130,8 @@ sudo tools/lossbench/lossbench.sh ./tsubasa-tun ./yamabiko
 - **Is a full VPN.** `tsubasa-tun` carries all IP traffic on Linux, Windows
   and FreeBSD, and as a client on macOS; it can make the server an internet
   gateway, and serves up to 64 clients, each with a password and addresses
-  of its own.
+  of its own, who reach each other where the server says so
+  (`-client-to-client`).
 - **Carries TCP as streams instead of packets** (`-streams` on the VPN
   server). TCP inside a tunnel puts one retransmitting layer on top of
   another. With streams, a connection ends at the client, crosses the tunnel
@@ -147,9 +148,11 @@ sudo tools/lossbench/lossbench.sh ./tsubasa-tun ./yamabiko
 - **Encrypts everything.** X25519 with the password mixed in through Argon2id,
   AES-256-GCM, and then ML-KEM-768, a key exchange designed to resist quantum
   computers. All of it from the Go standard library and golang.org/x/crypto.
-- **Can leave no fixed bytes** in any packet (`-obfs`), or **look like a
-  browser's HTTP/3 connection** to a site you name (`-look quic`): to a
-  prober, the server is that site.
+- **Can leave no fixed bytes** in any packet (`-obfs`), or **open as Chrome
+  does** (`-look quic`): over UDP as an HTTP/3 connection to a site you name,
+  its first flight Chrome 158's QUIC Initial as captured, and under TCP
+  headers with Chrome's TLS ClientHello. To a prober, the server is that
+  site.
 - **Can pace itself on delay** (`-cc`): experimental, and off by default.
 
 ## Quick start
@@ -248,7 +251,11 @@ builds release archives.
 - **Obfuscation removes fixed bytes; it does not imitate any protocol.** The
   QUIC look imitates how a browser's connection opens and the form of its
   packets, not how a browser behaves afterwards.
-- **`tsubasa-tun` routes IPv4 only**, on Linux, Windows, FreeBSD and macOS. Sending
+- **`tsubasa-tun` routes IPv4**, on Linux, Windows, FreeBSD and macOS. IPv6
+  beside it has run on Linux, FreeBSD and Windows; on macOS its address and
+  routes have passed their test on a Mac. yamabiko refuses IPv6 while its
+  tunnel is up, or carries it where its config says so (run on Linux and
+  FreeBSD). Sending
   under TCP headers needs Linux and root. Pacing (`-cc`) is experimental.
 - **The adapter on macOS is new.** Its device and its routes are tested on a
   Mac as root, and yamabiko's adapter mode has run there end to end;

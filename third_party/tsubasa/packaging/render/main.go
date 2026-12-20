@@ -24,6 +24,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -33,12 +34,32 @@ const repo = "https://github.com/AFK-in-RL/"
 var (
 	archive     = regexp.MustCompile(`^(tsubasa|yamabiko)-(.+)-([a-z0-9]+)-([a-z0-9]+)\.(tar\.gz|zip)$`)
 	placeholder = regexp.MustCompile(`\{\{([A-Za-z0-9_:\-]+)\}\}`)
+	// A version from 300.01 on: the generation and the build (version).
+	numbered = regexp.MustCompile(`^([1-9][0-9]{2,})\.([0-9]{2,})$`)
 )
+
+// goVersion is the version as Go's modules have it, without the v: 300.01 is
+// 1.300.1 there. A module's version is three numbers with no zero in front,
+// and its first says which module it is, so the release has that tag too,
+// beside v300.01, which Go takes for no version. An older version is its own.
+func goVersion(v string) string {
+	m := numbered.FindStringSubmatch(v)
+	if m == nil {
+		return v
+	}
+	build, _ := strconv.Atoi(m[2])
+	return "1." + m[1] + "." + strconv.Itoa(build)
+}
 
 // chocoVersion is the version as Chocolatey's community repository takes it:
 // a pre-release label there begins with a letter and has no dots (rc.2 ->
 // rc2, rc.2.1 -> rc2-1), and such labels still sort in order.
 func chocoVersion(v string) string {
+	if m := numbered.FindStringSubmatch(v); m != nil {
+		// NuGet reads 300.01 as 300.1 and names the package's file by that.
+		build, _ := strconv.Atoi(m[2])
+		return m[1] + "." + strconv.Itoa(build)
+	}
 	core, pre, _ := strings.Cut(v, "-")
 	if pre == "" {
 		return v
@@ -61,6 +82,7 @@ func render(w io.Writer, templates, version, dist, out, srcSHA, date string) err
 	fill := map[string]string{
 		"VERSION":        version,
 		"VERSION_CHOCO":  chocoVersion(version),
+		"VERSION_GO":     goVersion(version),
 		"VERSION_TERMUX": strings.Replace(version, "-", "~", 1),
 		"DATE":           date,
 	}

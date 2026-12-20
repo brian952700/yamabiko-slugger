@@ -15,7 +15,7 @@ import (
 // peer measures by) are not here, so they draw no warning.
 var (
 	clientOnlyFlags = []string{"server", "calibrate", "pmtu", "paths", "keepalive", "hop", "metrics", "routes", "look-name", "via", "via-password"}
-	serverOnlyFlags = []string{"listen", "streams", "tail-repair", "gateway", "multi", "tcp-listen", "tcp-cert", "tcp-key", "tcp-masquerade", "idle", "look-site", "carry-listen", "carry-password", "max-rate"}
+	serverOnlyFlags = []string{"listen", "streams", "tail-repair", "gateway", "multi", "tcp-listen", "tcp-cert", "tcp-key", "tcp-masquerade", "idle", "look-site", "carry-listen", "carry-password", "max-rate", "client-to-client"}
 )
 
 // wrongModeFlags lists a warning for each flag set (on the command line or by

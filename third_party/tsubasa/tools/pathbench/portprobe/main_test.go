@@ -101,9 +101,8 @@ func TestTheEchoAnswersOnlyItsToken(t *testing.T) {
 		t.Fatal(err)
 	}
 	port := l.LocalAddr().(*net.UDPAddr).Port
-	l.Close()
 	done := make(chan error, 1)
-	go func() { done <- echo(port, []byte("mine"), 1500*time.Millisecond) }()
+	go func() { done <- echo(l, []byte("mine"), 1500*time.Millisecond) }()
 	c, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port})
 	if err != nil {
 		t.Fatal(err)

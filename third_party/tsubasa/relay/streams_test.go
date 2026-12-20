@@ -584,9 +584,20 @@ func TestStreamTargetsRefuseTheServersOwnAddresses(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ln.Close()
-	if c, err := dialStreamTarget(context.Background(), ln.Addr().String()); err == nil {
+	if c, err := (&Server{}).dialTarget("tcp")(context.Background(), ln.Addr().String()); err == nil {
 		c.Close()
 		t.Fatal("the default dialer connected to the server's loopback")
+	}
+	// A dialer the server is given is asked in its place, for what was asked.
+	theirs := errors.New("the answer of the dialer given")
+	given := &Server{cfg: Config{Dial: func(_ context.Context, network, addr string) (net.Conn, error) {
+		if network != "udp" || addr != "192.0.2.80:53" {
+			return nil, fmt.Errorf("asked for %s %s", network, addr)
+		}
+		return nil, theirs
+	}}}
+	if c, err := given.dialTarget("udp")(context.Background(), "192.0.2.80:53"); err != theirs {
+		t.Fatalf("a server given a dialer: %v, %v; want that dialer's answer", c, err)
 	}
 }
 

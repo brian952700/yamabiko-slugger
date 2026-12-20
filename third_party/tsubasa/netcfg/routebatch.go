@@ -28,8 +28,49 @@ func requiredServerPins(cidrs []string, servers []*net.UDPAddr) ([]string, error
 	if err != nil {
 		return nil, err
 	}
+	return pinsFor(cidrs, servers4)
+}
+
+// routesOfBothFamilies sends cidrs into tun, each family by itself: its
+// networks, and the servers of that family they cover kept on the way out4
+// or out6 gives. keep, when set, has the last word on which servers need a
+// route of their own.
+func routesOfBothFamilies(cidrs []string, servers []*net.UDPAddr, tun string, out4, out6 func() (gw, iface string, err error), keep func([]string) []string) ([]routeSpec, error) {
+	cidrs4, cidrs6, err := splitCIDRs(cidrs)
+	if err != nil {
+		return nil, err
+	}
+	servers4, servers6, err := serverPrefixes(servers)
+	if err != nil {
+		return nil, err
+	}
+	var routes []routeSpec
+	for _, f := range []struct {
+		cidrs, servers []string
+		out            func() (gw, iface string, err error)
+	}{{cidrs4, servers4, out4}, {cidrs6, servers6, out6}} {
+		pins, err := pinsFor(f.cidrs, f.servers)
+		if err != nil {
+			return nil, err
+		}
+		if keep != nil {
+			pins = keep(pins)
+		}
+		var gw, wan string
+		if len(pins) > 0 {
+			if gw, wan, err = f.out(); err != nil {
+				return nil, fmt.Errorf("tunnel routes need a default route to pin server IPs: %w", err)
+			}
+		}
+		routes = append(routes, tunnelRouteSpecs(f.cidrs, pins, tun, wan, gw)...)
+	}
+	return routes, nil
+}
+
+// pinsFor are those of servers (host routes) that one of cidrs covers.
+func pinsFor(cidrs, servers []string) ([]string, error) {
 	var out []string
-	for _, server := range servers4 {
+	for _, server := range servers {
 		ip := netip.MustParsePrefix(server).Addr()
 		for _, cidr := range cidrs {
 			p, err := netip.ParsePrefix(cidr)
@@ -58,6 +99,8 @@ func tunnelRouteSpecs(cidrs, pins []string, tun, wan, gateway string) []routeSpe
 		} // the tunnel endpoint itself must stay direct
 		if p == "0.0.0.0/0" {
 			out = append(out, routeSpec{"0.0.0.0/1", tun, ""}, routeSpec{"128.0.0.0/1", tun, ""})
+		} else if p == "::/0" {
+			out = append(out, routeSpec{"::/1", tun, ""}, routeSpec{"8000::/1", tun, ""})
 		} else {
 			out = append(out, routeSpec{p, tun, ""})
 		}

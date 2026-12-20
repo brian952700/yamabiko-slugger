@@ -230,7 +230,7 @@ func (s *Server) serveStream(ctx context.Context, str *rstream.Stream) {
 	dctx, cancel := context.WithTimeout(ctx, streamDialTimeout)
 	dial := s.streamDial
 	if dial == nil {
-		dial = dialStreamTarget
+		dial = s.dialTarget("tcp")
 	}
 	conn, err := dial(dctx, str.Addr())
 	cancel()
@@ -259,7 +259,7 @@ func (s *Server) serveUDP(ctx context.Context, str *rstream.Stream, target strin
 	dctx, cancel := context.WithTimeout(ctx, streamDialTimeout)
 	dial := s.udpDial
 	if dial == nil {
-		dial = dialUDPTarget
+		dial = s.dialTarget("udp")
 	}
 	conn, err := dial(dctx, target)
 	cancel()
@@ -316,20 +316,25 @@ func (s *Server) serveUDP(ctx context.Context, str *rstream.Stream, target strin
 	<-done
 }
 
-// dialUDPTarget is dialStreamTarget for UDP: the server's own loopback,
-// link-local and unspecified addresses are refused here too.
-func dialUDPTarget(ctx context.Context, addr string) (net.Conn, error) {
-	d := net.Dialer{Timeout: streamDialTimeout, Control: refuseLocalTarget}
-	return d.DialContext(ctx, "udp", addr)
-}
-
-// dialStreamTarget connects where a stream asks to go, resolving names here at
-// the server. It will not connect to the server's own loopback, link-local or
+// dialTarget connects where a stream asks to go, resolving names here at the
+// server. It will not connect to the server's own loopback, link-local or
 // unspecified addresses: a stream is someone else's request, and those are the
-// server's private business.
-func dialStreamTarget(ctx context.Context, addr string) (net.Conn, error) {
-	d := net.Dialer{Timeout: streamDialTimeout, Control: refuseLocalTarget}
-	return d.DialContext(ctx, "tcp", addr)
+// server's private business. Nor, unless clients are to reach each other, to
+// an inner address a client holds.
+func (s *Server) dialTarget(network string) func(context.Context, string) (net.Conn, error) {
+	if dial := s.cfg.Dial; dial != nil {
+		return func(ctx context.Context, addr string) (net.Conn, error) { return dial(ctx, network, addr) }
+	}
+	d := net.Dialer{Timeout: streamDialTimeout, Control: func(n, address string, c syscall.RawConn) error {
+		if err := refuseLocalTarget(n, address, c); err != nil {
+			return err
+		}
+		if ap, err := netip.ParseAddrPort(address); err == nil && s.hub != nil && !s.cfg.ClientToClient && s.hub.holds(ap.Addr().Unmap()) {
+			return fmt.Errorf("refusing a stream to %v, a client's address: -client-to-client lets it through", ap.Addr())
+		}
+		return nil
+	}}
+	return func(ctx context.Context, addr string) (net.Conn, error) { return d.DialContext(ctx, network, addr) }
 }
 
 func refuseLocalTarget(_, address string, _ syscall.RawConn) error {

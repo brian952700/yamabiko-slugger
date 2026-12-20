@@ -17,10 +17,50 @@ func TestAPreReleaseLabelLosesItsDotsForChocolatey(t *testing.T) {
 		"1.0.0-beta":     "1.0.0-beta",
 		"1.0.0-rc.x.3":   "1.0.0-rc-x-3",
 		"1.0.0-rc.2.5.1": "1.0.0-rc2-5-1",
+		"300.01":         "300.1", // as NuGet reads it
+		"300.17":         "300.17",
+		"310.100":        "310.100",
 	} {
 		if got := chocoVersion(v); got != want {
 			t.Errorf("%s: got %s, want %s", v, got, want)
 		}
+	}
+}
+
+// A version of two numbers has a second form, the one Go's modules take.
+func TestAVersionAsGoHasIt(t *testing.T) {
+	for v, want := range map[string]string{
+		"300.01":        "1.300.1",
+		"300.17":        "1.300.17",
+		"310.04":        "1.310.4",
+		"300.100":       "1.300.100",
+		"1.0.0-rc.3":    "1.0.0-rc.3", // before 300.01: its own
+		"1.0.0":         "1.0.0",
+		"300.1":         "300.1", // not a version of ours: the build has two digits
+		"30.01":         "30.01",
+		"300.01-rc.1":   "300.01-rc.1",
+		"0300.01":       "0300.01",
+		"300.01.2":      "300.01.2",
+		"three.01":      "three.01",
+		"300.01\n1.0.0": "300.01\n1.0.0",
+	} {
+		if got := goVersion(v); got != want {
+			t.Errorf("%q: got %q, want %q", v, got, want)
+		}
+	}
+	dir := t.TempDir()
+	tmpl, dist, out := filepath.Join(dir, "packaging"), filepath.Join(dir, "dist"), filepath.Join(dir, "out")
+	write(t, filepath.Join(dist, "SHA256SUMS-300.01"), "aa11  tsubasa-300.01-linux-amd64.tar.gz\nbb22 *tsubasa-300.01-windows-amd64.zip\ncc33  tsubasa-300.02-linux-amd64.tar.gz\n")
+	write(t, filepath.Join(tmpl, "tsubasa", "pkg.txt"), "v={{VERSION}} go={{VERSION_GO}} c={{VERSION_CHOCO}} t={{VERSION_TERMUX}}\n{{URL:tsubasa-windows-amd64}} {{SHA256:tsubasa-linux-amd64}}\n")
+	var said strings.Builder
+	if err := render(&said, tmpl, "300.01", dist, out, "", "2027-01-01"); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := os.ReadFile(filepath.Join(out, "tsubasa", "pkg.txt"))
+	want := "v=300.01 go=1.300.1 c=300.1 t=300.01\n" +
+		"https://github.com/AFK-in-RL/tsubasa/releases/download/v300.01/tsubasa-300.01-windows-amd64.zip aa11\n"
+	if string(got) != want {
+		t.Errorf("the file:\n%s\nwant:\n%s", got, want)
 	}
 }
 

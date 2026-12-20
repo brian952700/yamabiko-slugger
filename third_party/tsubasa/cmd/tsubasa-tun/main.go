@@ -53,7 +53,7 @@ func main() {
 	listen := flag.String("listen", ":15300", "server: address to listen on. HOST:FIRST-LAST listens on a range of ports (64 at most) as one: a client of this build then tries flows to any of them over UDP and keeps, for each way, the ones that lose least, and makes a new session on one that answers when its port stops answering (fake-TCP too)")
 	server := flag.String("server", "", "client: tsubasa-tun server address(es), comma-separated for failover")
 	ifname := flag.String("tun", "tsub0", "TUN interface name")
-	tunAddr := flag.String("tun-addr", "", "TUN interface address in CIDR, e.g. 10.9.0.2/24 (required)")
+	tunAddr := flag.String("tun-addr", "", "TUN interface address in CIDR, e.g. 10.9.0.2/24 (required). An IPv6 one may follow a comma, and the tunnel then carries IPv6 too: 10.9.0.2/24,fd09::2/64, a network of the same kind at both ends (run on Linux, FreeBSD and Windows; on macOS the address and routes passed their test on a Mac)")
 	tunMTU := flag.Int("tun-mtu", 1380, "TUN interface MTU (keep below the wire MTU minus tsubasa overhead)")
 	window := flag.String("window", "auto", "drop window as IPv4 total length LO-HI; 'auto' discovers it")
 	calibrate := flag.Bool("calibrate", true, "client: self-calibrate the drop window + path MTU")
@@ -88,6 +88,7 @@ func main() {
 	multi := flag.Bool("multi", false, "server: serve many clients over one TUN, demuxed by inner address (each client needs a distinct tun-addr)")
 	peersPath := flag.String("peers", "", "server: file giving each client a password of its own and the inner addresses it may use (one [name] section each: password, ips); implies -multi. Without it every client shares the one password, and any of them can take over another's inner address. With it, the shared password may be left out, and then only the listed clients are served")
 	tcpListen := flag.String("tcp-listen", "", "server: also accept the TCP/TLS stream transport here (e.g. :443) — the UDP-blocked fallback, sharing one TUN (implies multi)")
+	clientToClient := flag.Bool("client-to-client", false, "server: clients reach each other through the server: a packet from one for another's inner address is handed to that client here, on any system and without -gateway. Off, such a packet is dropped and a stream to another client's address refused (implies -multi)")
 	carryListen := flag.String("carry-listen", "", "server: also take clients that come through a chain of relays which carries their sessions (a client's -via). The chain's last hop comes here as to a tsubasa-server, under -carry-password, and a client that came through it is a client like the others, under its own password (implies -multi). HOST:FIRST-LAST listens on a range of ports")
 	carryPassword := flag.String("carry-password", "", "server: the password of the chain's last hop (prefer TSUBASA_CARRY_PASSWORD). The chain's, and none of the server's own: a relay that held one of those could answer the server's clients in its place")
 	via := flag.String("via", "", "client: reach the server through a chain of relays that carries the session: the address(es) of the chain's first relay, comma-separated for failover, in place of -server. The session is with the server at the chain's end (its -carry-listen), under -password, and no relay reads it or passes for the client. What is set for the wire (-fec, -obfs, -look, -transport, -paths, -window, -cc) is then for the hop to the first relay, under -via-password")
@@ -95,7 +96,7 @@ func main() {
 	tcpCert := flag.String("tcp-cert", "", "server: PEM certificate for the TCP listener (with -tcp-key enables TLS; omit for plain TCP)")
 	tcpKey := flag.String("tcp-key", "", "server: PEM private key for the TCP listener")
 	tcpMasquerade := flag.String("tcp-masquerade", "", "server: reverse-proxy non-tsubasa TCP/TLS probes to this URL (e.g. https://news.ycombinator.com/)")
-	routes := flag.String("routes", "", "client: route these CIDRs through the tunnel, comma-separated (auto-reverted; '0.0.0.0/0' = full tunnel, pins the server IPs via the old gateway first)")
+	routes := flag.String("routes", "", "client: route these CIDRs through the tunnel, comma-separated (auto-reverted; '0.0.0.0/0' = full tunnel, pins the server IPs via the old gateway first; IPv6 ones too, '::/0' for all of it)")
 	password := flag.String("password", "", "PSK password (prefer TSUBASA_PASSWORD env)")
 	verbose := flag.Bool("v", false, "verbose logging")
 	showVersion := flag.Bool("version", false, "print the version and the wire protocol it speaks, and exit")
@@ -142,6 +143,9 @@ func main() {
 		}
 		peers, *multi = loaded, true
 	}
+	if *clientToClient {
+		*multi = true // clients that reach each other are several
+	}
 	pw, err := relay.Password(*password)
 	if err != nil && len(peers) == 0 { // a server with peers may do without the shared password
 		log.Fatalf("tsubasa-tun: %v", err)
@@ -172,6 +176,7 @@ func main() {
 		cfg.LookName = *lookName
 	} else {
 		cfg.Streams = *streams
+		cfg.ClientToClient = *clientToClient
 		cfg.NoTailRepair = !*tailRepair
 		cfg.LookTarget = *lookSite
 		cfg.TCPMasquerade = *tcpMasquerade
@@ -247,11 +252,10 @@ func main() {
 		log.Fatalf("tsubasa-tun: configure %s: %v", dev.Name(), err)
 	}
 	log.Printf("tsubasa-tun: %s up, addr %s mtu %d", dev.Name(), *tunAddr, *tunMTU)
-	_, ipnet, err := net.ParseCIDR(*tunAddr)
+	tunSubnet, err := netcfg.TunSubnets(*tunAddr)
 	if err != nil {
 		log.Fatalf("tsubasa-tun: -tun-addr %q: %v", *tunAddr, err)
 	}
-	tunSubnet := ipnet.String()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -362,6 +366,9 @@ func runTunServer(ctx context.Context, dev *tun.Device, cfg relay.Config, opts t
 			return fmt.Errorf("gateway setup: %w", err)
 		}
 		defer revert() // runs before main reports any later listener/runtime error
+	}
+	if !cfg.ClientToClient && (opts.multi || opts.tcpListen != "" || opts.transport == "auto") {
+		log.Print("tsubasa-tun: clients of this server are kept apart; -client-to-client lets them reach each other")
 	}
 	if opts.tcpListen != "" {
 		udpConn, err := relay.ListenPorts(opts.listen, false)

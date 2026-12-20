@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Yamabiko / Tsubasa 自建节点一键部署脚本 (v1.3.1-yamabiko / 纯净原版 rc.3 rebuilt + 双栈 TLS)
+# Yamabiko / Tsubasa 自建节点一键部署脚本 (v300.04-yamabiko / 纯净原版 300.04 + 双栈 TLS)
 #
 # 功能特性:
-#   - 严格基于上游 AFK-in-RL/tsubasa 1.0.0-rc.3 重建版（含 a17fa40 测速防窗口耗尽修复），零改动协议栈/BBR/多路径/条带流核心，仅附加 QUIC/DTLS 混淆与 TCP/TLS 伪装兼容层
+#   - 严格基于上游 AFK-in-RL/tsubasa v300.04 正式版（含 AVX2 FEC 1.4-1.9x 加速、resume/bbr/link 内核修复与 a17fa40 测速防窗口耗尽修复），零改动协议栈核心，仅附加 QUIC/DTLS 混淆与 TCP/TLS 伪装兼容层
 #   - 开启 -streams (rc.3 条带流 BBR + Stripe-FEC + TALLY/SEEN)、-multi (多设备)、-fec (AVX2/GFNI/NEON HARQ)、-obfs (QUIC 混淆)
 #   - 自动配置持久化 nftables IPv4/IPv6 双栈 UDP 端口跳跃 (默认 15000-15999 -> :15300)
 #   - 默认自动生成自签 ECDSA P-256 证书 (/etc/tsubasa/tls/server.{crt,key})，开箱即用 UDP + TCP/TLS 双栈回落 + HTTP 伪装
@@ -29,8 +29,8 @@ set -euo pipefail
 
 # ---------- 默认参数 ----------
 TSUBASA_REPO="https://github.com/AFK-in-RL/tsubasa.git"
-TSUBASA_REF="main"
-BUILD_VERSION="1.3.1-yamabiko"
+TSUBASA_REF="v300.04"
+BUILD_VERSION="300.04-yamabiko"
 FALLBACK_GO_VER="go1.27.5"
 
 BIN_PATH="/usr/local/bin/tsubasa-tun"
@@ -360,7 +360,7 @@ build_or_install_binary() {
     req_go="$(awk '/^go[[:space:]]+[0-9]/ {print $2; exit}' "${BUILD_TMP_DIR}/src/go.mod" || echo "1.27.3")"
     ensure_go "${req_go}"
 
-    info "应用 Yamabiko 1.3.1 兼容补丁（仅 QUIC/DTLS 混淆 + TCP/TLS 伪装 + GOMEMLIMIT 缓冲，协议栈 100% 原版 rc.3）..."
+    info "应用 Yamabiko ${BUILD_VERSION} 兼容补丁（仅 QUIC/DTLS 混淆 + TCP/TLS 伪装 + GOMEMLIMIT 缓冲，协议栈 100% 原版 v300.04）..."
     python3 - "${BUILD_TMP_DIR}/src" <<'PY'
 import sys
 from pathlib import Path
@@ -376,11 +376,6 @@ def patch(rel, replacements):
     p.write_text(s)
 
 (root / "relay/masquerade.go").write_text('// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0\n\npackage relay\n\nimport (\n\t"context"\n\t"io"\n\t"log"\n\t"net"\n\t"net/http"\n\t"net/http/httputil"\n\t"net/url"\n\t"sync"\n\t"time"\n)\n\n// prefixConn replays pre-read bytes before reading from the underlying net.Conn,\n// and signals done when closed so a single-connection HTTP server exits cleanly.\ntype prefixConn struct {\n\tnet.Conn\n\tpre  []byte\n\tdone chan struct{}\n\tonce sync.Once\n}\n\nfunc (c *prefixConn) Read(p []byte) (int, error) {\n\tif len(c.pre) > 0 {\n\t\tn := copy(p, c.pre)\n\t\tc.pre = c.pre[n:]\n\t\treturn n, nil\n\t}\n\treturn c.Conn.Read(p)\n}\n\nfunc (c *prefixConn) Close() error {\n\tc.once.Do(func() { close(c.done) })\n\treturn c.Conn.Close()\n}\n\n// singleConnListener yields one net.Conn to http.Server.Serve and then blocks\n// until that connection closes (or ctx cancels), so Serve stays alive for the\n// full lifetime of the proxied HTTP/1.1 connection.\ntype singleConnListener struct {\n\tmu   sync.Mutex\n\tconn net.Conn\n\tdone <-chan struct{}\n\tctx  context.Context\n\taddr net.Addr\n}\n\nfunc (l *singleConnListener) Accept() (net.Conn, error) {\n\tl.mu.Lock()\n\tc := l.conn\n\tl.conn = nil\n\tl.mu.Unlock()\n\tif c != nil {\n\t\treturn c, nil\n\t}\n\tselect {\n\tcase <-l.done:\n\tcase <-l.ctx.Done():\n\t}\n\treturn nil, net.ErrClosed\n}\n\nfunc (l *singleConnListener) Close() error   { return nil }\nfunc (l *singleConnListener) Addr() net.Addr { return l.addr }\n\nvar (\n\tmasqCacheMu sync.Mutex\n\tmasqProxies = make(map[string]*httputil.ReverseProxy)\n)\n\nfunc getMasqueradeProxy(rawURL string) *httputil.ReverseProxy {\n\tmasqCacheMu.Lock()\n\tdefer masqCacheMu.Unlock()\n\tif p, ok := masqProxies[rawURL]; ok {\n\t\treturn p\n\t}\n\ttarget, err := url.Parse(rawURL)\n\tif err != nil || target.Scheme == "" || target.Host == "" {\n\t\treturn nil\n\t}\n\trp := &httputil.ReverseProxy{\n\t\tRewrite: func(pr *httputil.ProxyRequest) {\n\t\t\tpr.SetURL(target)\n\t\t\tpr.Out.Host = target.Host\n\t\t},\n\t\tTransport: &http.Transport{\n\t\t\tProxy:                 http.ProxyFromEnvironment,\n\t\t\tDialContext:           (&net.Dialer{Timeout: 8 * time.Second, KeepAlive: 30 * time.Second}).DialContext,\n\t\t\tTLSHandshakeTimeout:   8 * time.Second,\n\t\t\tResponseHeaderTimeout: 10 * time.Second,\n\t\t\tMaxIdleConns:          16,\n\t\t\tIdleConnTimeout:       30 * time.Second,\n\t\t},\n\t\tErrorLog: log.New(io.Discard, "", 0),\n\t}\n\tmasqProxies[rawURL] = rp\n\treturn rp\n}\n\n// serveMasquerade hands a non-tsubasa TCP/TLS connection (with its already-read\n// prefix bytes) to an HTTP/1.1 reverse proxy targeting s.cfg.TCPMasquerade.\nfunc (s *StreamServer) serveMasquerade(ctx context.Context, conn net.Conn, pre []byte) {\n\tproxy := getMasqueradeProxy(s.cfg.TCPMasquerade)\n\tif proxy == nil {\n\t\treturn\n\t}\n\t_ = conn.SetDeadline(time.Time{})\n\tdone := make(chan struct{})\n\tpc := &prefixConn{Conn: conn, pre: pre, done: done}\n\tln := &singleConnListener{conn: pc, done: done, ctx: ctx, addr: conn.LocalAddr()}\n\tsrv := &http.Server{\n\t\tHandler:           proxy,\n\t\tReadHeaderTimeout: 10 * time.Second,\n\t\tIdleTimeout:       15 * time.Second,\n\t\tErrorLog:          log.New(io.Discard, "", 0),\n\t}\n\t_ = srv.Serve(ln)\n}\n')
-
-patch('version/version.go', [
-    ('// settle on in the handshake (crypto.Version): releases that speak the same one\n// work together whatever their own numbers.\nvar Version = "1.0.0-rc.3"\n\n// String is the line a command prints for -version. Its last item is what does\n',
-     '// settle on in the handshake (crypto.Version): releases that speak the same one\n// work together whatever their own numbers.\nvar Version = "1.3.1-yamabiko"\n\n// String is the line a command prints for -version. Its last item is what does\n'),
-])
 
 patch('internal/obfs/obfs.go', [
     ('\tModePlain Mode = iota // random prefix: the whole datagram uniformly random\n\tModeTLS               // a TLS application-data record header\n)\n\n',
@@ -435,8 +430,8 @@ patch('cmd/tsubasa-tun/main.go', [
      '\t"os"\n\t"os/signal"\n\t"runtime/debug"\n\t"strings"\n\t"syscall"\n'),
     ('\tlookName := flag.String("look-name", "", "client: "+"with -look quic: the server name the handshake asks for, the name of the site the server\'s -look-site is")\n\tlookSite := flag.String("look-site", "", "server: "+"with -look quic: the real site, host:port (UDP, as for HTTP/3), that flights which are not handshakes of this build are carried to, so that whoever probes the port talks to that site; it is sent at most three times what it sent. Over fake-TCP the same host:port over TCP, where a stranger\'s connection, its SYN not a client\'s, is carried. Empty: such flights get no answer, and a stranger\'s SYN none")\n\tobfsPrefix := flag.String("obfs-prefix", "none", "obfs prefix for this node\'s egress: none|tls (the peer decodes either, so it need NOT match)")\n\tpaths := flag.Int("paths", 1, "client: sockets to open to the server, each a path of the one session with a source port of its own. Routers send different source ports over different links, which lose differently: each end measures every path and sends on those that lose least. 1 = one path. UDP transport only")\n\treorder := flag.Bool("reorder", true, "resequence the received inner stream so path reordering doesn\'t make the inner TCP false-retransmit (each end, for what it receives; in-order traffic is unaffected)")\n',
      '\tlookName := flag.String("look-name", "", "client: "+"with -look quic: the server name the handshake asks for, the name of the site the server\'s -look-site is")\n\tlookSite := flag.String("look-site", "", "server: "+"with -look quic: the real site, host:port (UDP, as for HTTP/3), that flights which are not handshakes of this build are carried to, so that whoever probes the port talks to that site; it is sent at most three times what it sent. Over fake-TCP the same host:port over TCP, where a stranger\'s connection, its SYN not a client\'s, is carried. Empty: such flights get no answer, and a stranger\'s SYN none")\n\tobfsPrefix := flag.String("obfs-prefix", "none", "obfs prefix for this node\'s egress: none|tls|quic|dtls (the peer decodes any, so it need NOT match)")\n\tpaths := flag.Int("paths", 1, "client: sockets to open to the server, each a path of the one session with a source port of its own. Routers send different source ports over different links, which lose differently: each end measures every path and sends on those that lose least. 1 = one path. UDP transport only")\n\treorder := flag.Bool("reorder", true, "resequence the received inner stream so path reordering doesn\'t make the inner TCP false-retransmit (each end, for what it receives; in-order traffic is unaffected)")\n'),
-    ('\ttcpCert := flag.String("tcp-cert", "", "server: PEM certificate for the TCP listener (with -tcp-key enables TLS; omit for plain TCP)")\n\ttcpKey := flag.String("tcp-key", "", "server: PEM private key for the TCP listener")\n\troutes := flag.String("routes", "", "client: route these CIDRs through the tunnel, comma-separated (auto-reverted; \'0.0.0.0/0\' = full tunnel, pins the server IPs via the old gateway first)")\n\tpassword := flag.String("password", "", "PSK password (prefer TSUBASA_PASSWORD env)")\n',
-     '\ttcpCert := flag.String("tcp-cert", "", "server: PEM certificate for the TCP listener (with -tcp-key enables TLS; omit for plain TCP)")\n\ttcpKey := flag.String("tcp-key", "", "server: PEM private key for the TCP listener")\n\ttcpMasquerade := flag.String("tcp-masquerade", "", "server: reverse-proxy non-tsubasa TCP/TLS probes to this URL (e.g. https://news.ycombinator.com/)")\n\troutes := flag.String("routes", "", "client: route these CIDRs through the tunnel, comma-separated (auto-reverted; \'0.0.0.0/0\' = full tunnel, pins the server IPs via the old gateway first)")\n\tpassword := flag.String("password", "", "PSK password (prefer TSUBASA_PASSWORD env)")\n'),
+    ('\ttcpCert := flag.String("tcp-cert", "", "server: PEM certificate for the TCP listener (with -tcp-key enables TLS; omit for plain TCP)")\n\ttcpKey := flag.String("tcp-key", "", "server: PEM private key for the TCP listener")\n\troutes := flag.String("routes", "", "client: route these CIDRs through the tunnel, comma-separated (auto-reverted; \'0.0.0.0/0\' = full tunnel, pins the server IPs via the old gateway first; IPv6 ones too, \'::/0\' for all of it)")\n\tpassword := flag.String("password", "", "PSK password (prefer TSUBASA_PASSWORD env)")\n',
+     '\ttcpCert := flag.String("tcp-cert", "", "server: PEM certificate for the TCP listener (with -tcp-key enables TLS; omit for plain TCP)")\n\ttcpKey := flag.String("tcp-key", "", "server: PEM private key for the TCP listener")\n\ttcpMasquerade := flag.String("tcp-masquerade", "", "server: reverse-proxy non-tsubasa TCP/TLS probes to this URL (e.g. https://news.ycombinator.com/)")\n\troutes := flag.String("routes", "", "client: route these CIDRs through the tunnel, comma-separated (auto-reverted; \'0.0.0.0/0\' = full tunnel, pins the server IPs via the old gateway first; IPv6 ones too, \'::/0\' for all of it)")\n\tpassword := flag.String("password", "", "PSK password (prefer TSUBASA_PASSWORD env)")\n'),
     ('\t\tcfg.NoTailRepair = !*tailRepair\n\t\tcfg.LookTarget = *lookSite\n\t\tif cfg.MaxRate, err = relay.ParseRate(*maxRate); err != nil {\n\t\t\tlog.Fatalf("tsubasa-tun: -max-rate: %v", err)\n',
      '\t\tcfg.NoTailRepair = !*tailRepair\n\t\tcfg.LookTarget = *lookSite\n\t\tcfg.TCPMasquerade = *tcpMasquerade\n\t\tif lim := debug.SetMemoryLimit(-1); lim/32 < (8 << 20) {\n\t\t\tcfg.StreamSendBuffer = int(max(lim/32, 64<<10))\n\t\t}\n\t\tif cfg.MaxRate, err = relay.ParseRate(*maxRate); err != nil {\n\t\t\tlog.Fatalf("tsubasa-tun: -max-rate: %v", err)\n'),
     ('\t\tvar tcpLn net.Listener\n\t\tif opts.tcpCert != "" {\n\t\t\tcertPEM, readErr := os.ReadFile(opts.tcpCert)\n\t\t\tif readErr != nil {\n\t\t\t\treturn fmt.Errorf("read TCP certificate: %w", readErr)\n\t\t\t}\n\t\t\tkeyPEM, readErr := os.ReadFile(opts.tcpKey)\n\t\t\tif readErr != nil {\n\t\t\t\treturn fmt.Errorf("read TCP key: %w", readErr)\n\t\t\t}\n\t\t\ttlsConf, tlsErr := streamconn.ServerTLSConfig(certPEM, keyPEM)\n\t\t\tif tlsErr != nil {\n\t\t\t\treturn fmt.Errorf("TCP TLS: %w", tlsErr)\n',
@@ -446,11 +441,11 @@ patch('cmd/tsubasa-tun/main.go', [
 ])
 
 patch('cmd/tsubasa-tun/modeflags.go', [
-    ('var (\n\tclientOnlyFlags = []string{"server", "calibrate", "pmtu", "paths", "keepalive", "hop", "metrics", "routes", "look-name", "via", "via-password"}\n\tserverOnlyFlags = []string{"listen", "streams", "tail-repair", "gateway", "multi", "tcp-listen", "tcp-cert", "tcp-key", "idle", "look-site", "carry-listen", "carry-password", "max-rate"}\n)\n\n',
-     'var (\n\tclientOnlyFlags = []string{"server", "calibrate", "pmtu", "paths", "keepalive", "hop", "metrics", "routes", "look-name", "via", "via-password"}\n\tserverOnlyFlags = []string{"listen", "streams", "tail-repair", "gateway", "multi", "tcp-listen", "tcp-cert", "tcp-key", "tcp-masquerade", "idle", "look-site", "carry-listen", "carry-password", "max-rate"}\n)\n\n'),
+    ('var (\n\tclientOnlyFlags = []string{"server", "calibrate", "pmtu", "paths", "keepalive", "hop", "metrics", "routes", "look-name", "via", "via-password"}\n\tserverOnlyFlags = []string{"listen", "streams", "tail-repair", "gateway", "multi", "tcp-listen", "tcp-cert", "tcp-key", "idle", "look-site", "carry-listen", "carry-password", "max-rate", "client-to-client"}\n)\n\n',
+     'var (\n\tclientOnlyFlags = []string{"server", "calibrate", "pmtu", "paths", "keepalive", "hop", "metrics", "routes", "look-name", "via", "via-password"}\n\tserverOnlyFlags = []string{"listen", "streams", "tail-repair", "gateway", "multi", "tcp-listen", "tcp-cert", "tcp-key", "tcp-masquerade", "idle", "look-site", "carry-listen", "carry-password", "max-rate", "client-to-client"}\n)\n\n'),
 ])
 
-print("Yamabiko 1.3.1-yamabiko (pure rc.3 rebuilt) compat patches applied cleanly.")
+print("Yamabiko 300.04-yamabiko (pure upstream v300.04) compat patches applied cleanly.")
 PY
 
     # 低内存 VPS 编译保护 (避免 512M 内存机编译 OOM)

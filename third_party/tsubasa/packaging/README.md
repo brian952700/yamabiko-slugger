@@ -4,9 +4,18 @@ The files each package manager takes, one folder per program, filled in for a
 release by `render`:
 
 ```sh
-deploy/build-release.sh 1.0.0                      # dist/: archives and SHA256SUMS-1.0.0
-go run ./packaging/render 1.0.0 dist dist/packaging
+v=$(tools/release/next.sh)                          # the next build number, as 300.01
+deploy/build-release.sh $v                          # dist/: archives and SHA256SUMS-300.01
+go run ./packaging/render $v dist dist/packaging
 ```
+
+Every build that goes to the release tests takes a number from `next.sh`,
+and `tools/release/LAST` is committed with it; a build that fails is mended
+and built again under the next number, so the releases' numbers have gaps.
+A release has two tags on its commit: `v300.01`, which its page and the
+files here go by, and `v1.300.1`, which is the same release as Go's modules
+read it (`{{VERSION_GO}}`; Go takes `v300.01` for no version, and a module's
+first number says which module it is).
 
 `render` writes the version, the release download URLs and their SHA-256,
 and lists what is still a `{{...}}` placeholder: values that exist only once

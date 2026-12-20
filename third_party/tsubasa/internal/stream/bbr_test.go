@@ -347,3 +347,50 @@ func TestAStaleShortestRoundTripIsMeasuredNotAssumed(t *testing.T) {
 		t.Fatal("a sample as short as the minimum, and ProbeRTT all the same")
 	}
 }
+
+// Draining, the sender paces below the rate with random loss made up for,
+// and what it then has in flight is 1/(1-p) of what the path holds of what
+// is delivered. Past two thirds lost that is more than the path's worth
+// itself: drain ends when what is in flight has come down to the path's
+// worth as sent, or it does not end.
+func TestDrainEndsWhereMostOfWhatIsSentIsLost(t *testing.T) {
+	const (
+		rtt  = 160 * time.Millisecond
+		rate = 12.5e6
+		loss = 0.70
+	)
+	b := newBBR(1200)
+	b.minRTT, b.minAt = rtt, time.Unix(1_700_000_000, 0)
+	b.bw.update(1, rate)
+	b.pathSampled, b.filled = true, true
+	b.mode, b.pacingGain, b.cwndGain = bbrDrain, 1/bbrHighGain, bbrHighGain
+	fold(b, 4, loss, loss)
+	if f := b.lossFactor(); f < 3 {
+		t.Fatalf("loss made up for by %.2f; the test wants a path that loses %.0f%% at random", f, loss*100)
+	}
+	now, delivered := b.minAt, uint64(0)
+	for round := 0; round < 5 && b.mode == bbrDrain; round++ {
+		inflight := int(b.pacingRate(rtt) * rtt.Seconds()) // a round trip's worth at the pace of drain
+		prior := delivered
+		delivered += uint64(float64(inflight) * (1 - loss))
+		now = now.Add(rtt)
+		b.onAck(now, delivered, rateSample{rate: float64(delivered-prior) / rtt.Seconds(), priorDelivered: prior, rtt: rtt}, inflight)
+	}
+	if b.mode != bbrProbeBW {
+		t.Fatalf("still in %v after five round trips of draining (the path's worth %d bytes, made up for by %.2f)", b.mode, b.bdp(), b.lossFactor())
+	}
+	// With nothing lost the mark is where it was: the path's worth.
+	c := newBBR(1200)
+	c.minRTT, c.minAt = rtt, now
+	c.bw.update(1, rate)
+	c.pathSampled, c.filled = true, true
+	c.mode, c.pacingGain, c.cwndGain = bbrDrain, 1/bbrHighGain, bbrHighGain
+	c.onAck(now.Add(rtt), 1, rateSample{rate: rate, rtt: rtt}, c.bdp()+1200)
+	if c.mode != bbrDrain {
+		t.Fatal("drain ended with more in flight than the path holds, and nothing lost")
+	}
+	c.onAck(now.Add(2*rtt), 2, rateSample{rate: rate, priorDelivered: 1, rtt: rtt}, c.bdp())
+	if c.mode != bbrProbeBW {
+		t.Fatalf("drain did not end at the path's worth in flight: %v", c.mode)
+	}
+}

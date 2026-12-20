@@ -5,6 +5,7 @@
 package netcfg
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"net"
@@ -146,7 +147,14 @@ func ribWrite(r routeSpec, del bool) error {
 		if err != nil {
 			return err
 		}
-		addrs[unix.RTAX_GATEWAY] = addr(gw)
+		g := addr(gw)
+		if g6, ok := g.(*route.Inet6Addr); ok && gw.IsLinkLocalUnicast() {
+			// A link-local gateway is of one interface, and the kernel's
+			// form of that is the interface's index in the address's
+			// second word. Without it the gateway is taken for lo0's.
+			binary.BigEndian.PutUint16(g6.IP[2:], uint16(ifc.Index))
+		}
+		addrs[unix.RTAX_GATEWAY] = g
 		flags |= unix.RTF_GATEWAY
 	} else {
 		addrs[unix.RTAX_GATEWAY] = &route.LinkAddr{Index: ifc.Index} // out of the interface itself

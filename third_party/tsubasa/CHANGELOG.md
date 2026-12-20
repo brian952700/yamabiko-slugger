@@ -1,9 +1,182 @@
 # Changelog
 
-Versions follow [semantic versioning](https://semver.org). What two ends of a
-tunnel need in common is not the release number but the **wire protocol
-version** they settle on in the handshake; `-version` on any command prints
-both.
+A version is two numbers, as 300.01. The first is the generation of the wire
+formats: releases of one generation work together, and it moves, by ten, when
+both ends have to be upgraded. The second counts the builds of that
+generation that went to the release tests; the ones that passed are the
+releases, so their numbers rise with gaps. As a Go module the same release is
+`v1.300.1`. Releases before 300.01 were numbered as
+[semantic versions](https://semver.org), the last of them 1.0.0-rc.3.
+
+What two ends of a tunnel settle in the handshake is still the **wire
+protocol version** and what each can do; `-version` on any command prints
+the release and that version both.
+
+## 300.04 — 2026-12-20
+
+### Added
+
+- **Clients of one server reach each other** (`-client-to-client` on a
+  `tsubasa-tun` server). A packet from one client for another's inner address
+  is handed to that client by the server itself: on any system, with or
+  without `-gateway`, and whichever way each client came (UDP, under TCP
+  headers, the TCP transport, through a chain of relays). The inner addresses
+  a password may use (`-peers`) hold as before.
+
+- **IPv6 inside the tunnel** (`-tun-addr 10.9.0.2/24,fd09::2/64` on
+  `tsubasa-tun`). A second address after a comma gives the TUN an IPv6
+  address beside its IPv4 one; `-routes` takes IPv6 networks (`::/0` for all
+  of it, as two halves, a server it covers kept on its own way); and
+  `-gateway` forwards and masquerades the IPv6 network as it does the IPv4
+  one, by ip6tables or, without it, a table of nft's. The tunnel itself
+  carried IPv6 packets before; what was missing was the addresses, the routes
+  and the gateway. Turning IPv6 forwarding on makes Linux stop taking router
+  advertisements, by which a server may have its own IPv6 route: the gateway
+  keeps them coming on that interface, and puts both back as they were on
+  exit. FreeBSD's gateway does the same with pf, the IPv6 network leaving as
+  the address of the interface of the IPv6 default route. Run on Linux,
+  FreeBSD and Windows; on macOS the address and the routes have passed
+  their test on a Mac, as root (CI's runner, after the tag), and
+  `tsubasa-tun` itself has not run there. Windows and macOS
+  are clients: neither is a gateway. yamabiko carries it too, with
+  `route.ipv6 = "tunnel"` (its changelog).
+  - Run with real devices in network namespaces of one Linux host, a server
+    with two clients and a namespace beyond it: each client reached the
+    server's tunnel addresses and what lay beyond the server over both
+    families, the second only through the gateway's masquerading (nft's);
+    after the server's exit forwarding, router advertisements and nft's
+    tables were as before. On a second host the same with iptables and
+    ip6tables, whose rules were gone after it.
+  - FreeBSD 14.5 in a virtual machine: as a client of a Linux server it had
+    the address and the two halves of `::/0` on its TUN and reached the
+    server over both families, and the routes went with it; as the server
+    and gateway of a Linux client, the client reached what lay beyond it
+    over both families through pf's rules alone, and after its exit
+    forwarding, pf and its IPv6 default route were as before.
+  - With the server itself reached over IPv6 and a route that covers its
+    address (`::/0`, or its own network): the address stayed on the default
+    gateway it had, the tunnel carried both families and was still there
+    half a minute on, and the route went with the client. Linux (namespaces,
+    the server beyond a router), FreeBSD (the virtual machine) and Windows 11
+    (a real path, the address kept on the Ethernet adapter).
+  - Windows 11, as a client of a Linux server across a real path: the
+    adapter had both addresses, the IPv6 one usable at once, and the MTU for
+    both families; an IPv4 and an IPv6 network were routed to it; the
+    server's tunnel address answered over both families, three echoes of
+    three each, in 218 ms; routes and adapter were gone after the client
+    stopped.
+
+### Changed
+
+- **Version numbers.** This release is 300.04, not 1.0.0: see the top of
+  this file. A package that carried 1.0.0-rc.3 is upgraded by it, and
+  `go install ...@latest` takes it (`v1.300.4` there).
+- **Without `-client-to-client`, a server keeps its clients apart.** A packet
+  from one client for an address another holds is dropped, and a stream to
+  such an address is refused. Before, the packet went to the system like any
+  other, which on a Linux server with `-gateway` forwarded it back into the
+  tunnel; and a stream to another client's address was opened by the server.
+  A server whose clients are to reach each other now says so. In the same
+  namespaces: with the option the two clients reached each other over both
+  families; without it nothing passed, with forwarding on and the server's
+  log naming the option; and the build before, with `-gateway`, let IPv4
+  through.
+
+### Fixed
+
+- **FreeBSD, macOS: a server reached over IPv6 is kept on its gateway.**
+  With routes that cover the server's own address (yamabiko's split tunnel,
+  `tsubasa-tun -routes ::/0`) the address is given a route by the default
+  gateway, which for IPv6 is nearly always a link-local address. The route
+  was written without saying which interface that address is of, and the
+  system took it for the loopback's: the client stopped with `1 requested
+  routes missing after install` and left the wrong route behind. It is
+  written in the system's own form now. Found and run on FreeBSD 14.5; on
+  macOS such a route, written on a utun and read back, passed its test on a
+  Mac (after the tag).
+- **Two sessions of one inner address: the one that is still there is
+  answered.** A server of several clients sent what was for an inner address
+  to the session that had first sent from it last, and never looked again.
+  One program with two of its clients on one server has two such sessions;
+  when the later one's client was gone the other got nothing back for as
+  long as it ran, its own keepalives answered all the while. Now a session's
+  keepalive gives it the address where the one that has it has been silent
+  for as long as a client waits before it asks whether its path is there
+  (half of `-failover`); one that is heard keeps it. A client that sends and
+  hears nothing asks with a keepalive already, and every client sends one at
+  its `-keepalive`. With real devices, after the second client of an address
+  stopped, the first lost 25 pings of 25 and never recovered; now 6 of 25,
+  on the session it had. While both sent, the one that had the address lost
+  none, before and after.
+- **An idle client finds that its session is gone.** A client made a new
+  session only when it was sending and heard nothing. One with nothing to
+  send kept a session the server no longer had -- the server was started
+  again, or had let the session go -- and could not be reached until it sent
+  something itself: a machine that waits to be reached is such a client. Its
+  keepalive now asks. Where the server answers keepalives (rc.3 and later),
+  one that gets nothing back is asked again each second, and when that has
+  gone on for as long as keepalives are apart (`-keepalive`, 15 s; no less
+  than `-failover`) the client makes a new session, with the same server,
+  once for each keepalive. An idle client is in no hurry, and on a line that
+  loses much each second is one more chance: idle for half an hour on a link
+  losing 20% and 30% each way it took a live session for gone 4 and 10
+  times when it asked for five seconds only, and not once as it is now;
+  each time it did, its inner addresses went with it to the new session and
+  another client still reached it. With real devices, a server started
+  again under an idle client: 35 s later the client had no session with it;
+  now it has one 15 s after the keepalive that went unanswered. A client
+  that has sent nothing since is still not known to others by its address
+  until it sends: that waits for a change to how the tunnel's own messages
+  are carried.
+- **Error correction on AVX2 was held up at every call.** The AVX2 kernel
+  loaded one of its constants with an instruction of the older encoding,
+  after its tables were in the wide registers. A processor then stops to
+  bring the two halves of those registers together, each call, for 60 to
+  100 ns: more than the call itself. With that instruction in the newer
+  encoding (and two like it folded away in the GFNI kernel), a symbol of
+  1200 bytes times a coefficient added to another, and a generation of 32
+  with 12 repairs:
+
+  | processor | 1200 bytes | 64 bytes | 32 with 12 repairs |
+  |---|---|---|---|
+  | AMD EPYC 7K62 (Zen 2) | 147 to 57 ns | 97 to 10 ns | 1.76 times |
+  | AMD EPYC Milan (Zen 3) | 138 to 36 ns | 108 to 7 ns | 1.94 times |
+  | Intel Xeon E5 v4 (Broadwell) | 151 to 82 ns | 74 to 14 ns | 1.39 times |
+
+  The table kernel, which was not touched, came within a twelfth of itself
+  on each. A processor with AVX-512 and GFNI uses another kernel and was not
+  held up. (Found, with the measurements that showed it, by aborkun in pull
+  request 15.)
+- **A delivery report could say it was held for 71 minutes.** A report says
+  how long it waited after the packet it names arrived, and read the clock
+  before taking the lock that arrival is written down under; a packet
+  arriving in between made the wait negative, which went out as the largest
+  number there is. The end that read it took that off a round trip and had a
+  round trip of a microsecond, which stood as the path's shortest for ten
+  seconds, for all that goes by it: the pacing of `-cc`, the autotuner, the
+  first estimate a stream connection starts from. The clock is read with
+  the lock held. (Found by aborkun in pull request 14.)
+- **Streams: a remembered path whose first burst was short could be left
+  unjudged.** A connection that starts at a remembered rate sends for one
+  round trip unvalidated and is judged when what it sent then is accounted
+  for. A burst short enough to be all accounted for in the turn that round
+  trip ended in was never judged, since only a later report on those packets
+  would have done it: the connection stayed held at half the remembered
+  rate. It is judged when the round trip ends. In 36 starts on a simulated
+  path it did not happen once without the change; the order of events it
+  takes is there to be had, and is what the test drives. (Found by aborkun
+  in pull request 13.)
+- **Streams: where more than two thirds of what is sent is lost, the start
+  no longer stays in drain.** Drain ended when what was in flight came down
+  to what the path holds, the one counted as sent and the other as
+  delivered. With random loss made up for, a sender past 65 % loss never had
+  so little in flight, stayed in drain and watched its estimate fall. The
+  mark is now the path's worth as sent. On a simulated path of 40 Mbit/s and
+  160 ms started with the path remembered, six seconds went at 9.5 to
+  10 Mbit/s at 70 and 75 % loss, still in drain at the end, and now at 21 to
+  34; from 0 to 50 % loss nothing changed (eight starts each at 30, 40 and
+  50 %: 28.3, 25.9 and 7.5 Mbit/s before, 27.8, 26.1 and 7.1 after, within
+  the spread of either). (Found by aborkun in pull request 11.)
 
 ## 1.0.0-rc.3 — 2026-12-19
 

@@ -86,7 +86,11 @@ type Config struct {
 	// before it is connected (as net.Dialer.Control). A client that routes the
 	// host's traffic into its own tunnel binds its wire to the physical
 	// interface with it, so that the wire never rides in the tunnel.
-	Control      func(network, address string, c syscall.RawConn) error
+	Control func(network, address string, c syscall.RawConn) error
+	// Dial (Server), if set, opens what a stream asks for -- network "tcp" or
+	// "udp", addr as the client gave it -- in place of the server's own
+	// dialer and of what that refuses (dialTarget).
+	Dial         func(ctx context.Context, network, addr string) (net.Conn, error)
 	Reorder      bool          // resequence the received inner stream (undo path reordering so inner TCP doesn't false-retransmit); receiver-local, no peer agreement needed
 	ReorderDepth int           // max out-of-order packets held before skipping a gap (default 256)
 	ReorderHold  time.Duration // max hold for a missing packet before treating it as lost (default 40ms; kept above the FEC flush interval so a reconstructed packet fills the gap before it is skipped)
@@ -136,6 +140,11 @@ type Config struct {
 	// stream connections (rateLine). What goes as packets is not held to it.
 	// 0: no bound.
 	MaxRate int64
+	// ClientToClient, on a VPN server of several clients over one TUN, hands a
+	// packet from one client for another's inner address to that client, and
+	// lets a stream be opened to one. Off, such a packet is dropped and such a
+	// stream refused.
+	ClientToClient bool
 	// Carried, on a VPN server that serves several clients over one TUN, also
 	// takes the clients whose sessions a chain of relays carries (carry.go):
 	// the chain's last hop comes to Carried.Conn under Carried.PSK, and the
@@ -562,8 +571,8 @@ type Server struct {
 	streamConns map[streamKey]*serverStreams                             // each client's stream connection (Streams)
 	rateOnce    sync.Once                                                // sets rateLine up
 	rateLine    *rateLine                                                // MaxRate's, its stream connections' together
-	streamDial  func(ctx context.Context, addr string) (net.Conn, error) // tests: in place of dialStreamTarget
-	udpDial     func(ctx context.Context, addr string) (net.Conn, error) // tests: in place of dialUDPTarget
+	streamDial  func(ctx context.Context, addr string) (net.Conn, error) // tests: in place of dialTarget("tcp")
+	udpDial     func(ctx context.Context, addr string) (net.Conn, error) // tests: in place of dialTarget("udp")
 	udpIdle     time.Duration                                            // tests: in place of udpFlowIdle
 	streamFails eventLog
 	pathMem     map[pathKey]pathMemory // each client's path, as its last stream connection measured it
@@ -694,6 +703,12 @@ func (ss *serverSession) snapshot() (*net.UDPAddr, time.Time) {
 	ss.mu.Lock()
 	defer ss.mu.Unlock()
 	return ss.peer, ss.last
+}
+
+// heardAt is when the session's client was last heard from (tunHub.reclaim).
+func (ss *serverSession) heardAt() time.Time {
+	_, last := ss.snapshot()
+	return last
 }
 
 // NewServer binds nothing new; it takes an already-listening UDP socket and the
@@ -986,6 +1001,15 @@ func (s *Server) handle(ctx context.Context, pkt []byte, addr *net.UDPAddr, key 
 			if now := time.Now().UnixNano(); now-ss.kaAnswered.Load() > int64(500*time.Millisecond) {
 				ss.kaAnswered.Store(now)
 				_, _ = s.writeTo(ss, ss.link.KeepaliveOn(path), addr)
+				if s.hub != nil {
+					// Its inner addresses, where another session has them
+					// and has been silent for as long as a client waits
+					// before it asks whether its path is there.
+					deliver, since := s.deliverTo(ss), time.Now().Add(-s.cfg.failover()/2)
+					for _, ip := range ss.inners() {
+						s.hub.reclaim(ip, ss, deliver, since)
+					}
+				}
 			}
 		case link.EventPortsAsk:
 			// The ports a client may make its further paths to. A server with
@@ -1083,6 +1107,10 @@ func (s *Server) writeUp(ss *serverSession, pkt []byte) {
 			return // from an inner address this client does not hold
 		}
 		s.registerHub(ss, pkt)
+		if err := s.hub.fromClient(ss, pkt, s.cfg.ClientToClient, s.cfg.logf); err != nil {
+			s.cfg.logf("upstream write (sid %d): %v", ss.link.ID(), err)
+		}
+		return
 	}
 	if s.single {
 		s.heard(ss)
@@ -1819,6 +1847,10 @@ type Client struct {
 	began     uint16               // the port the session was made on
 	lastRX    time.Time            // last time any datagram was decoded from the server (health)
 	lastTX    time.Time            // last time an application datagram was sent (health)
+	heard     uint64               // datagrams decoded from the server
+	kaSent    time.Time            // when the keepalive that waits for its answer was sent (keepaliveLoop; zero: none waits)
+	kaAt      uint64               // heard, when it was sent: the same since, and nothing has come
+	kaHeard   *link.Link           // the session the server has answered a keepalive on
 	// last calibration result, replayed onto a fresh link after re-handshake
 	haveCalib  bool
 	calWin     sizing.Window
@@ -3058,8 +3090,40 @@ func (c *Client) failoverLoop(ctx context.Context) {
 		case <-t.C:
 			c.mu.Lock()
 			rx, tx, idx := c.lastRX, c.lastTX, c.serverIdx
+			// A client with nothing to send: the keepalive it sent, to a
+			// server that answers them, and nothing heard since. It asks
+			// again each second, since a line that loses much loses these
+			// too. Unanswered for as long as it takes to give a path up,
+			// and for no less than keepalives are apart -- an idle client
+			// is in no hurry, and each second is one more chance -- the
+			// session is gone at one end: the server was started again, or
+			// let the session go, and nothing but a new one brings back
+			// what others send this client. A new one with the same
+			// server: an idle client leaves the server it was set to to no
+			// other. Once for each keepalive.
+			waits := time.Duration(0)
+			if c.kaHeard == c.link && !c.kaSent.IsZero() && c.heard == c.kaAt {
+				waits = time.Since(c.kaSent)
+			}
+			gone := waits > max(c.cfg.failover(), c.keepalive)
+			if gone {
+				c.kaSent = time.Time{}
+			}
 			c.mu.Unlock()
 			fo := c.cfg.failover()
+			if gone {
+				c.cfg.logf("path %v: a keepalive unanswered for %v, reconnecting", c.servers[idx], waits.Round(time.Millisecond))
+				c.reconnect(false)
+				continue
+			}
+			if waits > time.Second {
+				c.mu.Lock()
+				tun, l := c.tun, c.link
+				c.mu.Unlock()
+				if tun != nil && l != nil {
+					_, _ = tun.Write(l.Keepalive())
+				}
+			}
 			// Sending, and nothing heard for half as long as it takes to give
 			// the path up: what is being sent may be something nobody answers
 			// (a one-way stream; and with error correction at rest the server
@@ -3315,6 +3379,7 @@ func (c *Client) pumpWire(ctx context.Context) {
 		}
 		c.mu.Lock()
 		c.lastRX = now // path is alive (used by failover health)
+		c.heard++
 		c.mu.Unlock()
 		for _, ev := range evs {
 			switch ev.Type {
@@ -3325,6 +3390,10 @@ func (c *Client) pumpWire(ctx context.Context) {
 				} else if err := c.handUp(ev.Data); err != nil {
 					c.cfg.logf("app write: %v", err)
 				}
+			case link.EventKeepalive:
+				c.mu.Lock()
+				c.kaHeard = l
+				c.mu.Unlock()
 			case link.EventProbe:
 				if c.cal != nil {
 					c.cal.OnProbe(ev.Gen, ev.ProbeSize)
@@ -3430,6 +3499,9 @@ func (c *Client) keepaliveLoop(ctx context.Context) {
 			t.Reset(jittered(c.keepalive))
 			c.mu.Lock()
 			tun, l := c.tun, c.link
+			if c.kaSent.IsZero() || c.heard != c.kaAt { // else the one before it still waits (failoverLoop)
+				c.kaSent, c.kaAt = time.Now(), c.heard
+			}
 			c.mu.Unlock()
 			if tun != nil && l != nil {
 				_, _ = tun.Write(l.Keepalive())

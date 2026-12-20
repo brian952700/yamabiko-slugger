@@ -15,7 +15,7 @@
 
 [laptop]
 password = "change-me-to-a-long-random-secret-1"
-ips = ["10.9.0.2"]
+ips = ["10.9.0.2"]          # where the tunnel carries IPv6 too, the client's IPv6 address as well: ["10.9.0.2", "fd09::2"]
 
 [phone]
 password = "change-me-to-a-long-random-secret-2"

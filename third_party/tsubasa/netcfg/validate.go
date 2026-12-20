@@ -54,6 +54,90 @@ func normalizeIPv4CIDRs(cidrs []string) ([]string, error) {
 	return out, nil
 }
 
+// splitCIDRs is cidrs normalised and told apart by family, each once.
+func splitCIDRs(cidrs []string) (v4, v6 []string, err error) {
+	seen := make(map[string]bool, len(cidrs))
+	for _, raw := range cidrs {
+		if raw = strings.TrimSpace(raw); raw == "" {
+			continue
+		}
+		pfx, err := netip.ParsePrefix(raw)
+		if err != nil {
+			return nil, nil, fmt.Errorf("netcfg: invalid CIDR %q", raw)
+		}
+		c := pfx.Masked().String()
+		if seen[c] {
+			continue
+		}
+		seen[c] = true
+		if pfx.Addr().Is4() {
+			v4 = append(v4, c)
+		} else {
+			v6 = append(v6, c)
+		}
+	}
+	return v4, v6, nil
+}
+
+// tunAddrs are a TUN's addresses as tun-addr gives them: one, or an IPv4 and
+// an IPv6 one with a comma between.
+func tunAddrs(addr string) (v4, v6 netip.Prefix, err error) {
+	for _, raw := range strings.Split(addr, ",") {
+		if raw = strings.TrimSpace(raw); raw == "" {
+			continue
+		}
+		p, err := netip.ParsePrefix(raw)
+		if err != nil {
+			return v4, v6, fmt.Errorf("netcfg: tun-addr %q: %w", raw, err)
+		}
+		slot := &v6
+		if p.Addr().Is4() {
+			slot = &v4
+		}
+		if slot.IsValid() {
+			return v4, v6, fmt.Errorf("netcfg: tun-addr %q names two addresses of one family", addr)
+		}
+		*slot = p
+	}
+	if !v4.IsValid() && !v6.IsValid() {
+		return v4, v6, fmt.Errorf("netcfg: tun-addr is empty")
+	}
+	return v4, v6, nil
+}
+
+// TunAddrs is tun-addr taken apart: the IPv4 address and the IPv6 one, each
+// valid where it is given.
+func TunAddrs(addr string) (v4, v6 netip.Prefix, err error) { return tunAddrs(addr) }
+
+// TunSubnets are the networks of a TUN's addresses, as SetupGateway takes
+// them: with a comma between where there are two.
+func TunSubnets(addr string) (string, error) {
+	v4, v6, err := tunAddrs(addr)
+	if err != nil {
+		return "", err
+	}
+	var out []string
+	for _, p := range []netip.Prefix{v4, v6} {
+		if p.IsValid() {
+			out = append(out, p.Masked().String())
+		}
+	}
+	return strings.Join(out, ","), nil
+}
+
+// tunAddrs4 is tunAddrs where a TUN is set up from its IPv4 address and may
+// have an IPv6 one beside it: the IPv4 one as it is written, and the other.
+func tunAddrs4(addr string) (string, netip.Prefix, error) {
+	v4, v6, err := tunAddrs(addr)
+	if err != nil {
+		return "", v6, err
+	}
+	if !v4.IsValid() {
+		return "", v6, fmt.Errorf("netcfg: tun-addr %q: an IPv4 address is needed on this system", addr)
+	}
+	return v4.String(), v6, nil
+}
+
 // serverPrefixes are the servers as host routes, each once: IPv4 /32s and
 // IPv6 /128s (an IPv4-mapped IPv6 address is its IPv4 one).
 func serverPrefixes(servers []*net.UDPAddr) (v4, v6 []string, err error) {

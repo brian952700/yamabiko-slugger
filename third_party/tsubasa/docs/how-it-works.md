@@ -689,7 +689,7 @@ What the look does not do is listed under [Limitations](#limitations).
 
 ## The VPN
 
-*Program: `tsubasa-tun`, with `-mode`, `-tun-addr`, `-gateway`, `-routes`, `-multi`, `-peers`, `-tcp-listen`.*
+*Program: `tsubasa-tun`, with `-mode`, `-tun-addr`, `-gateway`, `-routes`, `-multi`, `-peers`, `-client-to-client`, `-tcp-listen`.*
 
 The relays above carry UDP between two ports. `tsubasa-tun` instead attaches a
 TUN device at each end and carries **whole IP packets** — TCP, UDP, ICMP — over
@@ -752,6 +752,26 @@ that would need one are dropped untried until the budget refills, and a
 client that returns from an address the server knows it by is served
 regardless. Under such a flood a client connecting from a new address may
 need several tries; sessions that are up are not touched.
+
+Clients of one server are kept apart unless the server says otherwise: a
+packet from one for an address another holds is dropped, and a stream to such
+an address refused. With `-client-to-client` the server hands the packet to
+that client itself, without the system's forwarding, so it works on every
+system and without `-gateway`, and for clients that came by any transport or
+through a chain of relays; what a password may send from still holds. Only
+packets addressed to one client go this way: nothing is sent to all of them.
+
+The tunnel carries IPv6 beside IPv4: a second address after a comma
+(`-tun-addr 10.9.0.2/24,fd09::2/64`, a network of the same kind at both ends)
+gives the TUN an IPv6 address, and `-routes` takes IPv6 networks, `::/0` among
+them. That has run on Linux, FreeBSD and Windows; on macOS the address and
+the routes have passed their test on a Mac. `-gateway` (Linux, FreeBSD) forwards and masquerades the
+IPv6 network too. A Linux
+host that forwards IPv6 stops taking router advertisements, which may be
+where the server's own IPv6 route comes from; the gateway keeps them coming
+on the interface of that route, and on exit puts that and forwarding back as
+it found them. A server with no IPv6 route out says so, and the tunnel's
+IPv6 then ends at it.
 
 All the transport features compose: the VPN still dodges the window, calibrates,
 recovers loss with FEC, paces with `-cc`, and (with `-obfs`) obfuscates.

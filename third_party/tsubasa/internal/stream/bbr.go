@@ -205,7 +205,11 @@ func (b *bbr) onAck(now time.Time, delivered uint64, rs rateSample, inflight int
 			b.mode, b.pacingGain, b.cwndGain = bbrDrain, 1/bbrHighGain, bbrHighGain
 		}
 	case bbrDrain:
-		if inflight <= b.bdp() {
+		// What is in flight is counted as sent, the path's worth as
+		// delivered: of what is sent, 1/(1-p) times that is in flight when
+		// the queue has gone. Unscaled, past two thirds lost the sender
+		// never came down to it and stayed in drain while its estimate fell.
+		if float64(inflight) <= float64(b.bdp())*b.lossFactor() {
 			b.enterProbeBW(now)
 		}
 	case bbrProbeBW:

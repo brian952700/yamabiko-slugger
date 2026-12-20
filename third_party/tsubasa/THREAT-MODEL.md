@@ -76,7 +76,7 @@ that they matter.
   resolvers stay, and yamabiko logs it), and Windows may still ask another
   adapter's resolver when the tunnel's do not answer. A resolver the
   application picks itself (a LAN address, or one in the ranges
-  `route.china-direct` keeps outside the tunnel) is reached directly. `tsubasa-tun` configures no DNS.
+  `route.domestic` keeps outside the tunnel) is reached directly. `tsubasa-tun` configures no DNS.
   The `smart` app bucket steers its apps' DNS to `apps.smart-dns` through the
   tunnel. The SOCKS originator resolves domains through the tunnel too, but
   via Go's resolver with a custom transport — verify it never falls back to

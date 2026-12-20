@@ -15,6 +15,23 @@ func pfGatewayRules(subnet, wan string) string {
 	return fmt.Sprintf("nat on %s inet from %s to any -> (%s)\n", wan, subnet, wan)
 }
 
+// pfGateway6Rules is the same for an IPv6 subnet, which leaves as src: one
+// address of wan's, named, where "(wan)" would mean its link-local one too.
+func pfGateway6Rules(subnet, wan, src string) string {
+	return fmt.Sprintf("nat on %s inet6 from %s to any -> %s\n", wan, subnet, src)
+}
+
+// nd6AcceptsRA reads an interface's ifconfig for whether it takes router
+// advertisements.
+func nd6AcceptsRA(ifconfig string) bool {
+	for _, line := range strings.Split(ifconfig, "\n") {
+		if strings.Contains(line, "nd6 options=") && strings.Contains(line, "ACCEPT_RTADV") {
+			return true
+		}
+	}
+	return false
+}
+
 // pfAnchor is the anchor tsubasa loads its NAT rule into when pf is already
 // in use; the main ruleset has to call it (nat-anchor "tsubasa").
 const pfAnchor = "tsubasa"

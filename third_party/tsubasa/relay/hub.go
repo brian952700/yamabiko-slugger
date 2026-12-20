@@ -29,6 +29,7 @@ type tunHub struct {
 	dev  tunDevice
 	mu   sync.RWMutex
 	byIP map[netip.Addr]hubRoute // inner client IP -> owning session + its deliver fn
+	kept eventLog                // packets of one client for another that were dropped
 }
 
 // hubRoute is a reply route plus the opaque token of the session that owns it, so
@@ -59,6 +60,50 @@ func (h *tunHub) unregister(ip netip.Addr, owner any) {
 		delete(h.byIP, ip)
 	}
 	h.mu.Unlock()
+}
+
+// reclaim gives ip back to owner where the session that has it -- one that
+// sent from it later -- has not been heard from since: silent that long, it
+// is taken to be gone, which nothing else would say. One that is heard keeps
+// the address.
+func (h *tunHub) reclaim(ip netip.Addr, owner any, deliver func([]byte), since time.Time) {
+	h.mu.RLock()
+	has := h.byIP[ip].owner
+	h.mu.RUnlock()
+	if has == owner {
+		return
+	}
+	if o, ok := has.(interface{ heardAt() time.Time }); ok && !o.heardAt().Before(since) {
+		return
+	}
+	h.register(ip, owner, deliver)
+}
+
+// fromClient takes a packet a client sent. One for an inner address another
+// client holds never reaches the device: with reach it is handed to that
+// client, and without it is dropped. Everything else goes to the device.
+func (h *tunHub) fromClient(owner any, pkt []byte, reach bool, logf func(string, ...any)) error {
+	if _, dst, ok := innerIPs(pkt); ok {
+		h.mu.RLock()
+		r := h.byIP[dst]
+		h.mu.RUnlock()
+		if r.deliver != nil && r.owner != owner {
+			if reach {
+				r.deliver(append([]byte(nil), pkt...))
+			} else if n, due := h.kept.count(time.Now()); due {
+				logf("dropped %d packet(s) of one client for another, the latest for %v: -client-to-client lets them through", n, dst)
+			}
+			return nil
+		}
+	}
+	return h.writeToDevice(pkt)
+}
+
+// holds reports whether a client holds inner address ip.
+func (h *tunHub) holds(ip netip.Addr) bool {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.byIP[ip].deliver != nil
 }
 
 func (h *tunHub) writeToDevice(pkt []byte) error {
@@ -169,10 +214,14 @@ func (s *Server) registerHub(ss *serverSession, clientPkt []byte) {
 // route has the hub send what is for inner address ip to ss, if ss does not
 // hold the address yet.
 func (s *Server) route(ss *serverSession, ip netip.Addr) {
-	if !ss.addInner(ip) {
-		return
+	if ss.addInner(ip) {
+		s.hub.register(ip, ss, s.deliverTo(ss))
 	}
-	s.hub.register(ip, ss, func(reply []byte) {
+}
+
+// deliverTo sends a reply over ss's link to its client, where that is now.
+func (s *Server) deliverTo(ss *serverSession) func([]byte) {
+	return func(reply []byte) {
 		peer, _ := ss.snapshot()
 		if peer == nil {
 			return
@@ -186,7 +235,7 @@ func (s *Server) route(ss *serverSession, ip netip.Addr) {
 				return
 			}
 		}
-	})
+	}
 }
 
 // newMultiTunServerHub builds a multi-client UDP server bound to an existing hub

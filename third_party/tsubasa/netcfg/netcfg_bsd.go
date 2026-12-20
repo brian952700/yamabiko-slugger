@@ -66,22 +66,12 @@ func SetupRoutes(cidrs []string, tunName string, servers []*net.UDPAddr) (func()
 	if err := validateInterfaceName(tunName); err != nil {
 		return nil, err
 	}
-	cidrs, err := normalizeIPv4CIDRs(cidrs)
+	out6 := func() (string, string, error) { return ribDefault(unix.AF_INET6) }
+	routes, err := routesOfBothFamilies(cidrs, servers, tunName, DefaultRoute, out6, offHost)
 	if err != nil {
 		return nil, err
 	}
-	pins, err := requiredServerPins(cidrs, servers)
-	if err != nil {
-		return nil, err
-	}
-	pins = offHost(pins)
-	var gw, wan string
-	if len(pins) > 0 {
-		if gw, wan, err = DefaultRoute(); err != nil {
-			return nil, fmt.Errorf("tunnel routes need a default route to pin server IPs: %w", err)
-		}
-	}
-	return installRoutesJournaled(newRouteJournal(tunName), tunnelRouteSpecs(cidrs, pins, tunName, wan, gw), ribSnapshot, writeRIBRoutes)
+	return installRoutesJournaled(newRouteJournal(tunName), routes, ribSnapshot, writeRIBRoutes)
 }
 
 // SetupSplitRoutes builds yamabiko's split tunnel, as on Linux: everything

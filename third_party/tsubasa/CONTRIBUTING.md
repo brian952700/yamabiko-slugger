@@ -10,6 +10,10 @@ For code:
 - A change that claims speed comes with the benchmark and the processor it ran
   on; one that fixes a fault comes with a test that fails without it.
 - `go vet ./...` and `go test ./...` pass.
+- A test listens on the loopback and nowhere else. On any other address the
+  system's firewall asks whoever is at the screen whether to allow it, and
+  asks again for every new test binary. `go run ./tools/bindcheck` names the
+  tests that do.
 
 ## What you agree to by sending a change
 

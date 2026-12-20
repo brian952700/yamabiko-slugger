@@ -37,11 +37,7 @@ import (
 
 const size = 120 // bytes in a datagram
 
-func echo(port int, token []byte, lifetime time.Duration) error {
-	c, err := net.ListenUDP("udp4", &net.UDPAddr{Port: port})
-	if err != nil {
-		return err
-	}
+func echo(c *net.UDPConn, token []byte, lifetime time.Duration) error {
 	defer c.Close()
 	c.SetReadBuffer(4 << 20)
 	c.SetReadDeadline(time.Now().Add(lifetime))
@@ -207,7 +203,10 @@ func main() {
 	var err error
 	switch {
 	case len(a) == 4 && a[0] == "echo":
-		err = echo(int(num(a[1])), []byte(a[2]), time.Duration(num(a[3])*float64(time.Second)))
+		var c *net.UDPConn
+		if c, err = net.ListenUDP("udp4", &net.UDPAddr{Port: int(num(a[1]))}); err == nil {
+			err = echo(c, []byte(a[2]), time.Duration(num(a[3])*float64(time.Second)))
+		}
 	case (len(a) == 7 || len(a) == 8) && a[0] == "probe":
 		first := 0
 		if len(a) == 8 {

@@ -540,9 +540,9 @@ func (l *Link) EncodeAcks() [][]byte {
 	if !l.acksOn.Load() {
 		return nil
 	}
-	now := time.Now()
 	var acks []frame.Ack
 	l.rmu.Lock()
+	now := time.Now() // read with the lock held: no arrival written down under it is later
 	for i, p := range l.paths {
 		if !p.owed {
 			continue

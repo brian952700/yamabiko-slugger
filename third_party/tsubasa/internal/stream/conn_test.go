@@ -1607,3 +1607,44 @@ func TestReportsLeaveNoGapInThePacketNumbers(t *testing.T) {
 		t.Fatalf("packet 2 missing: answered at once %v, %d counted missing", c.ackNow, c.arr.missing)
 	}
 }
+
+// A jump is judged when its unvalidated round trip ends, where everything
+// sent in it is accounted for by then: a short burst is, its reports having
+// come in the turn the round trip ended in, and no later packet would have
+// it judged. Left so, the connection stayed held at the rate it jumped to.
+func TestResumeJudgesABurstAccountedForBeforeItsRoundTripEnds(t *testing.T) {
+	t0 := time.Now()
+	c := &Conn{cc: newBBR(1300)}
+	c.crStart(&Resume{Bandwidth: 10e6, MinRTT: 100 * time.Millisecond})
+	c.minRTT, c.backlog = 100*time.Millisecond, uint64(c.cc.initCwnd)+64<<10
+	c.crCheck(t0)
+	if c.cr.state != crUnvalidated || !c.cc.hold {
+		t.Fatalf("after the jump: state %d, held %v", c.cr.state, c.cc.hold)
+	}
+	// One packet sent unvalidated, and reported delivered before the turn's crCheck.
+	p := &sentPacket{pn: 1, at: t0, size: 1200, phase: crPhase}
+	c.pn, c.cr.sent = 1, float64(p.size)
+	c.crFate(p, float64(p.size), 0)
+	if c.cr.state != crUnvalidated {
+		t.Fatalf("judged before the round trip ended: state %d", c.cr.state)
+	}
+	c.crCheck(t0.Add(100 * time.Millisecond))
+	if c.cr.state != crDone || c.cr.outcome != "validated" || c.cc.hold {
+		t.Fatalf("when the round trip ended: state %d, outcome %q, held %v", c.cr.state, c.cr.outcome, c.cc.hold)
+	}
+	// With something still out it waits for that, as before.
+	d := &Conn{cc: newBBR(1300)}
+	d.crStart(&Resume{Bandwidth: 10e6, MinRTT: 100 * time.Millisecond})
+	d.minRTT, d.backlog = 100*time.Millisecond, uint64(d.cc.initCwnd)+64<<10
+	d.crCheck(t0)
+	d.pn, d.cr.sent = 2, 2400
+	d.crFate(&sentPacket{pn: 1, at: t0, size: 1200, phase: crPhase}, 1200, 0)
+	d.crCheck(t0.Add(100 * time.Millisecond))
+	if d.cr.state != crValidating {
+		t.Fatalf("judged with a packet unaccounted for: state %d, outcome %q", d.cr.state, d.cr.outcome)
+	}
+	d.crFate(&sentPacket{pn: 2, at: t0, size: 1200, phase: crPhase}, 1200, 0)
+	if d.cr.state != crDone || d.cr.outcome != "validated" {
+		t.Fatalf("with the last packet in: state %d, outcome %q", d.cr.state, d.cr.outcome)
+	}
+}

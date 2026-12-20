@@ -271,11 +271,17 @@ func TestAClientFindsTheFlowThatLosesLeastEachWay(t *testing.T) {
 		used = []*netFlow{up, down}
 		return up, down
 	}
+	// A flow that loses little on the way back is one draw in three, and a
+	// flow is tried every four or five seconds: in a minute some fourteen
+	// are, and none of them was such a flow once in two or three hundred
+	// runs (300.02's release test was that run: the fourteenth was the
+	// first). Two minutes leave that chance at two in a hundred thousand,
+	// and cost nothing where the flow is found sooner.
 	held, took := 0, 0
 	for held < 3 {
-		if took++; took > 60 {
+		if took++; took > 120 {
 			up, down, _, _ := pn.busiest(upWas, downWas)
-			t.Fatalf("after a minute the client sends most on flow %d (loses little on the way out: %v) and the server on flow %d (on the way back: %v); %d flows were tried",
+			t.Fatalf("after two minutes the client sends most on flow %d (loses little on the way out: %v) and the server on flow %d (on the way back: %v); %d flows were tried",
 				up.n, goodOut(up), down.n, goodBack(down), len(upWas))
 		}
 		if up, down := look(); goodOut(up) && goodBack(down) {

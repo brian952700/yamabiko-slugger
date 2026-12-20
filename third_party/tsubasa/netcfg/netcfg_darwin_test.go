@@ -5,6 +5,7 @@
 package netcfg
 
 import (
+	"bytes"
 	"net"
 	"net/netip"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/AFK-in-RL/tsubasa/tun"
 )
@@ -135,5 +137,96 @@ func TestTheAdapterOnMacOS(t *testing.T) {
 	}
 	if _, err := os.Stat(dnsJournal); err == nil {
 		t.Errorf("%s is still there", dnsJournal)
+	}
+}
+
+// The adapter's IPv6 address beside its IPv4 one and routes of both families
+// through it, made on a real utun: a packet for the IPv6 route comes out of
+// the device, from the adapter's address, and the routes go when undone.
+func TestTheAdaptersIPv6OnMacOS(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("needs root")
+	}
+	dev, err := tun.Open("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dev.Close()
+	name := dev.Name()
+	if err := SetupTun(name, "10.125.0.2/24,fd7d:9::2/64", 1380); err != nil {
+		t.Fatal(err)
+	}
+	if out, _ := run("ifconfig", name); !strings.Contains(out, "inet6 fd7d:9::2 ") {
+		t.Fatalf("the adapter has no fd7d:9::2:\n%s", out)
+	}
+	undo, err := SetupRoutes([]string{"198.51.100.0/24", "2001:db8:95::/48"}, name, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	undone := false
+	defer func() {
+		if !undone {
+			undo()
+		}
+	}()
+	routed := [][]string{{"10.125.0.77"}, {"-inet6", "fd7d:9::77"}, {"198.51.100.9"}, {"-inet6", "2001:db8:95::9"}}
+	for _, to := range routed {
+		if by := routeGoesBy(t, to...); by != name {
+			t.Errorf("%v goes by %q, want %s", to, by, name)
+		}
+	}
+
+	far := net.ParseIP("2001:db8:95::9")
+	c, err := net.DialUDP("udp6", nil, &net.UDPAddr{IP: far, Port: 9})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	said := []byte("out by the adapter, over IPv6")
+	if _, err := c.Write(said); err != nil {
+		t.Fatal(err)
+	}
+	_ = dev.SetReadDeadline(time.Now().Add(5 * time.Second))
+	buf := make([]byte, 2000)
+	for {
+		n, err := dev.Read(buf)
+		if err != nil {
+			t.Fatalf("the packet did not come out of the device: %v", err)
+		}
+		if n >= 48 && buf[0]>>4 == 6 && buf[6] == 17 && bytes.HasSuffix(buf[:n], said) {
+			break // the system sends other things of its own on a new interface
+		}
+	}
+	if src, dst := net.IP(buf[8:24]), net.IP(buf[24:40]); !src.Equal(net.ParseIP("fd7d:9::2")) || !dst.Equal(far) {
+		t.Errorf("the packet read is from %v to %v", src, dst)
+	}
+
+	undo()
+	undone = true
+	for _, to := range routed[2:] {
+		if by := routeGoesBy(t, to...); by == name {
+			t.Errorf("%v still goes by %s after the routes were taken out", to, name)
+		}
+	}
+
+	// A route by a link-local gateway is its interface's: so is the server
+	// of a tunnel kept on an IPv6 default gateway, which is nearly always
+	// link-local.
+	byLL := routeSpec{prefix: "2001:db8:96::/48", iface: name, gateway: "fe80::2"}
+	if err := ribWrite(byLL, false); err != nil {
+		t.Fatal(err)
+	}
+	defer ribWrite(byLL, true)
+	table, err := ribSnapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !table[byLL] {
+		for r := range table {
+			if r.prefix == byLL.prefix {
+				t.Logf("the table has %+v", r)
+			}
+		}
+		t.Errorf("a route by a link-local gateway on %s is not in the table as it was written", name)
 	}
 }

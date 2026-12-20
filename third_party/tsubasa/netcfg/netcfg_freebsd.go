@@ -7,10 +7,13 @@ package netcfg
 import (
 	"fmt"
 	"log"
+	"net"
 	"net/netip"
 	"os"
 	"os/exec"
 	"strings"
+
+	"golang.org/x/sys/unix"
 )
 
 // FreeBSD's own: the TUN address (ifconfig), the gateway's NAT (pf) and DNS
@@ -29,19 +32,27 @@ func SetupTun(name, addr string, mtu int) error {
 	if err := validateMTU(mtu); err != nil {
 		return err
 	}
-	p, err := netip.ParsePrefix(strings.TrimSpace(addr))
+	addr, v6, err := tunAddrs4(addr)
+	if err != nil {
+		return err
+	}
+	p, err := netip.ParsePrefix(addr)
 	if err != nil {
 		return fmt.Errorf("netcfg: tun-addr %q: %w", addr, err)
 	}
 	if !p.Addr().Is4() {
 		return fmt.Errorf("netcfg: tun-addr %q is not IPv4", addr)
 	}
-	_, err = run("ifconfig", name, "inet", p.String(), "mtu", fmt.Sprint(mtu), "up")
+	if _, err = run("ifconfig", name, "inet", p.String(), "mtu", fmt.Sprint(mtu), "up"); err != nil || !v6.IsValid() {
+		return err
+	}
+	_, err = run("ifconfig", bsdTun6Args(name, v6)...)
 	return err
 }
 
-// SetupGateway turns on IPv4 forwarding and NATs tunSubnet out the WAN
-// interface with pf, and returns a func that undoes both. pf is shared with
+// SetupGateway turns on forwarding and NATs tunSubnet -- an IPv4 network, an
+// IPv6 one, or one of each with a comma between -- out the WAN interface
+// with pf, and returns a func that undoes both. pf is shared with
 // whatever else the host filters with, so:
 //
 //   - pf off with no rules: tsubasa loads its one NAT rule, turns pf on, and
@@ -52,17 +63,12 @@ func SetupTun(name, addr string, mtu int) error {
 //   - pf in use without it: it fails, saying what to add, rather than touch
 //     the host's rules.
 func SetupGateway(tunSubnet string) (func(), error) {
-	subnets, err := normalizeIPv4CIDRs([]string{tunSubnet})
+	v4, v6, err := splitCIDRs(strings.Split(tunSubnet, ","))
 	if err != nil {
 		return nil, err
 	}
-	if len(subnets) != 1 {
-		return nil, fmt.Errorf("netcfg: gateway subnet is empty")
-	}
-	tunSubnet = subnets[0]
-	_, wan, err := DefaultRoute()
-	if err != nil {
-		return nil, err
+	if len(v4) > 1 || len(v6) > 1 || len(v4)+len(v6) == 0 {
+		return nil, fmt.Errorf("netcfg: gateway subnet %q: one IPv4 network, one IPv6 network, or one of each", tunSubnet)
 	}
 	var undo []func()
 	revert := func() {
@@ -71,16 +77,68 @@ func SetupGateway(tunSubnet string) (func(), error) {
 		}
 	}
 	fail := func(err error) (func(), error) { revert(); return nil, err }
-
-	prev, err := run("sysctl", "-n", "net.inet.ip.forwarding")
-	if err != nil {
-		return nil, err
+	// set turns a sysctl on and has revert put back what it was.
+	set := func(name string) error {
+		prev, err := run("sysctl", "-n", name)
+		if err != nil {
+			return err
+		}
+		if _, err := run("sysctl", name+"=1"); err != nil {
+			return err
+		}
+		undo = append(undo, func() { _, _ = run("sysctl", name+"="+strings.TrimSpace(prev)) })
+		return nil
 	}
-	prev = strings.TrimSpace(prev)
-	if _, err := run("sysctl", "net.inet.ip.forwarding=1"); err != nil {
-		return nil, err
+	var ruleset, what string
+	if len(v4) == 1 {
+		_, wan, err := DefaultRoute()
+		if err != nil {
+			return nil, err
+		}
+		if err := set("net.inet.ip.forwarding"); err != nil {
+			return fail(err)
+		}
+		ruleset, what = pfGatewayRules(v4[0], wan), v4[0]+" out "+wan
 	}
-	undo = append(undo, func() { _, _ = run("sysctl", "net.inet.ip.forwarding="+prev) })
+	if len(v6) == 1 {
+		// Out of the interface of the IPv6 default route, as an address of
+		// that interface that is not link-local: named, because the
+		// interface in parentheses would stand for its link-local one too.
+		_, wan, rerr := ribDefault(unix.AF_INET6)
+		src := ""
+		if ifc, ierr := net.InterfaceByName(wan); rerr == nil && ierr == nil {
+			addrs, _ := ifc.Addrs()
+			for _, a := range addrs {
+				if n, ok := a.(*net.IPNet); ok && n.IP.To4() == nil && n.IP.IsGlobalUnicast() {
+					src = n.IP.String()
+					break
+				}
+			}
+		}
+		if src == "" {
+			log.Printf("netcfg: this host has no IPv6 way out: %s reaches the server and nothing beyond it", v6[0])
+		} else {
+			// A host that forwards IPv6 takes no router advertisements,
+			// which may be where its own IPv6 route comes from, unless it
+			// is told to (RFC 6204 W-3): told first.
+			if out, _ := run("ifconfig", wan); nd6AcceptsRA(out) {
+				if err := set("net.inet6.ip6.rfc6204w3"); err != nil {
+					return fail(err)
+				}
+			}
+			if err := set("net.inet6.ip6.forwarding"); err != nil {
+				return fail(err)
+			}
+			ruleset += pfGateway6Rules(v6[0], wan, src)
+			if what != "" {
+				what += ", "
+			}
+			what += v6[0] + " out " + wan + " as " + src
+		}
+	}
+	if ruleset == "" {
+		return revert, nil
+	}
 
 	if exec.Command("kldstat", "-q", "-m", "pf").Run() != nil {
 		if _, err := run("kldload", "pf"); err != nil {
@@ -95,7 +153,6 @@ func SetupGateway(tunSubnet string) (func(), error) {
 	nat, _ := run("pfctl", "-s", "nat")
 	rules, _ := run("pfctl", "-s", "rules")
 	enabled, hasAnchor, empty := pfState(info, nat, rules)
-	ruleset := pfGatewayRules(tunSubnet, wan)
 	load := func(args ...string) error {
 		cmd := exec.Command("pfctl", append(args, "-f", "-")...)
 		cmd.Stdin = strings.NewReader(ruleset)
@@ -116,7 +173,7 @@ func SetupGateway(tunSubnet string) (func(), error) {
 			}
 			undo = append(undo, func() { _, _ = run("pfctl", "-d") })
 		}
-		log.Printf("netcfg: gateway on — NAT %s out %s, in pf anchor %q (will revert on exit)", tunSubnet, wan, pfAnchor)
+		log.Printf("netcfg: gateway on — NAT %s, in pf anchor %q (will revert on exit)", what, pfAnchor)
 	case !enabled && empty:
 		if err := load(); err != nil {
 			return fail(err)
@@ -126,11 +183,11 @@ func SetupGateway(tunSubnet string) (func(), error) {
 			return fail(err)
 		}
 		undo = append(undo, func() { _, _ = run("pfctl", "-d") })
-		log.Printf("netcfg: gateway on — NAT %s out %s, pf turned on with this rule alone (will revert on exit)", tunSubnet, wan)
+		log.Printf("netcfg: gateway on — NAT %s, pf turned on with these rules alone (will revert on exit)", what)
 	default:
 		return fail(fmt.Errorf("netcfg: pf is in use here, and -gateway does not change a host's own rules: "+
 			"add the line\n\tnat-anchor %q\nto the NAT part of /etc/pf.conf and reload it (pfctl -f /etc/pf.conf), "+
-			"or NAT %s out %s yourself and leave -gateway off", pfAnchor, tunSubnet, wan))
+			"or NAT %s yourself and leave -gateway off", pfAnchor, what))
 	}
 	return revert, nil
 }

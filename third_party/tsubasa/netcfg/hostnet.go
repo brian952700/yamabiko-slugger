@@ -36,13 +36,82 @@ func windowsIPv6SinkArgs(tunIndex int, add bool) []string {
 	return []string{"interface", "ipv6", "delete", "route", "prefix=" + GlobalIPv6, "interface=" + strconv.Itoa(tunIndex), "store=active"}
 }
 
+// linuxTunCommands are the `ip` invocations that give a TUN its addresses and
+// MTU and bring it up. An IPv6 address goes on without duplicate address
+// detection: nobody else is on a TUN, and the address would wait a second or
+// two for it.
+func linuxTunCommands(name string, v4, v6 netip.Prefix, mtu int) [][]string {
+	var cmds [][]string
+	if v4.IsValid() {
+		cmds = append(cmds, []string{"addr", "add", v4.String(), "dev", name})
+	}
+	if v6.IsValid() {
+		cmds = append(cmds, []string{"-6", "addr", "add", v6.String(), "dev", name, "nodad"})
+	}
+	return append(cmds,
+		[]string{"link", "set", "dev", name, "mtu", strconv.Itoa(mtu)},
+		[]string{"link", "set", "dev", name, "up"})
+}
+
+// windowsTun6Commands are the netsh invocations that give an adapter an IPv6
+// address beside its IPv4 one: in the active store, as the adapter's other
+// settings are, and without duplicate address detection, for which the
+// address would wait.
+func windowsTun6Commands(name string, v6 netip.Prefix, mtu int) [][]string {
+	return [][]string{
+		{"interface", "ipv6", "set", "interface", "interface=" + name, "dadtransmits=0", "store=active"},
+		{"interface", "ipv6", "add", "address", "interface=" + name, "address=" + v6.String(), "store=active"},
+		{"interface", "ipv6", "set", "subinterface", name, "mtu=" + strconv.Itoa(mtu), "store=active"},
+	}
+}
+
+// bsdTun6Args is the ifconfig invocation that does the same on FreeBSD and
+// macOS.
+func bsdTun6Args(name string, v6 netip.Prefix) []string {
+	return []string{name, "inet6", v6.Addr().String(), "prefixlen", strconv.Itoa(v6.Bits())}
+}
+
+// gateway6Rules are a gateway's ip6tables rules for an IPv6 tunnel subnet,
+// the same three as for IPv4: masquerade out of wan, and forward both ways.
+func gateway6Rules(subnet, wan string) [][]string {
+	return [][]string{
+		{"-t", "nat", "-A", "POSTROUTING", "-s", subnet, "-o", wan, "-j", "MASQUERADE", "-m", "comment", "--comment", gatewayIptTag},
+		{"-A", "FORWARD", "-s", subnet, "-j", "ACCEPT", "-m", "comment", "--comment", gatewayIptTag},
+		{"-A", "FORWARD", "-d", subnet, "-j", "ACCEPT", "-m", "comment", "--comment", gatewayIptTag},
+	}
+}
+
+// gateway6NftCommands is gatewayNftCommands for an IPv6 tunnel subnet.
+func gateway6NftCommands(subnet, wan string) (add [][]string, del []string) {
+	t := gatewayNftTable(subnet)
+	return [][]string{
+		{"add", "table", "ip6", t},
+		{"add", "chain", "ip6", t, "postrouting", "{ type nat hook postrouting priority 100 ; }"},
+		{"add", "rule", "ip6", t, "postrouting", "ip6", "saddr", subnet, "oifname", wan, "masquerade"},
+	}, []string{"delete", "table", "ip6", t}
+}
+
+// otherGateways6 is otherGateways for IPv6: `ip6tables -t nat -S`, and nft's
+// tables of the ip6 family.
+func otherGateways6(ip6tNat, nftTables string) bool {
+	if strings.Contains(ip6tNat, gatewayIptTag) {
+		return true
+	}
+	for _, line := range strings.Split(nftTables, "\n") {
+		if f := strings.Fields(line); len(f) >= 3 && f[0] == "table" && f[1] == "ip6" && strings.HasPrefix(f[2], gatewayNftPrefix) {
+			return true
+		}
+	}
+	return false
+}
+
 // gatewayNftTable is the nft table one gateway's NAT rule lives in: a table of
 // its own, so that taking it out again is one command and touches nothing
 // else, and named for the subnet, so that a second gateway on the host (with
 // another tunnel subnet) has a table of its own too. Under one name for all,
 // a gateway that started removed the table of the one already running.
 func gatewayNftTable(tunSubnet string) string {
-	return gatewayNftPrefix + "_" + strings.NewReplacer(".", "_", "/", "_").Replace(tunSubnet)
+	return gatewayNftPrefix + "_" + strings.NewReplacer(".", "_", "/", "_", ":", "_").Replace(tunSubnet)
 }
 
 // gatewayNftPrefix begins every such table's name, and is the whole name of

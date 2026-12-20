@@ -119,3 +119,30 @@ func TestReportsAreNotReported(t *testing.T) {
 		t.Fatalf("the report counts %d packets; the report and %d more arrived", f.Ack.Packets, len(wires))
 	}
 }
+
+// A report says how long it was held after the packet it names arrived. The
+// packet may arrive while the report waits for the lock the arrival is
+// written down under: the clock is read once the lock is had, or that time
+// comes out before zero, goes on the wire as 71 minutes, and is taken off a
+// round trip by the end that reads it.
+func TestAReportIsNotHeldSinceBeforeItsPacketArrived(t *testing.T) {
+	a, b := pair(t)
+	b.EnableAcks()
+	b.rmu.Lock()
+	made := make(chan [][]byte, 1)
+	go func() { made <- b.EncodeAcks() }()
+	time.Sleep(20 * time.Millisecond) // EncodeAcks is at the lock
+	b.paths[0].high, b.paths[0].highAt, b.paths[0].pkts, b.paths[0].owed = 1, time.Now(), 1, true
+	b.rmu.Unlock()
+	acks := <-made
+	if len(acks) != 1 {
+		t.Fatalf("%d reports", len(acks))
+	}
+	pl, err := a.sess.Open(acks[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f, _ := frame.Parse(pl); f.Type != frame.TypeAck || f.Ack.Hold > 1_000_000 {
+		t.Fatalf("a report made at once says it was held %d microseconds (%+v)", f.Ack.Hold, f.Ack)
+	}
+}
