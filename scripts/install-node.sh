@@ -649,24 +649,61 @@ configure_services() {
         fi
     fi
 
-    # 按主机内存自动配置 GOMEMLIMIT + GOGC，防止 512 MiB 等小内存 VPS 在百兆多流突发测速时 OOM
-    local ram_mb swap_mb avail_mb gomem="768MiB" gogc="50"
+    # 按主机内存自动配置 GOMEMLIMIT + GOGC，防止 512 MiB 等小内存 VPS 在百兆多流突发测速时 OOM 或 GC 抖动
+    local ram_mb swap_mb avail_mb gomem="768MiB" gogc="100"
     ram_mb="$(get_ram_mb)"
     swap_mb="$(get_swap_mb)"
     if (( ram_mb <= 600 )); then
-        gomem="128MiB"
-        gogc="30"
+        gomem="200MiB"
+        gogc="100"
+        # 优先挂载 512 MiB LZ4 zram (纯内存压缩、零磁盘 IO，高优先级 pri=100)，避免突发测速换出到磁盘拖慢速度
+        if modprobe zram num_devices=1 2>/dev/null && ! swapon --show 2>/dev/null | grep -q '/dev/zram0'; then
+            cat > /usr/local/sbin/setup-zram.sh <<'ZEOF'
+#!/usr/bin/env bash
+set -euo pipefail
+modprobe zram num_devices=1
+if ! swapon --show | grep -q '/dev/zram0'; then
+    echo 1 > /sys/block/zram0/reset 2>/dev/null || true
+    echo lz4 > /sys/block/zram0/comp_algorithm 2>/dev/null || true
+    echo 512M > /sys/block/zram0/disksize
+    mkswap /dev/zram0 >/dev/null
+    swapon -p 100 /dev/zram0
+fi
+ZEOF
+            chmod 0755 /usr/local/sbin/setup-zram.sh
+            cat > /etc/systemd/system/yamabiko-zram.service <<'SEOF'
+[Unit]
+Description=LZ4 ZRAM compressed RAM swap for Yamabiko
+DefaultDependencies=no
+Before=swap.target
+After=local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/setup-zram.sh
+
+[Install]
+WantedBy=swap.target
+SEOF
+            systemctl daemon-reload 2>/dev/null || true
+            systemctl enable yamabiko-zram.service >/dev/null 2>&1 || true
+            if /usr/local/sbin/setup-zram.sh >/dev/null 2>&1; then
+                ok "检测到小内存 VPS (${ram_mb} MiB RAM)，已启用 512 MiB LZ4 zram 内存压缩交换 (pri=100)"
+            fi
+        fi
+        # 低优先级磁盘 /swapfile 仅作为极端突发防 OOM 兜底
         if (( swap_mb < 512 )); then
             avail_mb="$(df -Pm / 2>/dev/null | awk 'NR==2{print $4}' || echo 0)"
             if [[ "${avail_mb}" =~ ^[0-9]+$ ]] && (( avail_mb >= 2048 )) && [[ ! -f /swapfile ]]; then
                 if (fallocate -l 1G /swapfile 2>/dev/null || dd if=/dev/zero of=/swapfile bs=1M count=1024 status=none) \
                    && chmod 600 /swapfile \
                    && mkswap /swapfile >/dev/null 2>&1 \
-                   && swapon /swapfile 2>/dev/null; then
-                    grep -q '^/swapfile ' /etc/fstab 2>/dev/null || echo '/swapfile none swap sw 0 0' >> /etc/fstab
-                    echo 'vm.swappiness=10' > /etc/sysctl.d/99-yamabiko-swap.conf
+                   && swapon -p -2 /swapfile 2>/dev/null; then
+                    grep -q '^/swapfile ' /etc/fstab 2>/dev/null || echo '/swapfile none swap sw,pri=-2 0 0' >> /etc/fstab
+                    printf 'vm.swappiness=10\nvm.page-cluster=0\n' > /etc/sysctl.d/99-yamabiko-swap.conf
                     sysctl -p /etc/sysctl.d/99-yamabiko-swap.conf >/dev/null 2>&1 || true
-                    ok "检测到小内存无 Swap VPS (${ram_mb} MiB RAM)，已自动挂载 1 GiB 持久化 /swapfile (swappiness=10) 防测速 OOM"
+                    ok "已挂载 1 GiB 兜底 /swapfile (pri=-2) 防 OOM"
                 else
                     rm -f /swapfile 2>/dev/null || true
                 fi
