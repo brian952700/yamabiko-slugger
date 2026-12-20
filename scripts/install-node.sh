@@ -654,11 +654,29 @@ configure_services() {
         fi
     fi
 
-    # 按主机内存自动配置 GOMEMLIMIT + GOGC，防止 512 MiB 等小内存 VPS 在多流测速时 OOM
-    local ram_mb gomem="768MiB" gogc="50"
+    # 按主机内存自动配置 GOMEMLIMIT + GOGC，防止 512 MiB 等小内存 VPS 在百兆多流突发测速时 OOM
+    local ram_mb swap_mb avail_mb gomem="768MiB" gogc="50"
     ram_mb="$(get_ram_mb)"
+    swap_mb="$(get_swap_mb)"
     if (( ram_mb <= 600 )); then
-        gomem="180MiB"
+        gomem="128MiB"
+        gogc="30"
+        if (( swap_mb < 512 )); then
+            avail_mb="$(df -Pm / 2>/dev/null | awk 'NR==2{print $4}' || echo 0)"
+            if [[ "${avail_mb}" =~ ^[0-9]+$ ]] && (( avail_mb >= 2048 )) && [[ ! -f /swapfile ]]; then
+                if (fallocate -l 1G /swapfile 2>/dev/null || dd if=/dev/zero of=/swapfile bs=1M count=1024 status=none) \
+                   && chmod 600 /swapfile \
+                   && mkswap /swapfile >/dev/null 2>&1 \
+                   && swapon /swapfile 2>/dev/null; then
+                    grep -q '^/swapfile ' /etc/fstab 2>/dev/null || echo '/swapfile none swap sw 0 0' >> /etc/fstab
+                    echo 'vm.swappiness=10' > /etc/sysctl.d/99-yamabiko-swap.conf
+                    sysctl -p /etc/sysctl.d/99-yamabiko-swap.conf >/dev/null 2>&1 || true
+                    ok "检测到小内存无 Swap VPS (${ram_mb} MiB RAM)，已自动挂载 1 GiB 持久化 /swapfile (swappiness=10) 防测速 OOM"
+                else
+                    rm -f /swapfile 2>/dev/null || true
+                fi
+            fi
+        fi
     elif (( ram_mb <= 1200 )); then
         gomem="400MiB"
     fi
