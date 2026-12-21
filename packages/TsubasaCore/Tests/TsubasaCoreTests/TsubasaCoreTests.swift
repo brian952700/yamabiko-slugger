@@ -120,21 +120,16 @@ final class TsubasaCoreTests: XCTestCase {
         XCTAssertEqual(discoveredMax, 1360)
     }
 
-    func testPathSetStaggersInitialProbesAndDetectsAllDead() {
+    func testPathSetInitialProbesAndDetectsAllDead() {
         let ps = PathSet()
         let ests = (0..<TsubasaCrypto.maxPaths).map { _ in PathEstimator() }
         let t0: ContinuousClock.Instant = .now
         ps.openPaths(4, now: t0)
         ps.noteDataActivity(now: t0)
 
-        // At t0, only path 0 is eligible; paths 1..3 are staggered by probeStaggerMs
+        // At t0, all 4 open paths are eligible for their initial registration probe.
         let due0 = ps.dueProbes(estimators: ests, now: t0)
-        XCTAssertEqual(due0, [0])
-
-        // After 1st stagger interval, path 1 wakes without path 2 & 3 slamming simultaneously
-        let due1 = ps.dueProbes(estimators: ests, now: t0 + .milliseconds(PathSet.probeStaggerMs + 5))
-        XCTAssertTrue(due1.contains(1))
-        XCTAssertFalse(due1.contains(3))
+        XCTAssertEqual(due0, [0, 1, 2, 3])
 
         // Mark all 4 paths dead (> deadPackets unacked for > deadAfterSeconds)
         for p in UInt8(0)..<4 {
