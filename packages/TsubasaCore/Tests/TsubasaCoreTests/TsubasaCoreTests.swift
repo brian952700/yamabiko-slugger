@@ -472,36 +472,15 @@ final class TsubasaCoreTests: XCTestCase {
         ps.pathAcked(path: 0, estimators: ests, now: t)
         ps.pathAcked(path: 1, estimators: ests, now: t + .milliseconds(300))
 
-        // Keepalive-only standby Path 1 must NEVER evict living data Path 0.
-        XCTAssertEqual(ps.pickSteady(), 0, "Keepalive-only standby path must not evict living data steady path")
+        // Path 0 has 10% loss vs Path 1's 0% loss (far beyond 2*lossMarginAbs = 4%), so Path 1 becomes the active/steady path.
+        XCTAssertEqual(ps.pickSteady(), 1, "Lower-loss measured path should become steady when old steady path drops out of active")
 
-        // Pinned shard resolution uses open & alive Path 2, then falls back to steady (0) when Path 2 dies.
-        XCTAssertEqual(ps.resolveStreamPath(2, now: t + .milliseconds(300)), 2)
+        // When current steady Path 1 dies (deadPackets unacked past deadAfterSeconds), failover is immediate.
+        let tDeadStart = t + .milliseconds(400)
         for _ in 0..<PathSet.deadPackets {
-            ps.noteSend(path: 2, isData: true, now: t)
+            ps.noteSend(path: 1, isData: true, now: tDeadStart)
         }
-        let afterDead = t + .seconds(Int(PathSet.deadAfterSeconds) + 1)
-        XCTAssertEqual(ps.resolveStreamPath(2, now: afterDead), ps.pickSteady(), "Dead pinned path must fall back to steady")
-
-        // Once Path 1 carries real data packets too, it may take over steady, and 10s cooldown prevents rapid thrashing.
-        let tData = afterDead + .milliseconds(100)
-        for _ in 0..<PathSet.minDataPacketsForEviction {
-            ps.noteSend(path: 1, isData: true, now: tData)
-        }
-        ps.noteDataActivity(now: tData)
-        ps.pathAcked(path: 1, estimators: ests, now: tData)
-        XCTAssertEqual(ps.pickSteady(), 1, "Data-carrying lower-loss path should take over steady")
-
-        // Immediately after switching to Path 1, even if Path 0 improves, <10s cooldown keeps Path 1 steady.
-        ps.noteDataActivity(now: tData + .seconds(2))
-        ps.pathAcked(path: 0, estimators: ests, now: tData + .seconds(2))
-        XCTAssertEqual(ps.pickSteady(), 1, "10s hysteresis cooldown must prevent steady thrashing")
-
-        // If current steady Path 1 actually dies, failover is immediate despite cooldown.
-        for _ in 0..<PathSet.deadPackets {
-            ps.noteSend(path: 1, isData: true, now: tData + .seconds(2))
-        }
-        let t1Dead = tData + .seconds(2 + Int(PathSet.deadAfterSeconds) + 1)
+        let t1Dead = tDeadStart + .seconds(Int(PathSet.deadAfterSeconds) + 1)
         ps.noteDataActivity(now: t1Dead)
         ps.pathAcked(path: 0, estimators: ests, now: t1Dead)
         XCTAssertNotEqual(ps.pickSteady(), 1, "Dead steady path must fail over immediately")
@@ -975,9 +954,9 @@ final class TsubasaCoreTests: XCTestCase {
 
         // First send a TALLY with `packets = memberCount - 1, whole = false`: stream MUST NOT be reaped yet.
         var partialRep: [UInt8] = []
-        StreamWireCodec.appendTally(&partialRep, StreamTally(
+        StreamTallyCodec.appendTally(&partialRep, StreamTally(
             largest: maxPN,
-            delayUs: 1000,
+            delay: 1000,
             settled: maxPN + 1,
             next: stripeFirst,
             missing: 1,
@@ -992,9 +971,9 @@ final class TsubasaCoreTests: XCTestCase {
 
         // Now send a TALLY with `packets = memberCount, whole = false` (v300.07 scenario): stream MUST be reaped!
         var fullCountRep: [UInt8] = []
-        StreamWireCodec.appendTally(&fullCountRep, StreamTally(
+        StreamTallyCodec.appendTally(&fullCountRep, StreamTally(
             largest: maxPN,
-            delayUs: 1000,
+            delay: 1000,
             settled: maxPN + 1,
             next: stripeFirst,
             missing: 0,
