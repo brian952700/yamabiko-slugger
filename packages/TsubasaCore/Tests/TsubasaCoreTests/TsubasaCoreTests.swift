@@ -393,40 +393,58 @@ final class TsubasaCoreTests: XCTestCase {
         XCTAssertEqual(zOff, 0)
     }
 
-    func testStreamBBRStartupIgnoresAppLimitedCellularJitter() {
+    func testStreamBBRStartupQueueExitMatchesUpstreamRC3() {
         let bbr = StreamBBR(mss: 1200)
         var now: ContinuousClock.Instant = .now
         var delivered: UInt64 = 0
 
-        // First app-limited packet sets baseline 100ms minRTT
+        // Baseline round sets 100ms minRTT; remains in Startup at highGain.
         bbr.fateOf(phase: StreamBBR.phaseUncounted, bytes: 1200, lost: false)
         delivered += 1200
         now = now + .milliseconds(100)
         bbr.onAck(
             now: now,
             delivered: delivered,
-            rs: StreamBBR.RateSample(rate: 12_000, priorDelivered: 0, appLimited: true, rtt: 0.100),
+            rs: StreamBBR.RateSample(rate: 12_000, priorDelivered: 0, appLimited: false, rtt: 0.100),
             inflight: 0
         )
         XCTAssertFalse(bbr.filled)
+        XCTAssertEqual(bbr.mode, .startup)
 
-        // 5 consecutive app-limited 5G jitter rounds (250ms > 1.25 * 100ms) must NOT exit Startup
-        for _ in 0..<5 {
+        // 2 inflated rounds (> 1.25 * 100ms + 2ms) enter CSS (reduced pacingGain) without exiting Startup.
+        for _ in 0..<2 {
             let prior = delivered
-            bbr.fateOf(phase: StreamBBR.phaseUncounted, bytes: 35, lost: false)
-            delivered += 35
-            now = now + .milliseconds(250)
+            bbr.fateOf(phase: StreamBBR.phaseUncounted, bytes: 4 * 1200, lost: false)
+            delivered += UInt64(4 * 1200)
+            now = now + .milliseconds(160)
             bbr.onAck(
                 now: now,
                 delivered: delivered,
-                rs: StreamBBR.RateSample(rate: 140, priorDelivered: prior, appLimited: true, rtt: 0.250),
-                inflight: 35
+                rs: StreamBBR.RateSample(rate: 1_000_000, priorDelivered: prior, appLimited: false, rtt: 0.160),
+                inflight: 8 * 1200
             )
         }
-        XCTAssertFalse(bbr.filled, "App-limited 5G RTT jitter must never prematurely exit Startup")
+        XCTAssertFalse(bbr.filled, "2 inflated rounds must stay in Startup (CSS) per upstream bbr.go")
         XCTAssertEqual(bbr.mode, .startup)
+        XCTAssertLessThan(bbr.pacingGain, 2.0)
 
-        // 3 consecutive full non-app-limited queue-building rounds DO exit Startup
+        // A clean round resets inflatedRound and restores highGain.
+        do {
+            let prior = delivered
+            bbr.fateOf(phase: StreamBBR.phaseUncounted, bytes: 4 * 1200, lost: false)
+            delivered += UInt64(4 * 1200)
+            now = now + .milliseconds(105)
+            bbr.onAck(
+                now: now,
+                delivered: delivered,
+                rs: StreamBBR.RateSample(rate: 1_000_000, priorDelivered: prior, appLimited: false, rtt: 0.105),
+                inflight: 8 * 1200
+            )
+        }
+        XCTAssertFalse(bbr.filled)
+        XCTAssertGreaterThan(bbr.pacingGain, 2.8)
+
+        // 3 consecutive inflated rounds exit Startup (`filled = true`) per upstream bbr.go.
         for _ in 0..<3 {
             let prior = delivered
             bbr.fateOf(phase: StreamBBR.phaseUncounted, bytes: 8 * 1200, lost: false)
@@ -439,7 +457,7 @@ final class TsubasaCoreTests: XCTestCase {
                 inflight: 16 * 1200
             )
         }
-        XCTAssertTrue(bbr.filled, "Real non-app-limited queue inflation over 3 rounds must still exit Startup")
+        XCTAssertTrue(bbr.filled, "3 consecutive inflated queue rounds must exit Startup")
     }
 
     func testPathSetAntiThrashAndPinnedStreamPathResolution() {
@@ -1001,10 +1019,10 @@ final class TsubasaCoreTests: XCTestCase {
         let sources: [Data] = [
             Data(),
             Data([0x42]),
-            Data((0..<17).map { UInt8($0 &* 13) }),
-            Data((0..<1299).map { UInt8(($0 &* 31) ^ 0x5A) }),
+            Data((0..<17).map { UInt8(($0 &* 13) & 0xFF) }),
+            Data((0..<1299).map { UInt8((($0 &* 31) ^ 0x5A) & 0xFF) }),
             Data((0..<512).map { UInt8($0 & 0xFF) }),
-            Data((0..<1300).map { UInt8(($0 &* 7) &+ 3) }),
+            Data((0..<1300).map { UInt8((($0 &* 7) &+ 3) & 0xFF) }),
         ]
         var genID: UInt32 = 0
         for src in sources {
