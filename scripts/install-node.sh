@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Yamabiko / Tsubasa 自建节点一键部署脚本 (v300.07-yamabiko / 纯净原版 v300.07 + 双栈 TLS)
+# Yamabiko / Tsubasa 自建节点一键部署脚本 (v300.04-yamabiko / 纯净原版 300.04 + 双栈 TLS)
 #
 # 功能特性:
-#   - 严格基于上游 AFK-in-RL/tsubasa v300.07 正式版（含 AVX2/AVX-512 零拷贝 FEC 再提速、已关闭流内存泄漏修复、resume/bbr/link 内核修复与 a17fa40 测速防窗口耗尽修复），零改动协议栈核心，仅附加 QUIC/DTLS 混淆与 TCP/TLS 伪装兼容层
+#   - 严格基于上游 AFK-in-RL/tsubasa v300.04 正式版（含 AVX2 FEC 1.4-1.9x 加速、resume/bbr/link 内核修复与 a17fa40 测速防窗口耗尽修复），零改动协议栈核心，仅附加 QUIC/DTLS 混淆与 TCP/TLS 伪装兼容层
 #   - 开启 -streams (rc.3 条带流 BBR + Stripe-FEC + TALLY/SEEN)、-multi (多设备)、-fec (AVX2/GFNI/NEON HARQ)、-obfs (QUIC 混淆)
 #   - 自动配置持久化 nftables IPv4/IPv6 双栈 UDP 端口跳跃 (默认 15000-15999 -> :15300)
 #   - 默认自动生成自签 ECDSA P-256 证书 (/etc/tsubasa/tls/server.{crt,key})，开箱即用 UDP + TCP/TLS 双栈回落 + HTTP 伪装
@@ -29,8 +29,8 @@ set -euo pipefail
 
 # ---------- 默认参数 ----------
 TSUBASA_REPO="https://github.com/AFK-in-RL/tsubasa.git"
-TSUBASA_REF="v300.07"
-BUILD_VERSION="300.07-yamabiko"
+TSUBASA_REF="v300.04"
+BUILD_VERSION="300.04-yamabiko"
 FALLBACK_GO_VER="go1.27.5"
 
 BIN_PATH="/usr/local/bin/tsubasa-tun"
@@ -360,7 +360,7 @@ build_or_install_binary() {
     req_go="$(awk '/^go[[:space:]]+[0-9]/ {print $2; exit}' "${BUILD_TMP_DIR}/src/go.mod" || echo "1.27.3")"
     ensure_go "${req_go}"
 
-    info "应用 Yamabiko ${BUILD_VERSION} 兼容补丁（仅 QUIC/DTLS 混淆 + TCP/TLS 伪装 + GOMEMLIMIT 缓冲，协议栈 100% 原版 v300.07）..."
+    info "应用 Yamabiko ${BUILD_VERSION} 兼容补丁（仅 QUIC/DTLS 混淆 + TCP/TLS 伪装 + GOMEMLIMIT 缓冲，协议栈 100% 原版 v300.04）..."
     python3 - "${BUILD_TMP_DIR}/src" <<'PY'
 import sys
 from pathlib import Path
@@ -445,7 +445,7 @@ patch('cmd/tsubasa-tun/modeflags.go', [
      'var (\n\tclientOnlyFlags = []string{"server", "calibrate", "pmtu", "paths", "keepalive", "hop", "metrics", "routes", "look-name", "via", "via-password"}\n\tserverOnlyFlags = []string{"listen", "streams", "tail-repair", "gateway", "multi", "tcp-listen", "tcp-cert", "tcp-key", "tcp-masquerade", "idle", "look-site", "carry-listen", "carry-password", "max-rate", "client-to-client"}\n)\n\n'),
 ])
 
-print("Yamabiko 300.07-yamabiko (pure upstream v300.07) compat patches applied cleanly.")
+print("Yamabiko 300.04-yamabiko (pure upstream v300.04) compat patches applied cleanly.")
 PY
 
     # 低内存 VPS 编译保护 (避免 512M 内存机编译 OOM)
@@ -840,11 +840,7 @@ configure_firewall() {
         fi
         ufw allow "${PORT}/udp" comment "Yamabiko Tsubasa UDP" >/dev/null 2>&1 || true
         ufw allow "${TCP_PORT}/tcp" comment "Yamabiko Tsubasa TLS" >/dev/null 2>&1 || true
-        if [[ -n "${WAN_IF}" ]]; then
-            ufw route allow in on tsub0 out on "${WAN_IF}" comment "Yamabiko TUN forward" >/dev/null 2>&1 || true
-            ufw route allow in on "${WAN_IF}" out on tsub0 comment "Yamabiko TUN return" >/dev/null 2>&1 || true
-        fi
-        ok "UFW 规则已放行 (UDP ${PORT}, TCP ${TCP_PORT}, TUN 路由转发)"
+        ok "UFW 规则已放行 (UDP ${PORT}, TCP ${TCP_PORT})"
     elif command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld 2>/dev/null; then
         info "检测到 firewalld 已启用，放行节点 UDP/TCP 端口..."
         if [[ "${ENABLE_HOP}" == "1" ]]; then
