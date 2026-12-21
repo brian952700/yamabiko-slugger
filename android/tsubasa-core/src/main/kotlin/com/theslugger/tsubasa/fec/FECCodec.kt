@@ -346,9 +346,8 @@ class FECEncoder {
         val metas = ArrayList<RepairMeta>(n)
         val coded = ArrayList<ByteArray>(n)
         if (n > 0) {
-            val hdr = ByteArray(FECConstants.SYM_LEN_HDR)
             for (r in 0 until n) {
-                val (m, c) = encodeRepair(gen, r, cur, e, hdr)
+                val (m, c) = encodeRepair(gen, r, cur, e)
                 metas.add(m)
                 coded.add(c)
             }
@@ -382,9 +381,8 @@ class FECEncoder {
 
         val metas = ArrayList<RepairMeta>(n)
         val coded = ArrayList<ByteArray>(n)
-        val hdr = ByteArray(FECConstants.SYM_LEN_HDR)
         for (i in 0 until n) {
-            val (m, c) = encodeRepair(sg.gen, sg.nextR, sg.src, sg.e, hdr)
+            val (m, c) = encodeRepair(sg.gen, sg.nextR, sg.src, sg.e)
             sg.nextR += 1
             metas.add(m)
             coded.add(c)
@@ -442,8 +440,7 @@ class FECEncoder {
         g: Long,
         r: Int,
         src: List<ByteArray>,
-        e: Int,
-        hdr: ByteArray
+        e: Int
     ): Pair<RepairMeta, ByteArray> {
         val k = src.size
         val seed = repairSeed(g, r)
@@ -454,9 +451,8 @@ class FECEncoder {
             if (coeff == 0) continue
             val s = src[i]
             val sLen = s.size
-            hdr[0] = (sLen ushr 8).toByte()
-            hdr[1] = sLen.toByte()
-            GF256.addMul(c, 0, hdr, 0, FECConstants.SYM_LEN_HDR, coeff)
+            c[0] = ((c[0].toInt() and 0xFF) xor GF256.mul(coeff, (sLen ushr 8) and 0xFF)).toByte()
+            c[1] = ((c[1].toInt() and 0xFF) xor GF256.mul(coeff, sLen and 0xFF)).toByte()
             if (sLen > 0) {
                 GF256.addMul(c, FECConstants.SYM_LEN_HDR, s, 0, sLen, coeff)
             }

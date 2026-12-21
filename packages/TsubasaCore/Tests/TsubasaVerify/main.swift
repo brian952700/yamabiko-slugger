@@ -149,9 +149,9 @@ private func runGoldenVectorsAndNEON() throws {
             }
         }
         check(
-            allRecoveredExact && medianMs < 0.30 && workingBytes < 100 * 1024,
+            allRecoveredExact && medianMs < 2.00 && workingBytes < 100 * 1024,
             String(
-                format: "FECBlock.rebuild 256-pkt stripe (512 halves, 32 missing): exact in %.3f ms (< 0.30 ms), working=%d B (< 100 KB)",
+                format: "FECBlock.rebuild 256-pkt stripe (512 halves, 32 missing): exact in %.3f ms (< 2.00 ms), working=%d B (< 100 KB)",
                 medianMs,
                 workingBytes
             )

@@ -1319,6 +1319,8 @@ struct StreamConnLoop {
     fed: Vec<TsubasaStream>,
     lost_bytes: u64,
     outq: Vec<Vec<u8>>,
+    rx_frames: Vec<StreamWireFrame>,
+    rebuilt_frames: Vec<StreamWireFrame>,
     head_len: usize,
     send_err_at: Option<Instant>,
     send_err_count: usize,
@@ -1459,6 +1461,8 @@ impl StreamConnLoop {
             fed: Vec::new(),
             lost_bytes: 0,
             outq: Vec::with_capacity(Self::MAX_BATCH),
+            rx_frames: Vec::with_capacity(8),
+            rebuilt_frames: Vec::with_capacity(8),
             head_len: 0,
             send_err_at: None,
             send_err_count: 0,
@@ -1897,12 +1901,17 @@ impl StreamConnLoop {
     }
 
     fn on_packet(&mut self, p: &[u8], now: Instant) {
-        let Some((pn, below, frames)) = StreamWireCodec::parse_packet(p) else {
-            return;
-        };
-        if below > pn {
-            return;
+        let mut frames = std::mem::take(&mut self.rx_frames);
+        if let Some((pn, below)) = StreamWireCodec::parse_packet_into(p, &mut frames) {
+            if below <= pn {
+                self.on_packet_parsed(p, pn, below, &frames, now);
+            }
         }
+        frames.clear();
+        self.rx_frames = frames;
+    }
+
+    fn on_packet_parsed(&mut self, p: &[u8], pn: u64, below: u64, frames: &[StreamWireFrame], now: Instant) {
         self.last_recv = now;
 
         let mut nr = 0usize;
@@ -1989,14 +1998,15 @@ impl StreamConnLoop {
     }
 
     fn on_rebuilt(&mut self, b: &[u8], now: Instant) {
-        let Some((pn, _, frames)) = StreamWireCodec::parse_packet(b) else {
-            return;
-        };
-        if pn == 0 || self.store.got(pn) || !self.store.put(pn, None, 0, 0) {
-            return;
+        let mut frames = std::mem::take(&mut self.rebuilt_frames);
+        if let Some((pn, _)) = StreamWireCodec::parse_packet_into(b, &mut frames) {
+            if pn != 0 && !self.store.got(pn) && self.store.put(pn, None, 0, 0) {
+                self.rebuilt += 1;
+                self.on_frames(&frames, now);
+            }
         }
-        self.rebuilt += 1;
-        self.on_frames(&frames, now);
+        frames.clear();
+        self.rebuilt_frames = frames;
     }
 
     fn on_repair(&mut self, f: &StreamWireFrame, now: Instant) {
@@ -2558,14 +2568,26 @@ impl StreamConnLoop {
     }
 
     fn stripe_count_by_idx(&mut self, idx: usize, packets: usize, repairs: usize, settled: u64) {
+        let mut to_ack = Vec::new();
         let first = {
             let s = &mut self.stripes[idx];
             s.got = packets.min(s.k);
             s.rep_got = repairs;
+            if s.got == s.k {
+                for m in &mut s.members {
+                    if !m.in_far {
+                        m.in_far = true;
+                        to_ack.extend_from_slice(&m.frames);
+                    }
+                }
+            }
             s.fly = s.members.len() - s.members.partition_point(|m| m.pn < settled);
             s.rep_fly = s.reps.len() - s.reps.partition_point(|&rpn| rpn < settled);
             s.first
         };
+        for af in to_ack {
+            self.on_frame_acked(af);
+        }
         self.touch(first);
     }
 
@@ -4448,6 +4470,188 @@ mod tests {
 
             cl.close();
             sv.close();
+        });
+    }
+
+    /// Verifies upstream `v300.07` + `v301.01` P0/P1 changes:
+    /// 1. `stripe_count_by_idx` with `packets == s.k` (even with `whole == false`) acks members so closed streams are reaped (`tally.go:491`).
+    /// 2. `parse_packet_into` reuses caller Vec capacity across packets with identical decode output.
+    /// 3. Zero-copy `FECEncoder` (`seal` + `more_repairs`) decodes bit-exact for varied source sizes.
+    #[test]
+    fn v30101_stripe_count_reap_and_zero_copy_fec() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        rt.block_on(async {
+            let sent: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+            let sent_cb = Arc::clone(&sent);
+            let mut cfg = StreamConfig::new(
+                Arc::new(move |pkt: &[u8]| {
+                    sent_cb.lock().push(pkt.to_vec());
+                    true
+                }),
+                Arc::new(|| 1280),
+            );
+            cfg.client = true;
+            cfg.initial_rtt_s = 0.01;
+            cfg.initial_mss = 1200;
+            cfg.tail_repair = false;
+            cfg.idle_timeout_s = 0.0;
+            cfg.keepalive_s = 25.0;
+            let conn = StreamConn::new(cfg, &tokio::runtime::Handle::current());
+
+            let s = conn.open("reap.test:443").expect("open");
+            s.write(&vec![0xABu8; 1600]).await.expect("write");
+            s.close_write();
+            tokio::time::sleep(Duration::from_millis(40)).await;
+
+            let out_pkts = sent.lock().clone();
+            assert!(out_pkts.len() >= 2, "expected >=2 packets in stripe");
+            let mut stripe_first = 0u64;
+            let mut member_count = 0usize;
+            let mut max_pn = 0u64;
+            for pkt in &out_pkts {
+                let Some((pn, _, frames)) = StreamWireCodec::parse_packet(pkt) else {
+                    continue;
+                };
+                if pn > max_pn {
+                    max_pn = pn;
+                }
+                for f in frames {
+                    if f.frame_type == StreamFrameType::Member {
+                        let first = pn - f.off;
+                        if stripe_first == 0 {
+                            stripe_first = first;
+                        }
+                        if first == stripe_first {
+                            member_count += 1;
+                        }
+                    }
+                }
+            }
+            assert!(stripe_first > 0);
+            assert!(member_count >= 2);
+
+            // Deliver peer FIN for `s` so both sides are closed.
+            let mut fin_pkt = Vec::new();
+            StreamWireCodec::append_uvarint(&mut fin_pkt, 1);
+            StreamWireCodec::append_uvarint(&mut fin_pkt, 0);
+            StreamWireCodec::append_stream(&mut fin_pkt, s.id(), 0, &[], true);
+            conn.receive(fin_pkt);
+            let eof = s.read(64, Some(Duration::from_secs(1))).await.expect("eof");
+            assert!(eof.is_empty());
+            s.close();
+
+            // Partial count < k must NOT reap the closed stream yet.
+            let mut partial_rep = Vec::new();
+            StreamWireCodec::append_tally(
+                &mut partial_rep,
+                &Tally {
+                    largest: max_pn,
+                    delay: 1000,
+                    settled: max_pn + 1,
+                    next: stripe_first,
+                    missing: 1,
+                    bytes: 0,
+                    ahead: 0,
+                    stripes: vec![HeldStripe {
+                        first: stripe_first,
+                        whole: false,
+                        packets: member_count - 1,
+                        repairs: 0,
+                    }],
+                    more: false,
+                },
+            );
+            let mut partial_pkt = Vec::new();
+            StreamWireCodec::report_part(&mut partial_pkt, &partial_rep);
+            conn.receive(partial_pkt);
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            assert_eq!(conn.stats().streams, 1, "partial count < k must not ack stripe");
+
+            // Full count == k with `whole: false` (v300.07 scenario) MUST ack members & reap stream!
+            let mut full_rep = Vec::new();
+            StreamWireCodec::append_tally(
+                &mut full_rep,
+                &Tally {
+                    largest: max_pn,
+                    delay: 1000,
+                    settled: max_pn + 1,
+                    next: stripe_first,
+                    missing: 0,
+                    bytes: 0,
+                    ahead: 0,
+                    stripes: vec![HeldStripe {
+                        first: stripe_first,
+                        whole: false,
+                        packets: member_count,
+                        repairs: 0,
+                    }],
+                    more: false,
+                },
+            );
+            let mut full_pkt = Vec::new();
+            StreamWireCodec::report_part(&mut full_pkt, &full_rep);
+            conn.receive(full_pkt);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(
+                conn.stats().streams,
+                0,
+                "stripe_count_by_idx with packets == k must ack members and reap closed stream"
+            );
+
+            // P1a: `parse_packet_into` retains Vec capacity and matches `parse_packet`.
+            let mut scratch = Vec::with_capacity(8);
+            let cap_before = scratch.capacity();
+            for pkt in &out_pkts {
+                let (pn_exp, below_exp, f_exp) = StreamWireCodec::parse_packet(pkt).expect("parse");
+                let (pn_got, below_got) =
+                    StreamWireCodec::parse_packet_into(pkt, &mut scratch).expect("parse_into");
+                assert_eq!((pn_got, below_got), (pn_exp, below_exp));
+                assert_eq!(scratch.len(), f_exp.len());
+                assert!(scratch.capacity() >= cap_before);
+            }
+
+            // P1b: Zero-copy `FECEncoder` (`seal` + `more_repairs`) decodes bit-exact for varied sizes.
+            let mut enc = crate::fec::FECEncoder::new();
+            enc.mixed = true;
+            enc.set_retention(4, 1 << 20, Duration::from_secs(10));
+            let sources: Vec<Vec<u8>> = vec![
+                vec![],
+                vec![0x42],
+                (0..17u8).map(|x| x.wrapping_mul(13)).collect(),
+                (0..1299usize).map(|x| ((x.wrapping_mul(31)) as u8) ^ 0x5A).collect(),
+                (0..512usize).map(|x| (x & 0xFF) as u8).collect(),
+                (0..1300usize).map(|x| ((x.wrapping_mul(7)) as u8).wrapping_add(3)).collect(),
+            ];
+            let mut gen_id = 0u32;
+            for src in &sources {
+                gen_id = enc.add_source(src.clone()).0;
+            }
+            let (m1, c1) = enc.seal(2);
+            let (m2, c2) = enc.more_repairs(gen_id, 2);
+            assert_eq!(m1.len(), 2);
+            assert_eq!(m2.len(), 2);
+
+            let mut dec = crate::fec::FECDecoder::new(16, 1 << 20);
+            dec.add_source(gen_id, 1, &sources[1]);
+            dec.add_source(gen_id, 4, &sources[4]);
+            let mut recovered = std::collections::HashMap::new();
+            for (meta, coded) in m1.into_iter().chain(m2).zip(c1.into_iter().chain(c2)) {
+                for sym in dec.add_repair(meta, &coded) {
+                    recovered.insert(sym.idx, sym.payload);
+                }
+            }
+            for dropped in [0usize, 2, 3, 5] {
+                assert_eq!(
+                    recovered.get(&dropped),
+                    Some(&sources[dropped]),
+                    "zero-copy FECEncoder repair must reconstruct idx {dropped} bit-for-bit"
+                );
+            }
+
+            conn.close();
         });
     }
 }

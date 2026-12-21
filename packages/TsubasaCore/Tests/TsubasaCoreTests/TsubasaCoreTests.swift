@@ -916,4 +916,143 @@ final class TsubasaCoreTests: XCTestCase {
         XCTAssertTrue(zeroMtuConn.isTimerDisarmed, "maxPacket()==0 with 0 streams must never enter 20ms noPacketPoll")
         XCTAssertEqual(zeroMtuConn.stats.timerTurns, 0)
     }
+
+    /// Verifies upstream `v300.07` + `v301.01` P0/P1 changes:
+    /// 1. `stripeCount` with `packets == s.k` (even with `whole == false`) acks members so closed streams are reaped (`tally.go:491`).
+    /// 2. `parsePacketInto` reuses frame array capacity across packets with identical decode output.
+    /// 3. Zero-copy `FECEncoder` (`seal` + `moreRepairs`) decodes bit-exact across varied source sizes.
+    func testV30101StripeCountReapAndZeroCopyFEC() throws {
+        // 1. P0: Peer drops pkt 1 initially, receives pkt 2 (or receives all k packets before knowing stripe size)
+        //    and reports `whole: false, packets: k` in TALLY -> closed stream MUST be reaped (no leak).
+        let sentWire = OSAllocatedUnfairLock<[Data]>(initialState: [])
+        let conn = StreamConn(config: StreamConfig(
+            client: true,
+            send: { pkt in
+                sentWire.withLock { $0.append(pkt) }
+                return true
+            },
+            maxPacket: { 1280 },
+            initialRTTSeconds: 0.01,
+            initialMSS: 1200,
+            tailRepair: false,
+            idleTimeoutSeconds: 0.0,
+            keepaliveSeconds: 25.0
+        ))
+        defer { conn.close() }
+
+        let s = try conn.open(addr: "reap.test:443")
+        try s.write(Data(repeating: 0xAB, count: 1600)) // spans 2 packets -> 2-member stripe
+        s.closeWrite()
+        Thread.sleep(forTimeInterval: 0.03)
+
+        let outPkts = sentWire.withLock { $0 }
+        XCTAssertGreaterThanOrEqual(outPkts.count, 2)
+        // Find stripe `first` and member count from emitted MEMBER frames.
+        var stripeFirst: UInt64 = 0
+        var memberCount = 0
+        var maxPN: UInt64 = 0
+        for pkt in outPkts {
+            guard let parsed = StreamWireCodec.parsePacket(pkt) else { continue }
+            if parsed.pn > maxPN { maxPN = parsed.pn }
+            for f in parsed.frames where f.type == .member {
+                let first = parsed.pn - f.off
+                if stripeFirst == 0 { stripeFirst = first }
+                if first == stripeFirst { memberCount += 1 }
+            }
+        }
+        XCTAssertGreaterThan(stripeFirst, 0)
+        XCTAssertGreaterThanOrEqual(memberCount, 2)
+
+        // Deliver peer FIN for stream `s` so both sides are closed.
+        var finPkt: [UInt8] = []
+        StreamWireCodec.appendUvarint(&finPkt, 1)
+        StreamWireCodec.appendUvarint(&finPkt, 0)
+        StreamWireCodec.appendStream(&finPkt, id: s.id, off: 0, data: Data(), fin: true)
+        conn.receive(Data(finPkt))
+        let eofChunk = try s.read(maxBytes: 64, timeoutSeconds: 1.0)
+        XCTAssertTrue(eofChunk.isEmpty)
+        s.close()
+
+        // First send a TALLY with `packets = memberCount - 1, whole = false`: stream MUST NOT be reaped yet.
+        var partialRep: [UInt8] = []
+        StreamWireCodec.appendTally(&partialRep, StreamTally(
+            largest: maxPN,
+            delayUs: 1000,
+            settled: maxPN + 1,
+            next: stripeFirst,
+            missing: 1,
+            bytes: 0,
+            ahead: 0,
+            stripes: [StreamHeldStripe(first: stripeFirst, whole: false, packets: memberCount - 1, repairs: 0)],
+            more: false
+        ))
+        conn.receive(Data(StreamWireCodec.reportPart(partialRep)))
+        Thread.sleep(forTimeInterval: 0.03)
+        XCTAssertEqual(conn.stats.streams, 1, "partial count < k must not mark stripe members acked")
+
+        // Now send a TALLY with `packets = memberCount, whole = false` (v300.07 scenario): stream MUST be reaped!
+        var fullCountRep: [UInt8] = []
+        StreamWireCodec.appendTally(&fullCountRep, StreamTally(
+            largest: maxPN,
+            delayUs: 1000,
+            settled: maxPN + 1,
+            next: stripeFirst,
+            missing: 0,
+            bytes: 0,
+            ahead: 0,
+            stripes: [StreamHeldStripe(first: stripeFirst, whole: false, packets: memberCount, repairs: 0)],
+            more: false
+        ))
+        conn.receive(Data(StreamWireCodec.reportPart(fullCountRep)))
+        Thread.sleep(forTimeInterval: 0.04)
+        XCTAssertEqual(conn.stats.streams, 0, "stripeCount with packets == k must ack members and reap closed stream")
+
+        // 2. P1a: `parsePacketInto` matches `parsePacket` and retains array capacity across calls.
+        var scratch: [StreamWireFrame] = []
+        scratch.reserveCapacity(8)
+        let capBefore = scratch.capacity
+        for pkt in outPkts {
+            let expected = StreamWireCodec.parsePacket(pkt)
+            let got = StreamWireCodec.parsePacketInto(pkt, into: &scratch)
+            XCTAssertEqual(got?.pn, expected?.pn)
+            XCTAssertEqual(got?.below, expected?.below)
+            XCTAssertEqual(scratch.count, expected?.frames.count)
+            XCTAssertGreaterThanOrEqual(scratch.capacity, capBefore)
+        }
+
+        // 3. P1b: Zero-copy `FECEncoder` (`seal` + `moreRepairs`) decodes bit-exact for varied sizes.
+        let enc = FECEncoder()
+        enc.mixed = true
+        enc.setRetention(gens: 4, maxBytes: 1 << 20, maxAge: .seconds(10))
+        let sources: [Data] = [
+            Data(),
+            Data([0x42]),
+            Data((0..<17).map { UInt8($0 &* 13) }),
+            Data((0..<1299).map { UInt8(($0 &* 31) ^ 0x5A) }),
+            Data((0..<512).map { UInt8($0 & 0xFF) }),
+            Data((0..<1300).map { UInt8(($0 &* 7) &+ 3) }),
+        ]
+        var genID: UInt32 = 0
+        for src in sources {
+            genID = enc.addSource(src).gen
+        }
+        let (m1, c1) = enc.seal(repairs: 2)
+        let (m2, c2) = enc.moreRepairs(gen: genID, count: 2)
+        XCTAssertEqual(m1.count, 2)
+        XCTAssertEqual(m2.count, 2)
+
+        let dec = FECDecoder()
+        // Deliver only sources 1 and 4, drop 0, 2, 3, 5 -> recover all 4 using the 4 repairs!
+        _ = dec.addSource(gen: genID, idx: 1, payload: sources[1])
+        _ = dec.addSource(gen: genID, idx: 4, payload: sources[4])
+        var recovered: [Int: Data] = [:]
+        for (meta, coded) in zip(m1 + m2, c1 + c2) {
+            for sym in dec.addRepair(meta, coded: coded) {
+                recovered[sym.idx] = sym.payload
+            }
+        }
+        for dropped in [0, 2, 3, 5] {
+            XCTAssertEqual(recovered[dropped], sources[dropped], "zero-copy FECEncoder repair must reconstruct idx \(dropped) bit-for-bit")
+        }
+    }
 }

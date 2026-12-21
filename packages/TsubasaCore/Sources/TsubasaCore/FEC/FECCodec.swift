@@ -366,6 +366,7 @@ public final class FECEncoder {
 
     private var gen: UInt32 = 0
     private var cur: [Data] = []
+    private var coeffsScratch: [UInt8] = []
     public var mixed: Bool = false
 
     private var keepGens: Int = 0
@@ -415,11 +416,10 @@ public final class FECEncoder {
         if n > 0 {
             metas.reserveCapacity(n)
             coded.reserveCapacity(n)
-            var tmp = [UInt8](repeating: 0, count: e)
             for r in 0..<n {
-                let (m, c) = encodeRepair(gen: gen, r: r, src: cur, e: e, tmp: &tmp)
+                let (m, c) = encodeRepair(gen: gen, r: r, src: cur, e: e)
                 metas.append(m)
-                coded.append(Data(c))
+                coded.append(c)
             }
         }
 
@@ -456,12 +456,11 @@ public final class FECEncoder {
         var coded: [Data] = []
         metas.reserveCapacity(n)
         coded.reserveCapacity(n)
-        var tmp = [UInt8](repeating: 0, count: sg.e)
         for _ in 0..<n {
-            let (m, c) = encodeRepair(gen: sg.gen, r: sg.nextR, src: sg.src, e: sg.e, tmp: &tmp)
+            let (m, c) = encodeRepair(gen: sg.gen, r: sg.nextR, src: sg.src, e: sg.e)
             sg.nextR += 1
             metas.append(m)
-            coded.append(Data(c))
+            coded.append(c)
         }
         kept[idx] = sg
         return (metas, coded)
@@ -518,38 +517,37 @@ public final class FECEncoder {
         return UInt32(truncatingIfNeeded: z)
     }
 
+    /// Zero-copy in-place repair encoding (matching upstream `v300.07` `internal/fec/fec.go:encodeRepairs`):
+    /// XORs the 2-byte big-endian length header directly and runs NEON `addMulPtr` straight over each
+    /// source payload without allocating or copying into a per-generation scratch buffer.
     private func encodeRepair(
         gen: UInt32,
         r: Int,
         src: [Data],
-        e: Int,
-        tmp: inout [UInt8]
-    ) -> (RepairMeta, [UInt8]) {
+        e: Int
+    ) -> (RepairMeta, Data) {
         let k = src.count
         let seed = Self.repairSeed(gen: gen, r: r)
-        var c = [UInt8](repeating: 0, count: e)
-        let coeffs = GF256.coeffsFor(seed: seed, count: k, mixed: mixed)
-        for i in 0..<k {
-            let s = src[i]
-            let sLen = s.count
-            tmp[0] = UInt8(truncatingIfNeeded: sLen >> 8)
-            tmp[1] = UInt8(truncatingIfNeeded: sLen)
-            if sLen > 0 {
-                s.withUnsafeBytes { raw in
-                    guard let srcPtr = raw.baseAddress else { return }
-                    tmp.withUnsafeMutableBytes { dstRaw in
-                        guard let dstPtr = dstRaw.baseAddress else { return }
-                        memcpy(dstPtr.advanced(by: FECConstants.symLenHdr), srcPtr, sLen)
+        var c = Data(count: e)
+        GF256.fillCoeffs(into: &coeffsScratch, seed: seed, count: k, mixed: mixed)
+        c.withUnsafeMutableBytes { outRaw in
+            guard let dstBase = outRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            let payloadDst = dstBase.advanced(by: FECConstants.symLenHdr)
+            for i in 0..<k {
+                let f = coeffsScratch[i]
+                if f == 0 { continue }
+                let s = src[i]
+                let sLen = s.count
+                dstBase[0] ^= GF256.mul(f, UInt8(truncatingIfNeeded: sLen >> 8))
+                dstBase[1] ^= GF256.mul(f, UInt8(truncatingIfNeeded: sLen))
+                if sLen > 0 {
+                    s.withUnsafeBytes { sRaw in
+                        if let srcPtr = sRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) {
+                            GF256.addMulPtr(dst: payloadDst, src: srcPtr, len: sLen, c: f)
+                        }
                     }
                 }
             }
-            if FECConstants.symLenHdr + sLen < e {
-                tmp.withUnsafeMutableBytes { dstRaw in
-                    guard let dstPtr = dstRaw.baseAddress else { return }
-                    memset(dstPtr.advanced(by: FECConstants.symLenHdr + sLen), 0, e - (FECConstants.symLenHdr + sLen))
-                }
-            }
-            GF256.addMul(dst: &c, src: tmp, c: coeffs[i])
         }
         return (RepairMeta(gen: gen, k: UInt16(k), e: UInt16(e), seed: seed, mixed: mixed), c)
     }

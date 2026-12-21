@@ -797,6 +797,10 @@ class StreamConn(val cfg: StreamConfig) {
     private var pingDue: Boolean = false
     private val outq = ArrayList<ByteArray>(MAX_BATCH)
     private val fedStreams = ArrayList<TsubasaStream>(8)
+    private val rxFrames = ArrayList<StreamWireFrame>(8)
+    private val rxHeader = LongArray(2)
+    private val rebuiltFrames = ArrayList<StreamWireFrame>(8)
+    private val rebuiltHeader = LongArray(2)
     private var headLen: Int = 0
 
     // Loss & SEEN accounting (`stripe.go:248-295`, `conn.go:232-238`)
@@ -1000,98 +1004,105 @@ class StreamConn(val cfg: StreamConfig) {
     // MARK: - Receiving (`conn.go:647-930`)
 
     internal fun onPacket(packet: ByteArray, nowNanos: Long) {
-        val parsed = StreamWireCodec.parsePacket(packet) ?: return
-        val rxPN = parsed.pn
-        val below = parsed.below
-        if (uGT(below, rxPN)) return
-        lastRecvNanos = nowNanos
-
-        val allFrames = parsed.frames
-        var nr = 0
-        while (nr < allFrames.size && allFrames[nr].type.isReport) {
-            nr += 1
-        }
-        val notifyList = ArrayList<() -> Unit>()
-        if (nr > 0) {
-            onFrames(allFrames, 0, nr, nowNanos, notifyList)
-            if (isClosed) return
-        }
-        if (rxPN == 0L) {
-            fireNotifications(notifyList)
+        if (!StreamWireCodec.parsePacketInto(packet, rxFrames, rxHeader)) {
+            rxFrames.clear()
             return
         }
+        try {
+            val rxPN = rxHeader[0]
+            val below = rxHeader[1]
+            if (uGT(below, rxPN)) return
+            lastRecvNanos = nowNanos
 
-        recvAdvance(rxPN - below)
-
-        var eliciting = false
-        var repairFrame: StreamWireFrame? = null
-        var memberFirst = 0L
-        var memberIndex = 0
-        for (i in nr until allFrames.size) {
-            val f = allFrames[i]
-            if (memberFirst == 0L && f.type == StreamFrameType.MEMBER && uLT(f.off, rxPN) && uLT(f.id, StreamStripeConstants.STRIPE_MAX.toLong())) {
-                memberFirst = rxPN - f.off
-                memberIndex = f.id.toInt()
+            val allFrames = rxFrames
+            var nr = 0
+            while (nr < allFrames.size && allFrames[nr].type.isReport) {
+                nr += 1
             }
-            when (f.type) {
-                StreamFrameType.TALLY, StreamFrameType.MEMBER, StreamFrameType.SEEN -> {}
-                StreamFrameType.REPAIR -> {
-                    eliciting = true
-                    repairFrame = f
-                }
-                else -> {
-                    eliciting = true
-                }
+            val notifyList = ArrayList<() -> Unit>()
+            if (nr > 0) {
+                onFrames(allFrames, 0, nr, nowNanos, notifyList)
+                if (isClosed) return
             }
-        }
-        val isMember = memberFirst != 0L
-        val dup = store.got(rxPN)
-        if (!dup) {
-            if ((isMember && (store.held > recvCap() || !setFits(memberFirst))) ||
-                (repairFrame != null && !setFits(repairFrame.off))
-            ) {
+            if (rxPN == 0L) {
                 fireNotifications(notifyList)
                 return
             }
-            val keep = if (isMember) StreamWireCodec.ownPart(packet) ?: return else null
-            if (!store.put(rxPN, keep, memberFirst, memberIndex)) {
+
+            recvAdvance(rxPN - below)
+
+            var eliciting = false
+            var repairFrame: StreamWireFrame? = null
+            var memberFirst = 0L
+            var memberIndex = 0
+            for (i in nr until allFrames.size) {
+                val f = allFrames[i]
+                if (memberFirst == 0L && f.type == StreamFrameType.MEMBER && uLT(f.off, rxPN) && uLT(f.id, StreamStripeConstants.STRIPE_MAX.toLong())) {
+                    memberFirst = rxPN - f.off
+                    memberIndex = f.id.toInt()
+                }
+                when (f.type) {
+                    StreamFrameType.TALLY, StreamFrameType.MEMBER, StreamFrameType.SEEN -> {}
+                    StreamFrameType.REPAIR -> {
+                        eliciting = true
+                        repairFrame = f
+                    }
+                    else -> {
+                        eliciting = true
+                    }
+                }
+            }
+            val isMember = memberFirst != 0L
+            val dup = store.got(rxPN)
+            if (!dup) {
+                if ((isMember && (store.held > recvCap() || !setFits(memberFirst))) ||
+                    (repairFrame != null && !setFits(repairFrame.off))
+                ) {
+                    fireNotifications(notifyList)
+                    return
+                }
+                val keep = if (isMember) StreamWireCodec.ownPart(packet) ?: return else null
+                if (!store.put(rxPN, keep, memberFirst, memberIndex)) {
+                    fireNotifications(notifyList)
+                    return
+                }
+                if (isMember) {
+                    setOf(memberFirst).got += 1
+                }
+            }
+
+            val prevTop = arr.top
+            val prevSettled = arr.settled
+            arr.add(rxPN, packet.size, nowNanos, !dup)
+            seenSaid += 1
+            if (uGT(rxPN, prevTop)) {
+                if (arr.settle(nowNanos)) {
+                    ackNow = true
+                }
+            } else if (eliciting && uLT(rxPN, prevSettled)) {
+                ackNow = true
+            }
+            if (eliciting) {
+                elicitedNoAck += 1
+                if (elicitedNoAck >= ackThresh) {
+                    ackNow = true
+                } else if (ackDueNanos == null) {
+                    ackDueNanos = nowNanos + ackDelayNanos
+                }
+            }
+            if (dup) {
                 fireNotifications(notifyList)
                 return
             }
-            if (isMember) {
-                setOf(memberFirst).got += 1
-            }
-        }
 
-        val prevTop = arr.top
-        val prevSettled = arr.settled
-        arr.add(rxPN, packet.size, nowNanos, !dup)
-        seenSaid += 1
-        if (uGT(rxPN, prevTop)) {
-            if (arr.settle(nowNanos)) {
-                ackNow = true
+            onFrames(allFrames, nr, allFrames.size, nowNanos, notifyList)
+            if (!isClosed && isMember && sets.isNotEmpty()) {
+                setsOnData(memberFirst, nowNanos, notifyList)
             }
-        } else if (eliciting && uLT(rxPN, prevSettled)) {
-            ackNow = true
-        }
-        if (eliciting) {
-            elicitedNoAck += 1
-            if (elicitedNoAck >= ackThresh) {
-                ackNow = true
-            } else if (ackDueNanos == null) {
-                ackDueNanos = nowNanos + ackDelayNanos
-            }
-        }
-        if (dup) {
             fireNotifications(notifyList)
-            return
+        } finally {
+            rxFrames.clear()
         }
-
-        onFrames(allFrames, nr, allFrames.size, nowNanos, notifyList)
-        if (!isClosed && isMember && sets.isNotEmpty()) {
-            setsOnData(memberFirst, nowNanos, notifyList)
-        }
-        fireNotifications(notifyList)
     }
 
     private fun fireNotifications(notifyList: List<() -> Unit>) {
@@ -1101,13 +1112,20 @@ class StreamConn(val cfg: StreamConfig) {
     }
 
     private fun onRebuilt(ownBytes: ByteArray, nowNanos: Long, notifyList: MutableList<() -> Unit>) {
-        val parsed = StreamWireCodec.parsePacket(ownBytes) ?: return
-        val rebuiltPN = parsed.pn
-        if (rebuiltPN == 0L || store.got(rebuiltPN) || !store.put(rebuiltPN, null, 0L, 0)) {
+        if (!StreamWireCodec.parsePacketInto(ownBytes, rebuiltFrames, rebuiltHeader)) {
+            rebuiltFrames.clear()
             return
         }
-        rebuiltCount += 1L
-        onFrames(parsed.frames, 0, parsed.frames.size, nowNanos, notifyList)
+        try {
+            val rebuiltPN = rebuiltHeader[0]
+            if (rebuiltPN == 0L || store.got(rebuiltPN) || !store.put(rebuiltPN, null, 0L, 0)) {
+                return
+            }
+            rebuiltCount += 1L
+            onFrames(rebuiltFrames, 0, rebuiltFrames.size, nowNanos, notifyList)
+        } finally {
+            rebuiltFrames.clear()
+        }
     }
 
     private fun onFrames(
@@ -1431,12 +1449,12 @@ class StreamConn(val cfg: StreamConfig) {
                             stripeWhole(s, notifyList)
                         }
                     } else {
-                        stripeCount(s, hs.packets, hs.repairs, t.settled)
+                        stripeCount(s, hs.packets, hs.repairs, t.settled, notifyList)
                     }
                 }
                 uLT(s.first, t.settled) && (!t.more || uLT(s.first, last)) -> {
                     val below = firstIndexAtOrAbove(s.members, t.next)
-                    stripeCount(s, below, 0, t.settled)
+                    stripeCount(s, below, 0, t.settled, notifyList)
                 }
             }
         }
@@ -1448,9 +1466,20 @@ class StreamConn(val cfg: StreamConfig) {
         }
     }
 
-    private fun stripeCount(s: SendStripe, packets: Int, repairs: Int, settled: Long) {
+    private fun stripeCount(
+        s: SendStripe,
+        packets: Int,
+        repairs: Int,
+        settled: Long,
+        notifyList: MutableList<() -> Unit>
+    ) {
         s.got = minOf(packets, s.k)
         s.repGot = repairs
+        if (s.got == s.k) {
+            for (i in s.members.indices) {
+                memberIn(s.members[i], notifyList)
+            }
+        }
         s.fly = s.members.size - firstIndexAtOrAbove(s.members, settled)
         s.repFly = s.reps.size - firstIndexAtOrAbove(s.reps, settled)
         touchStripe(s)

@@ -2437,4 +2437,161 @@ class TsubasaCoreTest {
             wireExec.shutdownNow()
         }
     }
+
+    @Test
+    fun v30101StripeCountReapAndZeroCopyFEC() {
+        val sent = java.util.Collections.synchronizedList(ArrayList<ByteArray>())
+        val conn = com.theslugger.tsubasa.stream.StreamConn(
+            com.theslugger.tsubasa.stream.StreamConfig(
+                client = true,
+                send = { pkt -> sent.add(pkt); true },
+                maxPacket = { 1280 },
+                initialRTTSeconds = 0.01,
+                initialMSS = 1200,
+                tailRepair = false,
+                idleTimeoutSeconds = 0.0,
+                keepaliveSeconds = 25.0
+            )
+        )
+        try {
+            val s = conn.open("reap.test:443")
+            s.write(ByteArray(1600) { 0xAB.toByte() })
+            s.closeWrite()
+            Thread.sleep(40)
+
+            val outPkts = synchronized(sent) { sent.toList() }
+            assertTrue(outPkts.size >= 2, "expected >=2 packets in stripe")
+            var stripeFirst = 0L
+            var memberCount = 0
+            var maxPN = 0L
+            for (pkt in outPkts) {
+                val parsed = com.theslugger.tsubasa.stream.StreamWireCodec.parsePacket(pkt) ?: continue
+                if (parsed.pn > maxPN) maxPN = parsed.pn
+                for (f in parsed.frames) {
+                    if (f.type == com.theslugger.tsubasa.stream.StreamFrameType.MEMBER) {
+                        val first = parsed.pn - f.off
+                        if (stripeFirst == 0L) stripeFirst = first
+                        if (first == stripeFirst) memberCount += 1
+                    }
+                }
+            }
+            assertTrue(stripeFirst > 0L)
+            assertTrue(memberCount >= 2)
+
+            // Deliver peer FIN so both sides are closed.
+            val finBuf = com.theslugger.tsubasa.stream.StreamByteBuf()
+            com.theslugger.tsubasa.stream.StreamWireCodec.appendUvarint(finBuf, 1L)
+            com.theslugger.tsubasa.stream.StreamWireCodec.appendUvarint(finBuf, 0L)
+            com.theslugger.tsubasa.stream.StreamWireCodec.appendStreamHeader(finBuf, s.id, 0L, 0L, fin = true)
+            conn.receive(finBuf.toByteArray())
+            val eof = s.read(64, timeoutSeconds = 1.0)
+            assertEquals(0, eof.size)
+            s.close()
+
+            // Partial count < k must NOT reap closed stream yet.
+            val partialRep = com.theslugger.tsubasa.stream.StreamByteBuf()
+            com.theslugger.tsubasa.stream.StreamWireCodec.appendTally(
+                partialRep,
+                com.theslugger.tsubasa.stream.StreamTally(
+                    largest = maxPN,
+                    delay = 1000L,
+                    settled = maxPN + 1L,
+                    next = stripeFirst,
+                    missing = 1L,
+                    bytes = 0L,
+                    ahead = 0L,
+                    stripes = listOf(
+                        com.theslugger.tsubasa.stream.HeldStripe(
+                            first = stripeFirst,
+                            whole = false,
+                            packets = memberCount - 1,
+                            repairs = 0
+                        )
+                    ),
+                    more = false
+                )
+            )
+            val partialPkt = com.theslugger.tsubasa.stream.StreamByteBuf()
+            com.theslugger.tsubasa.stream.StreamWireCodec.appendReportPart(partialPkt, partialRep.toByteArray())
+            conn.receive(partialPkt.toByteArray())
+            Thread.sleep(40)
+            assertEquals(1, conn.stats.streams, "partial count < k must not mark stripe acked")
+
+            // Full count == k with whole == false (v300.07 scenario) MUST ack members and reap closed stream!
+            val fullRep = com.theslugger.tsubasa.stream.StreamByteBuf()
+            com.theslugger.tsubasa.stream.StreamWireCodec.appendTally(
+                fullRep,
+                com.theslugger.tsubasa.stream.StreamTally(
+                    largest = maxPN,
+                    delay = 1000L,
+                    settled = maxPN + 1L,
+                    next = stripeFirst,
+                    missing = 0L,
+                    bytes = 0L,
+                    ahead = 0L,
+                    stripes = listOf(
+                        com.theslugger.tsubasa.stream.HeldStripe(
+                            first = stripeFirst,
+                            whole = false,
+                            packets = memberCount,
+                            repairs = 0
+                        )
+                    ),
+                    more = false
+                )
+            )
+            val fullPkt = com.theslugger.tsubasa.stream.StreamByteBuf()
+            com.theslugger.tsubasa.stream.StreamWireCodec.appendReportPart(fullPkt, fullRep.toByteArray())
+            conn.receive(fullPkt.toByteArray())
+            Thread.sleep(50)
+            assertEquals(0, conn.stats.streams, "stripeCount with packets == k must ack members and reap closed stream")
+
+            // P1a: parsePacketInto reuses list and matches parsePacket identically.
+            val scratch = ArrayList<com.theslugger.tsubasa.stream.StreamWireFrame>(8)
+            val hdr = LongArray(2)
+            for (pkt in outPkts) {
+                val expected = com.theslugger.tsubasa.stream.StreamWireCodec.parsePacket(pkt)!!
+                assertTrue(com.theslugger.tsubasa.stream.StreamWireCodec.parsePacketInto(pkt, scratch, hdr))
+                assertEquals(expected.pn, hdr[0])
+                assertEquals(expected.below, hdr[1])
+                assertEquals(expected.frames.size, scratch.size)
+            }
+
+            // P1b: Zero-copy FECEncoder (seal + moreRepairs) decodes bit-exact for varied source sizes.
+            val enc = com.theslugger.tsubasa.fec.FECEncoder()
+            enc.mixed = true
+            enc.setRetention(4, 1 shl 20, 10_000L)
+            val sources = listOf(
+                ByteArray(0),
+                byteArrayOf(0x42),
+                ByteArray(17) { ((it * 13) and 0xFF).toByte() },
+                ByteArray(1299) { (((it * 31) xor 0x5A) and 0xFF).toByte() },
+                ByteArray(512) { (it and 0xFF).toByte() },
+                ByteArray(1300) { ((it * 7 + 3) and 0xFF).toByte() }
+            )
+            var genId = 0L
+            for (src in sources) {
+                genId = enc.addSource(src).first
+            }
+            val r1 = enc.seal(2)
+            val r2 = enc.moreRepairs(genId, 2)
+            assertEquals(2, r1.metas.size)
+            assertEquals(2, r2.metas.size)
+
+            val dec = com.theslugger.tsubasa.fec.FECDecoder()
+            dec.addSource(genId, 1, sources[1])
+            dec.addSource(genId, 4, sources[4])
+            val recovered = HashMap<Int, ByteArray>()
+            for ((meta, coded) in (r1.metas + r2.metas).zip(r1.coded + r2.coded)) {
+                for (sym in dec.addRepair(meta, coded)) {
+                    recovered[sym.idx] = sym.payload
+                }
+            }
+            for (dropped in intArrayOf(0, 2, 3, 5)) {
+                assertContentEquals(sources[dropped], recovered[dropped], "zero-copy FECEncoder repair idx $dropped mismatch")
+            }
+        } finally {
+            conn.close()
+        }
+    }
 }

@@ -282,13 +282,26 @@ enum StreamWireCodec {
     }
 
     static func parsePacket(_ packet: Data) -> (pn: UInt64, below: UInt64, frames: [StreamWireFrame])? {
+        var out: [StreamWireFrame] = []
+        out.reserveCapacity(4)
+        guard let (pn, below) = parsePacketInto(packet, into: &out) else {
+            return nil
+        }
+        return (pn, below, out)
+    }
+
+    /// Parses a stream packet into a caller-reused `out` frame buffer (0 heap allocation per packet
+    /// once warmed up; matching upstream `v301.01` `parsePacketInto`).
+    static func parsePacketInto(
+        _ packet: Data,
+        into out: inout [StreamWireFrame]
+    ) -> (pn: UInt64, below: UInt64)? {
+        out.removeAll(keepingCapacity: true)
         guard !packet.isEmpty else { return nil }
-        return packet.withUnsafeBytes { raw -> (UInt64, UInt64, [StreamWireFrame])? in
+        return packet.withUnsafeBytes { raw -> (UInt64, UInt64)? in
             guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return nil }
             let count = raw.count
             var r = StreamWireReader(base: base, count: count, idx: 0, failed: false)
-            var out: [StreamWireFrame] = []
-            out.reserveCapacity(4)
 
             if base[0] == 0 {
                 _ = r.readByte()
@@ -302,7 +315,7 @@ enum StreamWireCodec {
                 }
                 r.idx += Int(n)
                 if r.remaining == 0 {
-                    return (0, 0, out)
+                    return (0, 0)
                 }
             }
 
@@ -314,7 +327,7 @@ enum StreamWireCodec {
             guard parseFrames(&r, into: &out, reports: false) else {
                 return nil
             }
-            return (pn, below, out)
+            return (pn, below)
         }
     }
 

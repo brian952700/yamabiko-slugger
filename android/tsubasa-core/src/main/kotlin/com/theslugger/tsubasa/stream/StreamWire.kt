@@ -427,26 +427,45 @@ internal object StreamWireCodec {
      * matching `tsubasa/internal/stream/wire.go:parsePacket` bit-for-bit.
      */
     fun parsePacket(packet: ByteArray): ParsedStreamPacket? {
-        if (packet.isEmpty()) return null
-        val r = StreamWireReader(packet, 0, packet.size)
         val out = ArrayList<StreamWireFrame>(4)
+        val hdr = LongArray(2)
+        if (!parsePacketInto(packet, out, hdr)) return null
+        return ParsedStreamPacket(pn = hdr[0], below = hdr[1], frames = out)
+    }
+
+    /**
+     * Zero-allocation-per-packet parser into caller-reused [out] list and 2-element [headerOut]
+     * (`headerOut[0] = pn`, `headerOut[1] = below`), matching upstream `v301.01` `parsePacketInto`.
+     */
+    fun parsePacketInto(
+        packet: ByteArray,
+        out: MutableList<StreamWireFrame>,
+        headerOut: LongArray
+    ): Boolean {
+        out.clear()
+        if (packet.isEmpty()) return false
+        val r = StreamWireReader(packet, 0, packet.size)
 
         if (packet[0] == 0.toByte()) {
             r.readByte()
             val n = r.readUv()
-            if (r.failed || uGT(n, r.remaining.toLong())) return null
-            val repReader = r.subReader(n.toInt()) ?: return null
-            if (!parseFrames(repReader, out, reports = true)) return null
+            if (r.failed || uGT(n, r.remaining.toLong())) return false
+            val repReader = r.subReader(n.toInt()) ?: return false
+            if (!parseFrames(repReader, out, reports = true)) return false
             if (r.remaining == 0) {
-                return ParsedStreamPacket(pn = 0L, below = 0L, frames = out)
+                headerOut[0] = 0L
+                headerOut[1] = 0L
+                return true
             }
         }
 
         val pn = r.readUv()
         val below = r.readUv()
-        if (r.failed || pn == 0L) return null
-        if (!parseFrames(r, out, reports = false)) return null
-        return ParsedStreamPacket(pn = pn, below = below, frames = out)
+        if (r.failed || pn == 0L) return false
+        if (!parseFrames(r, out, reports = false)) return false
+        headerOut[0] = pn
+        headerOut[1] = below
+        return true
     }
 
     private fun parseFrames(

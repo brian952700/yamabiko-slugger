@@ -1094,6 +1094,8 @@ public final class StreamConn: @unchecked Sendable {
     private var lostBytes: UInt64 = 0
     private var outq: [Data] = []
     private var headLen: Int = 0
+    private var rxFrames: [StreamWireFrame] = []
+    private var rebuiltFrames: [StreamWireFrame] = []
 
     // Loss estimation & tunnel `fSeen` stand-in (`stripe.go:232-238`)
     private var loss = StreamLossShare()
@@ -1524,24 +1526,26 @@ public final class StreamConn: @unchecked Sendable {
         now: ContinuousClock.Instant,
         notifyByStream: inout [UInt64: @Sendable () -> Void]
     ) {
-        guard let (rxPN, below, frames) = StreamWireCodec.parsePacket(packet), below <= rxPN else {
+        guard let (rxPN, below) = StreamWireCodec.parsePacketInto(packet, into: &rxFrames), below <= rxPN else {
+            rxFrames.removeAll(keepingCapacity: true)
             return
         }
+        defer { rxFrames.removeAll(keepingCapacity: true) }
         lastRecv = now
 
         var nr = 0
-        while nr < frames.count && frames[nr].type.isReport {
+        while nr < rxFrames.count && rxFrames[nr].type.isReport {
             nr += 1
         }
         if nr > 0 {
-            onFrames(frames[0..<nr], now: now, notifyByStream: &notifyByStream)
+            onFrames(rxFrames[0..<nr], now: now, notifyByStream: &notifyByStream)
             if isClosed { return }
         }
         if rxPN == 0 {
             return // unnumbered report-only packet
         }
 
-        let body = frames[nr..<frames.count]
+        let body = rxFrames[nr..<rxFrames.count]
         recvAdvance(rxPN - below)
 
         var eliciting = false
@@ -1615,14 +1619,16 @@ public final class StreamConn: @unchecked Sendable {
         now: ContinuousClock.Instant,
         notifyByStream: inout [UInt64: @Sendable () -> Void]
     ) {
-        guard let (rPN, _, frames) = StreamWireCodec.parsePacket(ownBytes), rPN > 0 else {
+        guard let (rPN, _) = StreamWireCodec.parsePacketInto(ownBytes, into: &rebuiltFrames), rPN > 0 else {
+            rebuiltFrames.removeAll(keepingCapacity: true)
             return
         }
+        defer { rebuiltFrames.removeAll(keepingCapacity: true) }
         if store.got(rPN) || !store.put(pn: rPN, bytes: nil, first: 0, index: 0) {
             return
         }
         rebuiltCount &+= 1
-        onFrames(frames[0..<frames.count], now: now, notifyByStream: &notifyByStream)
+        onFrames(rebuiltFrames[0..<rebuiltFrames.count], now: now, notifyByStream: &notifyByStream)
     }
 
     private func onFrames(
@@ -2162,6 +2168,11 @@ public final class StreamConn: @unchecked Sendable {
     private func stripeCount(_ s: SenderStripe, packets: Int, repairs: Int, settled: UInt64) {
         s.got = min(packets, s.k)
         s.repGot = repairs
+        if s.got == s.k {
+            for p in s.members {
+                memberIn(p)
+            }
+        }
 
         var loM = 0
         var hiM = s.members.count

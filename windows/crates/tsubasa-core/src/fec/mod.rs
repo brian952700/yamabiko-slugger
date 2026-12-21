@@ -872,9 +872,8 @@ impl FECEncoder {
         let mut metas = Vec::with_capacity(n_repairs);
         let mut coded = Vec::with_capacity(n_repairs);
         if n_repairs > 0 {
-            let mut tmp = vec![0u8; e];
             for r in 0..n_repairs {
-                let (m, c) = Self::encode_repair(self.gen, r, &self.cur, e, self.mixed, &mut tmp);
+                let (m, c) = Self::encode_repair(self.gen, r, &self.cur, e, self.mixed);
                 metas.push(m);
                 coded.push(c);
             }
@@ -919,9 +918,8 @@ impl FECEncoder {
         }
         let mut metas = Vec::with_capacity(n);
         let mut coded = Vec::with_capacity(n);
-        let mut tmp = vec![0u8; sg.e];
         for _ in 0..n {
-            let (m, c) = Self::encode_repair(sg.gen, sg.next_r, &sg.src, sg.e, mixed, &mut tmp);
+            let (m, c) = Self::encode_repair(sg.gen, sg.next_r, &sg.src, sg.e, mixed);
             sg.next_r += 1;
             metas.push(m);
             coded.push(c);
@@ -968,27 +966,33 @@ impl FECEncoder {
         z as u32
     }
 
+    /// Zero-copy in-place repair encoding (matching upstream `v300.07` `internal/fec/fec.go:encodeRepairs`):
+    /// XORs the 2-byte big-endian length header directly and runs SIMD `gf_add_mul` straight over each
+    /// source slice without copying into a per-generation scratch buffer.
     fn encode_repair(
         gen: u32,
         r: usize,
         src: &[Vec<u8>],
         e: usize,
         mixed: bool,
-        tmp: &mut [u8],
     ) -> (RepairMeta, Vec<u8>) {
         let k = src.len();
         let seed = Self::repair_seed(gen, r);
         let mut c = vec![0u8; e];
         let coeffs = gf_coeffs_for(seed, k, mixed);
+        let tables = gf_tables();
         for (i, s) in src.iter().enumerate() {
-            let slen = s.len();
-            tmp[0] = (slen >> 8) as u8;
-            tmp[1] = (slen & 0xFF) as u8;
-            tmp[SYM_LEN_HDR..SYM_LEN_HDR + slen].copy_from_slice(s);
-            if SYM_LEN_HDR + slen < e {
-                tmp[SYM_LEN_HDR + slen..e].fill(0);
+            let f = coeffs[i];
+            if f == 0 {
+                continue;
             }
-            gf_add_mul(&mut c, tmp, coeffs[i]);
+            let slen = s.len();
+            let row = (f as usize) << 8;
+            c[0] ^= tables.mul[row | ((slen >> 8) & 0xFF)];
+            c[1] ^= tables.mul[row | (slen & 0xFF)];
+            if slen > 0 {
+                gf_add_mul(&mut c[SYM_LEN_HDR..SYM_LEN_HDR + slen], s, f);
+            }
         }
         (
             RepairMeta {

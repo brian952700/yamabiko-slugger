@@ -269,11 +269,19 @@ impl StreamWireCodec {
     /// Parses an `rc.3` stream packet into `(pn, below, frames)`.
     /// Report-only packets return `pn == 0, below == 0`.
     pub fn parse_packet(pkt: &[u8]) -> Option<(u64, u64, Vec<StreamWireFrame>)> {
+        let mut out = Vec::with_capacity(4);
+        let (pn, below) = Self::parse_packet_into(pkt, &mut out)?;
+        Some((pn, below, out))
+    }
+
+    /// Parses an `rc.3` stream packet into a caller-reused `out` frame buffer
+    /// (zero heap allocation per packet once warmed up; matching upstream `v301.01` `parsePacketInto`).
+    pub fn parse_packet_into(pkt: &[u8], out: &mut Vec<StreamWireFrame>) -> Option<(u64, u64)> {
+        out.clear();
         if pkt.is_empty() {
             return None;
         }
         let mut idx = 0usize;
-        let mut out = Vec::with_capacity(4);
         if pkt[0] == 0 {
             idx += 1;
             let n_u64 = read_uvarint(pkt, &mut idx)?;
@@ -282,10 +290,10 @@ impl StreamWireCodec {
             if end > pkt.len() {
                 return None;
             }
-            parse_frames(&pkt[idx..end], &mut out, true)?;
+            parse_frames(&pkt[idx..end], out, true)?;
             idx = end;
             if idx == pkt.len() {
-                return Some((0, 0, out));
+                return Some((0, 0));
             }
         }
         let pn = read_uvarint(pkt, &mut idx)?;
@@ -293,8 +301,8 @@ impl StreamWireCodec {
         if pn == 0 {
             return None;
         }
-        parse_frames(&pkt[idx..], &mut out, false)?;
-        Some((pn, below, out))
+        parse_frames(&pkt[idx..], out, false)?;
+        Some((pn, below))
     }
 }
 
