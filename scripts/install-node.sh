@@ -747,6 +747,82 @@ check_port_conflicts() {
     fi
 }
 
+configure_low_ram_swap() {
+    local ram_mb="$1"
+    local swap_mb avail_mb cur_zram_bytes=0
+
+    # 先确保低优先级 1 GiB 磁盘 /swapfile 就绪 (pri=-2)，再调整 zram，避免 swapoff 迁移页时触发 OOM
+    swap_mb="$(get_swap_mb)"
+    if (( swap_mb < 512 )) && [[ ! -f /swapfile ]]; then
+        avail_mb="$(df -Pm / 2>/dev/null | awk 'NR==2{print $4}' || echo 0)"
+        if [[ "${avail_mb}" =~ ^[0-9]+$ ]] && (( avail_mb >= 2048 )); then
+            if (fallocate -l 1G /swapfile 2>/dev/null || dd if=/dev/zero of=/swapfile bs=1M count=1024 status=none) \
+               && chmod 600 /swapfile \
+               && mkswap /swapfile >/dev/null 2>&1 \
+               && swapon -p -2 /swapfile 2>/dev/null; then
+                grep -q '^/swapfile ' /etc/fstab 2>/dev/null || echo '/swapfile none swap sw,pri=-2 0 0' >> /etc/fstab
+                printf 'vm.swappiness=10\nvm.page-cluster=0\n' > /etc/sysctl.d/99-yamabiko-swap.conf
+                sysctl -p /etc/sysctl.d/99-yamabiko-swap.conf >/dev/null 2>&1 || true
+                ok "已挂载 1 GiB 兜底 /swapfile (pri=-2) 防 OOM"
+            else
+                rm -f /swapfile 2>/dev/null || true
+            fi
+        fi
+    fi
+
+    # 挂载/收紧受限 128 MiB LZ4 zram (物理内存硬封顶 96 MiB，避免加密不可压缩测速缓存塞满 zram 导致无法溢出到磁盘 swap 而 OOM)
+    if modprobe zram num_devices=1 2>/dev/null; then
+        cat > /usr/local/sbin/setup-zram.sh <<'ZEOF'
+#!/usr/bin/env bash
+set -euo pipefail
+modprobe zram num_devices=1
+if ! swapon --show | grep -q '/dev/zram0'; then
+    echo 1 > /sys/block/zram0/reset 2>/dev/null || true
+    echo lz4 > /sys/block/zram0/comp_algorithm 2>/dev/null || true
+    echo 128M > /sys/block/zram0/disksize
+    echo 96M > /sys/block/zram0/mem_limit 2>/dev/null || true
+    mkswap /dev/zram0 >/dev/null
+    swapon -p 100 /dev/zram0
+fi
+ZEOF
+        chmod 0755 /usr/local/sbin/setup-zram.sh
+        cat > /etc/systemd/system/yamabiko-zram.service <<'SEOF'
+[Unit]
+Description=LZ4 ZRAM compressed RAM swap for Yamabiko
+DefaultDependencies=no
+Before=swap.target
+After=local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/setup-zram.sh
+
+[Install]
+WantedBy=swap.target
+SEOF
+        systemctl daemon-reload 2>/dev/null || true
+        systemctl enable yamabiko-zram.service >/dev/null 2>&1 || true
+
+        if swapon --show 2>/dev/null | grep -q '/dev/zram0'; then
+            cur_zram_bytes="$(cat /sys/block/zram0/disksize 2>/dev/null || echo 0)"
+            if [[ "${cur_zram_bytes}" =~ ^[0-9]+$ ]] && (( cur_zram_bytes > 134217728 )); then
+                info "检测到旧版超大 zram0 ($(( cur_zram_bytes / 1048576 )) MiB)，收紧为 128 MiB (物理上限 96 MiB) 防测速 OOM..."
+                if swapoff /dev/zram0 2>/dev/null && /usr/local/sbin/setup-zram.sh >/dev/null 2>&1; then
+                    ok "已将 /dev/zram0 收紧为 128 MiB LZ4 zram (物理上限 96 MiB, pri=100)"
+                else
+                    echo 96M > /sys/block/zram0/mem_limit 2>/dev/null || true
+                    warn "在线卸载旧 zram0 失败，已直接施加 96M mem_limit 封顶，重启后将按 128M/96M 生效"
+                fi
+            else
+                echo 96M > /sys/block/zram0/mem_limit 2>/dev/null || true
+            fi
+        elif /usr/local/sbin/setup-zram.sh >/dev/null 2>&1; then
+            ok "检测到小内存 VPS (${ram_mb} MiB RAM)，已启用 128 MiB LZ4 zram (物理上限 96 MiB, pri=100)"
+        fi
+    fi
+}
+
 # ---------- 7. 写入配置与 systemd 服务 ----------
 configure_services() {
     mkdir -p "${CONF_DIR}"
@@ -798,69 +874,16 @@ configure_services() {
     fi
 
     # 按主机内存自动配置 GOMEMLIMIT + GOGC + -conn-window，防止 512 MiB 等小内存 VPS 在百兆多流突发测速时 OOM 或 GC 抖动
-    local ram_mb swap_mb avail_mb gomem="768MiB" gogc="100"
+    local ram_mb gomem="768MiB" gogc="100"
     ram_mb="$(get_ram_mb)"
-    swap_mb="$(get_swap_mb)"
     if (( ram_mb <= 600 )); then
-        gomem="200MiB"
-        gogc="100"
+        gomem="140MiB"
+        gogc="50"
         if printf '%s' "${bin_help}" | grep -q -- '-conn-window'; then
             flags="${flags} -conn-window 16M"
             info "检测到小内存 VPS (${ram_mb} MiB RAM)，自动附加 -conn-window 16M（单客户端 recvCap 上限 68 MiB -> 36 MiB）"
         fi
-        # 优先挂载 512 MiB LZ4 zram (纯内存压缩、零磁盘 IO，高优先级 pri=100)，避免突发测速换出到磁盘拖慢速度
-        if modprobe zram num_devices=1 2>/dev/null && ! swapon --show 2>/dev/null | grep -q '/dev/zram0'; then
-            cat > /usr/local/sbin/setup-zram.sh <<'ZEOF'
-#!/usr/bin/env bash
-set -euo pipefail
-modprobe zram num_devices=1
-if ! swapon --show | grep -q '/dev/zram0'; then
-    echo 1 > /sys/block/zram0/reset 2>/dev/null || true
-    echo lz4 > /sys/block/zram0/comp_algorithm 2>/dev/null || true
-    echo 512M > /sys/block/zram0/disksize
-    mkswap /dev/zram0 >/dev/null
-    swapon -p 100 /dev/zram0
-fi
-ZEOF
-            chmod 0755 /usr/local/sbin/setup-zram.sh
-            cat > /etc/systemd/system/yamabiko-zram.service <<'SEOF'
-[Unit]
-Description=LZ4 ZRAM compressed RAM swap for Yamabiko
-DefaultDependencies=no
-Before=swap.target
-After=local-fs.target
-
-[Service]
-Type=oneshot
-RemainAfterExit=yes
-ExecStart=/usr/local/sbin/setup-zram.sh
-
-[Install]
-WantedBy=swap.target
-SEOF
-            systemctl daemon-reload 2>/dev/null || true
-            systemctl enable yamabiko-zram.service >/dev/null 2>&1 || true
-            if /usr/local/sbin/setup-zram.sh >/dev/null 2>&1; then
-                ok "检测到小内存 VPS (${ram_mb} MiB RAM)，已启用 512 MiB LZ4 zram 内存压缩交换 (pri=100)"
-            fi
-        fi
-        # 低优先级磁盘 /swapfile 仅作为极端突发防 OOM 兜底
-        if (( swap_mb < 512 )); then
-            avail_mb="$(df -Pm / 2>/dev/null | awk 'NR==2{print $4}' || echo 0)"
-            if [[ "${avail_mb}" =~ ^[0-9]+$ ]] && (( avail_mb >= 2048 )) && [[ ! -f /swapfile ]]; then
-                if (fallocate -l 1G /swapfile 2>/dev/null || dd if=/dev/zero of=/swapfile bs=1M count=1024 status=none) \
-                   && chmod 600 /swapfile \
-                   && mkswap /swapfile >/dev/null 2>&1 \
-                   && swapon -p -2 /swapfile 2>/dev/null; then
-                    grep -q '^/swapfile ' /etc/fstab 2>/dev/null || echo '/swapfile none swap sw,pri=-2 0 0' >> /etc/fstab
-                    printf 'vm.swappiness=10\nvm.page-cluster=0\n' > /etc/sysctl.d/99-yamabiko-swap.conf
-                    sysctl -p /etc/sysctl.d/99-yamabiko-swap.conf >/dev/null 2>&1 || true
-                    ok "已挂载 1 GiB 兜底 /swapfile (pri=-2) 防 OOM"
-                else
-                    rm -f /swapfile 2>/dev/null || true
-                fi
-            fi
-        fi
+        configure_low_ram_swap "${ram_mb}"
     elif (( ram_mb <= 1200 )); then
         gomem="400MiB"
     fi
@@ -1228,27 +1251,43 @@ do_upgrade() {
         fi
     fi
 
-    # 小内存 VPS (<=600 MiB RAM) 自动追加 -conn-window 16M
+    # 小内存 VPS (<=600 MiB RAM) 自动追加 -conn-window 16M、收紧 GOMEMLIMIT=140MiB/GOGC=50 及 128M/96M zram 防测速 OOM
     ram_mb="$(get_ram_mb)"
-    if (( ram_mb <= 600 )) && [[ -n "${cur_flags}" ]] \
-       && ! printf '%s' "${cur_flags}" | grep -qE '(^|[[:space:]])-conn-window([[:space:]]|$)' \
-       && printf '%s' "${bin_help}" | grep -q -- '-conn-window'; then
-        info "检测到小内存 VPS (${ram_mb} MiB RAM)，自动追加 -conn-window 16M（单客户端 recvCap 上限 68 MiB -> 36 MiB）..."
-        cur_flags="${cur_flags} -conn-window 16M"
+    local low_ram_flag="0"
+    if (( ram_mb <= 600 )); then
+        low_ram_flag="1"
+        if [[ -n "${cur_flags}" ]] \
+           && ! printf '%s' "${cur_flags}" | grep -qE '(^|[[:space:]])-conn-window([[:space:]]|$)' \
+           && printf '%s' "${bin_help}" | grep -q -- '-conn-window'; then
+            info "检测到小内存 VPS (${ram_mb} MiB RAM)，自动追加 -conn-window 16M（单客户端 recvCap 上限 68 MiB -> 36 MiB）..."
+            cur_flags="${cur_flags} -conn-window 16M"
+        fi
+        configure_low_ram_swap "${ram_mb}"
+        if [[ -f /etc/systemd/system/tsubasa-tun.service.d/mem.conf ]]; then
+            cat > /etc/systemd/system/tsubasa-tun.service.d/mem.conf <<'MEOF'
+[Service]
+Environment=GOMEMLIMIT=140MiB
+Environment=GOGC=50
+MEOF
+            systemctl daemon-reload 2>/dev/null || true
+        fi
     fi
 
     if [[ -n "${cur_flags}" ]]; then
-        python3 - "${ENV_FILE}" "${cur_flags}" "${TCP_PORT}" "${existing_tun_addr}" <<'PY'
+        python3 - "${ENV_FILE}" "${cur_flags}" "${TCP_PORT}" "${existing_tun_addr}" "${low_ram_flag}" <<'PY'
 import sys
 from pathlib import Path
 p = Path(sys.argv[1])
 new_flags = sys.argv[2]
 tcp_port = sys.argv[3]
 tun_addr = sys.argv[4]
+low_ram = sys.argv[5] == "1"
 lines = p.read_text().splitlines()
 out = []
 has_tcp_port = False
 has_tun_addr = False
+has_gomem = False
+has_gogc = False
 for line in lines:
     if line.startswith("TSUBASA_FLAGS="):
         out.append("TSUBASA_FLAGS=" + new_flags)
@@ -1258,12 +1297,22 @@ for line in lines:
     elif line.startswith("YAMABIKO_TUN_ADDR="):
         out.append("YAMABIKO_TUN_ADDR=" + tun_addr)
         has_tun_addr = True
+    elif low_ram and line.startswith("GOMEMLIMIT="):
+        out.append("GOMEMLIMIT=140MiB")
+        has_gomem = True
+    elif low_ram and line.startswith("GOGC="):
+        out.append("GOGC=50")
+        has_gogc = True
     else:
         out.append(line)
 if not has_tcp_port:
     out.append("YAMABIKO_TCP_PORT=" + tcp_port)
 if not has_tun_addr:
     out.append("YAMABIKO_TUN_ADDR=" + tun_addr)
+if low_ram and not has_gomem:
+    out.append("GOMEMLIMIT=140MiB")
+if low_ram and not has_gogc:
+    out.append("GOGC=50")
 p.write_text("\n".join(out) + "\n")
 PY
         chmod 0600 "${ENV_FILE}"
