@@ -14,16 +14,12 @@ pub struct HeldStripe {
     pub repairs: usize,
 }
 
-/// Cumulative receiver ledger transmitted in an `fTally` (`0x0D`) report frame.
+/// Wire v2 slim cumulative receiver ledger transmitted in an `fTally` (`0x0D`) report frame.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Tally {
     pub largest: u64,
-    pub delay: u64, // microseconds since `largest` arrived
     pub settled: u64,
     pub next: u64,
-    pub missing: u64,
-    pub bytes: u64,
-    pub ahead: u64,
     pub stripes: Vec<HeldStripe>,
     pub more: bool,
 }
@@ -34,17 +30,16 @@ pub struct TopMark {
     pub at: Instant,
 }
 
-/// Receiver's account of numbered packets and adaptive out-of-order settling (`tally.go:137`).
+/// Slim receiver arrival tracker (`tally.go:136`): boolean arrival ring + `passed`/`gone` loss tally.
 pub struct Arrivals {
     pub top: u64,
     pub top_at: Option<Instant>,
     pub settled: u64,
     pub next: u64,
-    pub sizes: VecDeque<u16>,
+    pub here: VecDeque<bool>,
     pub open: usize,
-    pub missing: u64,
-    pub bytes: u64,
-    pub ahead: u64,
+    pub passed: u64,
+    pub gone: u64,
     pub tops: Vec<TopMark>,
     pub past: usize,
     pub late: Duration,
@@ -65,11 +60,10 @@ impl Arrivals {
             top_at: None,
             settled: 0,
             next: 0,
-            sizes: VecDeque::new(),
+            here: VecDeque::new(),
             open: 0,
-            missing: 0,
-            bytes: 0,
-            ahead: 0,
+            passed: 0,
+            gone: 0,
             tops: Vec::new(),
             past: 0,
             late: Duration::ZERO,
@@ -83,9 +77,7 @@ impl Arrivals {
         self.late.max(self.late_was)
     }
 
-    /// Counts an arrived numbered packet (`pn >= 1`). `size` is the full wire packet byte length
-    /// (including any `0x00` report prefix), matching `Conn.onPacket` -> `c.arr.add(pn, len(p), now, !dup)`.
-    pub fn add(&mut self, pn: u64, size: usize, now: Instant, fresh: bool) {
+    pub fn add(&mut self, pn: u64, now: Instant, fresh: bool) {
         if self.settled == 0 {
             self.settled = 1;
         }
@@ -94,24 +86,16 @@ impl Arrivals {
                 self.settle_to(pn - (ARRIVAL_SPAN as u64));
             }
             let i = (pn - self.settled) as usize;
-            while self.sizes.len() <= i {
-                self.sizes.push_back(0);
+            while self.here.len() <= i {
+                self.here.push_back(false);
                 self.open += 1;
             }
-            if self.sizes[i] != 0 {
+            if self.here[i] {
                 return;
             }
-            let sz = size.clamp(1, (1 << 16) - 1) as u16;
-            self.sizes[i] = sz;
-            self.open -= 1;
-            self.ahead += sz as u64;
-            self.bytes += sz as u64;
-        } else if fresh {
-            self.bytes += size as u64;
-            if self.missing > 0 {
-                self.missing -= 1;
-            }
-        } else {
+            self.here[i] = true;
+            self.open = self.open.saturating_sub(1);
+        } else if !fresh {
             return;
         }
 
@@ -138,7 +122,6 @@ impl Arrivals {
             return;
         }
 
-        // Out-of-order arrival: measure lateness against the earliest higher topMark.
         let idx = self.tops.partition_point(|tm| tm.n <= pn);
         if idx < self.tops.len() {
             let d = now.saturating_duration_since(self.tops[idx].at);
@@ -148,8 +131,6 @@ impl Arrivals {
         }
     }
 
-    /// Advances `settled` up to numbers whose successors arrived at least `lateness()` ago.
-    /// Returns `true` if `settled` crossed at least one missing packet number.
     pub fn settle(&mut self, now: Instant) -> bool {
         let wait = self.lateness();
         let mut i = self.past;
@@ -171,22 +152,20 @@ impl Arrivals {
             return false;
         }
         let n = (w - self.settled) as usize;
+        self.passed = self.passed.wrapping_add(n as u64);
         let mut lost = false;
-        let take = n.min(self.sizes.len());
+        let take = n.min(self.here.len());
         for _ in 0..take {
-            let s = self.sizes.pop_front().unwrap_or(0);
-            if s != 0 {
-                self.ahead = self.ahead.saturating_sub(s as u64);
-            } else {
+            if !self.here.pop_front().unwrap_or(false) {
                 self.open = self.open.saturating_sub(1);
-                self.missing += 1;
+                self.gone = self.gone.wrapping_add(1);
                 lost = true;
             }
         }
         if n > take {
-            self.missing += (n - take) as u64;
+            self.gone = self.gone.wrapping_add((n - take) as u64);
             lost = true;
-            self.sizes.clear();
+            self.here.clear();
         }
         self.settled = w;
         while self.past < self.tops.len() && self.tops[self.past].n < w {
@@ -204,13 +183,10 @@ impl Arrivals {
     }
 }
 
-/// Sender's monotonic view of the far end's latest `Tally` (`tally.go:316`).
+/// Sender's monotonic view of the far end's latest `Tally` (`tally.go:307`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FarState {
     pub largest: u64,
     pub settled: u64,
     pub next: u64,
-    pub bytes: u64,
-    pub ahead: u64,
-    pub missing: u64,
 }

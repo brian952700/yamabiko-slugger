@@ -1,4 +1,4 @@
-#define MyAppVersion "3.0.1"
+#define MyAppVersion "3.1.0"
 
 #ifndef DistDir
   #define DistDir "..\dist\portable"
@@ -9,7 +9,7 @@
 #endif
 
 #ifndef OutputName
-  #define OutputName "Yamabiko-Windows-v3.0.1-x64-Setup"
+  #define OutputName "Yamabiko-Windows-v3.1.0-x64-Setup"
 #endif
 
 [Setup]

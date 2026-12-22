@@ -1,14 +1,10 @@
 package com.theslugger.tsubasa.stream
 
 import com.theslugger.tsubasa.fec.FECBlock
-import com.theslugger.tsubasa.fec.FECMath
 import com.theslugger.tsubasa.fec.FECRepair
-import kotlin.math.exp
-import kotlin.math.ln
-import kotlin.math.ln1p
 import kotlin.math.sqrt
 
-// MARK: - rc.3 Stripes, LossShare & Receiver Store (bit-exact with `tsubasa/internal/stream/stripe.go`)
+// MARK: - v310.29 Stripes, Exact-Binomial LossShare & Receiver Store (`tsubasa/internal/stream/stripe.go`)
 
 internal object StreamStripeConstants {
     const val STRIPE_MIN = StreamWireConstants.STRIPE_MIN         // 64
@@ -22,6 +18,7 @@ internal object StreamStripeConstants {
     const val CERTAIN = 0.999
     const val MAX_LOSS = 0.8
     const val REPORT_REPEAT = 3
+    const val REPORT_MOST = 16
     const val MARK_DELAY_NANOS = 1_000_000_000L                   // 1s
 
     const val MAX_RECV_SPAN = 1 shl 18                            // 262,144 packet numbers
@@ -33,8 +30,8 @@ internal object StreamStripeConstants {
 }
 
 /**
- * Rolling 512-packet loss estimator with 64-packet 3-sigma regime-change reset,
- * matching `tsubasa/internal/stream/stripe.go:lossShare` bit-for-bit.
+ * Rolling 512-packet loss estimator with exact-binomial (`CCChance.tooFew`/`tooMany`, `5e-4`)
+ * 64-packet regime-change detector matching `tsubasa/internal/stream/stripe.go:lossShare` (v310.29).
  */
 internal class LossShare(
     var share: Double = 0.0,
@@ -64,24 +61,26 @@ internal class LossShare(
         if (filled < StreamStripeConstants.LOSS_RECENT) {
             return
         }
-        val late = recent.countOneBits().toDouble() / StreamStripeConstants.LOSS_RECENT.toDouble()
+        val k = recent.countOneBits()
         if (settle > 0) {
             settle -= 1
             if (settle == 0) {
-                share = late
+                share = k.toDouble() / StreamStripeConstants.LOSS_RECENT.toDouble()
                 seen = StreamStripeConstants.LOSS_RECENT
             }
             return
         }
-        if (seen > StreamStripeConstants.LOSS_RECENT) {
-            val minP = 1.0 / StreamStripeConstants.LOSS_RECENT.toDouble()
-            val p = share.coerceIn(minP, 1.0 - minP)
-            val d = late - share
-            if (d * d > 9.0 * p * (1.0 - p) / StreamStripeConstants.LOSS_RECENT.toDouble()) {
-                share = late
-                seen = StreamStripeConstants.LOSS_RECENT
-                settle = StreamStripeConstants.LOSS_RECENT
-            }
+        if (seen <= StreamStripeConstants.LOSS_RECENT) {
+            return
+        }
+        val edge = 1.0 / StreamStripeConstants.LOSS_SPAN.toDouble()
+        val p = share.coerceIn(edge, 1.0 - edge)
+        if (CCChance.tooFew(StreamStripeConstants.LOSS_RECENT, k, p) ||
+            CCChance.tooMany(StreamStripeConstants.LOSS_RECENT, k, p)
+        ) {
+            share = k.toDouble() / StreamStripeConstants.LOSS_RECENT.toDouble()
+            seen = StreamStripeConstants.LOSS_RECENT
+            settle = StreamStripeConstants.LOSS_RECENT
         }
     }
 
@@ -104,7 +103,7 @@ internal class LossShare(
 internal object StripeMath {
     /**
      * Probability that a stripe short of `need` half-packet symbols receives enough from
-     * `reps` in-flight repairs and `srcs` in-flight member packets under packet loss `p` (`stripe.go:764`).
+     * `reps` in-flight repairs and `srcs` in-flight member packets under packet loss `p` (`stripe.go`).
      */
     fun covered(p: Double, need: Int, srcs: Int, reps: Int): Double {
         if (need <= 0 && srcs == 0) return 1.0
@@ -139,40 +138,22 @@ internal object StripeMath {
         return chance
     }
 
-    /** Mode-outward binomial PMF preventing underflow on long rows (`stripe.go:808`). */
     fun binomRow(n: Int, q: Double): DoubleArray {
-        val row = DoubleArray(n + 1)
-        if (n == 0) {
-            row[0] = 1.0
-            return row
-        }
         if (q <= 0.0) {
+            val row = DoubleArray(n + 1)
             row[0] = 1.0
             return row
         }
         if (q >= 1.0) {
+            val row = DoubleArray(n + 1)
             row[n] = 1.0
             return row
         }
-        val mode = minOf(n, ((n + 1).toDouble() * q).toInt())
-        fun lg(x: Int): Double = FECMath.lgamma(x.toDouble() + 1.0)
-        row[mode] = exp(
-            lg(n) - lg(mode) - lg(n - mode) +
-                mode.toDouble() * ln(q) +
-                (n - mode).toDouble() * ln1p(-q)
-        )
-        val odds = q / (1.0 - q)
-        for (i in mode until n) {
-            row[i + 1] = row[i] * (n - i).toDouble() / (i + 1).toDouble() * odds
-        }
-        for (i in mode downTo 1) {
-            row[i - 1] = row[i] * i.toDouble() / (n - i + 1).toDouble() / odds
-        }
-        return row
+        return CCChance.binomRow(n, q)
     }
 }
 
-/** Sender-side stripe state (`stripe.go:300`). */
+/** Sender-side stripe state (`stripe.go:272`). */
 internal class SendStripe(val first: Long) {
     var span: Long = 0L
     var k: Int = 0
@@ -222,7 +203,7 @@ internal class RecvSlot(
     val index: Int
 )
 
-/** Receiver-side packet store at and above the peer's watermark (`stripe.go:834`). */
+/** Receiver-side packet store at and above the peer's watermark (`stripe.go`). */
 internal class RecvStore(
     private val maxSpan: Int = StreamStripeConstants.MAX_RECV_SPAN
 ) {
@@ -291,7 +272,7 @@ internal class RecvStore(
     }
 }
 
-/** Receiver-side stripe assembly & repairs (`stripe.go:902`). */
+/** Receiver-side stripe assembly & repairs (`stripe.go`). */
 internal class RecvSet(val first: Long) {
     var span: Long = 0L
     var k: Int = 0

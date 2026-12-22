@@ -1,46 +1,59 @@
 use std::collections::{HashMap, VecDeque};
 use thiserror::Error;
 
+/// Top two bits of the first plaintext byte carry per-packet flags in Wire v2.
+pub const FLAG_WANT: u8 = 0x40;
+pub const FLAG_FIELDS: u8 = 0x80;
+pub const TYPE_MASK: u8 = 0x3F;
+
+/// Piggybacked TLV field tags (Wire v2, matching Go `internal/frame/frame.go`).
+pub const FIELD_REPORT: u8 = 0x01;
+pub const FIELD_SEEN: u8 = 0x02;
+pub const FIELD_WANT_HOPS: u8 = 0x03;
+pub const FIELD_HOPS: u8 = 0x04;
+
+pub const FIELD_FEC: u8 = 0x10;
+pub const FIELD_SHAPE: u8 = 0x11;
+pub const FIELD_CARRY: u8 = 0x12;
+pub const FIELD_PORTS: u8 = 0x13;
+pub const FIELD_ADDRS4: u8 = 0x14;
+pub const FIELD_ADDRS6: u8 = 0x15;
+pub const FIELD_PLACE: u8 = 0x16;
+pub const FIELD_EVERY: u8 = 0x17;
+
+pub const FIELD_DECL_LO: u8 = 0x10;
+pub const FIELD_DECL_HI: u8 = 0x17;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum FrameType {
+    None = 0x00,
     Data = 0x01,
     Frag = 0x02,
     Keepalive = 0x03,
     ProbeReq = 0x04,
     Probe = 0x05,
-    ShapeCfg = 0x06,
     FecData = 0x07,
     FecRepair = 0x08,
-    FecCfg = 0x09,
-    Ack = 0x0A,
-    Status = 0x0B,
-    FecDataR = 0x0C,
     Nack = 0x0D,
     Kem = 0x0E,
     Stream = 0x0F,
-    Ports = 0x10,
 }
 
 impl FrameType {
     pub fn from_u8(v: u8) -> Option<Self> {
         match v {
+            0x00 => Some(Self::None),
             0x01 => Some(Self::Data),
             0x02 => Some(Self::Frag),
             0x03 => Some(Self::Keepalive),
             0x04 => Some(Self::ProbeReq),
             0x05 => Some(Self::Probe),
-            0x06 => Some(Self::ShapeCfg),
             0x07 => Some(Self::FecData),
             0x08 => Some(Self::FecRepair),
-            0x09 => Some(Self::FecCfg),
-            0x0A => Some(Self::Ack),
-            0x0B => Some(Self::Status),
-            0x0C => Some(Self::FecDataR),
             0x0D => Some(Self::Nack),
             0x0E => Some(Self::Kem),
             0x0F => Some(Self::Stream),
-            0x10 => Some(Self::Ports),
             _ => None,
         }
     }
@@ -54,6 +67,8 @@ pub enum FrameError {
     UnknownType(u8),
     #[error("frame: field out of bounds")]
     OutOfBounds,
+    #[error("frame: malformed trailing fields")]
+    MalformedFields,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,6 +84,7 @@ pub struct NackEntry {
     pub try_num: u8,
 }
 
+/// Receiver report carried inside `FIELD_REPORT` (37 bytes, no type byte).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AckPayload {
     pub path: u8,
@@ -77,6 +93,17 @@ pub struct AckPayload {
     pub bytes: u64,
     pub recv_at_micros: u64,
     pub hold_micros: u32,
+}
+
+/// Per-hop status entry carried inside `FIELD_HOPS` (13 bytes each).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HopStatus {
+    pub hop: u8,
+    pub min_rtt_ms: u16,
+    pub loss_q16: u16,
+    pub btl_bw_kbps: u32,
+    pub win_lo: u16,
+    pub win_hi: u16,
 }
 
 #[derive(Debug, Clone)]
@@ -88,13 +115,13 @@ pub struct ParsedFrame {
     pub off: u16,
     pub total: u16,
 
-    // Control
+    // Keepalive moved notification (KEEP_MOVED)
+    pub moved_sid: u32,
+
+    // Probe
     pub gen: u32,
     pub probe_size: u16,
     pub specs: Vec<ProbeSpec>,
-    pub win_lo: u16,
-    pub win_hi: u16,
-    pub max_wire: u16,
 
     // FEC
     pub fec_gen: u32,
@@ -102,28 +129,10 @@ pub struct ParsedFrame {
     pub fec_k: u16,
     pub fec_e: u16,
     pub fec_seed: u32,
-    pub fec_r_gen: u32,
-    pub repair: Vec<u8>,
-    pub redundancy: u16,
-    pub fec_loss_q16: u16,
-    pub fec_flags: u8,
     pub nacks: Vec<NackEntry>,
-
-    // ACK
-    pub ack: Option<AckPayload>,
-
-    // STATUS
-    pub hop: u8,
-    pub min_rtt_ms: u16,
-    pub loss_q16: u16,
-    pub btl_bw_kbps: u32,
 
     // STREAM
     pub token: u32,
-
-    // PORTS (rc.3 multi-port advertisement)
-    pub carry: u8,
-    pub ports: Vec<u16>,
 }
 
 impl ParsedFrame {
@@ -135,31 +144,17 @@ impl ParsedFrame {
             msg_id: 0,
             off: 0,
             total: 0,
+            moved_sid: 0,
             gen: 0,
             probe_size: 0,
             specs: Vec::new(),
-            win_lo: 0,
-            win_hi: 0,
-            max_wire: 0,
             fec_gen: 0,
             fec_idx: 0,
             fec_k: 0,
             fec_e: 0,
             fec_seed: 0,
-            fec_r_gen: 0,
-            repair: Vec::new(),
-            redundancy: 0,
-            fec_loss_q16: 0,
-            fec_flags: 0,
             nacks: Vec::new(),
-            ack: None,
-            hop: 0,
-            min_rtt_ms: 0,
-            loss_q16: 0,
-            btl_bw_kbps: 0,
             token: 0,
-            carry: 0,
-            ports: Vec::new(),
         }
     }
 }
@@ -171,19 +166,18 @@ impl FrameCodec {
     pub const FRAG_HDR: usize = 13;
     pub const PROBE_REQ_HDR: usize = 6;
     pub const PROBE_HDR: usize = 7;
-    pub const SHAPE_CFG_LEN: usize = 7;
     pub const FEC_DATA_HDR: usize = 7;
     pub const FEC_REPAIR_HDR: usize = 13;
-    pub const FEC_CFG_LEN: usize = 5;
-    pub const FEC_CFG_FLAGS_LEN: usize = 6;
-    pub const ACK_LEN: usize = 38;
-    pub const STATUS_LEN: usize = 14;
-    pub const FEC_DATA_R_HDR: usize = 9;
-    pub const EMB_REPAIR_HDR: usize = 12;
     pub const NACK_HDR: usize = 2;
     pub const NACK_ENTRY_LEN: usize = 7;
     pub const KEM_HDR: usize = 9;
     pub const STREAM_HDR: usize = 7;
+
+    /// Length of a `FIELD_REPORT` value (37 bytes: path(1) + ctr(8) + pkts(8) + bytes(8) + recv_at(8) + hold(4)).
+    pub const ACK_LEN: usize = 37;
+    /// Length of a single `HopStatus` entry inside `FIELD_HOPS`.
+    pub const HOP_LEN: usize = 13;
+    pub const MAX_PORTS: usize = 64;
 
     pub const FEC_CFG_HARQ: u8 = 1 << 0;
     pub const FEC_CFG_REST: u8 = 1 << 1;
@@ -191,8 +185,142 @@ impl FrameCodec {
     pub const FEC_CFG_WIDE: u8 = 1 << 3;
 
     pub const KEEP_MOVED: u8 = 1;
-    pub const KEEP_IN_PLACE: u8 = 2;
-    pub const MAX_PORTS: usize = 16;
+    pub const KEEP_MOVED_LEN: usize = 6;
+
+    /// Splits the leading flags (`FLAG_WANT`, `FLAG_FIELDS`) and any trailing TLV fields
+    /// from an outer packet plaintext. Returns `(bare_type, body, fields, want)`.
+    /// Note: `body[0]` still contains the original first byte; pass `(bare_type, body)` to
+    /// `FrameCodec::parse_body`.
+    pub fn split_fields(plain: &[u8]) -> Result<(u8, &[u8], &[u8], bool), FrameError> {
+        if plain.is_empty() {
+            return Err(FrameError::Truncated);
+        }
+        let first = plain[0];
+        let want = (first & FLAG_WANT) != 0;
+        let bare_type = first & TYPE_MASK;
+        if (first & FLAG_FIELDS) == 0 {
+            return Ok((bare_type, plain, &[], want));
+        }
+        if plain.len() < 3 {
+            return Err(FrameError::MalformedFields);
+        }
+        let n = read_be16(plain, plain.len() - 2) as usize;
+        if n > plain.len() - 3 {
+            return Err(FrameError::MalformedFields);
+        }
+        let body_end = plain.len() - 2 - n;
+        Ok((
+            bare_type,
+            &plain[..body_end],
+            &plain[body_end..plain.len() - 2],
+            want,
+        ))
+    }
+
+    /// Attaches TLV `fields` + trailing 2-byte big-endian length to `body` and sets `FLAG_FIELDS`.
+    pub fn join_fields(mut body: Vec<u8>, fields: &[u8]) -> Result<Vec<u8>, FrameError> {
+        if fields.is_empty() {
+            return Ok(body);
+        }
+        if body.is_empty() || fields.len() > 0xFFFF {
+            return Err(FrameError::OutOfBounds);
+        }
+        body[0] |= FLAG_FIELDS;
+        body.reserve(fields.len() + 2);
+        body.extend_from_slice(fields);
+        body.extend_from_slice(&(fields.len() as u16).to_be_bytes());
+        Ok(body)
+    }
+
+    /// Appends one TLV field (`tag | len | val`) to `out`.
+    pub fn append_field(out: &mut Vec<u8>, tag: u8, val: &[u8]) -> Result<(), FrameError> {
+        if val.len() > 0xFF {
+            return Err(FrameError::OutOfBounds);
+        }
+        out.reserve(2 + val.len());
+        out.push(tag);
+        out.push(val.len() as u8);
+        out.extend_from_slice(val);
+        Ok(())
+    }
+
+    /// Parses the next TLV field from `b`, returning `Ok(Some((tag, val, rest)))`.
+    pub fn next_field(b: &[u8]) -> Result<Option<(u8, &[u8], &[u8])>, FrameError> {
+        if b.is_empty() {
+            return Ok(None);
+        }
+        if b.len() < 2 {
+            return Err(FrameError::MalformedFields);
+        }
+        let tag = b[0];
+        let n = b[1] as usize;
+        if 2 + n > b.len() {
+            return Err(FrameError::MalformedFields);
+        }
+        Ok(Some((tag, &b[2..2 + n], &b[2 + n..])))
+    }
+
+    pub fn encode_ack(a: AckPayload) -> [u8; Self::ACK_LEN] {
+        let mut out = [0u8; Self::ACK_LEN];
+        out[0] = a.path;
+        out[1..9].copy_from_slice(&a.ctr.to_be_bytes());
+        out[9..17].copy_from_slice(&a.packets.to_be_bytes());
+        out[17..25].copy_from_slice(&a.bytes.to_be_bytes());
+        out[25..33].copy_from_slice(&a.recv_at_micros.to_be_bytes());
+        out[33..37].copy_from_slice(&a.hold_micros.to_be_bytes());
+        out
+    }
+
+    pub fn parse_ack(val: &[u8]) -> Result<AckPayload, FrameError> {
+        if val.len() != Self::ACK_LEN {
+            return Err(FrameError::MalformedFields);
+        }
+        Ok(AckPayload {
+            path: val[0],
+            ctr: read_be64(val, 1),
+            packets: read_be64(val, 9),
+            bytes: read_be64(val, 17),
+            recv_at_micros: read_be64(val, 25),
+            hold_micros: read_be32(val, 33),
+        })
+    }
+
+    pub fn encode_hop(h: HopStatus) -> [u8; Self::HOP_LEN] {
+        let mut out = [0u8; Self::HOP_LEN];
+        out[0] = h.hop;
+        out[1..3].copy_from_slice(&h.min_rtt_ms.to_be_bytes());
+        out[3..5].copy_from_slice(&h.loss_q16.to_be_bytes());
+        out[5..9].copy_from_slice(&h.btl_bw_kbps.to_be_bytes());
+        out[9..11].copy_from_slice(&h.win_lo.to_be_bytes());
+        out[11..13].copy_from_slice(&h.win_hi.to_be_bytes());
+        out
+    }
+
+    pub fn parse_hops(val: &[u8]) -> Result<Vec<HopStatus>, FrameError> {
+        if val.len() % Self::HOP_LEN != 0 {
+            return Err(FrameError::MalformedFields);
+        }
+        let n = val.len() / Self::HOP_LEN;
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let o = i * Self::HOP_LEN;
+            out.push(HopStatus {
+                hop: val[o],
+                min_rtt_ms: read_be16(val, o + 1),
+                loss_q16: read_be16(val, o + 3),
+                btl_bw_kbps: read_be32(val, o + 5),
+                win_lo: read_be16(val, o + 9),
+                win_hi: read_be16(val, o + 11),
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn build_none(pad_to: usize) -> Vec<u8> {
+        let mut out = vec![0u8; pad_to.max(1)];
+        out[0] = FrameType::None as u8;
+        out
+    }
 
     pub fn build_data(data: &[u8], seq: u32, pad_to: usize) -> Result<Vec<u8>, FrameError> {
         if data.len() > 0xFFFF {
@@ -236,7 +364,26 @@ impl FrameCodec {
         out
     }
 
-    pub fn build_probe_req(gen: u32, specs: &[ProbeSpec], pad_to: usize) -> Result<Vec<u8>, FrameError> {
+    /// Keepalive with `FLAG_WANT` set (`0x43`), asking the peer for an immediate `FIELD_REPORT`.
+    pub fn build_keepalive_want(pad_to: usize) -> Vec<u8> {
+        let mut out = vec![0u8; pad_to.max(1)];
+        out[0] = (FrameType::Keepalive as u8) | FLAG_WANT;
+        out
+    }
+
+    pub fn build_keep_moved(sid: u32, pad_to: usize) -> Vec<u8> {
+        let mut out = vec![0u8; Self::KEEP_MOVED_LEN.max(pad_to)];
+        out[0] = FrameType::Keepalive as u8;
+        out[1] = Self::KEEP_MOVED;
+        out[2..6].copy_from_slice(&sid.to_be_bytes());
+        out
+    }
+
+    pub fn build_probe_req(
+        gen: u32,
+        specs: &[ProbeSpec],
+        pad_to: usize,
+    ) -> Result<Vec<u8>, FrameError> {
         if specs.len() > 255 {
             return Err(FrameError::OutOfBounds);
         }
@@ -258,15 +405,6 @@ impl FrameCodec {
         out[0] = FrameType::Probe as u8;
         out[1..5].copy_from_slice(&gen.to_be_bytes());
         out[5..7].copy_from_slice(&size.to_be_bytes());
-        out
-    }
-
-    pub fn build_shape_cfg(win_lo: u16, win_hi: u16, max_wire: u16, pad_to: usize) -> Vec<u8> {
-        let mut out = vec![0u8; Self::SHAPE_CFG_LEN.max(pad_to)];
-        out[0] = FrameType::ShapeCfg as u8;
-        out[1..3].copy_from_slice(&win_lo.to_be_bytes());
-        out[3..5].copy_from_slice(&win_hi.to_be_bytes());
-        out[5..7].copy_from_slice(&max_wire.to_be_bytes());
         out
     }
 
@@ -295,58 +433,6 @@ impl FrameCodec {
         out[7..9].copy_from_slice(&e.to_be_bytes());
         out[9..13].copy_from_slice(&seed.to_be_bytes());
         out[Self::FEC_REPAIR_HDR..need].copy_from_slice(coded);
-        out
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn build_fec_data_r(
-        gen: u32,
-        idx: u16,
-        inner: &[u8],
-        r_gen: u32,
-        r_k: u16,
-        r_e: u16,
-        r_seed: u32,
-        coded: &[u8],
-        pad_to: usize,
-    ) -> Result<Vec<u8>, FrameError> {
-        if inner.len() > 0xFFFF || coded.len() != r_e as usize {
-            return Err(FrameError::OutOfBounds);
-        }
-        let off = Self::FEC_DATA_R_HDR + inner.len();
-        let need = off + Self::EMB_REPAIR_HDR + coded.len();
-        let mut out = vec![0u8; need.max(pad_to)];
-        out[0] = FrameType::FecDataR as u8;
-        out[1..5].copy_from_slice(&gen.to_be_bytes());
-        out[5..7].copy_from_slice(&idx.to_be_bytes());
-        out[7..9].copy_from_slice(&(inner.len() as u16).to_be_bytes());
-        out[Self::FEC_DATA_R_HDR..off].copy_from_slice(inner);
-        out[off..off + 4].copy_from_slice(&r_gen.to_be_bytes());
-        out[off + 4..off + 6].copy_from_slice(&r_k.to_be_bytes());
-        out[off + 6..off + 8].copy_from_slice(&r_e.to_be_bytes());
-        out[off + 8..off + 12].copy_from_slice(&r_seed.to_be_bytes());
-        out[off + Self::EMB_REPAIR_HDR..need].copy_from_slice(coded);
-        Ok(out)
-    }
-
-    pub fn build_ack(a: AckPayload, pad_to: usize) -> Vec<u8> {
-        let mut out = vec![0u8; Self::ACK_LEN.max(pad_to)];
-        out[0] = FrameType::Ack as u8;
-        out[1] = a.path;
-        out[2..10].copy_from_slice(&a.ctr.to_be_bytes());
-        out[10..18].copy_from_slice(&a.packets.to_be_bytes());
-        out[18..26].copy_from_slice(&a.bytes.to_be_bytes());
-        out[26..34].copy_from_slice(&a.recv_at_micros.to_be_bytes());
-        out[34..38].copy_from_slice(&a.hold_micros.to_be_bytes());
-        out
-    }
-
-    pub fn build_fec_cfg(redundancy: u16, loss_q16: u16, flags: u8, pad_to: usize) -> Vec<u8> {
-        let mut out = vec![0u8; Self::FEC_CFG_FLAGS_LEN.max(pad_to)];
-        out[0] = FrameType::FecCfg as u8;
-        out[1..3].copy_from_slice(&redundancy.to_be_bytes());
-        out[3..5].copy_from_slice(&loss_q16.to_be_bytes());
-        out[5] = flags;
         out
     }
 
@@ -380,12 +466,22 @@ impl FrameCodec {
         Ok(out)
     }
 
+    /// Parses an inner frame whose leading byte has no flags set.
     pub fn parse(plain: &[u8]) -> Result<ParsedFrame, FrameError> {
         if plain.is_empty() {
             return Err(FrameError::Truncated);
         }
-        let ft = FrameType::from_u8(plain[0]).ok_or(FrameError::UnknownType(plain[0]))?;
+        Self::parse_body(plain[0], plain)
+    }
+
+    /// Parses a frame body given the already-masked `bare_type` (from `split_fields`).
+    pub fn parse_body(bare_type: u8, plain: &[u8]) -> Result<ParsedFrame, FrameError> {
+        if plain.is_empty() {
+            return Err(FrameError::Truncated);
+        }
+        let ft = FrameType::from_u8(bare_type).ok_or(FrameError::UnknownType(bare_type))?;
         match ft {
+            FrameType::None => Ok(ParsedFrame::new(FrameType::None)),
             FrameType::Data => {
                 if plain.len() < Self::DATA_HDR {
                     return Err(FrameError::Truncated);
@@ -419,7 +515,13 @@ impl FrameCodec {
                 f.data = plain[Self::FRAG_HDR..Self::FRAG_HDR + n].to_vec();
                 Ok(f)
             }
-            FrameType::Keepalive => Ok(ParsedFrame::new(FrameType::Keepalive)),
+            FrameType::Keepalive => {
+                let mut f = ParsedFrame::new(FrameType::Keepalive);
+                if plain.len() >= Self::KEEP_MOVED_LEN && plain[1] == Self::KEEP_MOVED {
+                    f.moved_sid = read_be32(plain, 2);
+                }
+                Ok(f)
+            }
             FrameType::ProbeReq => {
                 if plain.len() < Self::PROBE_REQ_HDR {
                     return Err(FrameError::Truncated);
@@ -451,16 +553,6 @@ impl FrameCodec {
                 f.probe_size = read_be16(plain, 5);
                 Ok(f)
             }
-            FrameType::ShapeCfg => {
-                if plain.len() < Self::SHAPE_CFG_LEN {
-                    return Err(FrameError::Truncated);
-                }
-                let mut f = ParsedFrame::new(FrameType::ShapeCfg);
-                f.win_lo = read_be16(plain, 1);
-                f.win_hi = read_be16(plain, 3);
-                f.max_wire = read_be16(plain, 5);
-                Ok(f)
-            }
             FrameType::FecData => {
                 if plain.len() < Self::FEC_DATA_HDR {
                     return Err(FrameError::Truncated);
@@ -469,30 +561,6 @@ impl FrameCodec {
                 f.fec_gen = read_be32(plain, 1);
                 f.fec_idx = read_be16(plain, 5);
                 f.data = plain[Self::FEC_DATA_HDR..].to_vec();
-                Ok(f)
-            }
-            FrameType::FecDataR => {
-                if plain.len() < Self::FEC_DATA_R_HDR {
-                    return Err(FrameError::Truncated);
-                }
-                let inner_len = read_be16(plain, 7) as usize;
-                let off = Self::FEC_DATA_R_HDR + inner_len;
-                if off + Self::EMB_REPAIR_HDR > plain.len() {
-                    return Err(FrameError::OutOfBounds);
-                }
-                let r_e = read_be16(plain, off + 6) as usize;
-                if off + Self::EMB_REPAIR_HDR + r_e > plain.len() {
-                    return Err(FrameError::OutOfBounds);
-                }
-                let mut f = ParsedFrame::new(FrameType::FecDataR);
-                f.fec_gen = read_be32(plain, 1);
-                f.fec_idx = read_be16(plain, 5);
-                f.data = plain[Self::FEC_DATA_R_HDR..off].to_vec();
-                f.fec_r_gen = read_be32(plain, off);
-                f.fec_k = read_be16(plain, off + 4);
-                f.fec_e = r_e as u16;
-                f.fec_seed = read_be32(plain, off + 8);
-                f.repair = plain[off + Self::EMB_REPAIR_HDR..off + Self::EMB_REPAIR_HDR + r_e].to_vec();
                 Ok(f)
             }
             FrameType::FecRepair => {
@@ -509,18 +577,6 @@ impl FrameCodec {
                 f.fec_e = e as u16;
                 f.fec_seed = read_be32(plain, 9);
                 f.data = plain[Self::FEC_REPAIR_HDR..Self::FEC_REPAIR_HDR + e].to_vec();
-                Ok(f)
-            }
-            FrameType::FecCfg => {
-                if plain.len() < Self::FEC_CFG_LEN {
-                    return Err(FrameError::Truncated);
-                }
-                let mut f = ParsedFrame::new(FrameType::FecCfg);
-                f.redundancy = read_be16(plain, 1);
-                f.fec_loss_q16 = read_be16(plain, 3);
-                if plain.len() >= Self::FEC_CFG_FLAGS_LEN {
-                    f.fec_flags = plain[5];
-                }
                 Ok(f)
             }
             FrameType::Nack => {
@@ -544,34 +600,6 @@ impl FrameCodec {
                 f.nacks = nacks;
                 Ok(f)
             }
-            FrameType::Ack => {
-                if plain.len() < Self::ACK_LEN {
-                    return Err(FrameError::Truncated);
-                }
-                let mut f = ParsedFrame::new(FrameType::Ack);
-                f.ack = Some(AckPayload {
-                    path: plain[1],
-                    ctr: read_be64(plain, 2),
-                    packets: read_be64(plain, 10),
-                    bytes: read_be64(plain, 18),
-                    recv_at_micros: read_be64(plain, 26),
-                    hold_micros: read_be32(plain, 34),
-                });
-                Ok(f)
-            }
-            FrameType::Status => {
-                if plain.len() < Self::STATUS_LEN {
-                    return Err(FrameError::Truncated);
-                }
-                let mut f = ParsedFrame::new(FrameType::Status);
-                f.hop = plain[1];
-                f.min_rtt_ms = read_be16(plain, 2);
-                f.loss_q16 = read_be16(plain, 4);
-                f.btl_bw_kbps = read_be32(plain, 6);
-                f.win_lo = read_be16(plain, 10);
-                f.win_hi = read_be16(plain, 12);
-                Ok(f)
-            }
             FrameType::Kem => {
                 if plain.len() < Self::KEM_HDR {
                     return Err(FrameError::Truncated);
@@ -593,26 +621,6 @@ impl FrameCodec {
                 let mut f = ParsedFrame::new(FrameType::Stream);
                 f.token = read_be32(plain, 3);
                 f.data = plain[Self::STREAM_HDR..Self::STREAM_HDR + n].to_vec();
-                Ok(f)
-            }
-            FrameType::Ports => {
-                if plain.len() < 3 {
-                    return Err(FrameError::Truncated);
-                }
-                let n = plain[1] as usize;
-                let mut f = ParsedFrame::new(FrameType::Ports);
-                if n == 0 {
-                    f.carry = plain[2];
-                    return Ok(f);
-                }
-                if n > Self::MAX_PORTS || 2 + 2 * n > plain.len() {
-                    return Err(FrameError::OutOfBounds);
-                }
-                let mut ports = Vec::with_capacity(n);
-                for i in 0..n {
-                    ports.push(read_be16(plain, 2 + 2 * i));
-                }
-                f.ports = ports;
                 Ok(f)
             }
         }
@@ -949,5 +957,63 @@ impl SizingParams {
             }
         }
         plain
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wire_v2_flags_and_tlv_fields_roundtrip() {
+        // Legacy v1 frame types must be rejected as unknown.
+        for legacy in [0x06u8, 0x09, 0x0A, 0x0B, 0x0C, 0x10] {
+            assert_eq!(FrameType::from_u8(legacy), None);
+            assert!(matches!(
+                FrameCodec::parse(&[legacy, 0, 0, 0, 0, 0, 0, 0]),
+                Err(FrameError::UnknownType(_))
+            ));
+        }
+
+        let mut body = FrameCodec::build_keepalive_want(1);
+        assert_eq!(body[0], 0x43);
+        let mut fields = Vec::new();
+        let ack = AckPayload {
+            path: 2,
+            ctr: 12345,
+            packets: 99,
+            bytes: 88888,
+            recv_at_micros: 1_700_000_000_000,
+            hold_micros: 420,
+        };
+        FrameCodec::append_field(&mut fields, FIELD_REPORT, &FrameCodec::encode_ack(ack)).unwrap();
+        FrameCodec::append_field(&mut fields, FIELD_WANT_HOPS, &[]).unwrap();
+        body = FrameCodec::join_fields(body, &fields).unwrap();
+        assert_eq!(body[0], 0x03 | FLAG_WANT | FLAG_FIELDS);
+
+        let (bare, split_body, split_fields, want) = FrameCodec::split_fields(&body).unwrap();
+        assert_eq!(bare, FrameType::Keepalive as u8);
+        assert!(want);
+        assert_eq!(split_body.len(), 1);
+        let parsed = FrameCodec::parse_body(bare, split_body).unwrap();
+        assert_eq!(parsed.frame_type, FrameType::Keepalive);
+
+        let (t1, v1, rest) = FrameCodec::next_field(split_fields).unwrap().unwrap();
+        assert_eq!(t1, FIELD_REPORT);
+        assert_eq!(FrameCodec::parse_ack(v1).unwrap(), ack);
+        let (t2, v2, rest) = FrameCodec::next_field(rest).unwrap().unwrap();
+        assert_eq!(t2, FIELD_WANT_HOPS);
+        assert!(v2.is_empty());
+        assert!(FrameCodec::next_field(rest).unwrap().is_none());
+
+        // Malformed trailing length > len - 3 rejected.
+        assert_eq!(
+            FrameCodec::split_fields(&[FLAG_FIELDS, 0x00, 0x01]),
+            Err(FrameError::MalformedFields)
+        );
+        assert_eq!(
+            FrameCodec::split_fields(&[FLAG_FIELDS, 0x00]),
+            Err(FrameError::MalformedFields)
+        );
     }
 }

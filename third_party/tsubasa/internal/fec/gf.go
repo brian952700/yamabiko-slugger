@@ -15,6 +15,12 @@
 // instructions (kernel.go).
 package fec
 
+import (
+	"encoding/binary"
+	"sync"
+	"unsafe"
+)
+
 // The field's tables. They are initialised as variables, not in an init
 // function: the tables the kernels use are made from them, and a variable is
 // initialised after those it is made from, whatever file it stands in.
@@ -65,13 +71,91 @@ func addMul(dst, src []byte, c byte) {
 	src = src[:len(dst)]
 	n := 0
 	if k := best; k != nil && len(dst) >= k.block {
-		n = len(dst) &^ (k.block - 1)
+		if n = len(dst); !k.tail {
+			n &^= k.block - 1
+		}
 		k.mulAdd(dst[:n], src[:n], c)
 	}
 	row := &gfMul[c]
 	for i := n; i < len(dst); i++ {
 		dst[i] ^= row[src[i]]
 	}
+}
+
+// addSum does dsts[j] ^= coeffs[j][i]*srcs[i] over GF(256) for every
+// destination j and source i: the destinations of one length, the sources at
+// least as long, and all of them with room for whole runs of 64 bytes (laid
+// out by wideBuf and layOut), which a kernel that has sum reads and writes up
+// to. It adds every source, read once, into as many destinations at once as
+// the kernel takes.
+func addSum(dsts, srcs, coeffs [][]byte) {
+	if len(dsts) == 0 || len(dsts[0]) == 0 || len(srcs) == 0 {
+		return
+	}
+	if k := best; k == nil || k.group == 0 {
+		for j, d := range dsts {
+			for i, s := range srcs {
+				addMul(d, s[:len(d)], coeffs[j][i])
+			}
+		}
+		return
+	}
+	sumBy(dsts, srcs, coeffs, wide(len(dsts[0])), 0)
+}
+
+// sumBy hands the destinations to the kernel that has sum as many at a time
+// as it takes (group), else two or one, cut to n bytes: the sources laid out
+// where l is 0, else those of length l among them where they are, each taken
+// as the symbol layOut would make of it, and the rest passed over (n is then
+// wide(l+symLenHdr), and the coefficients are of every source).
+func sumBy(dsts, srcs, coeffs [][]byte, n, l int) {
+	var group [4][]byte
+	for len(dsts) > 0 {
+		r := 1
+		if g := best.group; len(dsts) >= g {
+			r = g
+		} else if len(dsts) >= 2 {
+			r = 2
+		}
+		for j := 0; j < r; j++ {
+			group[j] = dsts[j][:n]
+		}
+		sumRuns(group[:r], srcs, coeffs[:r], l)
+		dsts, coeffs = dsts[r:], coeffs[r:]
+	}
+}
+
+// wide is n rounded up to whole runs of 64 bytes.
+func wide(n int) int { return (n + 63) &^ 63 }
+
+// scratchPool keeps the room rebuilding lays the arrived sources out in.
+var scratchPool sync.Pool
+
+type scratchBuf struct {
+	raw []byte
+	b   []byte // n bytes of raw, the first at a multiple of 64
+}
+
+// scratch is n bytes of room, as wideBuf gives, kept for the next taker
+// once released.
+func scratch(n int) *scratchBuf {
+	sb, _ := scratchPool.Get().(*scratchBuf)
+	if sb == nil || cap(sb.raw) < n+63 {
+		sb = &scratchBuf{raw: make([]byte, n+63)}
+	}
+	off := int(-uintptr(unsafe.Pointer(unsafe.SliceData(sb.raw))) & 63)
+	sb.b = sb.raw[off : off+n]
+	return sb
+}
+
+func (sb *scratchBuf) release() { scratchPool.Put(sb) }
+
+// wideBuf is n bytes with room for whole runs of 64 after them, the first at
+// an address that is a multiple of 64.
+func wideBuf(n int) []byte {
+	b := make([]byte, wide(n)+63)
+	off := int(-uintptr(unsafe.Pointer(unsafe.SliceData(b))) & 63)
+	return b[off : off+n : off+wide(n)]
 }
 
 // scale does v[i] *= c over GF(256), in place.
@@ -94,9 +178,9 @@ func scale(v []byte, c byte) {
 	}
 }
 
-// genCoeffs deterministically derives n non-zero GF(256) coefficients from a
-// seed. Encoder and decoder call this with the same (seed, n), so repair
-// coefficients need not be transmitted.
+// fillCoeffs writes len(dst) non-zero GF(256) coefficients into dst, derived
+// deterministically from seed. Encoder and decoder call this with the same
+// (seed, len(dst), mixed), so repair coefficients need not be transmitted.
 //
 // xorshift is linear over GF(2): the coefficients of seeds a^b are those of a
 // plus those of b, byte by byte -- which is addition in GF(256). Repairs whose
@@ -104,12 +188,15 @@ func scale(v []byte, c byte) {
 // seeds can be independent: a generation that needs more repairs than that
 // never decodes, and one that needs a score of them decodes only if its seeds
 // happen to be independent. Seeds spread by a hash (repairSeed) make the
-// latter likely; genCoeffsMixed, which peers must agree to use, removes the
-// limit.
-func genCoeffs(seed uint32, n int) []byte {
+// latter likely; mixed (splitmix64), which peers must agree to use, removes
+// the limit.
+func fillCoeffs(dst []byte, seed uint32, mixed bool) {
+	if mixed {
+		fillCoeffsMixed(dst, seed)
+		return
+	}
 	s := uint64(seed)<<1 | 1
-	out := make([]byte, n)
-	for i := range out {
+	for i := range dst {
 		s ^= s << 13
 		s ^= s >> 7
 		s ^= s << 17
@@ -117,38 +204,45 @@ func genCoeffs(seed uint32, n int) []byte {
 		if c == 0 {
 			c = 1
 		}
-		out[i] = c
+		dst[i] = c
 	}
-	return out
 }
 
-// genCoeffsMixed derives n non-zero coefficients through splitmix64, whose
-// multiplications make them no linear function of the seed: repairs behave as
-// random equations, as many as a generation needs.
-func genCoeffsMixed(seed uint32, n int) []byte {
+// fillCoeffsMixed writes len(dst) non-zero coefficients through splitmix64,
+// whose multiplications make them no linear function of the seed: repairs
+// behave as random equations, as many as a generation needs.
+func fillCoeffsMixed(dst []byte, seed uint32) {
+	const lo7 = 0x7f7f7f7f7f7f7f7f
 	x := uint64(seed) * 0x9e3779b97f4a7c15
-	out := make([]byte, n)
-	for i := 0; i < n; i += 8 {
+	for i := 0; i < len(dst); i += 8 {
 		x += 0x9e3779b97f4a7c15
 		z := x
 		z = (z ^ z>>30) * 0xbf58476d1ce4e5b9
 		z = (z ^ z>>27) * 0x94d049bb133111eb
 		z ^= z >> 31
-		for j := 0; j < 8 && i+j < n; j++ {
-			c := byte(z >> (8 * j))
-			if c == 0 {
-				c = 1
+		zero := ^((z&lo7 + lo7) | z | lo7) // the top bit of each byte that is 0
+		v := z | zero>>7
+		if i+8 <= len(dst) {
+			binary.LittleEndian.PutUint64(dst[i:], v)
+		} else {
+			for j := i; j < len(dst); j++ {
+				dst[j] = byte(v)
+				v >>= 8
 			}
-			out[i+j] = c
 		}
 	}
-	return out
 }
 
-// coeffsFor is the coefficient row of a repair under either scheme.
+// genCoeffsMixed derives n non-zero coefficients through splitmix64.
+func genCoeffsMixed(seed uint32, n int) []byte {
+	out := make([]byte, (n+7)&^7)
+	fillCoeffsMixed(out, seed)
+	return out[:n]
+}
+
+// coeffsFor returns the coefficient row of a repair under either scheme.
 func coeffsFor(seed uint32, n int, mixed bool) []byte {
-	if mixed {
-		return genCoeffsMixed(seed, n)
-	}
-	return genCoeffs(seed, n)
+	out := make([]byte, n)
+	fillCoeffs(out, seed, mixed)
+	return out
 }

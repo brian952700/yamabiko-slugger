@@ -1,10 +1,10 @@
 import Foundation
 
-// MARK: - Stream Wire Framing & Data Structures (100% bit-exact with `tsubasa/internal/stream/wire.go` rc.3)
+// MARK: - Stream Wire Framing & Data Structures (100% bit-exact with `tsubasa/internal/stream/wire.go` v310.29)
 //
-// Packet wire layout (`rc.3`):
+// Packet wire layout (v310.29):
 //   packet = [ 0x00 | n uv | report[n] ] [ pn uv | below uv | frame... ]
-//   report = TALLY (0x0D) | SEEN (0x0C) | GONE (0x0F)
+//   report = TALLY (0x0D) | GONE (0x0F)
 //
 // Reports carry no packet number, ask for no acknowledgement, and are excluded
 // from stripe FEC coding (`ownPart` strips the `0x00 | n | report[n]` prefix).
@@ -19,14 +19,13 @@ enum StreamFrameType: UInt8, Sendable {
     case ackFreq = 0x09
     case datagram = 0x0A
     case member = 0x0B
-    case seen = 0x0C
     case tally = 0x0D
     case windows = 0x0E
     case gone = 0x0F
 
     @inline(__always)
     var isReport: Bool {
-        self == .tally || self == .seen || self == .gone
+        self == .tally || self == .gone
     }
 }
 
@@ -35,7 +34,6 @@ enum StreamWireConstants {
     static let streamFrameOverhead = 1 + 1 + 10 + 10 + 10 // 32 bytes worst-case
     static let memberRoom = 1 + 2 + 3                     // 6 bytes worst-case (`fMember | index | off`)
     static let repairHeader = 1 + 10 + 2 + 2 + 4 + 3      // 22 bytes (`fRepair | first | span | k | seed | len`)
-    static let seenRoom = 5                               // 5 bytes worst-case (`fSeen | lost | of`)
     static let datagramOverhead = 64
     static let maxDatagramsOut = 64
     static let maxDatagramsIn = 64
@@ -226,12 +224,6 @@ enum StreamWireCodec {
         out.append(contentsOf: coded)
     }
 
-    static func appendSeen(_ out: inout [UInt8], lost: UInt64, of: UInt64) {
-        out.append(StreamFrameType.seen.rawValue)
-        appendUvarint(&out, lost)
-        appendUvarint(&out, of)
-    }
-
     static func appendMember(_ out: inout [UInt8], index: Int, off: UInt64) {
         out.append(StreamFrameType.member.rawValue)
         appendUvarint(&out, UInt64(index))
@@ -291,7 +283,7 @@ enum StreamWireCodec {
     }
 
     /// Parses a stream packet into a caller-reused `out` frame buffer (0 heap allocation per packet
-    /// once warmed up; matching upstream `v301.01` `parsePacketInto`).
+    /// once warmed up; matching upstream `parsePacketInto`).
     static func parsePacketInto(
         _ packet: Data,
         into out: inout [StreamWireFrame]
@@ -376,11 +368,6 @@ enum StreamWireCodec {
             case .tally:
                 guard let t = StreamTallyCodec.readTally(&r) else { return false }
                 f.tally = t
-
-            case .seen:
-                f.off = r.readUv()
-                f.max = r.readUv()
-                if r.failed || f.off > f.max { return false }
 
             case .ackFreq:
                 f.id = r.readUv()

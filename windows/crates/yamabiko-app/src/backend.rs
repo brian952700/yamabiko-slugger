@@ -155,6 +155,7 @@ pub struct UiSnapshot {
     pub rule_count: usize,
     pub is_updating_rules: bool,
     pub toast: Option<String>,
+    pub version_error: Option<String>,
 }
 
 struct SharedState {
@@ -180,7 +181,8 @@ struct SharedState {
     rule_version: String,
     rule_count: usize,
     is_updating_rules: bool,
-    toast: Option<(String, Instant)>,
+    toast: Option<(String, Instant, Duration)>,
+    version_error: Option<String>,
     psk_cache: HashMap<String, String>,
     child_daemon: Option<Child>,
     poll_failures: u8,
@@ -257,6 +259,7 @@ impl Backend {
             rule_count: SplitRules::shared().cidr_count(),
             is_updating_rules: false,
             toast: None,
+            version_error: None,
             psk_cache: HashMap::new(),
             child_daemon: None,
             poll_failures: 0,
@@ -291,8 +294,8 @@ impl Backend {
 
     pub fn snapshot(&self) -> UiSnapshot {
         let mut st = self.state.lock();
-        if let Some((_, at)) = &st.toast {
-            if at.elapsed() > Duration::from_secs(3) {
+        if let Some((_, at, ttl)) = &st.toast {
+            if at.elapsed() > *ttl {
                 st.toast = None;
             }
         }
@@ -314,12 +317,28 @@ impl Backend {
             rule_version: st.rule_version.clone(),
             rule_count: st.rule_count,
             is_updating_rules: st.is_updating_rules,
-            toast: st.toast.as_ref().map(|(m, _)| m.clone()),
+            toast: st.toast.as_ref().map(|(m, _, _)| m.clone()),
+            version_error: st.version_error.clone(),
         }
     }
 
     pub fn show_toast(&self, msg: impl Into<String>) {
-        self.state.lock().toast = Some((msg.into(), Instant::now()));
+        self.show_toast_for(msg, Duration::from_secs(3));
+    }
+
+    pub fn show_toast_for(&self, msg: impl Into<String>, ttl: Duration) {
+        self.state.lock().toast = Some((msg.into(), Instant::now(), ttl));
+    }
+
+    pub fn clear_version_error(&self) {
+        self.state.lock().version_error = None;
+    }
+
+    fn is_version_mismatch_error(msg: &str) -> bool {
+        msg.contains("协议版本不匹配")
+            || msg.contains("Wire v2")
+            || msg.contains("UnsupportedVersion")
+            || msg.contains("unsupported protocol version")
     }
 
     fn save_config(&self) {
@@ -668,10 +687,15 @@ impl Backend {
                 return;
             }
             let Some(n) = override_node.or_else(|| st.config.active_node().cloned()) else {
-                st.toast = Some(("请先前往「节点」添加服务器".into(), Instant::now()));
+                st.toast = Some((
+                    "请先前往「节点」添加服务器".into(),
+                    Instant::now(),
+                    Duration::from_secs(3),
+                ));
                 return;
             };
             st.is_busy = true;
+            st.version_error = None;
             (
                 n,
                 st.prefs.routing_mode,
@@ -758,6 +782,7 @@ impl Backend {
                     req_body.http_port
                 };
                 self.reset_metrics();
+                self.state.lock().version_error = None;
                 self.apply_status(dto);
                 if mode == WinRoutingMode::Proxy {
                     if let Err(e) = win_platform::set_system_proxy(true, bound_http_port) {
@@ -771,8 +796,17 @@ impl Backend {
             }
             Err(err_msg) => {
                 win_platform::recover_system_proxy_if_dirty();
-                self.state.lock().is_connected = false;
-                self.show_toast(format!("连接失败：{err_msg}"));
+                let is_ver = Self::is_version_mismatch_error(&err_msg);
+                {
+                    let mut st = self.state.lock();
+                    st.is_connected = false;
+                    st.version_error = if is_ver { Some(err_msg.clone()) } else { None };
+                }
+                if is_ver {
+                    self.show_toast_for(err_msg, Duration::from_secs(8));
+                } else {
+                    self.show_toast(format!("连接失败：{err_msg}"));
+                }
             }
         }
     }

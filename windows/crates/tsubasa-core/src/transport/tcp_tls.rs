@@ -1,6 +1,6 @@
-use crate::crypto::{TsubasaInitiator, TsubasaSession};
+use crate::crypto::{TsubasaCryptoError, TsubasaInitiator, TsubasaSession};
+use crate::link::{jittered_duration, TsubasaLink};
 use crate::transport::{ServerEndpoint, TsubasaEngineError};
-use parking_lot::Mutex;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
@@ -60,23 +60,20 @@ impl ServerCertVerifier for InsecureVerifier {
     }
 }
 
-struct PulseState {
-    last_rx: Instant,
-    peer_armed: bool,
-}
-
-/// Length-delimited TCP / TLS stream transport matching `tsubasa/streamconn` (`[u16_be len][msg]`).
+/// Length-delimited TCP / TLS stream transport matching `tsubasa/streamconn` (`[u16_be len][msg]`)
+/// and Wire v2 `relay/stream.go` (`streamPulse`: async `EventAnswer -> tell`, `SetLossless(5s)`).
 pub struct TCPTLSStream {
     tx: mpsc::Sender<Vec<u8>>,
     ka_tx: mpsc::UnboundedSender<Vec<u8>>,
     closed: Arc<AtomicBool>,
-    pulse: Arc<Mutex<PulseState>>,
+    say: Arc<tokio::sync::Notify>,
     stop_notify: Arc<tokio::sync::Notify>,
 }
 
 impl TCPTLSStream {
-    const STREAM_BEAT: Duration = Duration::from_secs(5);
-    const STREAM_DEAD: Duration = Duration::from_secs(20);
+    pub const STREAM_BEAT: Duration = Duration::from_secs(5);
+    const PATH_TICK: Duration = Duration::from_millis(10);
+    const PATH_ACK_INTERVAL: Duration = Duration::from_millis(250);
     const HS_TIMEOUT: Duration = Duration::from_secs(10);
     const DATA_QUEUE_CAP: usize = 2048;
     const WRITE_BATCH_MAX: usize = 48;
@@ -91,7 +88,7 @@ impl TCPTLSStream {
         rt: &tokio::runtime::Handle,
         on_message: Arc<dyn Fn(Vec<u8>) + Send + Sync>,
         on_disconnect: Arc<dyn Fn(String) + Send + Sync>,
-    ) -> Result<(TsubasaSession, Arc<Self>), TsubasaEngineError> {
+    ) -> Result<(TsubasaSession, Arc<Self>, Duration), TsubasaEngineError> {
         let trimmed_sni = sni.trim();
         if !trimmed_sni.is_empty() {
             return Self::dial_once(
@@ -122,6 +119,7 @@ impl TCPTLSStream {
         {
             Ok(res) => Ok(res),
             Err(TsubasaEngineError::HandshakeTimeout) => Err(TsubasaEngineError::HandshakeTimeout),
+            Err(e @ TsubasaEngineError::UnsupportedVersion { .. }) => Err(e),
             Err(_) => {
                 Self::dial_once(endpoint, psk, false, "", false, rt, on_message, on_disconnect)
                     .await
@@ -139,7 +137,7 @@ impl TCPTLSStream {
         rt: &tokio::runtime::Handle,
         on_message: Arc<dyn Fn(Vec<u8>) + Send + Sync>,
         on_disconnect: Arc<dyn Fn(String) + Send + Sync>,
-    ) -> Result<(TsubasaSession, Arc<Self>), TsubasaEngineError> {
+    ) -> Result<(TsubasaSession, Arc<Self>, Duration), TsubasaEngineError> {
         let tcp = tokio::time::timeout(
             Self::HS_TIMEOUT,
             TcpStream::connect((endpoint.host.as_str(), endpoint.port)),
@@ -188,7 +186,7 @@ impl TCPTLSStream {
         rt: &tokio::runtime::Handle,
         on_message: Arc<dyn Fn(Vec<u8>) + Send + Sync>,
         on_disconnect: Arc<dyn Fn(String) + Send + Sync>,
-    ) -> Result<(TsubasaSession, Arc<Self>), TsubasaEngineError>
+    ) -> Result<(TsubasaSession, Arc<Self>, Duration), TsubasaEngineError>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -198,6 +196,7 @@ impl TCPTLSStream {
             .make_hello()
             .map_err(|e| TsubasaEngineError::HandshakeFailed(e.to_string()))?;
 
+        let hs_start = Instant::now();
         tokio::time::timeout(Self::HS_TIMEOUT, Self::write_framed(&mut io, &hello))
             .await
             .map_err(|_| TsubasaEngineError::HandshakeTimeout)?
@@ -207,19 +206,20 @@ impl TCPTLSStream {
             .await
             .map_err(|_| TsubasaEngineError::HandshakeTimeout)?
             .map_err(|e| TsubasaEngineError::HandshakeFailed(format!("stream read: {e}")))?;
+        let hs_rtt = hs_start.elapsed();
 
-        let session = initiator
-            .finish(&resp)
-            .map_err(|e| TsubasaEngineError::HandshakeFailed(e.to_string()))?;
+        let session = initiator.finish(&resp).map_err(|e| match e {
+            TsubasaCryptoError::UnsupportedVersion { peer_min, peer_max } => {
+                TsubasaEngineError::UnsupportedVersion { peer_min, peer_max }
+            }
+            other => TsubasaEngineError::HandshakeFailed(other.to_string()),
+        })?;
 
         let (mut rd, mut wr) = tokio::io::split(io);
         let (tx, mut rx) = mpsc::channel::<Vec<u8>>(Self::DATA_QUEUE_CAP);
         let (ka_tx, mut ka_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let closed = Arc::new(AtomicBool::new(false));
-        let pulse = Arc::new(Mutex::new(PulseState {
-            last_rx: Instant::now(),
-            peer_armed: false,
-        }));
+        let say = Arc::new(tokio::sync::Notify::new());
         let stop_notify = Arc::new(tokio::sync::Notify::new());
 
         let closed_w = Arc::clone(&closed);
@@ -256,7 +256,15 @@ impl TCPTLSStream {
                     batch_buf.extend_from_slice(&m);
                     count += 1;
                 }
-                if let Err(e) = wr.write_all(&batch_buf).await.and(wr.flush().await) {
+                let write_res = tokio::select! {
+                    biased;
+                    _ = stop_w.notified() => break,
+                    res = async {
+                        wr.write_all(&batch_buf).await?;
+                        wr.flush().await
+                    } => res,
+                };
+                if let Err(e) = write_res {
                     if !closed_w.swap(true, Ordering::AcqRel) {
                         stop_w.notify_waiters();
                         on_disc_w(format!("stream write: {e}"));
@@ -273,6 +281,8 @@ impl TCPTLSStream {
         rt.spawn(async move {
             loop {
                 tokio::select! {
+                    biased;
+                    _ = stop_r.notified() => break,
                     res = Self::read_framed(&mut rd) => {
                         match res {
                             Ok(m) => {
@@ -288,7 +298,6 @@ impl TCPTLSStream {
                             }
                         }
                     }
-                    _ = stop_r.notified() => break,
                 }
             }
         });
@@ -299,9 +308,10 @@ impl TCPTLSStream {
                 tx,
                 ka_tx,
                 closed,
-                pulse,
+                say,
                 stop_notify,
             }),
+            hs_rtt,
         ))
     }
 
@@ -329,46 +339,70 @@ impl TCPTLSStream {
         Ok(buf)
     }
 
+    /// Async Wire v2 `streamPulse` (`relay/stream.go:93-171`):
+    /// - Immediately answers `EventAnswer` via `say` notify -> `link.tell()` on the async priority queue
+    ///   (NEVER writes synchronously from the TCP reader task, preventing bidirectional buffer deadlock).
+    /// - Emits `link.ask()` after jittered `STREAM_BEAT` (5s) of no TX when `!link.is_asking()`.
+    /// - Terminates the stream as soon as `link.silent()` becomes true.
     pub fn start_pulse(
         self: &Arc<Self>,
         rt: &tokio::runtime::Handle,
-        make_ka: Arc<dyn Fn() -> Vec<u8> + Send + Sync>,
+        link: Arc<TsubasaLink>,
         on_disconnect: Arc<dyn Fn(String) + Send + Sync>,
     ) {
         let me = Arc::clone(self);
         rt.spawn(async move {
+            let began = Instant::now();
+            let mut keep = jittered_duration(Self::STREAM_BEAT);
+            let mut next_wait = Self::PATH_TICK;
             loop {
                 tokio::select! {
-                    _ = tokio::time::sleep(Self::STREAM_BEAT) => {},
+                    biased;
                     _ = me.stop_notify.notified() => return,
+                    _ = me.say.notified() => {},
+                    _ = tokio::time::sleep(next_wait) => {},
                 }
                 if me.closed.load(Ordering::Acquire) {
                     return;
                 }
-                let silent_dead = {
-                    let st = me.pulse.lock();
-                    st.peer_armed && st.last_rx.elapsed() > Self::STREAM_DEAD
-                };
-                if silent_dead {
+                let now = Instant::now();
+                let sent = link.sent_at().unwrap_or(began);
+                let mut ws = link.tell();
+                ws.extend(link.path_probes());
+                if !link.is_asking() && now.saturating_duration_since(sent) >= keep {
+                    keep = jittered_duration(Self::STREAM_BEAT);
+                    ws.extend(link.ask());
+                }
+                for w in ws {
+                    if !w.is_empty() && w.len() <= 0xFFFF {
+                        let _ = me.ka_tx.send(w);
+                    }
+                }
+                if link.silent() {
                     if !me.closed.swap(true, Ordering::AcqRel) {
                         me.stop_notify.notify_waiters();
-                        on_disconnect("stream silent > 20s".to_string());
+                        let (late, answers) = link.lateness();
+                        on_disconnect(format!(
+                            "stream silent ({late}/{answers} late answers)"
+                        ));
                     }
                     return;
                 }
-                let ka = make_ka();
-                if !ka.is_empty() && ka.len() <= 0xFFFF {
-                    let _ = me.ka_tx.send(ka);
-                }
+                let elapsed = now.saturating_duration_since(sent);
+                next_wait = if link.is_asking() || link.is_due() {
+                    Self::PATH_TICK
+                } else {
+                    let until_keep = keep.saturating_sub(elapsed).max(Self::PATH_TICK);
+                    Self::PATH_ACK_INTERVAL.min(until_keep)
+                };
             }
         });
     }
 
-    pub fn note_authenticated(&self, saw_keepalive: bool) {
-        let mut st = self.pulse.lock();
-        st.last_rx = Instant::now();
-        if saw_keepalive {
-            st.peer_armed = true;
+    /// Wakes `start_pulse` asynchronously when the reader decodes `LinkEvent::Answer` or needs to flush `tell()`.
+    pub fn notify_say(&self) {
+        if !self.closed.load(Ordering::Acquire) {
+            self.say.notify_one();
         }
     }
 

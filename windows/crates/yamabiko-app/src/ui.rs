@@ -1200,10 +1200,72 @@ impl YamabikoRoot {
                     .child("连接后展示各 UDP 并发轨道状态与实时延迟")
             });
 
+        let version_banner = self.snap.version_error.clone();
+
         div()
             .flex()
             .flex_col()
             .gap(px(14.0))
+            .when_some(version_banner, |el, msg| {
+                el.child(
+                    div()
+                        .p(px(14.0))
+                        .rounded(px(12.0))
+                        .bg(pal.danger_soft)
+                        .border_1()
+                        .border_color(pal.danger)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_size(px(13.5))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(pal.danger)
+                                        .child("Wire v2 协议版本不匹配"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(pal.text_primary)
+                                        .child(msg),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(pal.text_secondary)
+                                        .child("本版本已硬切换至 Wire Protocol v2，请将服务端升级至 tsubasa v310.29+ 后重新连接。"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("dismiss-version-error")
+                                .cursor(CursorStyle::PointingHand)
+                                .flex_shrink_0()
+                                .px(px(12.0))
+                                .py(px(6.0))
+                                .rounded(px(8.0))
+                                .bg(pal.card_bg)
+                                .border_1()
+                                .border_color(pal.border)
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(pal.text_primary)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.backend.clear_version_error();
+                                    this.refresh_snapshot(cx);
+                                }))
+                                .child("知道了"),
+                        ),
+                )
+            })
             .child(hero)
             .child(control_card)
             .child(

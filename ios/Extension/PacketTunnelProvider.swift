@@ -13,6 +13,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
     private static let cachedIPv4Protocols: [NSNumber] = Array(repeating: NSNumber(value: AF_INET), count: maxWriteBatch)
 
     private let engine = TsubasaEngine()
+    private let refuser6 = Refuser6()
     private let tunnelQueue = DispatchQueue(label: "com.theslugger.yamabiko.packet-tunnel", qos: .userInitiated)
     private let logger = Logger(subsystem: "com.theslugger.yamabiko.tunnel", category: "PacketTunnel")
     private let encoder = JSONEncoder()
@@ -185,8 +186,8 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                     if proto == AF_INET {
                         ipv4.append(packets[i])
                     } else if proto == AF_INET6 {
-                        if let icmp6 = Self.buildICMPv6Unreachable(for: packets[i]) {
-                            ipv6Rejects.append(icmp6)
+                        if let reply = self.refuser6.refuse(packets[i]) {
+                            ipv6Rejects.append(reply)
                         }
                     }
                 }
@@ -407,68 +408,6 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             cur |= exclBit
         }
         return out
-    }
-
-    /// Synthesizes an RFC 4443 ICMPv6 Destination Unreachable (Type 1, Code 0: No Route)
-    /// so iOS Happy Eyeballs falls back from IPv6 to IPv4 in <1 ms instead of timing out.
-    private static func buildICMPv6Unreachable(for pkt: Data) -> Data? {
-        guard pkt.count >= 40 else { return nil }
-        let b = [UInt8](pkt)
-        guard (b[0] >> 4) == 6 else { return nil }
-        // Never send ICMPv6 errors in reply to ICMPv6 (58) or multicast (ff00::/8).
-        if b[6] == 58 || b[24] == 0xFF { return nil }
-
-        let invokeLen = min(b.count, 1232)
-        let icmpLen = 8 + invokeLen
-        var out = [UInt8](repeating: 0, count: 40 + icmpLen)
-
-        // IPv6 header (40 bytes): source = virtual tunnel router fd00:10:9::1, dst = original sender
-        let routerSrc: [UInt8] = [0xFD, 0x00, 0x00, 0x10, 0x00, 0x09, 0, 0, 0, 0, 0, 0, 0, 0, 0x00, 0x01]
-        out[0] = 0x60
-        out[4] = UInt8((icmpLen >> 8) & 0xFF)
-        out[5] = UInt8(icmpLen & 0xFF)
-        out[6] = 58 // IPPROTO_ICMPV6
-        out[7] = 64 // Hop Limit
-        for i in 0..<16 {
-            out[8 + i] = routerSrc[i]
-            out[24 + i] = b[8 + i]  // dst = orig src
-        }
-
-        // ICMPv6 Destination Unreachable (Type=1, Code=0, Unused=0)
-        out[40] = 1
-        out[41] = 0
-        for i in 0..<invokeLen {
-            out[48 + i] = b[i]
-        }
-
-        // RFC 8200 pseudo-header + ICMPv6 one's-complement checksum
-        var sum: UInt32 = 0
-        // src + dst (out[8..<40])
-        var idx = 8
-        while idx < 40 {
-            sum &+= (UInt32(out[idx]) << 8) | UInt32(out[idx + 1])
-            idx += 2
-        }
-        // upper-layer packet length (32-bit BE) + next header (58)
-        sum &+= UInt32((icmpLen >> 16) & 0xFFFF)
-        sum &+= UInt32(icmpLen & 0xFFFF)
-        sum &+= 58
-        // ICMPv6 body (out[40..])
-        idx = 40
-        while idx + 1 < out.count {
-            sum &+= (UInt32(out[idx]) << 8) | UInt32(out[idx + 1])
-            idx += 2
-        }
-        if idx < out.count {
-            sum &+= UInt32(out[idx]) << 8
-        }
-        while (sum >> 16) != 0 {
-            sum = (sum & 0xFFFF) + (sum >> 16)
-        }
-        let csum = ~UInt16(sum & 0xFFFF)
-        out[42] = UInt8((csum >> 8) & 0xFF)
-        out[43] = UInt8(csum & 0xFF)
-        return Data(out)
     }
 
     private func makeError(code: Int, message: String) -> NSError {

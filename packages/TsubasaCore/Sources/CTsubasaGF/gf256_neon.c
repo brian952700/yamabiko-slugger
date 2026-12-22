@@ -155,17 +155,60 @@ void tsubasa_gf256_mul_slice_table(uint8_t *dst, const uint8_t *src, size_t len,
 }
 
 #if TSUBASA_GF_HAS_NEON
+// Tail lane masks for rem = 1..15: lanes [16-rem .. 15] are 0xFF, earlier lanes are 0x00.
+// Used with an overlapping 16B load at `len - 16` executed BEFORE the aligned loop, so
+// `[0 .. len-rem)` is completely untouched even when `dst == src`.
+static const uint8_t gf_tail_masks[16][16] = {
+    {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
+    {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF},
+    {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF},
+    {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF},
+    {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF},
+    {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF},
+    {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF},
+    {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF},
+    {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF},
+    {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF},
+    {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF},
+    {0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF},
+    {0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF},
+    {0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF},
+    {0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF},
+    {0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF},
+};
+
 #if defined(__APPLE__) && defined(__clang__) && !defined(__ARM_FEATURE_SHA3)
 __attribute__((target("sha3")))
 #endif
 static void gf256_mul_add_neon(uint8_t *dst, const uint8_t *src, size_t len, uint8_t c) {
-    const uint8_t *tab = gf_nibbles[c];
     const uint8_t *row = gf_mul[c];
+    if (len < 16) {
+        for (size_t i = 0; i < len; i++) {
+            dst[i] ^= row[src[i]];
+        }
+        return;
+    }
+    const uint8_t *tab = gf_nibbles[c];
     uint8x16_t tbl_lo = vld1q_u8(tab);
     uint8x16_t tbl_hi = vld1q_u8(tab + 16);
     uint8x16_t mask = vdupq_n_u8(0x0F);
+
+    // 16B masked overlapping tail-first for any non-multiple-of-16 length (safe for dst == src).
+    size_t rem = len & 15;
+    if (rem != 0) {
+        size_t tail_off = len - 16;
+        uint8x16_t s = vld1q_u8(src + tail_off);
+        uint8x16_t d = vld1q_u8(dst + tail_off);
+        uint8x16_t lo = vandq_u8(s, mask);
+        uint8x16_t hi = vshrq_n_u8(s, 4);
+        uint8x16_t prod = veorq_u8(vqtbl1q_u8(tbl_lo, lo), vqtbl1q_u8(tbl_hi, hi));
+        uint8x16_t tmask = vld1q_u8(gf_tail_masks[rem]);
+        vst1q_u8(dst + tail_off, veorq_u8(d, vandq_u8(prod, tmask)));
+    }
+
+    size_t aligned = len & ~((size_t)15);
     size_t i = 0;
-    for (; i + 32 <= len; i += 32) {
+    for (; i + 32 <= aligned; i += 32) {
         uint8x16_t s0 = vld1q_u8(src + i);
         uint8x16_t s1 = vld1q_u8(src + i + 16);
         uint8x16_t d0 = vld1q_u8(dst + i);
@@ -177,15 +220,12 @@ static void gf256_mul_add_neon(uint8_t *dst, const uint8_t *src, size_t len, uin
         vst1q_u8(dst + i, TSUBASA_EOR3(d0, vqtbl1q_u8(tbl_lo, lo0), vqtbl1q_u8(tbl_hi, hi0)));
         vst1q_u8(dst + i + 16, TSUBASA_EOR3(d1, vqtbl1q_u8(tbl_lo, lo1), vqtbl1q_u8(tbl_hi, hi1)));
     }
-    for (; i + 16 <= len; i += 16) {
+    if (i < aligned) {
         uint8x16_t s0 = vld1q_u8(src + i);
         uint8x16_t d0 = vld1q_u8(dst + i);
         uint8x16_t lo0 = vandq_u8(s0, mask);
         uint8x16_t hi0 = vshrq_n_u8(s0, 4);
         vst1q_u8(dst + i, TSUBASA_EOR3(d0, vqtbl1q_u8(tbl_lo, lo0), vqtbl1q_u8(tbl_hi, hi0)));
-    }
-    for (; i < len; i++) {
-        dst[i] ^= row[src[i]];
     }
 }
 #endif
@@ -218,13 +258,33 @@ void tsubasa_gf256_mul_slice(uint8_t *dst, const uint8_t *src, size_t len, uint8
     }
     tsubasa_gf256_init();
 #if TSUBASA_GF_HAS_NEON
-    const uint8_t *tab = gf_nibbles[c];
     const uint8_t *row = gf_mul[c];
+    if (len < 16) {
+        for (size_t i = 0; i < len; i++) {
+            dst[i] = row[src[i]];
+        }
+        return;
+    }
+    const uint8_t *tab = gf_nibbles[c];
     uint8x16_t tbl_lo = vld1q_u8(tab);
     uint8x16_t tbl_hi = vld1q_u8(tab + 16);
     uint8x16_t mask = vdupq_n_u8(0x0F);
+
+    size_t rem = len & 15;
+    if (rem != 0) {
+        size_t tail_off = len - 16;
+        uint8x16_t s = vld1q_u8(src + tail_off);
+        uint8x16_t d = vld1q_u8(dst + tail_off);
+        uint8x16_t lo = vandq_u8(s, mask);
+        uint8x16_t hi = vshrq_n_u8(s, 4);
+        uint8x16_t prod = veorq_u8(vqtbl1q_u8(tbl_lo, lo), vqtbl1q_u8(tbl_hi, hi));
+        uint8x16_t tmask = vld1q_u8(gf_tail_masks[rem]);
+        vst1q_u8(dst + tail_off, vbslq_u8(tmask, prod, d));
+    }
+
+    size_t aligned = len & ~((size_t)15);
     size_t i = 0;
-    for (; i + 32 <= len; i += 32) {
+    for (; i + 32 <= aligned; i += 32) {
         uint8x16_t s0 = vld1q_u8(src + i);
         uint8x16_t s1 = vld1q_u8(src + i + 16);
         uint8x16_t lo0 = vandq_u8(s0, mask);
@@ -236,15 +296,12 @@ void tsubasa_gf256_mul_slice(uint8_t *dst, const uint8_t *src, size_t len, uint8
         vst1q_u8(dst + i, p0);
         vst1q_u8(dst + i + 16, p1);
     }
-    for (; i + 16 <= len; i += 16) {
+    if (i < aligned) {
         uint8x16_t s0 = vld1q_u8(src + i);
         uint8x16_t lo0 = vandq_u8(s0, mask);
         uint8x16_t hi0 = vshrq_n_u8(s0, 4);
         uint8x16_t p0 = veorq_u8(vqtbl1q_u8(tbl_lo, lo0), vqtbl1q_u8(tbl_hi, hi0));
         vst1q_u8(dst + i, p0);
-    }
-    for (; i < len; i++) {
-        dst[i] = row[src[i]];
     }
 #else
     tsubasa_gf256_mul_slice_table(dst, src, len, c);

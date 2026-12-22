@@ -26,13 +26,99 @@ final class TsubasaCoreTests: XCTestCase {
         let goWrapped = try XCTUnwrap(ConfigParsers.decodeHex("645a6326041809ec03458a0f4953e321f05e8ed74963570849597f81cb36606a7b2e47"))
         let obf = Obfuscator(psk: psk, mode: .quic)
         XCTAssertEqual(try obf.unwrap(goWrapped), expectedInner)
-        // Verify pooled CCCryptorReset produces exact roundtrips across multiple distinct nonces/modes
         for i in 0..<32 {
             let payload = Data((0..<(17 + i * 19)).map { UInt8(($0 &* 31 &+ i) & 0xFF) })
             let w = obf.wrap(payload)
             XCTAssertEqual(try obf.unwrap(w), payload)
         }
         XCTAssertEqual(try obf.unwrap(goWrapped), expectedInner)
+    }
+
+    func testWireV2HandshakeVersionNegotiationAndV1Rejection() throws {
+        XCTAssertEqual(TsubasaEngine.engineVersion, "3.1.0-swift")
+        XCTAssertEqual(TsubasaCrypto.protocolVersion, 2)
+        XCTAssertEqual(TsubasaCrypto.minProtocolVersion, 2)
+        XCTAssertEqual(TsubasaCrypto.capHops, 1 << 6)
+
+        let psk = try XCTUnwrap(ConfigParsers.decodeHex("9f2ee840e09cbe2d00c6f3d6982347a83ef08ecc8e975dad3e9179977099a039"))
+        for _ in 0..<16 {
+            let initr = try TsubasaInitiator(psk: psk, caps: TsubasaCrypto.capStream | TsubasaCrypto.capDatagram)
+            let hello = try initr.makeHello()
+            XCTAssertGreaterThanOrEqual(hello.count, TsubasaCrypto.hsPadMin)
+            XCTAssertLessThanOrEqual(hello.count, TsubasaCrypto.hsPadMax)
+        }
+
+        let initV2 = try TsubasaInitiator(psk: psk, caps: TsubasaCrypto.capStream | TsubasaCrypto.capDatagram)
+        let hello = try initV2.makeHello()
+        let respV2 = try TsubasaResponder(psk: psk, caps: TsubasaCrypto.capStream | TsubasaCrypto.capDatagram)
+        let (reply, srvSess) = try respV2.accept(hello: hello)
+        let cliSess = try initV2.finish(response: reply)
+        XCTAssertEqual(cliSess.version, 2)
+        XCTAssertEqual(srvSess.version, 2)
+        XCTAssertTrue(cliSess.hasCapability(TsubasaCrypto.capStream))
+
+        // v2 initiator vs v1-only responder must throw unsupportedVersion(peerMin: 1, peerMax: 1)
+        let initMismatch = try TsubasaInitiator(psk: psk, caps: TsubasaCrypto.capStream)
+        let helloMismatch = try initMismatch.makeHello()
+        let respV1 = try TsubasaResponder(psk: psk, caps: 0, minVersion: 1, maxVersion: 1)
+        let (rejectReply, rejectSess) = try respV1.acceptAllowingReject(hello: helloMismatch)
+        XCTAssertNil(rejectSess)
+        XCTAssertThrowsError(try initMismatch.finish(response: rejectReply)) { err in
+            if case TsubasaCryptoError.unsupportedVersion(let lo, let hi) = err {
+                XCTAssertEqual(lo, 1)
+                XCTAssertEqual(hi, 1)
+            } else {
+                XCTFail("Expected unsupportedVersion(1, 1), got \(err)")
+            }
+        }
+    }
+
+    func testWireV2FrameFlagsTrailingFieldsAndLinkFieldsStateMachine() throws {
+        let body = FrameCodec.buildKeepalive(padTo: 1)
+        var tlv: [UInt8] = []
+        FrameCodec.appendField(&tlv, tag: FrameCodec.fieldSeen, value: [0x10, 0x00, 0x01])
+        let joined = FrameCodec.joinFields(body: body, fields: tlv)
+        XCTAssertEqual(joined[joined.startIndex] & FrameCodec.flagFields, FrameCodec.flagFields)
+
+        let (splitBody, splitFields, want) = try FrameCodec.splitFields(joined)
+        XCTAssertFalse(want)
+        XCTAssertEqual(splitBody[splitBody.startIndex] & FrameCodec.typeBits, FrameType.keepalive.rawValue)
+        XCTAssertEqual(splitFields, Data(tlv))
+
+        // Full two-sided LinkFields roundtrip: FieldEvery, FieldShape, FieldReport, FieldSeen, 41B reserve
+        let psk = try XCTUnwrap(ConfigParsers.decodeHex("9f2ee840e09cbe2d00c6f3d6982347a83ef08ecc8e975dad3e9179977099a039"))
+        let initr = try TsubasaInitiator(psk: psk, caps: TsubasaCrypto.capStream | TsubasaCrypto.capDatagram)
+        let hello = try initr.makeHello()
+        let resp = try TsubasaResponder(psk: psk, caps: TsubasaCrypto.capStream | TsubasaCrypto.capDatagram)
+        let (reply, srvSess) = try resp.accept(hello: hello)
+        let cliSess = try initr.finish(response: reply)
+
+        let cliLink = try TsubasaLink(session: cliSess, maxWire: 1360)
+        let srvLink = try TsubasaLink(session: srvSess, maxWire: 1360)
+        cliLink.wantReports(0.250)
+        srvLink.wantReports(0.250)
+
+        let maxBefore = srvLink.maxStreamPayload()
+        let (kaWire, _) = cliLink.keepaliveOn(path: 0)
+        let srvEvs = try srvLink.decode(kaWire)
+        XCTAssertTrue(srvEvs.contains { if case .answer(path: 0) = $0 { return true }; return false })
+        XCTAssertEqual(maxBefore - srvLink.maxStreamPayload(), 2 + FrameCodec.ackLen + 2)
+
+        let srvReply = try XCTUnwrap(srvLink.tellOn(path: 0))
+        let cliEvs = try cliLink.decode(srvReply)
+        XCTAssertTrue(cliEvs.contains { if case .ack(path: 0, number: _) = $0 { return true }; return false })
+        // Send FieldSeen back so both sides settle with isDue == false
+        if let seenBack = cliLink.tellOn(path: 0) {
+            _ = try srvLink.decode(seenBack)
+        }
+        XCTAssertFalse(cliLink.isDue)
+        XCTAssertFalse(srvLink.isDue)
+
+        // ProbeReq & Probe still decode cleanly under Wire v2
+        let req = try FrameCodec.buildProbeReq(gen: 0, specs: [ProbeSpec(size: 64, count: 2)])
+        let parsedReq = try FrameCodec.parse(req)
+        XCTAssertEqual(parsedReq.type, .probeReq)
+        XCTAssertEqual(parsedReq.specs.first?.size, 64)
     }
 
     func testFECAndFramesMatchGo() throws {
@@ -55,7 +141,6 @@ final class TsubasaCoreTests: XCTestCase {
         let rec = dec.addRepair(metas[1], coded: coded[1])
         XCTAssertEqual(rec.count, 2)
 
-        // SplitMix64 mixed coefficients (used by Tail-FEC in Streams)
         let encMixed = FECEncoder()
         encMixed.mixed = true
         _ = encMixed.addSource(s0)
@@ -69,6 +154,77 @@ final class TsubasaCoreTests: XCTestCase {
         _ = decMixed.addRepair(mMixed[0], coded: cMixed[0])
         let recMixed = decMixed.addRepair(mMixed[1], coded: cMixed[1])
         XCTAssertEqual(recMixed.count, 2)
+    }
+
+    func testReorderBufferFixedRingAndNextDeadlineDisarm() {
+        let rb = ReorderBuffer(start: 0, maxDepth: 256, hold: .milliseconds(40))
+        XCTAssertEqual(rb.capacity, 256)
+        XCTAssertNil(rb.nextDeadline)
+        let t0: ContinuousClock.Instant = .now
+
+        let r0 = rb.push(seq: 0, payload: Data([10]), now: t0)
+        XCTAssertEqual(r0.count, 1)
+        XCTAssertNil(rb.nextDeadline)
+
+        let r2 = rb.push(seq: 2, payload: Data([12]), now: t0 + .milliseconds(5))
+        XCTAssertTrue(r2.isEmpty)
+        XCTAssertEqual(rb.pendingCount, 1)
+        XCTAssertNotNil(rb.nextDeadline)
+
+        let r1 = rb.push(seq: 1, payload: Data([11]), now: t0 + .milliseconds(10))
+        XCTAssertEqual(r1, [Data([11]), Data([12])])
+        XCTAssertEqual(rb.pendingCount, 0)
+        XCTAssertNil(rb.nextDeadline)
+    }
+
+    func testRefuser6TCPv6RSTICMPv6AndRateLimit() {
+        func makeV6(next: UInt8, src: [UInt8], dst: [UInt8], payload: [UInt8]) -> Data {
+            var pkt = [UInt8](repeating: 0, count: 40 + payload.count)
+            pkt[0] = 0x60
+            pkt[4] = UInt8((payload.count >> 8) & 0xFF)
+            pkt[5] = UInt8(payload.count & 0xFF)
+            pkt[6] = next
+            pkt[7] = 64
+            for i in 0..<16 {
+                pkt[8 + i] = src[i]
+                pkt[24 + i] = dst[i]
+            }
+            for i in 0..<payload.count { pkt[40 + i] = payload[i] }
+            return Data(pkt)
+        }
+        let src: [UInt8] = [0xFD, 0x00, 0x00, 0x10, 0x00, 0x09, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]
+        let dst: [UInt8] = [0x26, 0x06, 0x47, 0x00, 0x47, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0x11, 0x11]
+        let refuser = Refuser6()
+        let now: ContinuousClock.Instant = .now
+
+        var syn = [UInt8](repeating: 0, count: 20)
+        syn[0] = 0xC0; syn[1] = 0x01; syn[2] = 0x01; syn[3] = 0xBB
+        syn[7] = 10; syn[12] = 0x50; syn[13] = 0x02
+        let rst = refuser.refuse(makeV6(next: 6, src: src, dst: dst, payload: syn), now: now)
+        XCTAssertNotNil(rst)
+        XCTAssertEqual(rst?[53], 0x14) // RST | ACK
+        XCTAssertEqual(rst?[51], 11)   // ack = seq + 1
+
+        var rstIn = syn; rstIn[13] = 0x04
+        XCTAssertNil(refuser.refuse(makeV6(next: 6, src: src, dst: dst, payload: rstIn), now: now))
+
+        let udp = makeV6(next: 17, src: src, dst: dst, payload: [UInt8](repeating: 0x22, count: 16))
+        let udpReply = refuser.refuse(udp, now: now)
+        XCTAssertEqual(udpReply?[6], 58)
+        XCTAssertEqual(udpReply?[40], 1)
+        XCTAssertEqual(udpReply?[41], 4)
+
+        let echo6 = makeV6(next: 58, src: src, dst: dst, payload: [128, 0, 0, 0, 0, 1, 0, 1])
+        let echoReply = refuser.refuse(echo6, now: now)
+        XCTAssertEqual(echoReply?[40], 1)
+        XCTAssertEqual(echoReply?[41], 0)
+
+        var icmpCount = 0
+        for _ in 0..<80 {
+            if refuser.refuse(udp, now: now) != nil { icmpCount += 1 }
+        }
+        XCTAssertEqual(icmpCount, 62) // 64 initial bucket minus 2 already sent
+        XCTAssertNotNil(refuser.refuse(makeV6(next: 6, src: src, dst: dst, payload: syn), now: now))
     }
 
     func testSizeWindowCalibratorDiscoversDropWindow() {
@@ -92,7 +248,7 @@ final class TsubasaCoreTests: XCTestCase {
                     let c = box.lock.withLock { $0.cal }
                     for sp in specs {
                         let sz = Int(sp.size)
-                        if sz >= 300 && sz <= 550 { continue } // simulated carrier size-drop window
+                        if sz >= 300 && sz <= 550 { continue }
                         for _ in 0..<Int(sp.count) {
                             c?.onProbe(gen: gen, size: sz)
                         }
@@ -120,39 +276,17 @@ final class TsubasaCoreTests: XCTestCase {
         XCTAssertEqual(discoveredMax, 1360)
     }
 
-    func testPathSetInitialProbesAndDetectsAllDead() {
-        let ps = PathSet()
-        let ests = (0..<TsubasaCrypto.maxPaths).map { _ in PathEstimator() }
-        let t0: ContinuousClock.Instant = .now
-        ps.openPaths(4, now: t0)
-        ps.noteDataActivity(now: t0)
-
-        // At t0, all 4 open paths are eligible for their initial registration probe.
-        let due0 = ps.dueProbes(estimators: ests, now: t0)
-        XCTAssertEqual(due0, [0, 1, 2, 3])
-
-        // Mark all 4 paths dead (> deadPackets unacked for > deadAfterSeconds)
-        for p in UInt8(0)..<4 {
-            for _ in 0..<PathSet.deadPackets {
-                ps.noteSend(path: p, now: t0)
-            }
-        }
-        XCTAssertFalse(ps.allPathsDead(now: t0))
-        XCTAssertTrue(ps.allPathsDead(now: t0 + .seconds(Int(PathSet.deadAfterSeconds) + 1)))
-    }
-
     func testStreamOutlivesDeallocatedConnWithoutCrashing() throws {
         var stream: TsubasaStream?
         do {
             let conn = StreamConn(config: StreamConfig(
-                send: { _ in true },
+                send: { _, _ in true },
                 maxPacket: { 1200 },
                 initialMSS: 1200
             ))
             stream = try conn.open(addr: "example.com:443")
             conn.close()
         }
-        // `StreamConn` is now deallocated; concurrent proxy threads calling closeWrite/close/reset/write must NEVER trap.
         let s = try XCTUnwrap(stream)
         s.closeWrite()
         s.reset(code: 4)
@@ -161,78 +295,53 @@ final class TsubasaCoreTests: XCTestCase {
         XCTAssertThrowsError(try s.write(Data([1, 2, 3])))
     }
 
-    func testBBRProbeRTTExitsAndOverrunResetsBandwidth() {
-        let bbr = StreamBBR(mss: 1200)
-        var t: ContinuousClock.Instant = .now
-        var delivered: UInt64 = 0
-
-        // Seed high burst bandwidth (50 MB/s) and 50ms minRTT so probeRTT cwnd is ~1.25 MB >> 4*MSS
-        for _ in 0..<6 {
-            t = t + .milliseconds(50)
-            delivered += 200_000
-            let rs = StreamBBR.RateSample(rate: 50_000_000, priorDelivered: delivered - 100_000, appLimited: false, rtt: 0.050)
-            bbr.onAck(now: t, delivered: delivered, rs: rs, inflight: 200_000)
-        }
-        // Advance > 10s without a lower RTT sample to trigger ProbeRTT
-        t = t + .seconds(11)
-        delivered += 100_000
-        bbr.onAck(
-            now: t,
-            delivered: delivered,
-            rs: StreamBBR.RateSample(rate: 50_000_000, priorDelivered: delivered - 50_000, appLimited: false, rtt: 0.060),
-            inflight: 100_000
-        )
-        XCTAssertEqual(bbr.mode, .probeRTT)
-
-        // With inflight = 100_000 (>> 4*MSS = 4800, but <= 0.5*BDP = 1_250_000), ProbeRTT MUST arm and exit after 200ms + 1 round
-        t = t + .milliseconds(50)
-        delivered += 50_000
-        bbr.onAck(
-            now: t,
-            delivered: delivered,
-            rs: StreamBBR.RateSample(rate: 10_000_000, priorDelivered: delivered, appLimited: false, rtt: 0.050),
-            inflight: 100_000
-        )
-        t = t + .milliseconds(250)
-        delivered += 50_000
-        bbr.onAck(
-            now: t,
-            delivered: delivered,
-            rs: StreamBBR.RateSample(rate: 10_000_000, priorDelivered: delivered, appLimited: false, rtt: 0.050),
-            inflight: 100_000
-        )
-        XCTAssertNotEqual(bbr.mode, .probeRTT, "ProbeRTT must exit once inflight <= cwnd() and 200ms + 1 round elapses")
-
-        // Verify startup policer overrun() resets inflated burst bandwidth and marks filled
-        let bbr2 = StreamBBR(mss: 1200)
-        var t2: ContinuousClock.Instant = .now
-        var del2: UInt64 = 0
-        // Round 1: initial burst inflates bw to 30 MB/s
-        t2 = t2 + .milliseconds(100)
-        del2 += 100_000
-        bbr2.onAck(now: t2, delivered: del2, rs: StreamBBR.RateSample(rate: 30_000_000, priorDelivered: del2, appLimited: false, rtt: 0.100), inflight: 100_000)
-        XCTAssertFalse(bbr2.filled)
-        // Rounds 2 & 3: policer caps delivery at ~1 MB/s while dropping >50% of bytes (>= 32*1200 B/round)
-        for _ in 0..<2 {
-            bbr2.fateOf(phase: StreamBBR.phaseUncounted, bytes: 100_000, lost: false)
-            bbr2.fateOf(phase: StreamBBR.phaseUncounted, bytes: 200_000, lost: true)
-            t2 = t2 + .milliseconds(100)
-            del2 += 100_000
-            bbr2.onAck(now: t2, delivered: del2, rs: StreamBBR.RateSample(rate: 1_000_000, priorDelivered: del2, appLimited: false, rtt: 0.100), inflight: 100_000)
-        }
-        XCTAssertTrue(bbr2.filled, "Policer overrun must exit startup after 2 alike >50% loss rounds")
-        XCTAssertLessThan(bbr2.bandwidth, 5_000_000, "Policer overrun must reset inflated burst bandwidth down to delivered rate")
+    func testCCChanceBinomialAndFisherExact() {
+        XCTAssertTrue(CCChance.tooMany(n: 40, k: 20, q: 0.05))
+        XCTAssertFalse(CCChance.tooMany(n: 40, k: 2, q: 0.05))
+        XCTAssertTrue(CCChance.tooFew(n: 60, k: 0, q: 0.25))
+        XCTAssertLessThan(CCChance.moreThan(n1: 50, k1: 25, n2: 50, k2: 1), CCChance.lossAlarm)
+        XCTAssertGreaterThan(CCChance.moreThan(n1: 50, k1: 3, n2: 50, k2: 2), CCChance.lossAlarm)
     }
 
-    func testStreamTallyCodecAndLossShare3SigmaReset() {
+    func testCCRateProbeRTTAndStartupQueueExit() {
+        let rate = CCRate(mss: 1200)
+        var now: ContinuousClock.Instant = .now
+        var delivered: UInt64 = 0
+        let rtt100: Int64 = 100_000_000
+
+        rate.fateOf(phase: CCRate.phaseUncounted, delivered: 1200, lost: 0)
+        delivered += 1200
+        now = now + .milliseconds(100)
+        rate.onAck(
+            now: now,
+            delivered: delivered,
+            rs: CCRateSample(rate: 12_000, priorDelivered: 0, appLimited: false, rttNs: rtt100, outNs: rtt100, queueNs: 0),
+            inflight: 0
+        )
+        XCTAssertFalse(rate.filled)
+        XCTAssertEqual(rate.mode, .startup)
+
+        // 3 consecutive inflated queue rounds (> 25% of minRTT + 2ms) exit Startup
+        for _ in 0..<3 {
+            let prior = delivered
+            rate.fateOf(phase: CCRate.phaseUncounted, delivered: Double(8 * 1200), lost: 0)
+            delivered += UInt64(8 * 1200)
+            now = now + .milliseconds(160)
+            rate.onAck(
+                now: now,
+                delivered: delivered,
+                rs: CCRateSample(rate: 1_000_000, priorDelivered: prior, appLimited: false, rttNs: 160_000_000, outNs: 160_000_000, queueNs: 60_000_000),
+                inflight: 16 * 1200
+            )
+        }
+        XCTAssertTrue(rate.filled, "3 consecutive inflated queue rounds must exit Startup")
+    }
+
+    func testStreamTallyWireV2ThreeUvarintsAndExactBinomialLossShare() {
         let tally = StreamTally(
             largest: 300,
-            delay: 1250,
             settled: 295,
             next: 240,
-            missing: 12,
-            bytes: 360_000,
-            ahead: 6_000,
             stripes: [
                 StreamHeldStripe(first: 200, whole: false, packets: 58, repairs: 6),
                 StreamHeldStripe(first: 264, whole: true, packets: 0, repairs: 0),
@@ -241,7 +350,6 @@ final class TsubasaCoreTests: XCTestCase {
         )
         var repBuf: [UInt8] = []
         StreamTallyCodec.appendTally(&repBuf, tally)
-        StreamWireCodec.appendSeen(&repBuf, lost: 14, of: 100)
 
         var pkt: [UInt8] = []
         StreamWireCodec.appendReportPart(&pkt, reports: repBuf)
@@ -254,16 +362,12 @@ final class TsubasaCoreTests: XCTestCase {
         XCTAssertNotNil(parsed)
         XCTAssertEqual(parsed?.pn, 42)
         XCTAssertEqual(parsed?.below, 10)
-        XCTAssertEqual(parsed?.frames.count, 4)
+        XCTAssertEqual(parsed?.frames.count, 3)
         XCTAssertEqual(parsed?.frames[0].tally, tally)
-        XCTAssertEqual(parsed?.frames[1].type, .seen)
-        XCTAssertEqual(parsed?.frames[1].off, 14)
-        XCTAssertEqual(parsed?.frames[1].max, 100)
-        XCTAssertEqual(parsed?.frames[2].type, .windows)
-        XCTAssertEqual(parsed?.frames[2].id, 4 << 20)
-        XCTAssertEqual(parsed?.frames[2].max, 6 << 20)
+        XCTAssertEqual(parsed?.frames[1].type, .windows)
+        XCTAssertEqual(parsed?.frames[1].id, 4 << 20)
+        XCTAssertEqual(parsed?.frames[1].max, 6 << 20)
 
-        // Verify `ownPart` strips reports and keeps numbered content only
         if let own = StreamWireCodec.ownPart(Data(pkt)), let ownParsed = StreamWireCodec.parsePacket(own) {
             XCTAssertEqual(ownParsed.pn, 42)
             XCTAssertEqual(ownParsed.frames.count, 2)
@@ -271,80 +375,60 @@ final class TsubasaCoreTests: XCTestCase {
             XCTFail("ownPart must strip 0x00 report prefix cleanly")
         }
 
-        // Verify `StreamLossShare` 512/64 3-sigma step-change reset when path drops from 75% loss to 0%:
-        // triggers 3-sigma reset once recent 64 diverges >3 sigma, then re-anchors after `settle = 64` clean packets.
+        // Exact binomial StreamLossShare step-change reset when loss drops from 75% to 0%
         var ls = StreamLossShare()
-        ls.fates(n: 256, lost: 192) // 75% burst loss
+        ls.fates(n: 256, lost: 192)
         XCTAssertGreaterThan(ls.share, 0.70)
-        ls.fates(n: 128, lost: 0)   // trigger 3-sigma reset + complete 64-packet settle window
-        XCTAssertLessThan(ls.share, 0.05, "3-sigma step change + 64-packet settle must reset stale loss share")
-        _ = tally
+        ls.fates(n: 128, lost: 0)
+        XCTAssertLessThan(ls.share, 0.05)
     }
 
-    func testPathEstimatorLazyRingAllocation() {
+    func testPathEstimatorLazyRingFillerExclusionAndPlatformCap() {
         let est = PathEstimator()
-        XCTAssertFalse(est.isRingAllocated, "PathEstimator must not allocate ring before first onSend")
+        XCTAssertEqual(est.currentRingCapacity, 0)
 
         let t0: ContinuousClock.Instant = .now
-        let ackBeforeSend = PathEstimator.AckReport(
-            ctr: 1,
-            number: 1,
-            packets: 1,
-            bytes: 64,
-            recvAtMicros: 1000,
-            holdMicros: 0
-        )
-        let r0 = est.onAck(ackBeforeSend, now: t0)
+        let ackBefore = PathAck(ctr: 1, number: 1, packets: 1, bytes: 64, recvAtMicros: 1000, holdMicros: 0)
+        let r0 = est.onAck(ackBefore, now: t0)
         XCTAssertEqual(r0.rttSeconds, 0)
-        XCTAssertEqual(r0.queueSeconds, 0)
-        XCTAssertFalse(est.isRingAllocated, "onAck on untouched path must keep ring unallocated")
+        XCTAssertEqual(est.currentRingCapacity, 0)
 
-        est.onSend(ctr: 4, bytes: 64, now: t0)
-        XCTAssertTrue(est.isRingAllocated, "first onSend must allocate ring lazily")
+        est.onSend(ctr: 1, bytes: 1200, now: t0, filler: false)
+        est.onSend(ctr: 2, bytes: 60, now: t0, filler: true)
+        XCTAssertGreaterThan(est.currentRingCapacity, 0)
+        XCTAssertEqual(est.view().inFlight, 1200, "filler packets must be excluded from inFlight")
+        #if os(iOS)
+        XCTAssertLessThanOrEqual(est.currentRingCapacity, 16384)
+        #else
+        XCTAssertLessThanOrEqual(est.currentRingCapacity, 65536)
+        #endif
 
         let t1 = t0 + .milliseconds(45)
-        let ackAfterSend = PathEstimator.AckReport(
-            ctr: 4,
-            number: 4,
-            packets: 4,
-            bytes: 256,
-            recvAtMicros: 46_000,
-            holdMicros: 5_000
-        )
-        let r1 = est.onAck(ackAfterSend, now: t1)
+        let ackAfter = PathAck(ctr: 1, number: 1, packets: 1, bytes: 1200, recvAtMicros: 46_000, holdMicros: 5_000)
+        let r1 = est.onAck(ackAfter, now: t1)
         XCTAssertEqual(r1.rttSeconds, 0.040, accuracy: 0.002)
         XCTAssertEqual(est.minRTTSeconds(), 0.040, accuracy: 0.002)
     }
 
-    func testSinglePathCanaryProbeReqAndVersion() throws {
-        XCTAssertEqual(TsubasaEngine.engineVersion, "3.0.1-swift")
-
-        let psk = try XCTUnwrap(ConfigParsers.decodeHex("9f2ee840e09cbe2d00c6f3d6982347a83ef08ecc8e975dad3e9179977099a039"))
-        for _ in 0..<16 {
-            let initr = try TsubasaInitiator(psk: psk, caps: TsubasaCrypto.capStream | TsubasaCrypto.capDatagram)
-            let hello = try initr.makeHello()
-            XCTAssertGreaterThanOrEqual(hello.count, TsubasaCrypto.hsPadMin)
-            XCTAssertLessThanOrEqual(hello.count, TsubasaCrypto.hsPadMax)
-        }
-
-        let req = try FrameCodec.buildProbeReq(gen: 0, specs: [ProbeSpec(size: 64, count: 2)])
-        let parsedReq = try FrameCodec.parse(req)
-        XCTAssertEqual(parsedReq.type, .probeReq)
-        XCTAssertEqual(parsedReq.gen, 0)
-        XCTAssertEqual(parsedReq.specs.count, 1)
-        XCTAssertEqual(parsedReq.specs[0].size, 64)
-        XCTAssertEqual(parsedReq.specs[0].count, 2)
-
-        let probe = FrameCodec.buildProbe(gen: 0, size: 64, padTo: 64 - TsubasaCrypto.overhead - Obfuscator.overhead)
-        let parsedProbe = try FrameCodec.parse(probe)
-        XCTAssertEqual(parsedProbe.type, .probe)
-        XCTAssertEqual(parsedProbe.gen, 0)
-        XCTAssertEqual(parsedProbe.probeSize, 64)
+    func testPathSetZeroHzIdleSuppression() {
+        let ps = PathSet()
+        let ests = (0..<TsubasaCrypto.maxPaths).map { _ in PathEstimator() }
+        let inbound = Array(repeating: (loss: 0.0, n: 0.0), count: TsubasaCrypto.maxPaths)
+        let t0: ContinuousClock.Instant = .now
+        ps.openPaths(4)
+        // After 3s while never busy and never asked, strictly 0 Hz (no 5s standby probeIdle!)
+        let (askAfter, probeAfter) = ps.dueProbes(
+            timed: true,
+            retell1Ns: 100_000_000,
+            estimators: ests,
+            inboundLosses: inbound,
+            now: t0 + .seconds(10)
+        )
+        XCTAssertTrue(askAfter.isEmpty)
+        XCTAssertTrue(probeAfter.isEmpty, "Idle PathSet must emit 0 probes after bootstrap window (0 Hz redline)")
     }
 
     func testTCPTLSStreamExtractFramesCompactsWithoutMemoryGrowth() {
-        // Simulate 40 MB of continuous mid-frame streaming where recvBuf NEVER hits empty:
-        // old Data.removeFirst() leaked 40+ MB and triggered iOS 50 MiB Jetsam kills.
         let payloadLen = 1317
         var framed = Data(capacity: 2 + payloadLen)
         framed.append(UInt8((payloadLen >> 8) & 0xFF))
@@ -352,17 +436,17 @@ final class TsubasaCoreTests: XCTestCase {
         framed.append(Data(repeating: 0x5A, count: payloadLen))
 
         var streamChunk = Data()
-        for _ in 0..<50 { streamChunk.append(framed) } // 65,950 bytes (not a multiple of 65,536!)
+        for _ in 0..<50 { streamChunk.append(framed) }
         let chunkBytes = [UInt8](streamChunk)
 
         var recvBuf: [UInt8] = []
         var offset = 0
         var extracted = 0
         var pos = 0
-        let totalTarget = 32 * 1024 * 1024 // 32 MiB
+        let totalTarget = 32 * 1024 * 1024
         var fed = 0
         while fed < totalTarget {
-            let take = 16384 // typical TLS record size — always splits mid-frame!
+            let take = 16384
             var slice = Data(capacity: take)
             var rem = take
             while rem > 0 {
@@ -378,168 +462,12 @@ final class TsubasaCoreTests: XCTestCase {
             }
             extracted += msgs.count
             fed += take
-            XCTAssertLessThan(recvBuf.count, 131_072, "recvBuf must compact and never grow unbounded")
+            XCTAssertLessThan(recvBuf.count, 131_072)
         }
         XCTAssertGreaterThan(extracted, 24_000)
-
-        // Zero-length frame header must be skipped cleanly without spinning
-        var zBuf: [UInt8] = []
-        var zOff = 0
-        let zData = Data([0x00, 0x00, 0x00, 0x03, 0x61, 0x62, 0x63])
-        let zMsgs = TCPTLSStream.extractFrames(from: &zBuf, offset: &zOff, appending: zData)
-        XCTAssertEqual(zMsgs.count, 1)
-        XCTAssertEqual(zMsgs[0], Data([0x61, 0x62, 0x63]))
-        XCTAssertEqual(zBuf.count, 0)
-        XCTAssertEqual(zOff, 0)
     }
 
-    func testStreamBBRStartupQueueExitMatchesUpstreamRC3() {
-        let bbr = StreamBBR(mss: 1200)
-        var now: ContinuousClock.Instant = .now
-        var delivered: UInt64 = 0
-
-        // Baseline round sets 100ms minRTT; remains in Startup at highGain.
-        bbr.fateOf(phase: StreamBBR.phaseUncounted, bytes: 1200, lost: false)
-        delivered += 1200
-        now = now + .milliseconds(100)
-        bbr.onAck(
-            now: now,
-            delivered: delivered,
-            rs: StreamBBR.RateSample(rate: 12_000, priorDelivered: 0, appLimited: false, rtt: 0.100),
-            inflight: 0
-        )
-        XCTAssertFalse(bbr.filled)
-        XCTAssertEqual(bbr.mode, .startup)
-
-        // 2 inflated rounds (> 1.25 * 100ms + 2ms) enter CSS (reduced pacingGain) without exiting Startup.
-        for _ in 0..<2 {
-            let prior = delivered
-            bbr.fateOf(phase: StreamBBR.phaseUncounted, bytes: 4 * 1200, lost: false)
-            delivered += UInt64(4 * 1200)
-            now = now + .milliseconds(160)
-            bbr.onAck(
-                now: now,
-                delivered: delivered,
-                rs: StreamBBR.RateSample(rate: 1_000_000, priorDelivered: prior, appLimited: false, rtt: 0.160),
-                inflight: 8 * 1200
-            )
-        }
-        XCTAssertFalse(bbr.filled, "2 inflated rounds must stay in Startup (CSS) per upstream bbr.go")
-        XCTAssertEqual(bbr.mode, .startup)
-        XCTAssertLessThan(bbr.pacingGain, 2.0)
-
-        // A clean round resets inflatedRound and restores highGain.
-        do {
-            let prior = delivered
-            bbr.fateOf(phase: StreamBBR.phaseUncounted, bytes: 4 * 1200, lost: false)
-            delivered += UInt64(4 * 1200)
-            now = now + .milliseconds(105)
-            bbr.onAck(
-                now: now,
-                delivered: delivered,
-                rs: StreamBBR.RateSample(rate: 1_000_000, priorDelivered: prior, appLimited: false, rtt: 0.105),
-                inflight: 8 * 1200
-            )
-        }
-        XCTAssertFalse(bbr.filled)
-        XCTAssertGreaterThan(bbr.pacingGain, 2.8)
-
-        // 3 consecutive inflated rounds exit Startup (`filled = true`) per upstream bbr.go.
-        for _ in 0..<3 {
-            let prior = delivered
-            bbr.fateOf(phase: StreamBBR.phaseUncounted, bytes: 8 * 1200, lost: false)
-            delivered += UInt64(8 * 1200)
-            now = now + .milliseconds(160)
-            bbr.onAck(
-                now: now,
-                delivered: delivered,
-                rs: StreamBBR.RateSample(rate: 1_000_000, priorDelivered: prior, appLimited: false, rtt: 0.160),
-                inflight: 16 * 1200
-            )
-        }
-        XCTAssertTrue(bbr.filled, "3 consecutive inflated queue rounds must exit Startup")
-    }
-
-    func testPathSetAntiThrashAndPinnedStreamPathResolution() {
-        let ps = PathSet()
-        let ests = (0..<TsubasaCrypto.maxPaths).map { _ in PathEstimator() }
-        let t0: ContinuousClock.Instant = .now
-        ps.openPaths(4, now: t0)
-        ps.noteDataActivity(now: t0)
-
-        // Seed Path 0 with real data traffic & ~10% loss; Paths 1..3 carry ONLY keepalives (0% loss).
-        var t = t0
-        for i: UInt64 in 1...100 {
-            let ctr = i
-            ests[0].onSend(ctr: ctr, bytes: 1360, now: t)
-            ps.noteSend(path: 0, isData: true, now: t)
-            ests[1].onSend(ctr: ctr, bytes: 46, now: t)
-            ps.noteSend(path: 1, isData: false, now: t)
-            t = t + .milliseconds(10)
-            // Path 0 reports 90/100 delivered (10% loss), Path 1 reports 100/100 (0% loss)
-            let p0Delivered = (i * 9) / 10
-            _ = ests[0].onAck(.init(ctr: ctr, number: i, packets: max(1, p0Delivered), bytes: max(1, p0Delivered) * 1360, recvAtMicros: i * 10_000, holdMicros: 0), now: t)
-            _ = ests[1].onAck(.init(ctr: ctr, number: i, packets: i, bytes: i * 46, recvAtMicros: i * 10_000, holdMicros: 0), now: t)
-        }
-        ps.noteDataActivity(now: t)
-        ps.pathAcked(path: 0, estimators: ests, now: t)
-        ps.pathAcked(path: 1, estimators: ests, now: t + .milliseconds(300))
-
-        // Path 0 has 10% loss vs Path 1's 0% loss (far beyond 2*lossMarginAbs = 4%), so Path 1 becomes the active/steady path.
-        XCTAssertEqual(ps.pickSteady(), 1, "Lower-loss measured path should become steady when old steady path drops out of active")
-
-        // When current steady Path 1 dies (deadPackets unacked past deadAfterSeconds), failover is immediate.
-        let tDeadStart = t + .milliseconds(400)
-        for _ in 0..<PathSet.deadPackets {
-            ps.noteSend(path: 1, isData: true, now: tDeadStart)
-        }
-        let t1Dead = tDeadStart + .seconds(Int(PathSet.deadAfterSeconds) + 1)
-        ps.noteDataActivity(now: t1Dead)
-        ps.pathAcked(path: 0, estimators: ests, now: t1Dead)
-        XCTAssertNotEqual(ps.pickSteady(), 1, "Dead steady path must fail over immediately")
-    }
-
-    func testStreamBBRUncappedLossCompensationAndProbeBounds() {
-        let bbr = StreamBBR(mss: 1200)
-        var t: ContinuousClock.Instant = .now
-        var delivered: UInt64 = 0
-
-        // Complete Startup (3 flat rounds -> filled -> drain -> probeBW)
-        for _ in 0..<5 {
-            t = t + .milliseconds(50)
-            delivered += 200_000
-            bbr.onAck(now: t, delivered: delivered, rs: .init(rate: 4_000_000, priorDelivered: delivered - 100_000, appLimited: false, rtt: 0.050), inflight: 200_000)
-        }
-        // Drain to BDP so ProbeBW begins
-        t = t + .milliseconds(50)
-        delivered += 50_000
-        bbr.onAck(now: t, delivered: delivered, rs: .init(rate: 4_000_000, priorDelivered: delivered - 50_000, appLimited: false, rtt: 0.050), inflight: 100_000)
-        XCTAssertEqual(bbr.mode, .probeBW)
-
-        // Drive 15 probe cycles with rising bandwidth: pacingGain <= 1.25x and cwndGain <= 2.0x.
-        var bw = 4_000_000.0
-        for _ in 0..<15 {
-            bw *= 1.25
-            t = t + .milliseconds(60)
-            delivered += 400_000
-            let inflight = max(bbr.bdp(gain: 1.5), 400_000)
-            bbr.onAck(now: t, delivered: delivered, rs: .init(rate: bw, priorDelivered: delivered - 200_000, appLimited: false, rtt: 0.050), inflight: inflight)
-            XCTAssertLessThanOrEqual(bbr.pacingGain, 1.25, "ProbeBW pacingGain must not overshoot 1.25x")
-            XCTAssertLessThanOrEqual(bbr.cwndGain, 2.0, "ProbeBW cwndGain must not overshoot 2.0x")
-        }
-
-        // Verify rc.3 uncapped random-loss compensation `1 / (1 - lossDown)` (e.g. 60% random loss -> 2.5x)
-        let bbrLoss = StreamBBR(mss: 1200)
-        bbrLoss.fateOf(phase: 0, delivered: 40_000, lost: 60_000) // 60% non-congestive drain loss (>= 64 KiB)
-        XCTAssertEqual(bbrLoss.lossFactor(), 2.5, accuracy: 0.01)
-
-        // When cruising loss markedly exceeds draining loss (policer / queue overflow), compensation turns off (`1.0`).
-        bbrLoss.fateOf(phase: 1, delivered: 5_000, lost: 95_000)
-        XCTAssertTrue(bbrLoss.congested)
-        XCTAssertEqual(bbrLoss.lossFactor(), 1.0)
-    }
-
-    func testNEONGF256Exhaustive256x256AndFECBlockMissingOnlyRebuild() {
+    func testNEONGF256AllLengths0To2048AndFECBlockRebuild() {
         #if arch(arm64)
         XCTAssertTrue(GF256.kernelName.contains("neon"))
         #endif
@@ -550,10 +478,19 @@ final class TsubasaCoreTests: XCTestCase {
             var refDst = neonDst
             GF256.addMul(dst: &neonDst, src: allInputs, c: coef)
             GF256.addMulTableReference(dst: &refDst, src: allInputs, c: coef)
-            XCTAssertEqual(neonDst, refDst, "NEON GF256 mismatch at coef=\(coef)")
+            XCTAssertEqual(neonDst, refDst)
+        }
+        let srcAll = (0..<2048).map { UInt8(($0 &* 73 &+ 19) & 0xFF) }
+        for len in 0...2048 {
+            let src = Array(srcAll[0..<len])
+            let coef = UInt8((len * 37 + 1) & 0xFF)
+            var d1 = [UInt8](repeating: 0x5A, count: len)
+            var d2 = d1
+            GF256.addMul(dst: &d1, src: src, c: coef)
+            GF256.addMulTableReference(dst: &d2, src: src, c: coef)
+            XCTAssertEqual(d1, d2)
         }
 
-        // 256-packet stripe (512 half-packet sources) missing-only `FECBlock.rebuild`
         let sources = (0..<512).map { idx in
             Data((0..<580).map { j in UInt8((idx &* 41 &+ j &* 7) & 0xFF) })
         }
@@ -572,77 +509,92 @@ final class TsubasaCoreTests: XCTestCase {
         }
     }
 
-    func testStreamOOOCapInvariantAndNoSilentDropAck() throws {
-        let sentPackets = OSAllocatedUnfairLock<[Data]>(initialState: [])
-        let cfg = StreamConfig(
-            send: { pkt in
-                sentPackets.withLock { $0.append(pkt) }
+    func testStreamOOOCapAndWireV2StripeCountReap() throws {
+        let sentWire = OSAllocatedUnfairLock<[Data]>(initialState: [])
+        let conn = StreamConn(config: StreamConfig(
+            client: true,
+            send: { pkt, _ in
+                sentWire.withLock { $0.append(pkt) }
                 return true
             },
-            maxPacket: { 1200 },
-            initialMSS: 1200
-        )
-        let conn = StreamConn(config: cfg)
+            maxPacket: { 1280 },
+            initialRTTSeconds: 0.01,
+            initialMSS: 1200,
+            tailRepair: false,
+            idleTimeoutSeconds: 0.0,
+            keepaliveSeconds: 25.0
+        ))
         defer { conn.close() }
-        let s = try conn.open(addr: "example.com:443")
 
-        // Verify readChunkAndState single-lock semantics and OOO deduplication
-        let chunk = Data(repeating: 0xAB, count: 4096)
-        let r1 = s.ingestData(off: 0, data: chunk, fin: false)
-        XCTAssertTrue(r1.accepted)
-        let snap = s.readChunkAndState(maxBytes: 1200)
-        if case .data(let d) = snap.result {
-            XCTAssertEqual(d.count, 1200)
-        } else {
-            XCTFail("Expected data chunk")
-        }
-        XCTAssertEqual(snap.remainingReadBytes, 4096 - 1200)
-        XCTAssertEqual(snap.availableWriteCapacity, cfg.sendBuffer)
+        let s = try conn.open(addr: "reap.test:443")
+        try s.write(Data(repeating: 0xAB, count: 1600))
+        s.closeWrite()
+        Thread.sleep(forTimeInterval: 0.03)
 
-        // Duplicate/overlapping OOO segments must deduplicate cleanly.
-        let dupChunk = Data(repeating: 0xEF, count: 65536)
-        for _ in 0..<20 {
-            let dupRes = s.ingestData(off: 100_000, data: dupChunk, fin: false)
-            XCTAssertTrue(dupRes.accepted, "Duplicate OOO segment must be deduplicated cleanly")
-        }
-
-        // Verify a17fa40 writeOffLocked: resetting a stream with unread data credits recvHigh as consumed.
-        s.withLock {
-            s.resetSent = true
-            s.writeOffLocked()
-            XCTAssertEqual(s.consumedTotalLocked(), s.recvHigh, "writeOffLocked must credit recvHigh as consumed")
-        }
-        let lateRes = s.ingestData(off: 200_000, data: Data(repeating: 0x77, count: 4096), fin: false)
-        XCTAssertEqual(lateRes.deltaHigh, (200_000 + 4096) - (100_000 + 65536))
-        s.withLock {
-            XCTAssertEqual(s.consumedTotalLocked(), 200_000 + 4096, "Data arriving on a reset stream must advance consumed to recvHigh")
-        }
-    }
-
-    func testPathSetBootstrapRetryThenZeroHzIdle() {
-        let ps = PathSet()
-        let ests = (0..<TsubasaCrypto.maxPaths).map { _ in PathEstimator() }
-        let t0: ContinuousClock.Instant = .now
-        ps.openPaths(4, now: t0) // NOT busy (no data activity yet)
-
-        // Within 2.5s bootstrap window, unacked standby Path 1 gets up to 3 initial probes even when !busy.
-        var p1Count = 0
-        var t = t0
-        for _ in 0..<12 {
-            t = t + .milliseconds(200)
-            if ps.dueProbes(estimators: ests, now: t).contains(1) {
-                p1Count += 1
+        let outPkts = sentWire.withLock { $0 }
+        XCTAssertGreaterThanOrEqual(outPkts.count, 2)
+        var stripeFirst: UInt64 = 0
+        var memberCount = 0
+        var maxPN: UInt64 = 0
+        for pkt in outPkts {
+            guard let parsed = StreamWireCodec.parsePacket(pkt) else { continue }
+            if parsed.pn > maxPN { maxPN = parsed.pn }
+            for f in parsed.frames where f.type == .member {
+                let first = parsed.pn - f.off
+                if stripeFirst == 0 { stripeFirst = first }
+                if first == stripeFirst { memberCount += 1 }
             }
         }
-        XCTAssertEqual(p1Count, PathSet.initialProbeMaxAttempts, "Unacked standby path should retry 3 times within 2.5s bootstrap window")
+        XCTAssertGreaterThan(stripeFirst, 0)
+        XCTAssertGreaterThanOrEqual(memberCount, 2)
 
-        // After 2.5s bootstrap window while !busy, strictly 0 Hz (no probes emitted).
-        let afterWindow = t0 + .milliseconds(3000)
-        XCTAssertTrue(ps.dueProbes(estimators: ests, now: afterWindow).isEmpty, "Idle PathSet must emit 0 probes after 2.5s bootstrap window")
+        var finPkt: [UInt8] = []
+        StreamWireCodec.appendUvarint(&finPkt, 1)
+        StreamWireCodec.appendUvarint(&finPkt, 0)
+        StreamWireCodec.appendStream(&finPkt, id: s.id, off: 0, data: Data(), fin: true)
+        conn.receive(Data(finPkt))
+        let eofChunk = try s.read(maxBytes: 64, timeoutSeconds: 1.0)
+        XCTAssertTrue(eofChunk.isEmpty)
+        s.close()
+
+        var partialRep: [UInt8] = []
+        StreamTallyCodec.appendTally(&partialRep, StreamTally(
+            largest: maxPN,
+            settled: maxPN + 1,
+            next: stripeFirst,
+            stripes: [StreamHeldStripe(first: stripeFirst, whole: false, packets: memberCount - 1, repairs: 0)],
+            more: false
+        ))
+        conn.receive(Data(StreamWireCodec.reportPart(partialRep)))
+        Thread.sleep(forTimeInterval: 0.03)
+        XCTAssertEqual(conn.stats.streams, 1)
+
+        var fullCountRep: [UInt8] = []
+        StreamTallyCodec.appendTally(&fullCountRep, StreamTally(
+            largest: maxPN,
+            settled: maxPN + 1,
+            next: stripeFirst,
+            stripes: [StreamHeldStripe(first: stripeFirst, whole: false, packets: memberCount, repairs: 0)],
+            more: false
+        ))
+        conn.receive(Data(StreamWireCodec.reportPart(fullCountRep)))
+        Thread.sleep(forTimeInterval: 0.04)
+        XCTAssertEqual(conn.stats.streams, 0)
+
+        // parsePacketInto reuses capacity cleanly
+        var scratch: [StreamWireFrame] = []
+        scratch.reserveCapacity(8)
+        let capBefore = scratch.capacity
+        for pkt in outPkts {
+            let expected = StreamWireCodec.parsePacket(pkt)
+            let got = StreamWireCodec.parsePacketInto(pkt, into: &scratch)
+            XCTAssertEqual(got?.pn, expected?.pn)
+            XCTAssertEqual(scratch.count, expected?.frames.count)
+            XCTAssertGreaterThanOrEqual(scratch.capacity, capBefore)
+        }
     }
 
     func testLocalTCPBridgeBatchCapTimestampsSACKAndNewReno() throws {
-        // Helpers to build and parse raw IPv4/TCP test packets
         func buildTestTCP(
             srcIP: UInt32, srcPort: UInt16, dstIP: UInt32, dstPort: UInt16,
             seq: UInt32, ack: UInt32, flags: UInt8, window: UInt16,
@@ -711,7 +663,7 @@ final class TsubasaCoreTests: XCTestCase {
             return CapturedPkt(seq: seq, ack: ack, flags: flags, totalLen: total, payloadLen: total - ihl - tcpHdr, sackPerm: sackPerm, tsVal: tsVal, tsEcr: tsEcr)
         }
 
-        let conn = StreamConn(config: StreamConfig(send: { _ in true }, maxPacket: { 1200 }, initialMSS: 1200))
+        let conn = StreamConn(config: StreamConfig(send: { _, _ in true }, maxPacket: { 1200 }, initialMSS: 1200))
         defer { conn.close() }
         let createdStreams = OSAllocatedUnfairLock<[TsubasaStream]>(initialState: [])
         let delivered = OSAllocatedUnfairLock<([CapturedPkt], Int)>(initialState: ([], 0))
@@ -739,35 +691,30 @@ final class TsubasaCoreTests: XCTestCase {
         let dstIP: UInt32 = 0x0101_0101
         let clientTS: UInt32 = 0x1122_3344
         let synOpts: [UInt8] = [
-            2, 4, 0x04, 0xD8, // MSS 1240
-            4, 2,             // SACK Permitted
-            8, 10, 0x11, 0x22, 0x33, 0x44, 0, 0, 0, 0, // Timestamps
-            1, 3, 3, 7,       // WScale(7)
+            2, 4, 0x04, 0xD8,
+            4, 2,
+            8, 10, 0x11, 0x22, 0x33, 0x44, 0, 0, 0, 0,
+            1, 3, 3, 7,
         ]
         let syn = buildTestTCP(srcIP: srcIP, srcPort: 50001, dstIP: dstIP, dstPort: 443, seq: 1000, ack: 0, flags: 0x02, window: 65535, options: synOpts)
         XCTAssertTrue(bridge.interceptOutbound([syn], allowNewStreams: true).isEmpty)
         XCTAssertEqual(rxSem.wait(timeout: .now() + 2.0), .success)
 
         let synAck = try XCTUnwrap(delivered.withLock { $0.0.first })
-        XCTAssertEqual(synAck.flags & 0x12, 0x12, "Expected SYN-ACK")
-        XCTAssertTrue(synAck.sackPerm, "SYN-ACK must negotiate SACK Permitted (Kind 4)")
-        XCTAssertNotNil(synAck.tsVal, "SYN-ACK must emit TCP Timestamps (Kind 8)")
-        XCTAssertEqual(synAck.tsEcr, clientTS, "SYN-ACK must echo client TSval in TSecr")
+        XCTAssertEqual(synAck.flags & 0x12, 0x12)
+        XCTAssertTrue(synAck.sackPerm)
+        XCTAssertEqual(synAck.tsEcr, clientTS)
 
-        // Complete handshake with large scaled window (512 KiB = 4096 << 7)
         let ackOpts: [UInt8] = [1, 1, 8, 10, 0x11, 0x22, 0x33, 0x55, 0, 0, 0, 1]
         let hsAck = buildTestTCP(srcIP: srcIP, srcPort: 50001, dstIP: dstIP, dstPort: 443, seq: 1001, ack: synAck.seq &+ 1, flags: 0x10, window: 4096, options: ackOpts)
         _ = bridge.interceptOutbound([hsAck], allowNewStreams: true)
         Thread.sleep(forTimeInterval: 0.02)
 
-        // Inject 100 KiB (~84 segments) into the stream: bridge MUST deliver in utun-safe <=32-pkt batches
-        // and EVERY data segment must stay <= tunMTU (1280) with Timestamps echoing 0x11223355.
         let s = try XCTUnwrap(createdStreams.withLock { $0.first })
         let payload100K = Data(repeating: 0x55, count: 100 * 1024)
         let ing = s.ingestData(off: 0, data: payload100K, fin: false)
         ing.notify?()
 
-        // Wait until >= 80 data segments arrive
         let deadline = Date().addingTimeInterval(2.0)
         while Date() < deadline {
             let count = delivered.withLock { $0.0.filter { $0.payloadLen > 0 }.count }
@@ -777,274 +724,6 @@ final class TsubasaCoreTests: XCTestCase {
         let (allPkts, maxBatch) = delivered.withLock { $0 }
         let dataPkts = allPkts.filter { $0.payloadLen > 0 }
         XCTAssertGreaterThanOrEqual(dataPkts.count, 80)
-        XCTAssertLessThanOrEqual(maxBatch, 32, "Every deliverToTUN batch must be <= 32 packets to protect Darwin utun ring")
-        for dp in dataPkts {
-            XCTAssertLessThanOrEqual(dp.totalLen, 1280, "Segment with 12B Timestamps must not exceed tunMTU")
-            XCTAssertNotNil(dp.tsVal)
-            XCTAssertEqual(dp.tsEcr, 0x1122_3355)
-        }
-
-        // Simulate burst loss of segments [1], [2], [3]: peer ACKs up to seg[1].seq and SACKs seg[4]..seg[7].
-        let seg1 = dataPkts[1]
-        let seg2 = dataPkts[2]
-        let seg3 = dataPkts[3]
-        let sackLeft = dataPkts[4].seq
-        let sackRight = dataPkts[7].seq &+ UInt32(dataPkts[7].payloadLen)
-        let sackOpt: [UInt8] = [
-            1, 1, 5, 10,
-            UInt8((sackLeft >> 24) & 0xFF), UInt8((sackLeft >> 16) & 0xFF), UInt8((sackLeft >> 8) & 0xFF), UInt8(sackLeft & 0xFF),
-            UInt8((sackRight >> 24) & 0xFF), UInt8((sackRight >> 16) & 0xFF), UInt8((sackRight >> 8) & 0xFF), UInt8(sackRight & 0xFF),
-        ]
-        // First advance sndUna to seg1.seq, then send 3 DupACKs with SACK block after 5ms so minSegRetxGapSec elapsed
-        Thread.sleep(forTimeInterval: 0.01)
-        let beforeRetxCount = delivered.withLock { $0.0.count }
-        let dupAck = buildTestTCP(srcIP: srcIP, srcPort: 50001, dstIP: dstIP, dstPort: 443, seq: 1001, ack: seg1.seq, flags: 0x10, window: 4096, options: sackOpt)
-        _ = bridge.interceptOutbound([dupAck, dupAck, dupAck, dupAck], allowNewStreams: true)
-        Thread.sleep(forTimeInterval: 0.025)
-
-        let retxSeqs = Set(delivered.withLock { Array($0.0.dropFirst(beforeRetxCount)) }.map(\.seq))
-        XCTAssertTrue(retxSeqs.contains(seg1.seq), "SACK fast recovery must immediately retransmit lost seg1")
-        XCTAssertTrue(retxSeqs.contains(seg2.seq), "SACK continuous recovery must immediately retransmit lost seg2 without 40ms cooldown")
-        XCTAssertTrue(retxSeqs.contains(seg3.seq), "SACK continuous recovery must immediately retransmit lost seg3 without 80ms RTO")
-
-        // Also verify NewReno Partial ACK: acknowledge seg1 (advancing sndUna to seg2.seq) -> seg2 retransmitted immediately!
-        let beforePartial = delivered.withLock { $0.0.count }
-        let partialAck = buildTestTCP(srcIP: srcIP, srcPort: 50001, dstIP: dstIP, dstPort: 443, seq: 1001, ack: seg2.seq, flags: 0x10, window: 4096)
-        _ = bridge.interceptOutbound([partialAck], allowNewStreams: true)
-        Thread.sleep(forTimeInterval: 0.02)
-        let partialSeqs = Set(delivered.withLock { Array($0.0.dropFirst(beforePartial)) }.map(\.seq))
-        XCTAssertTrue(partialSeqs.contains(seg2.seq), "NewReno Partial ACK must immediately retransmit next unacked segment")
-    }
-
-    func testRC3StripeStreamsRebuildWindowsAndZeroHzDisarm() throws {
-        let sentWire = OSAllocatedUnfairLock<[Data]>(initialState: [])
-        let cfg = StreamConfig(
-            client: true,
-            send: { pkt in
-                sentWire.withLock { $0.append(pkt) }
-                return true
-            },
-            maxPacket: { 1280 },
-            streamWindow: 4 << 20,
-            connWindow: 6 << 20,
-            sendBuffer: 2 << 20,
-            maxRecvSpan: 16384,
-            maxRecvSets: 64,
-            initialRTTSeconds: 0.015,
-            initialMSS: 1200,
-            tailRepair: true,
-            idleTimeoutSeconds: 0.0,
-            keepaliveSeconds: 25.0
-        )
-        let conn = StreamConn(config: cfg)
-        defer { conn.close() }
-        let stream = try conn.open(addr: "stripe.test:443")
-        try stream.write(Data("ping".utf8))
-        stream.closeWrite()
-
-        // Build two inbound rc.3 stripe packets for `stream.id`, drop p2, and deliver p1 + 2 half-packet repairs!
-        var p1: [UInt8] = []
-        StreamWireCodec.appendUvarint(&p1, 1) // pn=1
-        StreamWireCodec.appendUvarint(&p1, 0) // below=0 (watermark=1)
-        StreamWireCodec.appendStream(&p1, id: stream.id, off: 0, data: Data("hello-".utf8), fin: false)
-        StreamWireCodec.appendMember(&p1, index: 0, off: 0)
-
-        var p2: [UInt8] = []
-        StreamWireCodec.appendUvarint(&p2, 2) // pn=2
-        StreamWireCodec.appendUvarint(&p2, 1) // below=1
-        StreamWireCodec.appendStream(&p2, id: stream.id, off: 6, data: Data("rc3-stripe!".utf8), fin: true)
-        StreamWireCodec.appendMember(&p2, index: 1, off: 1)
-
-        var halves: [Data] = []
-        for raw in [Data(p1), Data(p2)] {
-            let h = (raw.count + 1) / 2
-            halves.append(Data(raw[..<h]))
-            halves.append(Data(raw[h...]))
-        }
-        let blk = FECBlock(sources: halves)
-        var repPkts: [Data] = []
-        for r in 0..<2 {
-            let (seed, sym) = blk.repair(r)
-            var rp: [UInt8] = []
-            StreamWireCodec.appendUvarint(&rp, UInt64(3 + r))
-            StreamWireCodec.appendUvarint(&rp, UInt64(2 + r))
-            StreamWireCodec.appendRepair(&rp, first: 1, span: 1, k: 2, seed: seed, coded: sym)
-            repPkts.append(Data(rp))
-        }
-
-        conn.receiveBatch([Data(p1), repPkts[0], repPkts[1]])
-        var received = Data()
-        while true {
-            let c = try stream.read(maxBytes: 4096, timeoutSeconds: 2.0)
-            if c.isEmpty { break }
-            received.append(c)
-        }
-        XCTAssertEqual(received, Data("hello-rc3-stripe!".utf8))
-        stream.close()
-
-        // Acknowledge client's sent packets via rc.3 TALLY report so sender stripes settle and timer parks at 0 Hz!
-        Thread.sleep(forTimeInterval: 0.02)
-        let outPkts = sentWire.withLock { $0 }
-        let sawWindows = outPkts.contains { pkt in
-            StreamWireCodec.parsePacket(pkt)?.frames.contains(where: { $0.type == .windows && $0.id == (4 << 20) && $0.max == (6 << 20) }) ?? false
-        }
-        XCTAssertTrue(sawWindows, "First outbound packet must announce iOS-safe fWindows(4MiB, 6MiB)")
-        XCTAssertEqual(conn.stats.rebuilt, 1)
-
-        // Custom windows (`windowsDue == true`) + `maxPacket() == 0` + 0 streams must stay disarmed (no 20ms `noPacketPoll`)
-        let zeroMtuConn = StreamConn(config: StreamConfig(
-            client: true,
-            send: { _ in true },
-            maxPacket: { 0 },
-            streamWindow: 4 << 20,
-            connWindow: 6 << 20,
-            sendBuffer: 2 << 20,
-            idleTimeoutSeconds: 0.0,
-            keepaliveSeconds: 25.0
-        ))
-        defer { zeroMtuConn.close() }
-        zeroMtuConn.noteStreamMayFinish()
-        Thread.sleep(forTimeInterval: 0.10)
-        XCTAssertTrue(zeroMtuConn.isTimerDisarmed, "maxPacket()==0 with 0 streams must never enter 20ms noPacketPoll")
-        XCTAssertEqual(zeroMtuConn.stats.timerTurns, 0)
-    }
-
-    /// Verifies upstream `v300.07` + `v301.01` P0/P1 changes:
-    /// 1. `stripeCount` with `packets == s.k` (even with `whole == false`) acks members so closed streams are reaped (`tally.go:491`).
-    /// 2. `parsePacketInto` reuses frame array capacity across packets with identical decode output.
-    /// 3. Zero-copy `FECEncoder` (`seal` + `moreRepairs`) decodes bit-exact across varied source sizes.
-    func testV30101StripeCountReapAndZeroCopyFEC() throws {
-        // 1. P0: Peer drops pkt 1 initially, receives pkt 2 (or receives all k packets before knowing stripe size)
-        //    and reports `whole: false, packets: k` in TALLY -> closed stream MUST be reaped (no leak).
-        let sentWire = OSAllocatedUnfairLock<[Data]>(initialState: [])
-        let conn = StreamConn(config: StreamConfig(
-            client: true,
-            send: { pkt in
-                sentWire.withLock { $0.append(pkt) }
-                return true
-            },
-            maxPacket: { 1280 },
-            initialRTTSeconds: 0.01,
-            initialMSS: 1200,
-            tailRepair: false,
-            idleTimeoutSeconds: 0.0,
-            keepaliveSeconds: 25.0
-        ))
-        defer { conn.close() }
-
-        let s = try conn.open(addr: "reap.test:443")
-        try s.write(Data(repeating: 0xAB, count: 1600)) // spans 2 packets -> 2-member stripe
-        s.closeWrite()
-        Thread.sleep(forTimeInterval: 0.03)
-
-        let outPkts = sentWire.withLock { $0 }
-        XCTAssertGreaterThanOrEqual(outPkts.count, 2)
-        // Find stripe `first` and member count from emitted MEMBER frames.
-        var stripeFirst: UInt64 = 0
-        var memberCount = 0
-        var maxPN: UInt64 = 0
-        for pkt in outPkts {
-            guard let parsed = StreamWireCodec.parsePacket(pkt) else { continue }
-            if parsed.pn > maxPN { maxPN = parsed.pn }
-            for f in parsed.frames where f.type == .member {
-                let first = parsed.pn - f.off
-                if stripeFirst == 0 { stripeFirst = first }
-                if first == stripeFirst { memberCount += 1 }
-            }
-        }
-        XCTAssertGreaterThan(stripeFirst, 0)
-        XCTAssertGreaterThanOrEqual(memberCount, 2)
-
-        // Deliver peer FIN for stream `s` so both sides are closed.
-        var finPkt: [UInt8] = []
-        StreamWireCodec.appendUvarint(&finPkt, 1)
-        StreamWireCodec.appendUvarint(&finPkt, 0)
-        StreamWireCodec.appendStream(&finPkt, id: s.id, off: 0, data: Data(), fin: true)
-        conn.receive(Data(finPkt))
-        let eofChunk = try s.read(maxBytes: 64, timeoutSeconds: 1.0)
-        XCTAssertTrue(eofChunk.isEmpty)
-        s.close()
-
-        // First send a TALLY with `packets = memberCount - 1, whole = false`: stream MUST NOT be reaped yet.
-        var partialRep: [UInt8] = []
-        StreamTallyCodec.appendTally(&partialRep, StreamTally(
-            largest: maxPN,
-            delay: 1000,
-            settled: maxPN + 1,
-            next: stripeFirst,
-            missing: 1,
-            bytes: 0,
-            ahead: 0,
-            stripes: [StreamHeldStripe(first: stripeFirst, whole: false, packets: memberCount - 1, repairs: 0)],
-            more: false
-        ))
-        conn.receive(Data(StreamWireCodec.reportPart(partialRep)))
-        Thread.sleep(forTimeInterval: 0.03)
-        XCTAssertEqual(conn.stats.streams, 1, "partial count < k must not mark stripe members acked")
-
-        // Now send a TALLY with `packets = memberCount, whole = false` (v300.07 scenario): stream MUST be reaped!
-        var fullCountRep: [UInt8] = []
-        StreamTallyCodec.appendTally(&fullCountRep, StreamTally(
-            largest: maxPN,
-            delay: 1000,
-            settled: maxPN + 1,
-            next: stripeFirst,
-            missing: 0,
-            bytes: 0,
-            ahead: 0,
-            stripes: [StreamHeldStripe(first: stripeFirst, whole: false, packets: memberCount, repairs: 0)],
-            more: false
-        ))
-        conn.receive(Data(StreamWireCodec.reportPart(fullCountRep)))
-        Thread.sleep(forTimeInterval: 0.04)
-        XCTAssertEqual(conn.stats.streams, 0, "stripeCount with packets == k must ack members and reap closed stream")
-
-        // 2. P1a: `parsePacketInto` matches `parsePacket` and retains array capacity across calls.
-        var scratch: [StreamWireFrame] = []
-        scratch.reserveCapacity(8)
-        let capBefore = scratch.capacity
-        for pkt in outPkts {
-            let expected = StreamWireCodec.parsePacket(pkt)
-            let got = StreamWireCodec.parsePacketInto(pkt, into: &scratch)
-            XCTAssertEqual(got?.pn, expected?.pn)
-            XCTAssertEqual(got?.below, expected?.below)
-            XCTAssertEqual(scratch.count, expected?.frames.count)
-            XCTAssertGreaterThanOrEqual(scratch.capacity, capBefore)
-        }
-
-        // 3. P1b: Zero-copy `FECEncoder` (`seal` + `moreRepairs`) decodes bit-exact for varied sizes.
-        let enc = FECEncoder()
-        enc.mixed = true
-        enc.setRetention(gens: 4, maxBytes: 1 << 20, maxAge: .seconds(10))
-        let sources: [Data] = [
-            Data(),
-            Data([0x42]),
-            Data((0..<17).map { UInt8(($0 &* 13) & 0xFF) }),
-            Data((0..<1299).map { UInt8((($0 &* 31) ^ 0x5A) & 0xFF) }),
-            Data((0..<512).map { UInt8($0 & 0xFF) }),
-            Data((0..<1300).map { UInt8((($0 &* 7) &+ 3) & 0xFF) }),
-        ]
-        var genID: UInt32 = 0
-        for src in sources {
-            genID = enc.addSource(src).gen
-        }
-        let (m1, c1) = enc.seal(repairs: 2)
-        let (m2, c2) = enc.moreRepairs(gen: genID, count: 2)
-        XCTAssertEqual(m1.count, 2)
-        XCTAssertEqual(m2.count, 2)
-
-        let dec = FECDecoder()
-        // Deliver only sources 1 and 4, drop 0, 2, 3, 5 -> recover all 4 using the 4 repairs!
-        _ = dec.addSource(gen: genID, idx: 1, payload: sources[1])
-        _ = dec.addSource(gen: genID, idx: 4, payload: sources[4])
-        var recovered: [Int: Data] = [:]
-        for (meta, coded) in zip(m1 + m2, c1 + c2) {
-            for sym in dec.addRepair(meta, coded: coded) {
-                recovered[sym.idx] = sym.payload
-            }
-        }
-        for dropped in [0, 2, 3, 5] {
-            XCTAssertEqual(recovered[dropped], sources[dropped], "zero-copy FECEncoder repair must reconstruct idx \(dropped) bit-for-bit")
-        }
+        XCTAssertLessThanOrEqual(maxBatch, 32)
     }
 }

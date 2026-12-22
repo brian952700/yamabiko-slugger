@@ -242,7 +242,12 @@ internal class UDPMultiPath private constructor(
     }
 
     companion object {
-        data class DialResult(val session: TsubasaSession, val wire: UDPMultiPath, val rttMs: Int)
+        data class DialResult(
+            val session: TsubasaSession,
+            val wire: UDPMultiPath,
+            val rttMs: Int,
+            val rttNanos: Long
+        )
 
         private fun resolvePreferIPv4(host: String): InetAddress {
             val all = try {
@@ -275,13 +280,14 @@ internal class UDPMultiPath private constructor(
             val firstSock = UDPSocketSlot.dialRaw(baseAddr, firstPort, protector)
 
             try {
-                val (session, rttMs) = performHandshake(
+                val (session, rttNanos) = performHandshake(
                     sock = firstSock,
                     psk = psk,
                     obfuscator = obfuscator,
                     timeoutSeconds = timeoutSeconds,
                     isCancelled = isCancelled
                 )
+                val rttMs = maxOf(1, ((rttNanos * 1e-6).roundToInt()))
 
                 val slots = ArrayList<UDPSocketSlot>(maxOf(1, paths))
                 slots.add(UDPSocketSlot(firstSock, firstPort, obfuscator, onDatagram))
@@ -308,7 +314,7 @@ internal class UDPMultiPath private constructor(
                     onDatagram = onDatagram,
                     initialSlots = slots
                 )
-                return DialResult(session, wire, rttMs)
+                return DialResult(session, wire, rttMs, rttNanos)
             } catch (e: Exception) {
                 try { firstSock.close() } catch (_: Exception) {}
                 throw e
@@ -321,7 +327,7 @@ internal class UDPMultiPath private constructor(
             obfuscator: Obfuscator?,
             timeoutSeconds: Double,
             isCancelled: () -> Boolean
-        ): Pair<TsubasaSession, Int> {
+        ): Pair<TsubasaSession, Long> {
             val deadlineNanos = System.nanoTime() + (timeoutSeconds * 1_000_000_000.0).toLong()
             var retryWaitMs = 250L
             val attempts = ArrayList<Pair<TsubasaInitiator, Long>>()
@@ -371,12 +377,17 @@ internal class UDPMultiPath private constructor(
                         val (att, attSentAt) = attempts[i]
                         try {
                             val sess = att.finish(resp)
-                            val rttMs = maxOf(1, (((System.nanoTime() - attSentAt) * 1e-6).roundToInt()))
-                            return sess to rttMs
+                            val rttNanos = maxOf(1_000L, System.nanoTime() - attSentAt)
+                            return sess to rttNanos
                         } catch (_: TsubasaCryptoException.AuthFailed) {
                             continue
                         } catch (_: TsubasaCryptoException.ShortPacket) {
                             continue
+                        } catch (u: TsubasaCryptoException.UnsupportedVersion) {
+                            throw TsubasaEngineException(
+                                "协议版本不兼容：服务端支持 v${u.peerMin}..v${u.peerMax}，客户端需要 Wire v2（请同步更新服务端或客户端）",
+                                u
+                            )
                         } catch (e: Exception) {
                             throw TsubasaEngineException("握手失败: ${e.message}", e)
                         }

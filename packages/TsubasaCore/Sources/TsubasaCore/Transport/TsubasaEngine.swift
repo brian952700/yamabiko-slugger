@@ -7,12 +7,12 @@ import os
 /// - 1-RTT X25519+PSK authenticated session (`CryptoKit`), zero ML-KEM burst
 /// - QUIC / DTLS / TLS / Random AES-256-CTR obfuscation (`CommonCrypto`)
 /// - Multi-path UDP (up to 16 tracks) + zero-drop make-before-break port hopping
-/// - GF(256) Random Linear FEC + HARQ NACK + `FECDATAR` piggybacking + Reorder buffer
+/// - Wire Protocol v2 trailing TLV fields + GF(256) Random Linear FEC + HARQ NACK + Reorder buffer
 /// - `auto` mode with 6s UDP timeout -> seamless TCP/TLS fallback (strict SNI CA validation)
 /// - Apple NE lifecycle hooks: `handleNetworkPathChange()`, `handleSleep()`, `handleWake()`
 /// - Fixed-cap 120-line circular ring logger + `os.Logger`, split telemetry vs logs IPC
 public final class TsubasaEngine: @unchecked Sendable {
-    public static let engineVersion = "3.0.1-swift"
+    public static let engineVersion = "3.1.0-swift"
 
     /// Maximum idle lifetime of a 0-stream `StreamConn` before lazily rotating its token on the next `openStream`
     /// (stays safely below Go server's `streamIdle = 120s` while keeping background timers at 0 Hz `.distantFuture`).
@@ -89,6 +89,8 @@ public final class TsubasaEngine: @unchecked Sendable {
         var bytesUp: UInt64 = 0
         var bytesDown: UInt64 = 0
         var streamRTTMs: Double = 0
+        var streamLate: UInt64 = 0
+        var streamAnswers: UInt64 = 0
         var udpSessionBytesDown: UInt64 = 0
         var udpCanaryLinkID: UInt32 = 0
         var udpCanaryTargetNum: UInt64 = 0
@@ -131,6 +133,7 @@ public final class TsubasaEngine: @unchecked Sendable {
     private let reconnectQueue = DispatchQueue(label: "com.theslugger.yamabiko.reconnect", qos: .utility)
     private let logger = RingLogger(capacity: RingLogger.defaultCapacity)
     private let deliverLock = OSAllocatedUnfairLock(initialState: DeliverBox())
+    private let fallbackStreamPath = PathEstimator()
 
     public init() {}
 
@@ -174,6 +177,8 @@ public final class TsubasaEngine: @unchecked Sendable {
             st.bytesUp = 0
             st.bytesDown = 0
             st.streamRTTMs = 0
+            st.streamLate = 0
+            st.streamAnswers = 0
             st.udpSessionBytesDown = 0
             st.udpCanaryLinkID = 0
             st.udpCanaryTargetNum = 0
@@ -228,6 +233,13 @@ public final class TsubasaEngine: @unchecked Sendable {
                         hopInterval: hopInterval,
                         timeoutSeconds: 6.0
                     )
+                } catch let cryptoErr as TsubasaCryptoError {
+                    if case .unsupportedVersion = cryptoErr {
+                        throw cryptoErr
+                    }
+                    if isStopped() { throw cryptoErr }
+                    logger.log("auto -> UDP failed (\(cryptoErr.localizedDescription)), falling back to TCP/TLS")
+                    try establishStream(endpoint: endpoint, psk: psk, cfg: cfg)
                 } catch {
                     if isStopped() { throw error }
                     logger.log("auto -> UDP failed (\(error.localizedDescription)), falling back to TCP/TLS")
@@ -324,7 +336,8 @@ public final class TsubasaEngine: @unchecked Sendable {
             }
         }
 
-        let initRTT = link.minRTTSeconds()
+        let rawRTT = link.minRTTSeconds() > 0 ? link.minRTTSeconds() : link.handshakeRTTSeconds()
+        let initRTT = rawRTT > 0 ? min(max(rawRTT, 0.020), 0.300) : 0.250
         let initMSS = link.maxStreamPayload()
         var token = UInt32.random(in: 1...UInt32.max)
         if let prev = fast.cur, token == prev.token {
@@ -333,19 +346,23 @@ public final class TsubasaEngine: @unchecked Sendable {
         }
         let assignedToken = token
         let candidate = StreamConn(config: StreamConfig(
-            send: { [weak self] pkt in
-                self?.sendStreamPacket(token: assignedToken, pkt: pkt) ?? false
+            send: { [weak self] pkt, filler in
+                self?.sendStreamPacket(token: assignedToken, pkt: pkt, filler: filler) ?? false
             },
-            sendBatch: { [weak self] pkts in
-                self?.sendStreamBatch(token: assignedToken, pkts: pkts) ?? false
+            sendBatch: { [weak self] pkts, fillers in
+                self?.sendStreamBatch(token: assignedToken, pkts: pkts, fillers: fillers) ?? false
+            },
+            overhead: link.streamOverhead(),
+            path: { [weak self] in
+                self?.currentStreamPath() ?? PathEstimator()
+            },
+            reporting: { [weak self] again in
+                self?.reportStreamNow(again: again)
             },
             maxPacket: { [weak self] in
                 self?.maxStreamPacket() ?? 0
             },
-            arrived: { [weak link] in
-                link?.arrived() ?? (0, 0)
-            },
-            initialRTTSeconds: initRTT > 0 ? initRTT : 0.250,
+            initialRTTSeconds: initRTT,
             initialMSS: initMSS > 0 ? initMSS : 1200,
             tailRepair: true,
             idleTimeoutSeconds: 0.0,
@@ -354,21 +371,42 @@ public final class TsubasaEngine: @unchecked Sendable {
             }
         ))
 
-        let result: (conn: StreamConn?, toClose: StreamConn?) = stateLock.withLock { st in
+        let result: (conn: StreamConn?, toClose: StreamConn?, installedLink: TsubasaLink?) = stateLock.withLock { st in
             guard st.running, case .udp = st.transport, let curLink = st.link,
                   curLink.hasCapability(TsubasaCrypto.capStream),
                   st.config?.server == server else {
-                return (nil, candidate)
+                return (nil, candidate, nil)
             }
             if let existing = st.activeStream, existing.server == server, existing.conn !== fast.cur?.conn, !existing.conn.isClosed {
-                return (existing.conn, candidate)
+                return (existing.conn, candidate, nil)
             }
             let replaced = st.activeStream?.conn
             st.activeStream = ActiveStreamConn(token: assignedToken, conn: candidate, server: server)
-            return (candidate, replaced)
+            return (candidate, replaced, curLink)
+        }
+        if let installedLink = result.installedLink, let installedConn = result.conn {
+            installedLink.onReport { [weak installedConn] in
+                installedConn?.wake()
+            }
         }
         result.toClose?.close()
         return result.conn
+    }
+
+    private func currentStreamPath() -> PathEstimator {
+        let link = stateLock.withLock { st -> TsubasaLink? in
+            guard st.running, case .udp = st.transport else { return nil }
+            return st.link
+        }
+        return link?.steadyEstimator() ?? fallbackStreamPath
+    }
+
+    private func reportStreamNow(again: Bool) {
+        let link = stateLock.withLock { st -> TsubasaLink? in
+            guard st.running, case .udp = st.transport else { return nil }
+            return st.link
+        }
+        link?.reportNow(again: again)
     }
 
     private func maxStreamPacket() -> Int {
@@ -379,7 +417,7 @@ public final class TsubasaEngine: @unchecked Sendable {
         return link?.maxStreamPayload() ?? 0
     }
 
-    private func sendStreamPacket(token: UInt32, pkt: Data) -> Bool {
+    private func sendStreamPacket(token: UInt32, pkt: Data, filler: Bool) -> Bool {
         let now: ContinuousClock.Instant = .now
         let (link, transport, wireToWake) = stateLock.withLock { st -> (TsubasaLink?, ActiveTransport, UDPMultiPath?) in
             guard st.running, case .udp = st.transport, let l = st.link else { return (nil, .none, nil) }
@@ -394,11 +432,11 @@ public final class TsubasaEngine: @unchecked Sendable {
         }
         wireToWake?.setIdle(false)
         guard let link, case .udp(let wire) = transport else { return false }
-        guard let sealed = try? link.encodeStream(token: token, packet: pkt) else { return false }
+        guard let sealed = try? link.encodeStream(token: token, packet: pkt, filler: filler) else { return false }
         return wire.send(sealed)
     }
 
-    private func sendStreamBatch(token: UInt32, pkts: [Data]) -> Bool {
+    private func sendStreamBatch(token: UInt32, pkts: [Data], fillers: [Bool]) -> Bool {
         guard !pkts.isEmpty else { return true }
         var totalPayloadBytes: UInt64 = 0
         for p in pkts {
@@ -419,7 +457,7 @@ public final class TsubasaEngine: @unchecked Sendable {
         }
         wireToWake?.setIdle(false)
         guard let link, case .udp(let wire) = transport else { return false }
-        let sealed = link.encodeStreamBatch(token: token, packets: pkts)
+        let sealed = link.encodeStreamBatch(token: token, packets: pkts, fillers: fillers)
         guard !sealed.isEmpty else { return false }
         return wire.sendBatch(sealed)
     }
@@ -670,6 +708,7 @@ public final class TsubasaEngine: @unchecked Sendable {
             st.haveCalib ? (st.calibWin, st.calibMaxWire) : (DropWindow(), cfg.maxWire)
         }
         let link = try TsubasaLink(session: session, win: savedWin, maxWire: savedMaxWire, policy: .auto)
+        link.setHandshakeRTT(Double(rttMs) / 1000.0)
         if cfg.fecEnabled {
             link.enableFEC(maxGen: cfg.fecGen, redundancy: cfg.fecMin)
             if cfg.fecHARQ {
@@ -682,8 +721,8 @@ public final class TsubasaEngine: @unchecked Sendable {
         if wire.pathCount > 1 {
             link.openPaths(wire.pathCount)
         }
-        // Always enable ACKs so RTT/minRTT/path loss metrics populate even on single-path.
-        link.enableAcks()
+        // Always declare Wire v2 FieldEvery(250ms) so unified PathEstimator & PathSet track RTT/loss/delivery.
+        link.wantReports(0.250)
 
         let needReorder = cfg.reorder || wire.pathCount > 1
         let rb: ReorderBuffer? = needReorder ? {
@@ -712,8 +751,14 @@ public final class TsubasaEngine: @unchecked Sendable {
         let vdnsIP = cfg.isRuleMode ? (SplitRules.parseIPv4HostOrder(SplitRules.virtualDNSIP(for: cfg.tunAddr)) ?? 0) : 0
         let remoteDNSIP = SplitRules.parseIPv4HostOrder(cfg.dns.first ?? "1.1.1.1") ?? 0x0101_0101
 
-        let (oldTransport, oldCalib, survivingStream, streamToClose) = stateLock.withLock { st -> (ActiveTransport, SizeWindowCalibrator?, ActiveStreamConn?, StreamConn?) in
+        let (oldTransport, oldUDPLink, oldCalib, survivingStream, streamToClose) = stateLock.withLock { st -> (ActiveTransport, TsubasaLink?, SizeWindowCalibrator?, ActiveStreamConn?, StreamConn?) in
             let old = st.transport
+            let prevUDPLink: TsubasaLink?
+            if case .udp = old {
+                prevUDPLink = st.link
+            } else {
+                prevUDPLink = nil
+            }
             let prevCal = st.calibrator
             let now: ContinuousClock.Instant = .now
             let isAuto = cfg.transport.lowercased() == "auto"
@@ -763,7 +808,10 @@ public final class TsubasaEngine: @unchecked Sendable {
                     st.activeStream = nil
                 }
             }
-            return (old, prevCal, keep, drop)
+            return (old, prevUDPLink, prevCal, keep, drop)
+        }
+        if let prevUDPLink = oldUDPLink {
+            link.inheritRate(from: prevUDPLink)
         }
         oldCalib?.stop()
         streamToClose?.close()
@@ -777,31 +825,36 @@ public final class TsubasaEngine: @unchecked Sendable {
                 }
             } else {
                 liveStream = surviving.conn
+                let sc = surviving.conn
+                link.onReport { [weak sc] in
+                    sc?.wake()
+                }
             }
         }
         reorderLock.withLock { $0 = rb }
 
         // Make-before-break: drain old UDP sockets for 2s before closing.
         retireOldTransport(oldTransport)
-        logger.log("UDP connected session=\(link.id) rtt=\(rttMs)ms paths=\(wire.pathCount) obfs=\(cfg.obfsPrefix) maxWire=\(savedMaxWire) streams=\(hasStreams ? "rc.3-stripes" : "off")")
+        logger.log("UDP connected session=\(link.id) rtt=\(rttMs)ms paths=\(wire.pathCount) obfs=\(cfg.obfsPrefix) maxWire=\(savedMaxWire) streams=\(hasStreams ? "v2-stripes" : "off")")
         if !hasStreams {
-            if link.peerAnnounced(TsubasaCrypto.capOldStream) {
-                logger.log("server announces legacy rc.2 streams (CapOldStream) without rc.3 CapStream -> gracefully falling back to direct multi-path IP-over-UDP packet mode")
-            } else {
-                logger.log("server does not announce rc.3 CapStream -> gracefully running in direct multi-path IP-over-UDP packet mode")
-            }
+            logger.log("server does not announce Wire v2 CapStream -> gracefully running in direct multi-path IP-over-UDP packet mode")
         }
 
-        // CRITICAL for 4G/5G cellular MTU: immediately push SHAPECFG(win, maxWire=1360) so the
+        // CRITICAL for 4G/5G cellular MTU: immediately push FieldShape(win, maxWire=1360) so the
         // server lowers its egress ceiling from default 1452B (1480B IP) to 1360B (1388B IP) on RTT #1!
-        wire.send(link.encodeShapeCfg(win: savedWin, maxWire: savedMaxWire))
+        var path0SentCount = 1 // handshake
+        if let shapeWire = link.encodeShapeCfg(win: savedWin, maxWire: savedMaxWire) {
+            wire.send(shapeWire)
+            path0SentCount += 1
+        }
 
         // Immediately announce HARQ capability if enabled (`FecCfgKeep` before inbound symbols arrive).
-        var path0SentCount = 2 // 1 (handshake) + 1 (SHAPECFG)
         if cfg.fecEnabled && cfg.fecHARQ {
-            wire.send(link.encodeFecKeep(least: cfg.fecMin, wide: false))
+            if let harqWire = link.encodeFecKeep(least: cfg.fecMin, wide: false) {
+                wire.send(harqWire)
+                path0SentCount += 1
+            }
             stateLock.withLock { $0.announcedHARQLinkID = link.id }
-            path0SentCount += 1
         }
 
         // Rebind surviving StreamConn token to the new UDP session immediately!
@@ -918,8 +971,8 @@ public final class TsubasaEngine: @unchecked Sendable {
         }
         guard let link else { return }
         try? link.setWindow(win, maxWire: maxWire)
-        if case .udp(let wire) = transport {
-            wire.send(link.encodeShapeCfg(win: win, maxWire: maxWire))
+        if case .udp(let wire) = transport, let w = link.encodeShapeCfg(win: win, maxWire: maxWire) {
+            wire.send(w)
         }
         logger.log("calibrated: shaping wire [\(win.lo),\(win.hi)] maxWire=\(maxWire)")
     }
@@ -935,16 +988,23 @@ public final class TsubasaEngine: @unchecked Sendable {
                 self?.handleInboundDatagramBatch(msgs, isStream: true)
             },
             onDisconnect: { [weak self] reason in
-                self?.logger.log("TCP/TLS disconnected (\(reason))")
-                self?.triggerReconnect(reason: reason)
+                self?.handleStreamDisconnect(reason: reason)
             }
         )
 
         // Stream is reliable & ordered: no FEC, no drop-window padding, max wire = 65507.
         let link = try TsubasaLink(session: session, win: DropWindow(), maxWire: SizingParams.maxUDPPayload, policy: .auto)
+        link.setHandshakeRTT(Double(rttMs) / 1000.0)
+        link.setLossless(waitMostSeconds: 5.0)
+        link.wantReports(0.250)
 
-        let (oldTransport, oldCalib, oldStreamConn, oldBridge) = stateLock.withLock { st -> (ActiveTransport, SizeWindowCalibrator?, StreamConn?, LocalTCPBridge?) in
+        let (oldTransport, oldCalib, oldStreamConn, oldBridge, prevLate, prevAnswers) = stateLock.withLock { st -> (ActiveTransport, SizeWindowCalibrator?, StreamConn?, LocalTCPBridge?, UInt64, UInt64) in
             let old = st.transport
+            if case .stream = old, let prevLink = st.link {
+                let (l, a) = prevLink.lateness()
+                st.streamLate = l
+                st.streamAnswers = a
+            }
             let prevCal = st.calibrator
             let sc = st.activeStream?.conn
             let br = st.tcpBridge
@@ -966,18 +1026,17 @@ public final class TsubasaEngine: @unchecked Sendable {
             st.txUnansweredSince = nil
             st.allDeadSince = nil
             st.consecutiveDeadUDPs = 0
-            return (old, prevCal, sc, br)
+            return (old, prevCal, sc, br, st.streamLate, st.streamAnswers)
         }
+        link.seedLateness(late: prevLate, answers: prevAnswers)
         oldBridge?.stop()
         oldStreamConn?.close()
         oldCalib?.stop()
         reorderLock.withLock { $0 = nil }
         retireOldTransport(oldTransport)
 
-        stream.startPulse(queue: controlQueue) { [weak link] in
-            link?.keepalive() ?? Data()
-        }
-        // Stream mode runs its own 5s pulse timer; disarm the 25ms UDP fastTimer so it stays at 0 Hz.
+        stream.startPulse(queue: controlQueue, link: link, beatSeconds: 5.0)
+        // Stream mode runs its own Wire v2 streamPulse; disarm the 25ms UDP fastTimer so it stays at 0 Hz.
         stateLock.withLock { st in
             if case .stream = st.transport, !st.fastTimerSuspended {
                 st.fastTimerSuspended = true
@@ -985,6 +1044,25 @@ public final class TsubasaEngine: @unchecked Sendable {
             }
         }
         logger.log("TCP/TLS connected session=\(link.id) rtt=\(rttMs)ms sni=\(cfg.tcpSNI.isEmpty ? "auto" : cfg.tcpSNI)")
+    }
+
+    private func handleStreamDisconnect(reason: String) {
+        let sessionAge: Double = stateLock.withLock { st in
+            if case .stream(let s) = st.transport {
+                if let l = st.link {
+                    let (late, answers) = l.lateness()
+                    st.streamLate = late
+                    st.streamAnswers = answers
+                }
+                return s.sessionAgeSeconds
+            }
+            return 0
+        }
+        logger.log("TCP/TLS disconnected (\(reason))")
+        // Match Go relay/stream.go supervise: reconnect immediately if session lived >= 200ms,
+        // else wait 200ms before dialing to avoid hot-looping a rejecting server.
+        let waitMs = sessionAge >= 0.200 ? 0 : 200
+        triggerReconnect(reason: reason, settleMs: waitMs)
     }
 
     private func retireOldTransport(_ old: ActiveTransport) {
@@ -1012,11 +1090,12 @@ public final class TsubasaEngine: @unchecked Sendable {
         var anyDecoded = false
         var sawRealProgress = false
         var sawData = false
-        var sawStreamKA = false
+        var sawStreamAnswer = false
         var sawUDPKeepalive = false
         var sawStreamFrame = false
         var sawProbe = false
         var sawOtherPathAck = false
+        var answerMask: UInt32 = 0
         var maxPath0AckNum: UInt64 = 0
         var streamBytesDown: UInt64 = 0
         var streamPackets: [Data] = []
@@ -1092,13 +1171,21 @@ public final class TsubasaEngine: @unchecked Sendable {
 
                 case .keepalive:
                     // Unsolicited 1/s server dead-path keepalives do NOT count as uplink progress,
-                    // whereas an rc.3 keepalive echo arriving right after our own keepalive probe
+                    // whereas a keepalive reply arriving right after our own keepalive probe
                     // (post-canary verification) confirms bidirectional liveness.
-                    if isStream {
-                        sawStreamKA = true
-                    } else {
+                    if !isStream {
                         sawUDPKeepalive = true
                     }
+
+                case .answer(let path):
+                    if isStream {
+                        sawStreamAnswer = true
+                    } else if Int(path) < TsubasaCrypto.maxPaths {
+                        answerMask |= (UInt32(1) << UInt32(path))
+                    }
+
+                case .carry, .ports, .place, .hops:
+                    break
 
                 case .probe(let gen, let size):
                     sawRealProgress = true
@@ -1118,7 +1205,7 @@ public final class TsubasaEngine: @unchecked Sendable {
         let streamDownDelta = streamBytesDown
         let path0Ack = maxPath0AckNum
         let curLinkID = link.id
-        let needsFastAck = !isStream && link.hasOwedAcks()
+        let needsFastFlush = !isStream && (link.isDue || link.isAsking)
         let wireToWake: UDPMultiPath? = stateLock.withLock { st in
             st.lastRX = now
             if streamDownDelta > 0 {
@@ -1154,8 +1241,8 @@ public final class TsubasaEngine: @unchecked Sendable {
                 st.lastDataActivity = now
                 return Self.wakeFastTimerLocked(&st, resumePortHop: true)
             }
-            if needsFastAck {
-                // Wake fastTimer briefly (without resetting idle timer) so the owed ACK flushes
+            if needsFastFlush {
+                // Wake fastTimer briefly (without resetting idle timer) so owed reports/answers flush
                 // and fastTimer immediately returns to 0 Hz sleep.
                 _ = Self.wakeFastTimerLocked(&st, resumePortHop: false)
             }
@@ -1167,8 +1254,20 @@ public final class TsubasaEngine: @unchecked Sendable {
             active.conn.receiveBatch(streamPackets)
         }
 
+        // Answer EventAnswer immediately:
+        // - UDP: flush tellOn(path) right after streamPackets (piggybacking already clears owed if a stream packet went out).
+        // - TCP/TLS: wake streamPulse asynchronously on controlQueue (NEVER write synchronously inside readLoop!).
         if isStream, case .stream(let s) = transport {
-            s.noteAuthenticated(sawKeepalive: sawStreamKA)
+            s.heard(events: sawStreamAnswer ? [.answer(path: 0)] : [])
+        } else if !isStream && answerMask != 0, case .udp(let wire) = transport {
+            var mask = answerMask
+            while mask != 0 {
+                let p = UInt8(mask.trailingZeroBitCount)
+                mask &= mask &- 1
+                if let w = link.tellOn(path: p) {
+                    wire.send(w)
+                }
+            }
         }
 
         if !orderedPayloads.isEmpty {
@@ -1329,7 +1428,9 @@ public final class TsubasaEngine: @unchecked Sendable {
                 wire.send(w)
             }
             if cfg.fecHARQ && announcedID != link.id {
-                wire.send(link.encodeFecKeep(least: cfg.fecMin, wide: false))
+                if let w = link.encodeFecKeep(least: cfg.fecMin, wide: false) {
+                    wire.send(w)
+                }
                 stateLock.withLock { $0.announcedHARQLinkID = link.id }
             }
             for w in link.nackScan() {
@@ -1352,12 +1453,11 @@ public final class TsubasaEngine: @unchecked Sendable {
             wire.send(w)
         }
 
-        // 4. ACKs every 10 ticks (~250ms), or immediately if woken specifically to flush an idle ACK.
+        // 4. Wire v2 trailing TLV reports & declaration retries (emits strictly when due)
         let dataAge = durationSeconds(now - lastData)
         let hsAge = durationSeconds(now - lastHS)
-        let idleAckFlush = dataAge >= Self.idleQuietSeconds && link.hasOwedAcks()
-        if (tick % 10 == 0 || idleAckFlush) && link.hasReceived() {
-            for w in link.encodeAcks() {
+        if link.isDue {
+            for w in link.tell() {
                 wire.send(w)
             }
         }
@@ -1457,9 +1557,13 @@ public final class TsubasaEngine: @unchecked Sendable {
         guard shouldSend else { return }
 
         if symbols >= 64 && loss == 0 {
-            wire.send(link.encodeFecRest(redundancy: cfg.fecMin))
+            if let w = link.encodeFecRest(redundancy: cfg.fecMin) {
+                wire.send(w)
+            }
         } else {
-            wire.send(link.encodeFecCfg(redundancy: r, lossPPM: Int(loss * 1_000_000.0)))
+            if let w = link.encodeFecCfg(redundancy: r, lossPPM: Int(loss * 1_000_000.0)) {
+                wire.send(w)
+            }
         }
 
         // Log when requested redundancy changes or every 10th round (~20s)
@@ -1528,6 +1632,9 @@ public final class TsubasaEngine: @unchecked Sendable {
                     return .none
                 }
                 st.lastKeepaliveProbeAt = now
+                // Wake fastTimer briefly (without touching idle timestamp or port-hop) so
+                // link.isAsking / link.isDue finishes and then immediately disarms back to 0 Hz.
+                _ = Self.wakeFastTimerLocked(&st, resumePortHop: false)
                 return .sendUDPKeepalive(link, wire)
 
             case .stream:
@@ -1774,6 +1881,24 @@ public final class TsubasaEngine: @unchecked Sendable {
                     }
                     self.logger.log("reconnected (\(reason))")
                     return
+                } catch let cryptoErr as TsubasaCryptoError {
+                    if case .unsupportedVersion = cryptoErr {
+                        self.logger.log("reconnect aborted: \(cryptoErr.localizedDescription)")
+                        return
+                    }
+                    if self.isStopped() { return }
+                    if cancelledForAttempt() {
+                        backoffMs = 200
+                        continue
+                    }
+                    self.logger.log("reconnect retry failed: \(cryptoErr.localizedDescription)")
+                    var remaining = backoffMs
+                    while remaining > 0 && !self.isStopped() && !cancelledForAttempt() {
+                        let step = min(100, remaining)
+                        Thread.sleep(forTimeInterval: Double(step) / 1000.0)
+                        remaining -= step
+                    }
+                    backoffMs = min(backoffMs * 2, 2000)
                 } catch {
                     if self.isStopped() { return }
                     if cancelledForAttempt() {

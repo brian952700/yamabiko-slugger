@@ -401,7 +401,8 @@ final class UDPMultiPath: @unchecked Sendable {
                 inner = rawResp
             }
             guard let (plain, _) = try? session.openPacket(inner),
-                  let parsed = try? FrameCodec.parse(plain) else {
+                  let (body, _, _) = try? FrameCodec.splitFields(plain),
+                  let parsed = try? FrameCodec.parse(body) else {
                 continue
             }
             if parsed.type == .probe {
@@ -518,6 +519,11 @@ final class UDPMultiPath: @unchecked Sendable {
                             return (sess, winner.fd, winner.port, rttMs)
                         } catch TsubasaCryptoError.authFailed, TsubasaCryptoError.shortPacket {
                             continue
+                        } catch let verErr as TsubasaCryptoError {
+                            if case .unsupportedVersion = verErr {
+                                throw verErr
+                            }
+                            throw TsubasaEngineError.handshakeFailed(verErr.localizedDescription)
                         } catch {
                             throw TsubasaEngineError.handshakeFailed(error.localizedDescription)
                         }

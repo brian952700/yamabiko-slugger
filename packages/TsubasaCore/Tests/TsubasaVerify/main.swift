@@ -12,7 +12,7 @@ private func elapsedUs(since t0: ContinuousClock.Instant) -> Double {
     return (Double(s) + Double(a) * 1e-18) * 1_000_000.0
 }
 
-// Standalone zero-dependency Swift 3.0.0-swift + Live Go 1.3.0-yamabiko (rc.3) verification suite.
+// Standalone zero-dependency Swift 3.1.0-swift (Wire v2) + Live Go v310.29-yamabiko verification suite.
 
 private var failures = 0
 
@@ -29,6 +29,18 @@ private func hex(_ data: Data) -> String {
     data.map { String(format: "%02x", $0) }.joined()
 }
 
+private func fnv32a(_ data: Data) -> UInt32 {
+    var h: UInt32 = 2_166_136_261
+    data.withUnsafeBytes { raw in
+        guard let p = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+        for i in 0..<raw.count {
+            h ^= UInt32(p[i])
+            h = h &* 16_777_619
+        }
+    }
+    return h
+}
+
 private func appendUvarint(_ out: inout [UInt8], _ value: UInt64) {
     var v = value
     while v >= 0x80 {
@@ -39,14 +51,18 @@ private func appendUvarint(_ out: inout [UInt8], _ value: UInt64) {
 }
 
 private func runGoldenVectorsAndNEON() throws {
-    print("=== 1. Golden Vectors, ARM64 NEON GF(256) 256x256, FECBlock.rebuild & rc.3 Handshake ===")
+    print("=== 1. Wire v2 Crypto, ARM64 NEON GF(256) 0...2048, LinkFields, ReorderBuffer & Refuser6 ===")
 
     check(
-        TsubasaEngine.engineVersion == "3.0.1-swift",
-        "TsubasaEngine.engineVersion == 3.0.1-swift (\(TsubasaEngine.engineVersion))"
+        TsubasaEngine.engineVersion == "3.1.0-swift",
+        "TsubasaEngine.engineVersion == 3.1.0-swift (\(TsubasaEngine.engineVersion))"
+    )
+    check(
+        TsubasaCrypto.protocolVersion == 2 && TsubasaCrypto.minProtocolVersion == 2 && TsubasaCrypto.capHops == (1 << 6),
+        "Wire v2 constants: Version=2, MinVersion=2, CapHops=1<<6"
     )
 
-    // 1A. Exhaustive 256x256 ARM64 NEON GF(256) kernel vs scalar reference table
+    // 1A. Exhaustive 256x256 + ALL lengths 0...2048 (including in-place dst==src) ARM64 NEON GF(256) vs scalar table
     #if arch(arm64)
     check(GF256.kernelName.contains("neon"), "GF256 active kernel is ARM64 NEON (\(GF256.kernelName))")
     #else
@@ -59,43 +75,56 @@ private func runGoldenVectorsAndNEON() throws {
         var neonMatch = true
         for c in 0...255 {
             let coef = UInt8(c)
-            // Full 256-byte sweep (covers all 256 input values for this coefficient -> 65,536 pairs total)
             var dstNeon = [UInt8](repeating: 0xA5, count: 256)
             var dstRef = dstNeon
             GF256.addMul(dst: &dstNeon, src: all256Input, c: coef)
             GF256.addMulTableReference(dst: &dstRef, src: all256Input, c: coef)
-            if dstNeon != dstRef {
-                neonMatch = false
-                break
-            }
+            if dstNeon != dstRef { neonMatch = false; break }
+
             var mulNeon = [UInt8](repeating: 0, count: 256)
             var mulRef = [UInt8](repeating: 0, count: 256)
             GF256.mulSlice(dst: &mulNeon, src: all256Input, c: coef)
             GF256.mulSliceTableReference(dst: &mulRef, src: all256Input, c: coef)
-            if mulNeon != mulRef {
-                neonMatch = false
-                break
+            if mulNeon != mulRef { neonMatch = false; break }
+        }
+        // Exhaustive length sweep 0...2048 testing masked overlapping 16B tail-first NEON path + in-place dst==src
+        let fullSrc = (0..<2048).map { UInt8(($0 &* 73 &+ 19) & 0xFF) }
+        let fullInit = (0..<2048).map { UInt8(($0 &* 29 &+ 7) & 0xFF) }
+        let testCoefs: [UInt8] = [0, 1, 2, 0x53, 0xCA, 0xFF]
+        for len in 0...2048 where neonMatch {
+            let src = Array(fullSrc[0..<len])
+            let coef = testCoefs[len % testCoefs.count]
+            var d1 = Array(fullInit[0..<len])
+            var d2 = d1
+            GF256.addMul(dst: &d1, src: src, c: coef)
+            GF256.addMulTableReference(dst: &d2, src: src, c: coef)
+            if d1 != d2 { neonMatch = false; break }
+
+            var m1 = [UInt8](repeating: 0xCC, count: len)
+            var m2 = m1
+            GF256.mulSlice(dst: &m1, src: src, c: coef)
+            GF256.mulSliceTableReference(dst: &m2, src: src, c: coef)
+            if m1 != m2 { neonMatch = false; break }
+
+            // Also test all 6 coefficients on critical boundary lengths 0...80 + in-place mulSlice
+            if len <= 80 {
+                for c2 in testCoefs {
+                    var ip1 = src
+                    var ip2 = src
+                    GF256.mulSlice(dst: &ip1, src: src, c: c2)
+                    GF256.mulSliceTableReference(dst: &ip2, src: src, c: c2)
+                    if ip1 != ip2 { neonMatch = false; break }
+                }
             }
         }
-        // Also verify unaligned tail lengths (1, 15, 17, 31, 33, 63, 79)
-        for tailLen in [1, 15, 17, 31, 33, 63, 79] where neonMatch {
-            let src = (0..<tailLen).map { UInt8(($0 &* 73 &+ 19) & 0xFF) }
-            for coef: UInt8 in [0, 1, 2, 0x53, 0xCA, 0xFF] {
-                var d1 = (0..<tailLen).map { UInt8(($0 &* 29 &+ 7) & 0xFF) }
-                var d2 = d1
-                GF256.addMul(dst: &d1, src: src, c: coef)
-                GF256.addMulTableReference(dst: &d2, src: src, c: coef)
-                if d1 != d2 { neonMatch = false; break }
-            }
-        }
-        check(neonMatch, "ARM64 NEON vqtbl1q_u8 GF(256) matches 256x256 table reference across all 65,536 pairs + unaligned tails")
+        check(neonMatch, "ARM64 NEON tail-first GF(256) bit-exact vs scalar table across 256x256 pairs AND all lengths 0...2048")
     }
 
     // 1B. Missing-only `FECBlock.rebuild` on a full 256-packet stripe (512 half-packet sources)
     do {
         let packetCount = 256
-        let halfCount = 2 * packetCount // 512 sources
-        let halfSize = 600              // ~1200B packets split into two 600B halves
+        let halfCount = 2 * packetCount
+        let halfSize = 600
         var sources: [Data] = []
         sources.reserveCapacity(halfCount)
         for i in 0..<halfCount {
@@ -110,14 +139,13 @@ private func runGoldenVectorsAndNEON() throws {
             sources.append(d)
         }
         let block = FECBlock(sources: sources)
-        // Drop 16 packets = 32 half-packet symbols across the 256-packet stripe
         let lostPackets: Set<Int> = [0, 7, 19, 33, 48, 64, 81, 99, 115, 134, 158, 177, 196, 215, 238, 255]
         var have: [Data?] = Array(repeating: nil, count: halfCount)
         for pktIdx in 0..<packetCount where !lostPackets.contains(pktIdx) {
             have[2 * pktIdx] = sources[2 * pktIdx]
             have[2 * pktIdx + 1] = sources[2 * pktIdx + 1]
         }
-        let m = lostPackets.count * 2 // 32 missing halves
+        let m = lostPackets.count * 2
         var repairs: [FECRepair] = []
         for r in 0..<(m + 2) {
             let (seed, coded) = block.repair(r)
@@ -127,7 +155,6 @@ private func runGoldenVectorsAndNEON() throws {
         let payloadStride = ((e - 2) + 63) & ~63
         let workingBytes = 2 * m * m + halfCount * m + m * (2 + payloadStride) + min(halfCount - m, 48) * payloadStride
 
-        // Warmup + median of 7 runs for stable microbenchmark timing
         _ = FECBlock.rebuild(have: have, repairs: repairs, e: e)
         var samplesUs: [Double] = []
         var rebuiltOut: [Int: Data]? = nil
@@ -158,7 +185,7 @@ private func runGoldenVectorsAndNEON() throws {
         )
     }
 
-    // 1C. rc.3 Handshake 128...280 random padding + CapStream/CapDatagram + CapOldStream fallback detection
+    // 1C. Wire v2 Handshake 128...280 padding, CapStream|CapDatagram negotiation & v1 VersionError rejection
     do {
         let psk = ConfigParsers.decodeHex("9f2ee840e09cbe2d00c6f3d6982347a83ef08ecc8e975dad3e9179977099a039")!
         var sizes = Set<Int>()
@@ -173,38 +200,164 @@ private func runGoldenVectorsAndNEON() throws {
         }
         check(
             rangeOK && sizes.count >= 8,
-            "rc.3 Handshake Init random padding strictly within \(TsubasaCrypto.hsPadMin)...\(TsubasaCrypto.hsPadMax) B (\(sizes.count) distinct sizes)"
+            "Wire v2 Handshake Init random padding strictly within \(TsubasaCrypto.hsPadMin)...\(TsubasaCrypto.hsPadMax) B (\(sizes.count) distinct sizes)"
         )
 
-        // Modern rc.3 server negotiation
-        let initModern = try TsubasaInitiator(psk: psk, caps: TsubasaCrypto.capStream | TsubasaCrypto.capDatagram)
-        let helloModern = try initModern.makeHello()
-        let responderModern = try TsubasaResponder(psk: psk, caps: TsubasaCrypto.capStream | TsubasaCrypto.capDatagram)
-        let (respModern, srvModern) = try responderModern.accept(hello: helloModern)
-        let cliModern = try initModern.finish(response: respModern)
+        let initV2 = try TsubasaInitiator(psk: psk, caps: TsubasaCrypto.capStream | TsubasaCrypto.capDatagram)
+        let helloV2 = try initV2.makeHello()
+        let respV2 = try TsubasaResponder(psk: psk, caps: TsubasaCrypto.capStream | TsubasaCrypto.capDatagram)
+        let (replyV2, srvV2) = try respV2.accept(hello: helloV2)
+        let cliV2 = try initV2.finish(response: replyV2)
         check(
-            cliModern.hasCapability(TsubasaCrypto.capStream)
-                && cliModern.hasCapability(TsubasaCrypto.capDatagram)
-                && srvModern.hasCapability(TsubasaCrypto.capStream)
-                && !cliModern.hasCapability(TsubasaCrypto.capPQ),
-            "1-RTT Handshake negotiates rc.3 CapStream(1<<3) | CapDatagram(1<<4) with zero CapPQ burst"
+            cliV2.version == 2
+                && srvV2.version == 2
+                && cliV2.hasCapability(TsubasaCrypto.capStream)
+                && cliV2.hasCapability(TsubasaCrypto.capDatagram)
+                && !cliV2.hasCapability(TsubasaCrypto.capPQ),
+            "1-RTT Handshake negotiates Wire v2 + CapStream | CapDatagram with zero CapPQ burst"
         )
 
-        // Legacy rc.2 server (`CapOldStream`) graceful fallback detection
-        let initLegacy = try TsubasaInitiator(psk: psk, caps: TsubasaCrypto.capStream | TsubasaCrypto.capDatagram)
-        let helloLegacy = try initLegacy.makeHello()
-        let responderLegacy = try TsubasaResponder(psk: psk, caps: TsubasaCrypto.capOldStream)
-        let (respLegacy, _) = try responderLegacy.accept(hello: helloLegacy)
-        let cliLegacy = try initLegacy.finish(response: respLegacy)
-        let legacyLink = try TsubasaLink(session: cliLegacy)
+        // Wire v2 initiator vs v1-only responder must produce sid=0 VersionError(peerMin:1, peerMax:1)
+        let initMismatch = try TsubasaInitiator(psk: psk, caps: TsubasaCrypto.capStream | TsubasaCrypto.capDatagram)
+        let helloMismatch = try initMismatch.makeHello()
+        let respV1Strict = try TsubasaResponder(psk: psk, caps: 0, minVersion: 1, maxVersion: 1)
+        var gotVersionErr = false
+        do {
+            _ = try respV1Strict.accept(hello: helloMismatch)
+        } catch TsubasaCryptoError.unsupportedVersion(let lo, let hi) {
+            gotVersionErr = (lo == 2 && hi == 2)
+        }
+        let respV1 = try TsubasaResponder(psk: psk, caps: 0, minVersion: 1, maxVersion: 1)
+        let (v1Reply, v1Sess) = try respV1.acceptAllowingReject(hello: helloMismatch)
+        var cliGotV1Reject = false
+        if v1Sess == nil {
+            do {
+                _ = try initMismatch.finish(response: v1Reply)
+            } catch TsubasaCryptoError.unsupportedVersion(let pMin, let pMax) {
+                cliGotV1Reject = (pMin == 1 && pMax == 1)
+            }
+        }
+        check(gotVersionErr && cliGotV1Reject, "Wire v2 <-> v1 VersionError handshake rejection (sid=0, peerMin=1, peerMax=1)")
+
+        // Wire v2 LinkFields: TypeNone never triggers reports, FieldSeen stops retries, MaxStreamPayload reserves 41B when owed
+        let cliLink = try TsubasaLink(session: cliV2, maxWire: 1360)
+        let srvLink = try TsubasaLink(session: srvV2, maxWire: 1360)
+        cliLink.wantReports(0.250)
+        srvLink.wantReports(0.250)
+
+        let fullMaxStream = cliLink.maxStreamPayload()
+        // Send FlagWant keepalive from client -> server: server marks owed and emits .answer
+        let (kaWire, _) = cliLink.keepaliveOn(path: 0)
+        let srvEvs = try srvLink.decode(kaWire)
+        let sawSrvAnswer = srvEvs.contains { if case .answer(path: 0) = $0 { return true }; return false }
+        let owedMaxStream = srvLink.maxStreamPayload()
+        let reserved41 = (fullMaxStream - owedMaxStream) == (2 + FrameCodec.ackLen + 2)
+
+        // Server answers via tellOn(path: 0) (TypeNone carrying FieldReport + FieldSeen + FieldEvery)
+        let srvReply = srvLink.tellOn(path: 0)
+        var cliSawAck = false
+        var cliSawAnswer = false
+        if let r = srvReply {
+            let evs = try cliLink.decode(r)
+            cliSawAck = evs.contains { if case .ack(path: 0, number: _) = $0 { return true }; return false }
+            cliSawAnswer = evs.contains { if case .answer(path: 0) = $0 { return true }; return false }
+        }
+        // Flush client's FieldSeen for server's FieldEvery; after that, both sides should have isDue == false!
+        if let ackBack = cliLink.tellOn(path: 0) {
+            _ = try srvLink.decode(ackBack)
+        }
         check(
-            !legacyLink.hasCapability(TsubasaCrypto.capStream)
-                && legacyLink.peerAnnounced(TsubasaCrypto.capOldStream),
-            "Backward-compat capability check detects legacy rc.2 server (CapOldStream) without CapStream"
+            sawSrvAnswer && reserved41 && cliSawAck && cliSawAnswer && !cliLink.isDue && !srvLink.isDue,
+            "Wire v2 LinkFields: FlagWant -> FieldReport + FieldSeen stops retries, MaxStreamPayload reserves 41B when owed, TypeNone avoids ping-pong"
         )
     }
 
-    // 1D. Argon2id + HKDF + Obfuscator + Link FEC Golden Vectors
+    // 1D. ReorderBuffer fixed 256-slot ring + exact nextDeadline disarm
+    do {
+        let rb = ReorderBuffer(start: 0, maxDepth: 256, hold: .milliseconds(40))
+        let t0: ContinuousClock.Instant = .now
+        check(rb.capacity == 256 && rb.nextDeadline == nil, "ReorderBuffer fixed 256-slot ring starts disarmed (nextDeadline == nil)")
+        let d0 = rb.push(seq: 0, payload: Data([0]), now: t0)
+        let d2 = rb.push(seq: 2, payload: Data([2]), now: t0 + .milliseconds(5))
+        let heldDeadline = rb.nextDeadline
+        let d1 = rb.push(seq: 1, payload: Data([1]), now: t0 + .milliseconds(10))
+        check(
+            d0.count == 1 && d2.isEmpty && heldDeadline != nil && d1.count == 2 && rb.pendingCount == 0 && rb.nextDeadline == nil,
+            "ReorderBuffer 256-slot ring orders gap & disarms nextDeadline to nil at held==0"
+        )
+    }
+
+    // 1E. Refuser6 IPv6 fast-fail (TCPv6 RST + ICMPv6 Code 4/0 + 64 pkt/s bucket)
+    do {
+        func makeIPv6Packet(nextHeader: UInt8, src: [UInt8], dst: [UInt8], payload: [UInt8]) -> Data {
+            var pkt = [UInt8](repeating: 0, count: 40 + payload.count)
+            pkt[0] = 0x60
+            pkt[4] = UInt8((payload.count >> 8) & 0xFF)
+            pkt[5] = UInt8(payload.count & 0xFF)
+            pkt[6] = nextHeader
+            pkt[7] = 64
+            for i in 0..<16 {
+                pkt[8 + i] = src[i]
+                pkt[24 + i] = dst[i]
+            }
+            for i in 0..<payload.count {
+                pkt[40 + i] = payload[i]
+            }
+            return Data(pkt)
+        }
+        let src6: [UInt8] = [0xFD, 0x00, 0x00, 0x10, 0x00, 0x09, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]
+        let dst6: [UInt8] = [0x26, 0x06, 0x47, 0x00, 0x47, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0x11, 0x11]
+        let refuser = Refuser6()
+        let now: ContinuousClock.Instant = .now
+
+        // TCPv6 SYN -> RST+ACK (0x14), ack = seq + 1
+        var syn = [UInt8](repeating: 0, count: 20)
+        syn[0] = 0xC0; syn[1] = 0x01 // srcPort 49153
+        syn[2] = 0x01; syn[3] = 0xBB // dstPort 443
+        syn[4] = 0; syn[5] = 0; syn[6] = 0x03; syn[7] = 0xE8 // seq 1000
+        syn[12] = 0x50
+        syn[13] = 0x02 // SYN
+        let rstReply = refuser.refuse(makeIPv6Packet(nextHeader: 6, src: src6, dst: dst6, payload: syn), now: now)
+        let tcpRstOK = rstReply != nil
+            && rstReply!.count == 60
+            && rstReply![6] == 6
+            && rstReply![53] == 0x14
+            && rstReply![51] == 0xE9 // ack = 1001 (0x03E9)
+
+        // TCPv6 RST -> nil (never reply to RST)
+        var rstIn = syn
+        rstIn[13] = 0x04
+        let rstIgnored = refuser.refuse(makeIPv6Packet(nextHeader: 6, src: src6, dst: dst6, payload: rstIn), now: now) == nil
+
+        // UDPv6 -> ICMPv6 Type 1 Code 4 (Port Unreachable)
+        let udpPkt = makeIPv6Packet(nextHeader: 17, src: src6, dst: dst6, payload: [UInt8](repeating: 0x11, count: 16))
+        let udpReply = refuser.refuse(udpPkt, now: now)
+        let udpCode4OK = udpReply != nil && udpReply![6] == 58 && udpReply![40] == 1 && udpReply![41] == 4
+
+        // Non-UDP/TCP (ICMPv6 Echo Request type=128) -> ICMPv6 Type 1 Code 0 (No Route)
+        let ping6 = makeIPv6Packet(nextHeader: 58, src: src6, dst: dst6, payload: [128, 0, 0, 0, 0, 1, 0, 1])
+        let pingReply = refuser.refuse(ping6, now: now)
+        let code0OK = pingReply != nil && pingReply![6] == 58 && pingReply![40] == 1 && pingReply![41] == 0
+
+        // ICMPv6 error (type < 128) and multicast dst -> nil
+        let icmpErr = makeIPv6Packet(nextHeader: 58, src: src6, dst: dst6, payload: [1, 0, 0, 0, 0, 0, 0, 0])
+        let mcastDst: [UInt8] = [0xFF, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+        let mcastPkt = makeIPv6Packet(nextHeader: 17, src: src6, dst: mcastDst, payload: [UInt8](repeating: 0, count: 12))
+        let guardsOK = refuser.refuse(icmpErr, now: now) == nil && refuser.refuse(mcastPkt, now: now) == nil
+
+        // 64 pkt/s ICMPv6 token bucket (already consumed 2 above -> 62 left, then nil; TCP RST stays unthrottled!)
+        var burstCount = 0
+        for _ in 0..<80 {
+            if refuser.refuse(udpPkt, now: now) != nil { burstCount += 1 }
+        }
+        let rstStillUnthrottled = refuser.refuse(makeIPv6Packet(nextHeader: 6, src: src6, dst: dst6, payload: syn), now: now) != nil
+        check(
+            tcpRstOK && rstIgnored && udpCode4OK && code0OK && guardsOK && burstCount == 62 && rstStillUnthrottled,
+            "Refuser6: TCPv6 RST+ACK (unthrottled), UDPv6->ICMPv6 Code 4, other->Code 0, error/mcast ignored, 64 pkt/s bucket exact"
+        )
+    }
+
+    // 1F. Argon2id + HKDF + Obfuscator + Link FEC Golden Vectors
     let pskCases: [(String, String)] = [
         ("", "907a115508b7acec14018bb840ec9cde066b1182a99971c0a05e1c9f3f6e713b"),
         ("yamabiko-test-secret", "9f2ee840e09cbe2d00c6f3d6982347a83ef08ecc8e975dad3e9179977099a039"),
@@ -245,13 +398,15 @@ private func runGoldenVectorsAndNEON() throws {
 }
 
 private func runSwiftStripeStreamsAndZeroHzChecks() throws {
-    print("\n=== 2. In-Process rc.3 Stripe-Streams (fWindows 4/6 MiB, windowStep=8, 30% Bidir Loss, 8s 0 Hz Idle) ===")
+    print("\n=== 2. In-Process Wire v2 Stripe-Streams (30% Bidir Loss, Unified PathEstimator, 8s 0 Hz Idle) ===")
 
     struct WireInspection {
         var sawReportPrefix = false
         var sawWindows4M6M = false
         var sawMaxData = false
         var sawRepair = false
+        var sawFillerTrue = false
+        var sawFillerFalse = false
         var clientTxCount = 0
         var serverTxCount = 0
     }
@@ -266,17 +421,18 @@ private func runSwiftStripeStreamsAndZeroHzChecks() throws {
         let lock = OSAllocatedUnfairLock<(client: StreamConn?, server: StreamConn?)>(initialState: (nil, nil))
     }
     let pairBox = ConnPairBox()
+    let cliPath = PathEstimator()
+    let srvPath = PathEstimator()
 
-    // Configure client with exact iOS 50 MiB Jetsam envelope (`4 MiB / 6 MiB / 2 MiB / 16384 / 64`)
     let clientConn = StreamConn(config: StreamConfig(
         client: true,
-        send: { pkt in
+        send: { pkt, filler in
             inspectLock.withLock { st in
                 st.clientTxCount += 1
+                if filler { st.sawFillerTrue = true } else { st.sawFillerFalse = true }
                 if !pkt.isEmpty && pkt[pkt.startIndex] == 0x00 {
                     st.sawReportPrefix = true
                 }
-                // Check for `fWindows (0x0E | 4 MiB uv | 6 MiB uv)` and `fMaxData (0x03)`
                 var windowsPattern: [UInt8] = [0x0E]
                 appendUvarint(&windowsPattern, 4 << 20)
                 appendUvarint(&windowsPattern, 6 << 20)
@@ -303,8 +459,8 @@ private func runSwiftStripeStreamsAndZeroHzChecks() throws {
             }
             return true
         },
+        path: { cliPath },
         maxPacket: { 1280 },
-        arrived: { (85, 100) }, // exercises `fSeen (0x0C)` tunnel arrival feedback
         streamWindow: 4 << 20,
         connWindow: 6 << 20,
         sendBuffer: 2 << 20,
@@ -319,9 +475,10 @@ private func runSwiftStripeStreamsAndZeroHzChecks() throws {
 
     let serverConn = StreamConn(config: StreamConfig(
         client: false,
-        send: { pkt in
+        send: { pkt, filler in
             inspectLock.withLock { st in
                 st.serverTxCount += 1
+                if filler { st.sawFillerTrue = true } else { st.sawFillerFalse = true }
                 if !pkt.isEmpty && pkt[pkt.startIndex] == 0x00 {
                     st.sawReportPrefix = true
                 }
@@ -342,8 +499,8 @@ private func runSwiftStripeStreamsAndZeroHzChecks() throws {
             }
             return true
         },
+        path: { srvPath },
         maxPacket: { 1280 },
-        arrived: { (85, 100) },
         initialRTTSeconds: 0.015,
         initialMSS: 1200,
         tailRepair: true,
@@ -357,8 +514,6 @@ private func runSwiftStripeStreamsAndZeroHzChecks() throws {
         serverConn.close()
     }
 
-    // Transfer 1 MiB from server -> client AND 256 KiB from client -> server under 30% bidirectional packet loss!
-    // Reading 1 MiB (> 4 MiB / 8 = 512 KiB) on the client also triggers `windowStep = 8` `fMaxData` refills!
     let upSize = 256 * 1024
     let downSize = 1024 * 1024
     let upPayload = Data((0..<upSize).map { UInt8(($0 &* 19 &+ 3) & 0xFF) })
@@ -378,7 +533,6 @@ private func runSwiftStripeStreamsAndZeroHzChecks() throws {
         srvGotBox.withLock { $0 = finalGot }
         try? accepted.write(downPayload)
         accepted.closeWrite()
-        // Wait briefly for FIN delivery before local close
         Thread.sleep(forTimeInterval: 0.05)
         accepted.close()
     }
@@ -404,15 +558,14 @@ private func runSwiftStripeStreamsAndZeroHzChecks() throws {
 
     check(
         srvGot == upPayload && cliGot == downPayload,
-        "rc.3 Stripe-Streams Swift<->Swift 30% bidirectional loss: up \(srvGot.count)/\(upSize) B & down \(cliGot.count)/\(downSize) B byte-exact (rebuilt=\(cliStatsMid.rebuilt + srvStatsMid.rebuilt))"
+        "Wire v2 Stripe-Streams Swift<->Swift 30% bidir loss: up \(srvGot.count)/\(upSize) B & down \(cliGot.count)/\(downSize) B byte-exact (rebuilt=\(cliStatsMid.rebuilt + srvStatsMid.rebuilt))"
     )
     check(
-        wireObs.sawWindows4M6M && wireObs.sawReportPrefix && wireObs.sawMaxData && wireObs.sawRepair,
-        "Wire format verified: fWindows(4MiB,6MiB) + 0x00 reportPart(fTally/fSeen) + windowStep=8 fMaxData + fRepair"
+        wireObs.sawWindows4M6M && wireObs.sawReportPrefix && wireObs.sawMaxData && wireObs.sawRepair && wireObs.sawFillerTrue && wireObs.sawFillerFalse,
+        "Wire v2 stream format verified: fWindows(4M,6M) + 0x00 reportPart(3-uv fTally) + fMaxData + fRepair + filler flag"
     )
 
-    // Switch wire to 0% loss so the single 1s `markDelay` watermark PING settles deterministically,
-    // then verify 8.0s of 100% 0 Hz idle silence (`tx == 0, rx == 0, timerTurns == 0, isTimerDisarmed == true`)!
+    // Switch wire to 0% loss so watermark settles deterministically, then verify 8.0s 0 Hz idle silence!
     dropLock.withLock { $0.dropNum = 0 }
     let waitDeadline = Date().addingTimeInterval(3.5)
     while Date() < waitDeadline {
@@ -425,7 +578,6 @@ private func runSwiftStripeStreamsAndZeroHzChecks() throws {
         }
         Thread.sleep(forTimeInterval: 0.05)
     }
-    // Give any in-flight report callback on `wireQ` 50ms to finish
     Thread.sleep(forTimeInterval: 0.08)
 
     let beforeIdleObs = inspectLock.withLock { $0 }
@@ -447,11 +599,9 @@ private func runSwiftStripeStreamsAndZeroHzChecks() throws {
         "StreamConn 8s 0 Hz Idle Redline: tx=\(cliTxIdle), rx=\(srvTxIdle), timerTurns=(\(cliTimerDelta),\(srvTimerDelta)), disarmed=\(disarmedAtEnd)"
     )
 
-    // Verify custom windows (`windowsDue == true`) + transitional `maxPacket() == 0` with 0 open streams
-    // stays strictly 0 Hz (`isTimerDisarmed == true`, zero 20ms `noPacketPoll` spin)!
     let zeroMtuConn = StreamConn(config: StreamConfig(
         client: true,
-        send: { _ in true },
+        send: { _, _ in true },
         maxPacket: { 0 },
         streamWindow: 4 << 20,
         connWindow: 6 << 20,
@@ -460,14 +610,14 @@ private func runSwiftStripeStreamsAndZeroHzChecks() throws {
         keepaliveSeconds: 25.0
     ))
     defer { zeroMtuConn.close() }
-    zeroMtuConn.receive(Data()) // trigger a real `step(.packet)` turn while `windowsDue == true` and `maxPacket() == 0`
+    zeroMtuConn.receive(Data())
     Thread.sleep(forTimeInterval: 0.08)
     let turns0 = zeroMtuConn.stats.timerTurns
     Thread.sleep(forTimeInterval: 0.12)
     let turns1 = zeroMtuConn.stats.timerTurns
     check(
         zeroMtuConn.isTimerDisarmed && turns0 == 0 && turns1 == 0,
-        "StreamConn maxPacket()==0 + custom fWindows(4M/6M) + 0 streams: strictly 0 Hz (no 20ms noPacketPoll, disarmed=\(zeroMtuConn.isTimerDisarmed))"
+        "StreamConn maxPacket()==0 + custom fWindows(4M/6M) + 0 streams: strictly 0 Hz (disarmed=\(zeroMtuConn.isTimerDisarmed))"
     )
 }
 
@@ -477,10 +627,15 @@ private struct InteropPorts: Decodable {
     let lossy14_bidir_port: Int?
     let lossy30_port: Int?
     let no_stream_port: Int?
+    let v1_reject_port: Int?
     let tls_port: Int
     let sni: String
     let tcp_echo_addr: String
     let tcp_bulk_addr: String
+    let tcp_sink_addr: String?
+    let protocol_version: Int?
+    let min_protocol_version: Int?
+    let version: String?
 }
 
 private func makeSyntheticTCPPacket(
@@ -599,9 +754,28 @@ private func downloadBulkStream(from engine: TsubasaEngine, addr: String, bytes 
     return received
 }
 
+private func uploadToSinkStream(from engine: TsubasaEngine, addr: String, payload: Data, timeout: Double) throws -> (count: UInt64, hash: UInt32) {
+    let stream = try engine.openStream(addr: addr)
+    defer { stream.close() }
+    try stream.write(payload)
+    stream.closeWrite()
+    var resp = Data()
+    while resp.count < 12 {
+        let chunk = try stream.read(maxBytes: 12 - resp.count, timeoutSeconds: timeout)
+        if chunk.isEmpty { break }
+        resp.append(chunk)
+    }
+    guard resp.count == 12 else { return (0, 0) }
+    var cnt: UInt64 = 0
+    for i in 0..<8 { cnt = (cnt << 8) | UInt64(resp[resp.startIndex + i]) }
+    var h: UInt32 = 0
+    for i in 8..<12 { h = (h << 8) | UInt32(resp[resp.startIndex + i]) }
+    return (cnt, h)
+}
+
 private func runLiveGoInterop() throws {
     #if os(macOS)
-    print("\n=== 3. Live End-to-End Swift 3.0.0-swift <-> Real Go 1.3.0-yamabiko (0% / 14% / 30% Bidir Loss + 4-Path) ===")
+    print("\n=== 3. Live End-to-End Swift 3.1.0-swift (Wire v2) <-> Real Go v310.29-yamabiko ===")
     let fileURL = URL(fileURLWithPath: #filePath)
     let repoRoot = fileURL
         .deletingLastPathComponent()
@@ -650,7 +824,7 @@ private func runLiveGoInterop() throws {
         lineSem.signal()
     }
     guard lineSem.wait(timeout: .now() + 25.0) == .success else {
-        check(false, "Go 1.3.0-yamabiko interopserver startup")
+        check(false, "Go v310.29-yamabiko interopserver startup")
         return
     }
     let jsonLine = lineBox.withLock { $0 }
@@ -661,8 +835,39 @@ private func runLiveGoInterop() throws {
     }
     let ports = try JSONDecoder().decode(InteropPorts.self, from: jsonLine)
     let pskHex = "9f2ee840e09cbe2d00c6f3d6982347a83ef08ecc8e975dad3e9179977099a039"
+    check(
+        ports.protocol_version == 2 && ports.min_protocol_version == 2,
+        "Go interopserver reports Wire v2 (version=\(ports.version ?? "?"), proto=\(ports.protocol_version ?? 0), min=\(ports.min_protocol_version ?? 0))"
+    )
 
-    // 3A. 0% Loss: 4-Path UDP + QUIC Obfs + IP-over-UDP + 4-Shard Concurrent Stripe-Streams
+    // 3A. Live v1_reject_port -> TsubasaCryptoError.unsupportedVersion(peerMin: 1, peerMax: 1) without fallback
+    if let v1Port = ports.v1_reject_port {
+        let engine = TsubasaEngine()
+        defer { engine.stop() }
+        let cfg = TunnelConfig(
+            name: "Go-V1-Reject",
+            server: "127.0.0.1:\(v1Port)",
+            pskHex: pskHex,
+            transport: "auto",
+            portHop: "",
+            paths: 1,
+            obfsEnabled: true,
+            obfsPrefix: "quic"
+        )
+        var matched = false
+        var errDesc = ""
+        do {
+            try engine.start(config: cfg) { _ in }
+        } catch TsubasaCryptoError.unsupportedVersion(let pMin, let pMax) {
+            matched = (pMin == 1 && pMax == 1)
+            errDesc = "peerMin=\(pMin), peerMax=\(pMax)"
+        } catch {
+            errDesc = error.localizedDescription
+        }
+        check(matched, "Live v1_reject_port throws TsubasaCryptoError.unsupportedVersion(1, 1) immediately in auto mode (\(errDesc))")
+    }
+
+    // 3B. 0% Loss: 4-Path UDP + QUIC Obfs + 4-Shard Streams + Full-Duplex Upload/Download + 4 Paused Streams
     do {
         let engine = TsubasaEngine()
         defer { engine.stop() }
@@ -706,7 +911,7 @@ private func runLiveGoInterop() throws {
         let snap = engine.telemetrySnapshot()
         check(
             exact && snap.transport == "udp+bbr" && snap.paths.count == 4 && engine.streamsAvailable,
-            "0% loss 4-path UDP + QUIC obfs + rc.3 CapStream: echoed 80/80 byte-exact IPv4 packets"
+            "0% loss 4-path UDP + QUIC obfs + Wire v2 CapStream: echoed 80/80 byte-exact IPv4 packets"
         )
 
         if !ports.tcp_bulk_addr.isEmpty {
@@ -729,12 +934,82 @@ private func runLiveGoInterop() throws {
             let mbps = (Double(4 * perStreamBytes) * 8.0) / (Double(ms) * 1000.0)
             check(
                 passes.count == 4 && passes.allSatisfy { $0 },
-                String(format: "0%% loss 4-path sharded rc.3 Streams (4 x 512 KiB = 2 MiB): 4/4 byte-exact in %dms (%.1f Mbps)", ms, mbps)
+                String(format: "0%% loss 4-path Wire v2 Streams (4 x 512 KiB = 2 MiB): 4/4 byte-exact in %dms (%.1f Mbps)", ms, mbps)
+            )
+        }
+
+        // Full-duplex simultaneous download (tcp_bulk_addr) + upload (tcp_sink_addr)
+        if !ports.tcp_bulk_addr.isEmpty, let sinkAddr = ports.tcp_sink_addr, !sinkAddr.isEmpty {
+            let upBytes = 1024 * 1024
+            let downBytes = 1024 * 1024
+            let upPayload = Data((0..<upBytes).map { UInt8(($0 &* 23 &+ 11) & 0xFF) })
+            let expectedHash = fnv32a(upPayload)
+
+            let grp = DispatchGroup()
+            let dupRes = OSAllocatedUnfairLock<(downOK: Bool, upOK: Bool, upCnt: UInt64, upHash: UInt32)>(initialState: (false, false, 0, 0))
+            let t0 = ContinuousClock.now
+
+            grp.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                defer { grp.leave() }
+                let d = (try? downloadBulkStream(from: engine, addr: ports.tcp_bulk_addr, bytes: downBytes, timeout: 15.0)) ?? Data()
+                let ok = verifyBulkPattern(d, expectedCount: downBytes)
+                dupRes.withLock { $0.downOK = ok }
+            }
+            grp.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                defer { grp.leave() }
+                if let (cnt, h) = try? uploadToSinkStream(from: engine, addr: sinkAddr, payload: upPayload, timeout: 15.0) {
+                    dupRes.withLock {
+                        $0.upCnt = cnt
+                        $0.upHash = h
+                        $0.upOK = (cnt == UInt64(upBytes) && h == expectedHash)
+                    }
+                }
+            }
+            _ = grp.wait(timeout: .now() + 20.0)
+            let ms = max(1, elapsedMs(since: t0))
+            let r = dupRes.withLock { $0 }
+            check(
+                r.downOK && r.upOK,
+                String(format: "Full-duplex simultaneous 1 MiB download + 1 MiB upload (tcp_sink_addr FNV32a=0x%08x): byte-exact in %dms", r.upHash, ms)
+            )
+        }
+
+        // 4 paused downloads MUST NOT block a 5th stream (`sendLimit` + `heardAt` + `free()/8` + repeated `fMaxData`)
+        if !ports.tcp_bulk_addr.isEmpty {
+            var pausedStreams: [TsubasaStream] = []
+            let bigReqSize = 4 * 1024 * 1024
+            let bigHdr = Data([
+                UInt8((bigReqSize >> 24) & 0xFF),
+                UInt8((bigReqSize >> 16) & 0xFF),
+                UInt8((bigReqSize >> 8) & 0xFF),
+                UInt8(bigReqSize & 0xFF),
+            ])
+            for _ in 0..<4 {
+                let s = try engine.openStream(addr: ports.tcp_bulk_addr)
+                try s.write(bigHdr)
+                pausedStreams.append(s)
+            }
+            defer {
+                for s in pausedStreams { s.close() }
+            }
+            // Give the 4 paused downloads time to flood their receive windows without reading a single byte.
+            Thread.sleep(forTimeInterval: 0.45)
+
+            let fifthT0 = ContinuousClock.now
+            let fifthSize = 256 * 1024
+            let fifthData = (try? downloadBulkStream(from: engine, addr: ports.tcp_bulk_addr, bytes: fifthSize, timeout: 8.0)) ?? Data()
+            let fifthMs = elapsedMs(since: fifthT0)
+            let fifthOK = verifyBulkPattern(fifthData, expectedCount: fifthSize)
+            check(
+                fifthOK && fifthMs < 5000,
+                "4 paused downloads (4 x 4 MiB unread) do NOT block 5th stream: 256 KiB byte-exact in \(fifthMs)ms"
             )
         }
     }
 
-    // 3B. Backward-Compatible Fallback (`no_stream_port` without `CapStream`): NEVER disconnects!
+    // 3C. Backward-Compatible Fallback (`no_stream_port` without `CapStream`): NEVER disconnects!
     if let noStreamPort = ports.no_stream_port {
         let engine = TsubasaEngine()
         defer { engine.stop() }
@@ -778,11 +1053,11 @@ private func runLiveGoInterop() throws {
         let logs = engine.logsSnapshot().logs.joined(separator: "\n")
         check(
             !engine.streamsAvailable && exact && logs.contains("packet mode"),
-            "Non-rc.3 server (!CapStream) graceful fallback: logged fallback & echoed 40/40 IPv4 packets over multi-path UDP"
+            "Packet-only server (!CapStream) graceful fallback: echoed 40/40 IPv4 packets over multi-path UDP"
         )
     }
 
-    // 3C. 14% Bidirectional Packet Loss + 4-Path Sharding (`lossy14_bidir_port`)
+    // 3D. 14% Bidirectional Packet Loss + 4-Path Sharding (`lossy14_bidir_port`)
     let port14 = ports.lossy14_bidir_port ?? ports.lossy_port
     if !ports.tcp_echo_addr.isEmpty && !ports.tcp_bulk_addr.isEmpty {
         let engine = TsubasaEngine()
@@ -804,10 +1079,10 @@ private func runLiveGoInterop() throws {
             reorder: true
         )
         try engine.start(config: cfg) { _ in }
-        check(engine.streamsAvailable, "14% bidir loss 4-path: CapStream negotiated against Go 1.3.0-yamabiko")
+        check(engine.streamsAvailable, "14% bidir loss 4-path: CapStream negotiated against Go v310.29-yamabiko")
 
         let echoStream = try engine.openStream(addr: ports.tcp_echo_addr)
-        let msg = Data("hello-tsubasa-rc3-stripe-streams-over-14pct-bidir-loss!".utf8)
+        let msg = Data("hello-tsubasa-v2-stripe-streams-over-14pct-bidir-loss!".utf8)
         try echoStream.write(msg)
         echoStream.closeWrite()
         var echoed = Data()
@@ -840,13 +1115,13 @@ private func runLiveGoInterop() throws {
         check(
             passes.count == 4 && passes.allSatisfy { $0 },
             String(
-                format: "14%% bidir loss 4-path sharded Streams (4 x 512 KiB = 2 MiB): 4/4 byte-exact in %dms (%.1f Mbps, rebuilt=%llu)",
+                format: "14%% bidir loss 4-path Streams (4 x 512 KiB = 2 MiB): 4/4 byte-exact in %dms (%.1f Mbps, rebuilt=%llu)",
                 ms, mbps, st?.rebuilt ?? 0
             )
         )
     }
 
-    // 3D. 30% Bidirectional Packet Loss + 4-Path Sharding (`lossy30_port`)!
+    // 3E. 30% Bidirectional Packet Loss + 4-Path Sharding (`lossy30_port`)!
     if let port30 = ports.lossy30_port, !ports.tcp_echo_addr.isEmpty && !ports.tcp_bulk_addr.isEmpty {
         let engine = TsubasaEngine()
         defer { engine.stop() }
@@ -869,7 +1144,7 @@ private func runLiveGoInterop() throws {
         try engine.start(config: cfg) { _ in }
 
         let echoStream = try engine.openStream(addr: ports.tcp_echo_addr)
-        let msg = Data("rc3-stripe-streams-survives-30pct-bidirectional-loss!".utf8)
+        let msg = Data("wire-v2-stripe-streams-survives-30pct-bidirectional-loss!".utf8)
         try echoStream.write(msg)
         echoStream.closeWrite()
         var echoed = Data()
@@ -902,20 +1177,21 @@ private func runLiveGoInterop() throws {
         check(
             passes.count == 4 && passes.allSatisfy { $0 },
             String(
-                format: "30%% bidir loss 4-path sharded Streams (4 x 256 KiB = 1 MiB): 4/4 byte-exact in %dms (%.1f Mbps, rebuilt=%llu)",
+                format: "30%% bidir loss 4-path Streams (4 x 256 KiB = 1 MiB): 4/4 byte-exact in %dms (%.1f Mbps, rebuilt=%llu)",
                 ms, mbps, st?.rebuilt ?? 0
             )
         )
     }
 
-    // 3E. TCP/TLS Fallback (against real Go StreamServer with TLS + SNI)
+    // 3F. TCP/TLS Fallback + >12s Silence Survival against v2 Go StreamServer (`streamPulse`!)
     do {
         let engine = TsubasaEngine()
         defer { engine.stop() }
         let recLock = OSAllocatedUnfairLock<[UInt32: Data]>(initialState: [:])
-        let done = DispatchSemaphore(value: 0)
+        let phase1Done = DispatchSemaphore(value: 0)
+        let phase2Done = DispatchSemaphore(value: 0)
         let cfg = TunnelConfig(
-            name: "Go-TCP-TLS",
+            name: "Go-TCP-TLS-v2",
             server: "127.0.0.1:\(ports.tls_port)",
             pskHex: pskHex,
             transport: "tcp",
@@ -927,14 +1203,15 @@ private func runLiveGoInterop() throws {
             fecEnabled: false
         )
         try engine.start(config: cfg) { pkts in
-            let hit = recLock.withLock { map -> Bool in
+            let (hit1, hit2) = recLock.withLock { map -> (Bool, Bool) in
                 let prev = map.count
                 for p in pkts {
                     if let seq = extractSeq(from: p) { map[seq] = p }
                 }
-                return prev < 40 && map.count >= 40
+                return (prev < 40 && map.count >= 40, prev < 80 && map.count >= 80)
             }
-            if hit { done.signal() }
+            if hit1 { phase1Done.signal() }
+            if hit2 { phase2Done.signal() }
         }
         var sent: [UInt32: Data] = [:]
         for i in UInt32(0)..<40 {
@@ -942,17 +1219,30 @@ private func runLiveGoInterop() throws {
             sent[i] = p
             engine.pushPackets([p])
         }
-        let ok = done.wait(timeout: .now() + 5.0) == .success
+        let ok1 = phase1Done.wait(timeout: .now() + 5.0) == .success
+
+        // Stay completely silent for 13.0 seconds (>12s, spanning 2+ 5s streamPulse beats!)
+        // to prove Wire v2 SetLossless(5s) + async EventAnswer -> FieldReport keeps the session alive without disconnecting!
+        Thread.sleep(forTimeInterval: 13.0)
+
+        for i in UInt32(40)..<80 {
+            let p = makeFakeIPv4Packet(seq: i, payloadSize: 300)
+            sent[i] = p
+            engine.pushPackets([p])
+        }
+        let ok2 = phase2Done.wait(timeout: .now() + 5.0) == .success
         let got = recLock.withLock { $0 }
-        let exact = ok && got.count == 40 && sent.allSatisfy { got[$0.key] == $0.value }
+        let exact = ok1 && ok2 && got.count == 80 && sent.allSatisfy { got[$0.key] == $0.value }
         let snap = engine.telemetrySnapshot()
+        let logs = engine.logsSnapshot().logs.joined(separator: "\n")
+        let noDisconnect = !logs.contains("TCP/TLS disconnected")
         check(
-            exact && snap.transport == "tcp/tls",
-            "TCP/TLS StreamServer fallback: echoed 40/40 byte-exact IPv4 packets over TLS (sni=\(ports.sni))"
+            exact && snap.transport == "tcp/tls" && noDisconnect,
+            "TCP/TLS v2 StreamServer >12s silence survival (13.0s quiet): 80/80 byte-exact with 0 disconnects (sni=\(ports.sni))"
         )
     }
 
-    // 3F. Full-Stack 8s Idle Quiescence (`tx == 0, rx == 0`) & Zero-Latency Wakeup
+    // 3G. Full-Stack 8s Idle Quiescence (`tx == 0`) & Zero-Latency Wakeup
     do {
         let engine = TsubasaEngine()
         defer { engine.stop() }
@@ -992,13 +1282,13 @@ private func runLiveGoInterop() throws {
         }
         let ok1 = phase1Done.wait(timeout: .now() + 4.0) == .success
 
-        // Wait 7.0s so Swift client (5.5s) and Go server (5.0s) settle into 0 Hz idle quiescence.
+        // Wait 7.0s so Swift client (5.5s) settles into 0 Hz idle quiescence.
         Thread.sleep(forTimeInterval: 7.0)
         let snapBefore = engine.telemetrySnapshot()
         let sentBefore = snapBefore.paths.reduce(UInt64(0)) { $0 + $1.sent }
         let recvBefore = snapBefore.paths.reduce(UInt64(0)) { $0 + $1.received }
 
-        // Observe 8.0s of strict 0 Hz silence (`tx == 0 && rx == 0`).
+        // Observe 8.0s of strict 0 Hz client silence (`tx == 0`).
         Thread.sleep(forTimeInterval: 8.0)
         let snapAfter = engine.telemetrySnapshot()
         let sentAfter = snapAfter.paths.reduce(UInt64(0)) { $0 + $1.sent }
@@ -1020,7 +1310,7 @@ private func runLiveGoInterop() throws {
         )
     }
 
-    // 3G. LocalTCPBridge Raw IPv4 TCP -> TsubasaStream -> Real Go 1.3.0-yamabiko `-streams` Echo Server
+    // 3H. LocalTCPBridge Raw IPv4 TCP -> TsubasaStream -> Real Go v310.29 Echo Server
     if !ports.tcp_echo_addr.isEmpty {
         let parts = ports.tcp_echo_addr.split(separator: ":")
         if parts.count == 2,
@@ -1041,10 +1331,10 @@ private func runLiveGoInterop() throws {
             let bLock = OSAllocatedUnfairLock(initialState: BridgeState())
             let synSem = DispatchSemaphore(value: 0)
             let dataSem = DispatchSemaphore(value: 0)
-            let expectedPayload = Data("LocalTCPBridge-TUN-to-rc3-Stripe-Stream-100%-Native-Swift!".utf8)
+            let expectedPayload = Data("LocalTCPBridge-TUN-to-WireV2-Stripe-Stream-100%-Native-Swift!".utf8)
 
             let cfg = TunnelConfig(
-                name: "Go-TCPBridge-rc3",
+                name: "Go-TCPBridge-v2",
                 server: "127.0.0.1:\(ports.udp_port)",
                 pskHex: pskHex,
                 transport: "udp",
@@ -1114,7 +1404,7 @@ private func runLiveGoInterop() throws {
             let gotPayload = bLock.withLock { $0.receivedPayload }
             check(
                 gotSynAck && gotEcho && gotPayload == expectedPayload,
-                "LocalTCPBridge (TUN IPv4 TCP -> TsubasaStream -> Go 1.3.0-yamabiko): SYN-ACK + byte-exact echo (\(gotPayload.count) B)"
+                "LocalTCPBridge (TUN IPv4 TCP -> TsubasaStream -> Go v310.29): SYN-ACK + byte-exact echo (\(gotPayload.count) B)"
             )
         }
     }
@@ -1175,7 +1465,7 @@ private func runHighThroughputAndDataplaneChecks() throws {
         String(format: "NEON FEC stress 25k pkts (10%% loss): %d/%d delivered, %.0f Mbps (%.2fs), peak=%d KiB", delivered, totalPkts, mbps, elapsedSec, peakHeldBytes / 1024)
     )
 
-    // LocalTCPBridge <=32 utun batch cap, Timestamps, SACK, NewReno with rc.3 `[pn | below | fStream | fMember]` packets
+    // LocalTCPBridge <=32 utun batch cap, Timestamps, SACK, NewReno with Wire v2 STREAM packets
     do {
         func buildTCP(
             srcIP: UInt32, srcPort: UInt16, dstIP: UInt32, dstPort: UInt16,
@@ -1243,7 +1533,7 @@ private func runHighThroughputAndDataplaneChecks() throws {
             return Info(seq: seq, flags: flags, totalLen: total, payloadLen: total - ihl - tcpHdr, sackPerm: sackPerm, tsVal: tsVal, tsEcr: tsEcr)
         }
 
-        let sc = StreamConn(config: StreamConfig(send: { _ in true }, maxPacket: { 1280 }, initialMSS: 1200))
+        let sc = StreamConn(config: StreamConfig(send: { _, _ in true }, maxPacket: { 1280 }, initialMSS: 1200))
         defer { sc.close() }
         let deliveredBox = OSAllocatedUnfairLock<([Info], Int)>(initialState: ([], 0))
         let rxSem = DispatchSemaphore(value: 0)
@@ -1283,20 +1573,19 @@ private func runHighThroughputAndDataplaneChecks() throws {
             _ = bridge.interceptOutbound([buildTCP(srcIP: srcIP, srcPort: 50002, dstIP: dstIP, dstPort: 443, seq: 1001, ack: sa.seq &+ 1, flags: 0x10, window: 4096, options: ackOpts)], allowNewStreams: true)
             Thread.sleep(forTimeInterval: 0.02)
 
-            // Inject 100 rc.3 STREAM packets (`[pn | below | fStream | fMember]`) directly into StreamConn
             var streamPkts: [Data] = []
             for i in 0..<100 {
                 let pn = UInt64(i + 1)
                 var pkt: [UInt8] = []
-                appendUvarint(&pkt, pn)     // pn (from 1)
-                appendUvarint(&pkt, pn - 1) // below (watermark = 1)
-                pkt.append(0x01)            // fStream
-                pkt.append(0x00)            // flags = 0
-                appendUvarint(&pkt, 1)      // stream id = 1
+                appendUvarint(&pkt, pn)
+                appendUvarint(&pkt, pn - 1)
+                pkt.append(0x01)
+                pkt.append(0x00)
+                appendUvarint(&pkt, 1)
                 appendUvarint(&pkt, UInt64(i * 1024))
                 appendUvarint(&pkt, 1024)
                 pkt.append(contentsOf: [UInt8](repeating: 0x5A, count: 1024))
-                pkt.append(0x0B)            // fMember
+                pkt.append(0x0B)
                 appendUvarint(&pkt, UInt64(i))
                 appendUvarint(&pkt, pn - 1)
                 streamPkts.append(Data(pkt))

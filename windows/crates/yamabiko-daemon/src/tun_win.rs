@@ -1,5 +1,78 @@
+use std::net::{Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::Arc;
-use tsubasa_core::TsubasaEngine;
+use std::time::Instant;
+use tsubasa_core::{Refuser6, TsubasaEngine};
+
+/// Global IPv6 unicast prefix (`third_party/tsubasa/netcfg/hostnet.go:15`).
+/// Routing `2000::/3` into the IPv4-only WinTun adapter prevents IPv6 leaks while leaving
+/// link-local (`fe80::/10`) and LAN ULA traffic untouched; `Refuser6` immediately answers
+/// any global IPv6 packets reaching WinTun with TCP RST / ICMPv6 Unreachable so Happy Eyeballs
+/// falls back to IPv4 without stall.
+#[allow(dead_code)]
+pub const GLOBAL_IPV6_PREFIX: &str = "2000::/3";
+
+/// Builds the `netsh` arguments to install or remove the `2000::/3` IPv6 sink route on `adapter_name`
+/// (`third_party/tsubasa/netcfg/hostnet.go:32`).
+#[allow(dead_code)]
+pub fn ipv6_sink_netsh_args(adapter_name: &str, add: bool) -> Vec<String> {
+    let verb = if add { "add" } else { "delete" };
+    let mut args = vec![
+        "interface".to_string(),
+        "ipv6".to_string(),
+        verb.to_string(),
+        "route".to_string(),
+        format!("prefix={GLOBAL_IPV6_PREFIX}"),
+        format!("interface={adapter_name}"),
+    ];
+    if add {
+        args.push("metric=1".to_string());
+    }
+    args.push("store=active".to_string());
+    args
+}
+
+/// Probes whether the host still has a global IPv6 route via an address not owned by our TUN
+/// (`third_party/tsubasa/netcfg/wayout.go:11`). Connects a UDPv6 socket to RFC 3849 `2001:db8::1:9`
+/// without transmitting any bytes and inspects the kernel-selected local address.
+#[allow(dead_code)]
+pub fn ipv6_way_out(tun_v6_addrs: &[Ipv6Addr]) -> Option<Ipv6Addr> {
+    let sock = UdpSocket::bind("[::]:0").ok()?;
+    sock.connect("[2001:db8::1]:9").ok()?;
+    let SocketAddr::V6(local) = sock.local_addr().ok()? else {
+        return None;
+    };
+    let ip = *local.ip();
+    if ip.is_unspecified() || ip.is_loopback() || tun_v6_addrs.contains(&ip) {
+        None
+    } else {
+        Some(ip)
+    }
+}
+
+/// Classifies an outbound TUN packet: IPv4 packets are forwarded to the tunnel, while IPv6
+/// packets are immediately refused via `Refuser6` (TCP RST / rate-limited ICMPv6 Unreachable)
+/// and returned for direct injection back into WinTun.
+#[allow(dead_code)]
+pub fn split_v4_and_refuse_v6(
+    refuser: &mut Refuser6,
+    pkt: &[u8],
+    now: Instant,
+    v4_out: &mut Vec<Vec<u8>>,
+    v6_replies: &mut Vec<Vec<u8>>,
+) {
+    if pkt.is_empty() {
+        return;
+    }
+    match pkt[0] >> 4 {
+        4 => v4_out.push(pkt.to_vec()),
+        6 => {
+            if let Some(reply) = refuser.refuse(pkt, now) {
+                v6_replies.push(reply);
+            }
+        }
+        _ => {}
+    }
+}
 
 #[cfg(windows)]
 mod imp {
@@ -33,7 +106,9 @@ mod imp {
         luid_val: u64,
         session: Arc<wintun::Session>,
         _adapter: Arc<wintun::Adapter>,
+        engine: Arc<TsubasaEngine>,
         installed_routes: Mutex<Vec<MIB_IPFORWARD_ROW2>>,
+        ipv6_sink_installed: AtomicBool,
         dns_interceptor: Mutex<Option<Arc<PacketDNSInterceptor>>>,
         server_ip: Mutex<Option<Ipv4Addr>>,
         rule_mode: AtomicBool,
@@ -102,7 +177,9 @@ mod imp {
                 luid_val,
                 session: Arc::clone(&session),
                 _adapter: adapter,
+                engine: Arc::clone(&engine),
                 installed_routes: Mutex::new(Vec::new()),
+                ipv6_sink_installed: AtomicBool::new(false),
                 dns_interceptor: Mutex::new(None),
                 server_ip: Mutex::new(srv_ip),
                 rule_mode: AtomicBool::new(rule_mode),
@@ -131,29 +208,46 @@ mod imp {
             dev.install_all_routes(rule_mode)?;
 
             // Dedicated blocking WinTun reader thread (minimum latency, zero Tokio worker starvation).
+            // Wires Wire v2 `Refuser6` so IPv6 packets hitting the WinTun sink get immediate TCP RST /
+            // ICMPv6 Unreachable replies injected back into WinTun for fast IPv4 Happy Eyeballs fallback.
             let dev_rd = Arc::clone(&dev);
             let eng_rd = Arc::clone(&engine);
             std::thread::Builder::new()
                 .name("yamabiko-wintun-rx".into())
                 .spawn(move || {
+                    let mut refuser6 = Refuser6::new();
                     while !dev_rd.stopped.load(Ordering::Acquire) {
                         match dev_rd.session.receive_blocking() {
                             Ok(pkt) => {
-                                let bytes = pkt.bytes();
-                                if bytes.is_empty() || (bytes[0] >> 4) != 4 {
-                                    continue;
-                                }
-                                let mut batch = vec![bytes.to_vec()];
+                                let now = Instant::now();
+                                let mut batch = Vec::with_capacity(32);
+                                let mut v6_replies = Vec::new();
+                                split_v4_and_refuse_v6(
+                                    &mut refuser6,
+                                    pkt.bytes(),
+                                    now,
+                                    &mut batch,
+                                    &mut v6_replies,
+                                );
                                 for _ in 0..31 {
                                     match dev_rd.session.try_receive() {
                                         Ok(Some(p2)) => {
-                                            let b2 = p2.bytes();
-                                            if !b2.is_empty() && (b2[0] >> 4) == 4 {
-                                                batch.push(b2.to_vec());
-                                            }
+                                            split_v4_and_refuse_v6(
+                                                &mut refuser6,
+                                                p2.bytes(),
+                                                now,
+                                                &mut batch,
+                                                &mut v6_replies,
+                                            );
                                         }
                                         _ => break,
                                     }
+                                }
+                                if !v6_replies.is_empty() {
+                                    dev_rd.write_packets(&v6_replies);
+                                }
+                                if batch.is_empty() {
+                                    continue;
                                 }
                                 let ic = dev_rd.dns_interceptor.lock().clone();
                                 let forward = if let Some(ic) = ic {
@@ -306,6 +400,30 @@ mod imp {
                 added.push(r2);
             }
             *self.installed_routes.lock() = added;
+
+            // 4. Sink global IPv6 (2000::/3) into WinTun when the host has an IPv6 way out,
+            //    so Refuser6 immediately answers IPv6 traffic and prevents leaks.
+            let had_v6_way_out = ipv6_way_out(&[]).is_some();
+            let sink_args = ipv6_sink_netsh_args(&self.adapter_name, true);
+            if run_netsh_owned(&sink_args).is_ok() {
+                self.ipv6_sink_installed.store(true, Ordering::Release);
+                if let Some(leak_src) = ipv6_way_out(&[]) {
+                    self.engine.log(format!(
+                        "ipv6: {GLOBAL_IPV6_PREFIX} sunk into {} + Refuser6 active (host way-out check: {leak_src})",
+                        self.adapter_name
+                    ));
+                } else {
+                    self.engine.log(format!(
+                        "ipv6: {GLOBAL_IPV6_PREFIX} sunk into {} + Refuser6 active (zero IPv6 leak)",
+                        self.adapter_name
+                    ));
+                }
+            } else if had_v6_way_out {
+                self.engine.log(format!(
+                    "ipv6: host has global IPv6 way out and installing {GLOBAL_IPV6_PREFIX} sink on {} failed",
+                    self.adapter_name
+                ));
+            }
             Ok(())
         }
 
@@ -315,6 +433,10 @@ mod imp {
                 unsafe {
                     let _ = DeleteIpForwardEntry2(&row);
                 }
+            }
+            if self.ipv6_sink_installed.swap(false, Ordering::AcqRel) {
+                let del_args = ipv6_sink_netsh_args(&self.adapter_name, false);
+                let _ = run_netsh_owned(&del_args);
             }
         }
 
@@ -441,6 +563,11 @@ mod imp {
         Ok(())
     }
 
+    fn run_netsh_owned(args: &[String]) -> Result<(), String> {
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        run_netsh(&refs)
+    }
+
     fn apply_dns_netsh(servers: &[String]) {
         if let Some(first) = servers.first() {
             let _ = run_netsh(&[
@@ -537,3 +664,53 @@ mod imp {
 }
 
 pub use imp::WindowsTunDevice;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tun_win_splits_ipv4_and_refuses_ipv6_tcp_syn_with_rst() {
+        let mut refuser = Refuser6::new();
+        let mut v4_out = Vec::new();
+        let mut v6_replies = Vec::new();
+        let now = Instant::now();
+
+        // Minimal IPv4 packet passes straight to v4_out.
+        let v4_pkt = vec![0x45, 0x00, 0x00, 0x14, 0, 0, 0, 0, 64, 17, 0, 0, 10, 9, 0, 42, 1, 1, 1, 1];
+        split_v4_and_refuse_v6(&mut refuser, &v4_pkt, now, &mut v4_out, &mut v6_replies);
+        assert_eq!(v4_out.len(), 1);
+        assert!(v6_replies.is_empty());
+
+        // IPv6 TCP SYN gets an immediate RST reply injected back to WinTun and does not enter v4_out.
+        let mut v6_syn = vec![0u8; 60];
+        v6_syn[0] = 0x60;
+        v6_syn[4..6].copy_from_slice(&20u16.to_be_bytes());
+        v6_syn[6] = 6; // TCP
+        v6_syn[7] = 64;
+        v6_syn[8..24].copy_from_slice(&Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1).octets());
+        v6_syn[24..40].copy_from_slice(&Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111).octets());
+        v6_syn[40..42].copy_from_slice(&54321u16.to_be_bytes());
+        v6_syn[42..44].copy_from_slice(&443u16.to_be_bytes());
+        v6_syn[44..48].copy_from_slice(&0x0102_0304u32.to_be_bytes());
+        v6_syn[52] = 5 << 4;
+        v6_syn[53] = 0x02; // SYN
+        split_v4_and_refuse_v6(&mut refuser, &v6_syn, now, &mut v4_out, &mut v6_replies);
+        assert_eq!(v4_out.len(), 1);
+        assert_eq!(v6_replies.len(), 1);
+        assert_eq!(v6_replies[0][0] >> 4, 6);
+        assert_eq!(v6_replies[0][6], 6); // TCP
+        assert_eq!(v6_replies[0][53], 0x14); // RST | ACK
+
+        // Verify netsh sink args match upstream 2000::/3 active store.
+        let add_args = ipv6_sink_netsh_args("Yamabiko", true);
+        assert!(add_args.contains(&"prefix=2000::/3".to_string()));
+        assert!(add_args.contains(&"interface=Yamabiko".to_string()));
+        assert!(add_args.contains(&"store=active".to_string()));
+        let del_args = ipv6_sink_netsh_args("Yamabiko", false);
+        assert_eq!(del_args[2], "delete");
+
+        // ipv6_way_out runs cleanly without panicking on any host.
+        let _ = ipv6_way_out(&[]);
+    }
+}

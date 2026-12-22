@@ -2,6 +2,7 @@ package com.theslugger.tsubasa.stream
 
 import com.theslugger.tsubasa.fec.FECBlock
 import com.theslugger.tsubasa.fec.FECRepair
+import com.theslugger.tsubasa.link.PathEstimator
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ScheduledExecutorService
@@ -10,7 +11,6 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
-import kotlin.math.abs
 
 // MARK: - Public Exceptions, Config & Stats
 
@@ -36,7 +36,6 @@ data class StreamStats(
     val ptos: Long = 0L,
     val lossRate: Double = -1.0,
     val packetLoss: Double = 0.0,
-    val spurious: Long = 0L,
     val stripes: Long = 0L,
     val stripePackets: Long = 0L,
     val repairedStripes: Long = 0L,
@@ -49,15 +48,17 @@ data class StreamStats(
 )
 
 class StreamConfig(
-    val send: (ByteArray) -> Boolean,
-    val maxPacket: () -> Int,
+    val send: (ByteArray) -> Boolean = { true },
+    val maxPacket: () -> Int = { 1200 },
     val sendBatch: ((List<ByteArray>) -> Boolean)? = null,
-    val arrived: (() -> Pair<Long, Long>)? = null,
-    /** Upstream `rc.3` default per-stream receive window (8 MiB, `conn.go:155`). */
+    val sendWithFiller: ((ByteArray, Boolean) -> Boolean)? = null,
+    val sendBatchWithFiller: ((List<ByteArray>, BooleanArray) -> Boolean)? = null,
+    val pathProvider: (() -> PathEstimator)? = null,
+    val reporting: ((Boolean) -> Unit)? = null,
+    val overhead: Int = 0,
+    val resume: CCResume? = null,
     val streamWindow: Long = PROTOCOL_INITIAL_STREAM_WINDOW,
-    /** Upstream `rc.3` default per-connection receive window (32 MiB, `conn.go:156`). */
     val connWindow: Long = PROTOCOL_INITIAL_CONN_WINDOW,
-    /** Upstream `rc.3` default per-stream send buffer cap (8 MiB, `conn.go:99`). */
     val sendBuffer: Int = DEFAULT_SEND_BUFFER,
     val maxAckDelaySeconds: Double = 0.005,
     val maxStreams: Int = 1024,
@@ -71,7 +72,6 @@ class StreamConfig(
     val client: Boolean = (onAccept == null)
 ) {
     companion object {
-        /** Protocol-assumed default windows unless overridden via `fWindows` (`conn.go:154-156`). */
         const val PROTOCOL_INITIAL_STREAM_WINDOW: Long = 8L shl 20
         const val PROTOCOL_INITIAL_CONN_WINDOW: Long = 32L shl 20
         const val DEFAULT_SEND_BUFFER: Int = 8 shl 20
@@ -112,7 +112,7 @@ class TsubasaStream internal constructor(
     private var waiterCount: Int = 0
     private val sendBufferLimit: Int = conn.cfg.sendBuffer
 
-    // Sending state (`stream.go:30-42`): bytes leave `sendQ` once into a stripe member packet!
+    // Sending state (`stream.go:30-46`)
     private val sendQ = StreamByteQueue()
     internal var sendNext: Long = 0L
     internal var unacked: Long = 0L
@@ -122,16 +122,19 @@ class TsubasaStream internal constructor(
     internal var fed: Boolean = false
     internal var peerMax: Long = initialPeerMax
     internal var peerTold: Boolean = false
+    internal var heardAt: Long = 0L
     internal var openSent: Boolean = false
     internal var openAcked: Boolean = false
 
-    // Receiving state (`stream.go:46-60`)
+    // Receiving state (`stream.go:48-68`)
     private val readQ = StreamByteQueue()
     internal var readClosed: Boolean = false
     internal var consumed: Long = 0L
     internal var recvNext: Long = 0L
     internal var recvHigh: Long = 0L
     internal var recvMax: Long = conn.cfg.streamWindow
+    internal var said: Long = 0L
+    internal var step: Long = maxOf(conn.cfg.connWindow / StreamConn.WINDOW_STEP, 1L)
     private var pace: Long = conn.cfg.streamWindow
     private var took: Long = 0L
     private var tookAtNanos: Long? = null
@@ -139,7 +142,7 @@ class TsubasaStream internal constructor(
     internal var finRecv: Boolean = false
     internal var recvFinOff: Long = 0L
 
-    // Datagram receive queue (`datagram.go:32, 69`)
+    // Datagram receive queue
     private val dgIn = ArrayDeque<ByteArray>()
 
     // Terminal state
@@ -150,7 +153,6 @@ class TsubasaStream internal constructor(
     internal var resetCode: Int = 0
     internal var streamErr: StreamException? = null
 
-    // Optional non-blocking event observer (for LocalTCPBridge)
     private var observer: (() -> Unit)? = null
 
     fun setEventObserver(handler: (() -> Unit)?) {
@@ -216,10 +218,12 @@ class TsubasaStream internal constructor(
             while (true) {
                 if (readQ.count > 0) {
                     val bytes = readQ.read(maxBytes)
-                    if (!resetRecv && !resetSent) { // a reset stream's was counted when it was reset
+                    if (!resetRecv && !resetSent) {
                         consumed += bytes.size.toLong()
                     }
-                    if (uGE(recvLimitLocked(), recvMax + windowLocked() / StreamConn.WINDOW_STEP)) {
+                    if (uGE(recvLimitLocked(), recvMax + windowLocked() / StreamConn.WINDOW_STEP) ||
+                        uGE(consumed, said + step)
+                    ) {
                         needSignal = true
                     }
                     return@withLock bytes
@@ -265,7 +269,7 @@ class TsubasaStream internal constructor(
         return out
     }
 
-    // MARK: - Datagram API (`datagram.go`)
+    // MARK: - Datagram API
 
     fun sendDatagram(payload: ByteArray) {
         if (payload.size > conn.maxDatagram()) {
@@ -353,7 +357,6 @@ class TsubasaStream internal constructor(
     fun readNonBlocking(maxBytes: Int = 32768): NonBlockingReadResult =
         readChunkAndState(maxBytes).result
 
-    /** Single-lock non-blocking read + state snapshot for `LocalTCPBridge` hot path. */
     fun readChunkAndState(maxBytes: Int = 32768): ReadSnapshot {
         var needSignal = false
         val snap = lock.withLock {
@@ -361,10 +364,12 @@ class TsubasaStream internal constructor(
             val res = when {
                 readQ.count > 0 -> {
                     val out = readQ.read(maxBytes)
-                    if (!resetRecv && !resetSent) { // a reset stream's was counted when it was reset
+                    if (!resetRecv && !resetSent) {
                         consumed += out.size.toLong()
                     }
-                    if (uGE(recvLimitLocked(), recvMax + windowLocked() / StreamConn.WINDOW_STEP)) {
+                    if (uGE(recvLimitLocked(), recvMax + windowLocked() / StreamConn.WINDOW_STEP) ||
+                        uGE(consumed, said + step)
+                    ) {
                         needSignal = true
                     }
                     NonBlockingReadResult.Data(out)
@@ -440,11 +445,21 @@ class TsubasaStream internal constructor(
 
     internal fun finOffLocked(): Long = sendNext + sendQ.count.toLong()
 
-    internal fun hasSendableLocked(connCredit: Boolean): Boolean {
+    /**
+     * Paused-stream anti-starvation bound (`stream.go:271`):
+     * caps any stream whose reader hasn't advanced to `<= 1/4` of remaining connection credit
+     * since `heardAt`, so paused streams can never exhaust the connection window.
+     */
+    internal fun sendLimitLocked(left: Long): Long {
+        val quarter = heardAt + ((left + sendNext - heardAt) ushr 2)
+        return uMin(peerMax, uMin(sendNext + left, quarter))
+    }
+
+    internal fun hasSendableLocked(left: Long): Boolean {
         if (resetSent || resetRecv) return false
         if (local && !openSent) return true
         val fo = finOffLocked()
-        if (uLT(sendNext, fo) && uLT(sendNext, peerMax) && connCredit) return true
+        if (uLT(sendNext, fo) && uLT(sendNext, sendLimitLocked(left))) return true
         return writeClosed && !finSent && sendNext == fo
     }
 
@@ -470,7 +485,6 @@ class TsubasaStream internal constructor(
 
     internal fun consumedTotalLocked(): Long = consumed
 
-    /** Takes all that has arrived of a reset stream as read for the connection window, and drops OOO segments (`stream.go:275`). */
     internal fun writeOffLocked() {
         consumed = uMax(consumed, recvHigh)
         segs.clear()
@@ -485,7 +499,7 @@ class TsubasaStream internal constructor(
         }
         var w = 4L * pace
         w += w / (StreamConn.WINDOW_STEP - 1L)
-        val minFlight = (StreamBBR.INIT_CWND_PACKETS * maxOf(StreamConn.MIN_PACKET_BYTES, conn.cfg.maxPacket())).toLong()
+        val minFlight = (StreamBBR.FIRST_WINDOW * maxOf(StreamConn.MIN_PACKET_BYTES, conn.cfg.maxPacket())).toLong()
         return minOf(maxOf(w, minFlight), conn.cfg.streamWindow)
     }
 
@@ -533,13 +547,10 @@ class TsubasaStream internal constructor(
 
     internal data class IngestResult(val deltaHigh: Long, val resetCode: Int?, val notify: (() -> Unit)?)
 
-    /** Ingests received STREAM frame bytes (`conn.go:886`). */
     internal fun ingestData(off: Long, data: ByteArray, fin: Boolean): IngestResult {
         val end = off + data.size.toLong()
         return lock.withLock {
             if (resetRecv || resetSent) {
-                // The peer counted what it sent of a stream that is reset against the
-                // connection's window: taken as read, it is given back (`conn.go:890-899`).
                 var deltaHigh = 0L
                 if (uGT(end, recvHigh)) {
                     deltaHigh = end - recvHigh
@@ -550,7 +561,7 @@ class TsubasaStream internal constructor(
             }
             val grace = maxOf(StreamConfig.PROTOCOL_INITIAL_STREAM_WINDOW, conn.cfg.streamWindow) - conn.cfg.streamWindow
             if (uGT(end, recvMax + grace)) {
-                return@withLock IngestResult(0L, 2, null) // Peer violated flow control
+                return@withLock IngestResult(0L, 2, null)
             }
             if (readClosed && uGT(end, recvNext) && data.isNotEmpty()) {
                 return@withLock IngestResult(0L, StreamConn.RESET_STOPPED, null)
@@ -621,7 +632,7 @@ class TsubasaStream internal constructor(
     }
 }
 
-// MARK: - StreamConn (`rc.3` Stripes + TALLY/SEEN + BBR + 1ms PacingQuantum + 0 Hz Idle)
+// MARK: - StreamConn (v310.29 Unified PathEstimator + Slim TALLY + Paused-Stream Fix + High-Loss Retell)
 
 class StreamConn(val cfg: StreamConfig) {
     companion object {
@@ -697,12 +708,6 @@ class StreamConn(val cfg: StreamConfig) {
         val atNanos: Long,
         val size: Int,
         val frames: List<SentFrame>,
-        val delivered: Long = 0L,
-        val deliveredAtNanos: Long = atNanos,
-        val firstSentAtNanos: Long = atNanos,
-        val appLimited: Boolean = false,
-        val phase: Int = StreamBBR.PHASE_UNCOUNTED,
-        val cycle: Int = 0,
         val mark: Long = 0L
     ) {
         var stripe: SendStripe? = null
@@ -712,7 +717,6 @@ class StreamConn(val cfg: StreamConfig) {
         var ackedIn: Boolean = false
     }
 
-    /** A stream forgotten lately: a peer's is not opened again by a late packet, and what still arrives for any is taken as read (`conn.go:289`). */
     internal data class GoneStream(val atNanos: Long, var high: Long)
 
     private class OutDatagram(
@@ -720,8 +724,6 @@ class StreamConn(val cfg: StreamConfig) {
         val payload: ByteArray,
         val atNanos: Long
     )
-
-    private class TunnelCount(var got: Long = 0L, var of: Long = 0L)
 
     private val sharedLock = ReentrantLock()
     private val streams = LinkedHashMap<Long, TsubasaStream>()
@@ -736,6 +738,12 @@ class StreamConn(val cfg: StreamConfig) {
     private var pingPending: Boolean = false
     private val lossPermille = AtomicInteger(0)
 
+    private val defaultPath = PathEstimator().apply {
+        sizes(cfg.initialMSS)
+        cfg.resume?.let { resume(it) }
+    }
+    private val pathFn: () -> PathEstimator = cfg.pathProvider ?: { defaultPath }
+
     private val connExec: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { r ->
         Thread(r, "yamabiko-stream-conn-${threadCounter.incrementAndGet()}").apply {
             isDaemon = true
@@ -747,26 +755,26 @@ class StreamConn(val cfg: StreamConfig) {
     private var deadlineFuture: ScheduledFuture<*>? = null
     private var timerGen: Long = 0L
 
+    private val initNow = System.nanoTime()
+    internal var path: PathEstimator = pathFn()
+        private set
+    internal var pv: CCView = path.view()
+        private set
+    private var pvInFlight: Int = pv.inFlight
+    private var limited: Boolean = false
+    private var fatedSeen: Long = 0L
+    private var lostSeen: Long = 0L
+    private var heldAtNanos: Long? = null
+
     internal var pn: Long = 0L
     internal val unacked = ArrayList<SentPacket>()
     internal var unackedHead: Int = 0
     internal var listed: Int = 0
     internal var settledBytes: Long = 0L
-    internal var inflight: Int = 0
 
-    internal var srtt: Double = 0.0
-    private var rttvar: Double = 0.0
-    private var latestRTT: Double = 0.0
-    internal var minRTT: Double = 0.0
     private var ptoCount: Int = 0
     private var lastElicitingNanos: Long? = null
     internal var probesDue: Int = 0
-    private var delivered: Long = 0L
-    private val initNow = System.nanoTime()
-    private var deliveredAtNanos: Long = initNow
-    private var firstSentAtNanos: Long = initNow
-    private var appLimitedUntil: Long = 0L
-    internal val cc = StreamBBR(cfg.initialMSS, initNow)
     private var nextSendNanos: Long = initNow
 
     private var elicitedNoAck: Int = 0
@@ -796,6 +804,7 @@ class StreamConn(val cfg: StreamConfig) {
     private var lastSendAtNanos: Long = initNow
     private var pingDue: Boolean = false
     private val outq = ArrayList<ByteArray>(MAX_BATCH)
+    private val outFiller = ArrayList<Boolean>(MAX_BATCH)
     private val fedStreams = ArrayList<TsubasaStream>(8)
     private val rxFrames = ArrayList<StreamWireFrame>(8)
     private val rxHeader = LongArray(2)
@@ -803,14 +812,9 @@ class StreamConn(val cfg: StreamConfig) {
     private val rebuiltHeader = LongArray(2)
     private var headLen: Int = 0
 
-    // Loss & SEEN accounting (`stripe.go:248-295`, `conn.go:232-238`)
+    // Loss accounting (`stripe.go:251-267`)
     internal val loss = LossShare()
-    private var seenSaid: Int = 0
-    private var seenOnce: Boolean = false
-    internal var told = LossShare()
-    private val tunnel = arrayOf(TunnelCount(), TunnelCount())
-    private var standIn = LossShare()
-    private var spurious: Long = 0L
+    private var back = LossShare()
     private var dgRecv: Long = 0L
     private var dgOverrun: Long = 0L
     private var newData: Boolean = false
@@ -818,12 +822,11 @@ class StreamConn(val cfg: StreamConfig) {
     private var burstLeft: Int = 0
     private var burstRate: Double = 0.0
     private var lostCount: Long = 0L
-    private var lostBytes: Long = 0L
     private var ptoTotal: Long = 0L
     private var sentBytesTotal: Long = 0L
     private var sentPacketsTotal: Long = 0L
 
-    // Stripes — Sender (`conn.go:255-268`)
+    // Stripes — Sender
     internal val stripes = ArrayList<SendStripe?>()
     internal var liveStripes: Int = 0
     internal var openStripe: SendStripe? = null
@@ -840,17 +843,24 @@ class StreamConn(val cfg: StreamConfig) {
     private var stripesClosed: Long = 0L
     private var stripePackets: Long = 0L
 
-    // Stripes — Receiver (`conn.go:273-280`)
+    // Stripes — Receiver + high-loss report repetition (`stripe.go:1064-1113`)
     internal val store = RecvStore()
     internal val sets = ArrayList<RecvSet>()
     internal val arr = StreamArrivals()
     internal val far = FarState()
     private var tellWhole: Int = 0
+    private var retell: Int = 0
+    private var news: Boolean = false
+    private var repeating: Boolean = false
     private var rebuiltCount: Long = 0L
     private var repairsIn: Long = 0L
     private var repairsLate: Long = 0L
     private var repairsOver: Long = 0L
     private var lastPublishNanos: Long = 0L
+
+    init {
+        cfg.resume?.let { path.resume(it) }
+    }
 
     val isClosed: Boolean get() = sharedLock.withLock { closed }
     val openStreamCount: Int get() = sharedLock.withLock { streams.size }
@@ -860,10 +870,11 @@ class StreamConn(val cfg: StreamConfig) {
         }
 
     fun packetLoss(): Double = lossPermille.get().toDouble() / 1000.0
-
     fun maxDatagram(): Int = maxOf(0, cfg.maxPacket() - StreamWireConstants.DATAGRAM_OVERHEAD)
-
     internal val peerStreamWindow: Long get() = sharedLock.withLock { peerWindow }
+
+    /** Wakes the connection loop after a non-STREAM-piggybacked `FieldReport` arrives on the path. */
+    fun wake() = signal()
 
     fun open(addr: String): TsubasaStream {
         if (addr.toByteArray(Charsets.UTF_8).size > 255) {
@@ -992,6 +1003,7 @@ class StreamConn(val cfg: StreamConfig) {
             }
         }
         val turnNow = System.nanoTime()
+        look()
         onTimers(turnNow)
         if (isClosed) return
         sendAll(turnNow)
@@ -1001,7 +1013,40 @@ class StreamConn(val cfg: StreamConfig) {
         rescheduleTimer(System.nanoTime())
     }
 
-    // MARK: - Receiving (`conn.go:647-930`)
+    // MARK: - Path Estimator View (`conn.go:982-1011`)
+
+    internal fun look() {
+        val p = pathFn()
+        val v = p.view()
+        if (p !== path) {
+            path = p
+            fatedSeen = v.fated
+            lostSeen = v.lost
+            val (pLoss, ok) = p.loss()
+            if (ok && loss.seen == 0) {
+                loss.remember(pLoss)
+            }
+        }
+        val n = v.fated - fatedSeen
+        if (n > 0L) {
+            val dLost = v.lost - lostSeen
+            loss.fates(n.toInt(), dLost.toInt())
+            lostCount += dLost
+            fatedSeen = v.fated
+            lostSeen = v.lost
+        }
+        if (uGT(v.delivered, pv.delivered)) {
+            ptoCount = 0
+        }
+        pv = v
+        pvInFlight = v.inFlight
+        limited = v.limitedUntil > 0L
+    }
+
+    private fun rttNanos(): Long =
+        if (pv.srttNanos > 0L) pv.srttNanos else secondsToNanos(cfg.initialRTTSeconds)
+
+    // MARK: - Receiving (`conn.go:678-975`)
 
     internal fun onPacket(packet: ByteArray, nowNanos: Long) {
         if (!StreamWireCodec.parsePacketInto(packet, rxFrames, rxHeader)) {
@@ -1042,7 +1087,7 @@ class StreamConn(val cfg: StreamConfig) {
                     memberIndex = f.id.toInt()
                 }
                 when (f.type) {
-                    StreamFrameType.TALLY, StreamFrameType.MEMBER, StreamFrameType.SEEN -> {}
+                    StreamFrameType.TALLY, StreamFrameType.MEMBER -> {}
                     StreamFrameType.REPAIR -> {
                         eliciting = true
                         repairFrame = f
@@ -1073,8 +1118,7 @@ class StreamConn(val cfg: StreamConfig) {
 
             val prevTop = arr.top
             val prevSettled = arr.settled
-            arr.add(rxPN, packet.size, nowNanos, !dup)
-            seenSaid += 1
+            arr.add(rxPN, nowNanos, !dup)
             if (uGT(rxPN, prevTop)) {
                 if (arr.settle(nowNanos)) {
                     ackNow = true
@@ -1083,6 +1127,11 @@ class StreamConn(val cfg: StreamConfig) {
                 ackNow = true
             }
             if (eliciting) {
+                news = true
+                if (repeating && tellWhole == 0) {
+                    ackDueNanos = null
+                    repeating = false
+                }
                 elicitedNoAck += 1
                 if (elicitedNoAck >= ackThresh) {
                     ackNow = true
@@ -1150,15 +1199,6 @@ class StreamConn(val cfg: StreamConfig) {
                     cfg.log?.invoke("stream: far end reported GONE -> closing")
                     close()
                     return
-                }
-
-                StreamFrameType.SEEN -> {
-                    if (f.max > 0L) {
-                        told = LossShare(
-                            share = f.off.toDouble() / f.max.toDouble(),
-                            seen = minOf(f.max, StreamStripeConstants.LOSS_SPAN.toLong()).toInt()
-                        )
-                    }
                 }
 
                 StreamFrameType.REPAIR -> onRepair(f, nowNanos, notifyList)
@@ -1238,8 +1278,9 @@ class StreamConn(val cfg: StreamConfig) {
                         if (uGT(f.max, connPeerMax)) connPeerMax = f.max
                     } else {
                         streamFor(f.id)?.withLock {
-                            if (uGT(f.max, this.peerMax) || !this.peerTold) {
+                            if (uGE(f.max, this.peerMax) || !this.peerTold) {
                                 this.peerMax = f.max
+                                this.heardAt = this.sendNext
                             }
                             this.peerTold = true
                         }
@@ -1290,7 +1331,7 @@ class StreamConn(val cfg: StreamConfig) {
 
     private fun allStreamsSnapshot(): List<TsubasaStream> = sharedLock.withLock { ArrayList(streams.values) }
 
-    // MARK: - TALLY Processing (`tally.go:320-513`)
+    // MARK: - TALLY Processing (`tally.go:313-445`)
 
     private fun sentPacketAt(targetPN: Long): SentPacket? {
         if (unackedHead >= unacked.size) return null
@@ -1309,10 +1350,11 @@ class StreamConn(val cfg: StreamConfig) {
         val pkt = StreamByteBuf(8)
         StreamWireCodec.appendReportPart(pkt, rep.toByteArray())
         val raw = pkt.toByteArray()
-        if (cfg.sendBatch != null) {
-            cfg.sendBatch.invoke(listOf(raw))
-        } else {
-            cfg.send(raw)
+        when {
+            cfg.sendBatchWithFiller != null -> cfg.sendBatchWithFiller.invoke(listOf(raw), booleanArrayOf(true))
+            cfg.sendWithFiller != null -> cfg.sendWithFiller.invoke(raw, true)
+            cfg.sendBatch != null -> cfg.sendBatch.invoke(listOf(raw))
+            else -> cfg.send(raw)
         }
         close()
     }
@@ -1325,87 +1367,32 @@ class StreamConn(val cfg: StreamConfig) {
         val wasLargest = far.largest
         val wasSettled = far.settled
         val wasNext = far.next
-        val wasBytes = far.bytes
-        val wasAhead = far.ahead
-        val wasMissing = far.missing
-        if (uLT(t.bytes, wasBytes) || uLT(t.settled, wasSettled) || uLT(t.next, wasNext) || uLT(t.largest, wasLargest)) {
+        if (uLT(t.settled, wasSettled) || uLT(t.next, wasNext) || uLT(t.largest, wasLargest)) {
             return
         }
         far.largest = t.largest
         far.settled = t.settled
         far.next = t.next
-        far.bytes = t.bytes
-        far.ahead = t.ahead
-        far.missing = t.missing
 
-        if (uGT(t.bytes, wasBytes)) {
-            delivered = t.bytes
-            deliveredAtNanos = nowNanos
-            ptoCount = 0
-        }
-
-        val rs = StreamBBR.RateSample()
         val p = sentPacketAt(t.largest)
         if (p != null && uGT(t.largest, wasLargest)) {
             markHeard(p.mark)
-            val rawSample = (nowNanos - p.atNanos) * 1e-9
-            val sample = if (rawSample > 0.0) rawSample else 0.000_001
-            updateRTT(sample, t.delay.toDouble() / 1_000_000.0)
-            rs.rtt = latestRTT
-            firstSentAtNanos = p.atNanos
-            val sendInt = (p.atNanos - p.firstSentAtNanos) * 1e-9
-            val ackInt = (nowNanos - p.deliveredAtNanos) * 1e-9
-            val interval = maxOf(sendInt, ackInt)
-            val floor = if (minRTT > 0.0) minRTT else 0.001
-            if (interval >= floor / 2.0 && interval > 0.0 && uGT(delivered, p.delivered)) {
-                rs.rate = (delivered - p.delivered).toDouble() / interval
-            }
-            rs.priorDelivered = p.delivered
-            rs.appLimited = p.appLimited
         }
-
-        if (appLimitedUntil > 0L && uGT(delivered, appLimitedUntil)) {
-            appLimitedUntil = 0L
-        }
-
-        settleUnacked(t, wasBytes, wasAhead, wasMissing)
-        inflight = maxOf(listed - t.ahead.toInt(), 0)
+        settleUnacked(t)
         stripesHeld(t, nowNanos, notifyList)
-        if (uGT(t.bytes, wasBytes) || uGT(t.settled, wasSettled)) {
-            cc.onAck(nowNanos, delivered, rs, inflight)
-        }
     }
 
-    private fun settleUnacked(t: StreamTally, wasBytes: Long, wasAhead: Long, wasMissing: Long) {
+    private fun settleUnacked(t: StreamTally) {
         var n = 0
         var sent = 0
         while (unackedHead + n < unacked.size && uLT(unacked[unackedHead + n].pn, t.settled)) {
             sent += unacked[unackedHead + n].size
             n += 1
         }
-        var missingDelta = t.missing - wasMissing
-        if (missingDelta < 0L) {
-            spurious += (-missingDelta)
-            missingDelta = 0L
-        }
-        lostCount = t.missing
         if (n == 0) return
-
-        val arrived = (t.bytes - t.ahead).toDouble() - (wasBytes - wasAhead).toDouble()
-        val share = if (sent > 0) (arrived / sent.toDouble()).coerceIn(0.0, 1.0) else 1.0
-        for (i in 0 until n) {
-            val pkt = unacked[unackedHead + i]
-            val got = pkt.size.toDouble() * share
-            val lost = pkt.size.toDouble() - got
-            cc.fateOf(pkt.phase, got, lost)
-            cc.cycleFateOf(pkt.cycle, pkt.phase, got, lost)
-        }
-        loss.fates(n, minOf(missingDelta, n.toLong()).toInt())
         unackedHead += n
         listed -= sent
         settledBytes += sent.toLong()
-        val arrivedSettled = t.bytes - t.ahead
-        lostBytes = settledBytes - uMin(settledBytes, arrivedSettled)
         compactUnacked()
     }
 
@@ -1501,7 +1488,7 @@ class StreamConn(val cfg: StreamConfig) {
         }
     }
 
-    private fun onFramesAcked(p: SentPacket, notifyList: MutableList<() -> Unit>) {
+    private fun onFramesAcked(p: SentPacket, @Suppress("UNUSED_PARAMETER") notifyList: MutableList<() -> Unit>) {
         for (i in p.frames.indices) {
             val f = p.frames[i]
             when (f.type) {
@@ -1522,69 +1509,23 @@ class StreamConn(val cfg: StreamConfig) {
         }
     }
 
-    private fun updateRTT(sample: Double, rawDelay: Double) {
-        if (sample <= 0.0) return
-        latestRTT = sample
-        if (minRTT == 0.0 || sample < minRTT) {
-            minRTT = sample
-        }
-        val delay = minOf(rawDelay, cfg.maxAckDelaySeconds)
-        val adj = if (sample - delay >= minRTT) sample - delay else sample
-        if (srtt == 0.0) {
-            srtt = adj
-            rttvar = adj / 2.0
-            return
-        }
-        val diff = abs(srtt - adj)
-        rttvar = (3.0 * rttvar + diff) / 4.0
-        srtt = (7.0 * srtt + adj) / 8.0
-    }
-
     // MARK: - Stripes Sender & Receiver Logic (`stripe.go`)
 
-    private fun sizing(): LossShare {
-        if (told.seen > loss.seen) {
-            return told
-        }
-        val arrivedFn = cfg.arrived
-        if (loss.seen == 0 && arrivedFn != null) {
-            val (got, n) = arrivedFn()
-            if (uGE(n, StreamStripeConstants.LOSS_RECENT.toLong()) && uLT(got, n)) {
-                standIn = LossShare(
-                    share = (n - got).toDouble() / n.toDouble(),
-                    seen = StreamStripeConstants.LOSS_HINT
-                )
-                return standIn
-            }
+    /** Loss rate for sizing repairs, falling back to reverse-way `back` before forward fate is seen (`stripe.go:261`). */
+    internal fun sizing(): LossShare {
+        if (loss.seen == 0 && arr.passed > 0L) {
+            back = LossShare(
+                share = arr.gone.toDouble() / arr.passed.toDouble(),
+                seen = minOf(arr.passed, StreamStripeConstants.LOSS_SPAN.toLong()).toInt()
+            )
+            return back
         }
         return loss
-    }
-
-    private fun appendSeenReport(into: StreamByteBuf) {
-        val arrivedFn = cfg.arrived ?: return
-        val (got, n) = arrivedFn()
-        if (uLT(n, tunnel[1].of) || uLT(got, tunnel[1].got)) {
-            tunnel[0].got = 0L; tunnel[0].of = 0L
-            tunnel[1].got = 0L; tunnel[1].of = 0L
-        } else if (uGE(n - tunnel[1].of, StreamStripeConstants.LOSS_SPAN.toLong())) {
-            tunnel[0].got = tunnel[1].got
-            tunnel[0].of = tunnel[1].of
-            tunnel[1].got = got
-            tunnel[1].of = n
-        }
-        val dn = n - tunnel[0].of
-        val dg = got - tunnel[0].got
-        if (dn == 0L || uGT(dg, dn)) return
-        val m = uMin(dn, StreamStripeConstants.LOSS_SPAN.toLong())
-        val lostScaled = ((dn - dg).toDouble() / dn.toDouble() * m.toDouble() + 0.5).toLong()
-        StreamWireCodec.appendSeen(into, lostScaled, m)
     }
 
     private fun appendTallyReport(into: StreamByteBuf, nowNanos: Long) {
         arr.settle(nowNanos)
         val next = recvNext()
-        val topAt = arr.topAtNanos ?: nowNanos
-        val delayUs = maxOf(0L, (nowNanos - topAt) / 1000L)
         setsBelow(next)
         val n = minOf(sets.size, StreamArrivals.MAX_STRIPES_NAMED)
         val named = if (n == 0) emptyList() else ArrayList<HeldStripe>(n).apply {
@@ -1595,12 +1536,8 @@ class StreamConn(val cfg: StreamConfig) {
         }
         val t = StreamTally(
             largest = arr.top,
-            delay = delayUs,
             settled = arr.settled,
             next = uMin(next, arr.top + 1L),
-            missing = arr.missing,
-            bytes = arr.bytes,
-            ahead = arr.ahead,
             stripes = named,
             more = n < sets.size
         )
@@ -1639,17 +1576,19 @@ class StreamConn(val cfg: StreamConfig) {
     private fun markTimer(nowNanos: Long) {
         val due = markDueNanos ?: return
         if ((nowNanos - due) < 0L) return
-        markDueNanos = null // Strictly one-shot: disarms completely after firing!
+        markDueNanos = null
         if (liveStripes == 0 && uLE(peerMark, lastMember)) {
             pingDue = true
         }
     }
 
-    private fun stripeSize(): Int =
-        (cc.bdp() / cc.mss).coerceIn(StreamStripeConstants.STRIPE_MIN, StreamStripeConstants.STRIPE_MAX)
+    private fun stripeSize(): Int {
+        val mss = maxOf(1, pv.mss)
+        return (pv.bdp / mss).coerceIn(StreamStripeConstants.STRIPE_MIN, StreamStripeConstants.STRIPE_MAX)
+    }
 
     private fun aheadConf(): Double =
-        if (appLimitedUntil > 0L) StreamStripeConstants.SURE else StreamStripeConstants.BULK
+        if (limited) StreamStripeConstants.SURE else StreamStripeConstants.BULK
 
     private fun stripeFor(curPN: Long, nowNanos: Long): Pair<SendStripe?, Int> {
         var s = openStripe
@@ -1743,8 +1682,8 @@ class StreamConn(val cfg: StreamConfig) {
         if (s.aim > 0.0 && s.repFly < 4 * s.members.size + 8) {
             val srcs = if (s.ahead) s.fly else 0
             var p = sizing().sized(s.tail || s.size <= StreamStripeConstants.SMALL)
-            if (s.aim < StreamStripeConstants.SURE && cc.fateRuns > 0) {
-                p = minOf(p, cc.lossDown)
+            if (s.aim < StreamStripeConstants.SURE && pv.lossKnown) {
+                p = minOf(p, pv.lossBelow)
             }
             if (StripeMath.covered(p, s.need(), srcs, s.repFly) < s.aim) {
                 return true
@@ -1905,7 +1844,7 @@ class StreamConn(val cfg: StreamConfig) {
         }
     }
 
-    // Receiver stripe helpers (`stripe.go:916-1119`)
+    // Receiver stripe helpers
     private fun recvAdvance(w: Long) {
         if (uLE(w, store.base)) return
         store.advance(w)
@@ -2080,33 +2019,49 @@ class StreamConn(val cfg: StreamConfig) {
     private fun reportWhole() {
         tellWhole = StreamStripeConstants.REPORT_REPEAT
         ackNow = true
+        news = true
     }
 
     private fun reportsSent(nowNanos: Long) {
-        if (tellWhole == 0) return
-        tellWhole -= 1
-        if (tellWhole > 0 && ackDueNanos == null) {
+        if (news) {
+            news = false
+            retell = maxOf(retell, reportTimes())
+        }
+        repeating = false
+        tellWhole = maxOf(tellWhole - 1, 0)
+        retell = maxOf(retell - 1, 0)
+        if ((tellWhole > 0 || retell > 0) && ackDueNanos == null) {
             ackDueNanos = nowNanos + reportGapNanos()
+            repeating = true
         }
     }
 
-    private fun reportGapNanos(): Long {
-        val rtt = if (srtt > 0.0) srtt else cfg.initialRTTSeconds
-        return secondsToNanos((rtt / 16.0).coerceIn(0.002, 0.020))
+    internal fun reportTimes(): Int {
+        val p = sizing().sized(true)
+        var n = 1
+        var miss = p
+        while (miss > 1.0 - StreamStripeConstants.SURE && n < StreamStripeConstants.REPORT_MOST) {
+            miss *= p
+            n += 1
+        }
+        return n
     }
 
-    // MARK: - Timers & Strictly 0 Hz Sleep Scheduling (`conn.go:1023-1119`)
+    private fun reportGapNanos(): Long =
+        (rttNanos() / 16L).coerceIn(2_000_000L, 20_000_000L)
+
+    // MARK: - Timers & Strictly 0 Hz Sleep Scheduling
 
     private fun ptoNanos(): Long {
-        val s = if (srtt > 0.0) srtt else cfg.initialRTTSeconds
-        var v = if (srtt > 0.0) rttvar else cfg.initialRTTSeconds / 2.0
-        if (4.0 * v < 0.001) v = 0.00025
-        val scale = (1 shl minOf(ptoCount, 10)).toDouble()
-        return secondsToNanos((s + 4.0 * v + cfg.maxAckDelaySeconds) * scale)
+        val srtt = if (pv.srttNanos > 0L) pv.srttNanos else secondsToNanos(cfg.initialRTTSeconds)
+        var v = if (pv.srttNanos > 0L) pv.rttvarNanos else srtt / 2L
+        if (4L * v < 1_000_000L) v = 250_000L
+        val shift = minOf(ptoCount, 10)
+        return (srtt + 4L * v + secondsToNanos(cfg.maxAckDelaySeconds)) shl shift
     }
 
     internal fun keepsAlive(): Boolean =
-        cfg.keepaliveSeconds > 0.0 && inflight == 0 && openStreamCount > 0
+        cfg.keepaliveSeconds > 0.0 && listed == 0 && openStreamCount > 0
 
     private fun onTimers(nowNanos: Long) {
         if (cfg.idleTimeoutSeconds > 0.0 && (nowNanos - lastRecvNanos) * 1e-9 > cfg.idleTimeoutSeconds) {
@@ -2117,7 +2072,7 @@ class StreamConn(val cfg: StreamConfig) {
         if (keepsAlive() && !pingDue && (nowNanos - lastSendAtNanos) * 1e-9 >= cfg.keepaliveSeconds) {
             pingDue = true
         }
-        if (inflight > 0) {
+        if (listed > 0) {
             val le = lastElicitingNanos
             if (le != null && (nowNanos - le) >= ptoNanos()) {
                 ptoCount = minOf(ptoCount + 1, 10)
@@ -2133,6 +2088,7 @@ class StreamConn(val cfg: StreamConfig) {
         val sd = arr.settleDueNanos()
         if (sd != null && (nowNanos - sd) >= 0L && arr.settle(nowNanos)) {
             ackNow = true
+            news = true
         }
         quietTimer(nowNanos)
         markTimer(nowNanos)
@@ -2158,7 +2114,7 @@ class StreamConn(val cfg: StreamConfig) {
         }
         consider(quietDueNanos)
         consider(markDueNanos)
-        if (inflight > 0) {
+        if (listed > 0) {
             val le = lastElicitingNanos
             if (le != null) {
                 consider(le + ptoNanos())
@@ -2169,7 +2125,7 @@ class StreamConn(val cfg: StreamConfig) {
             consider(paceWakeNanos())
         }
 
-        val target = nextNanos ?: return null // Truly 0 Hz when no deadline armed
+        val target = nextNanos ?: return null
         var waitNanos = maxOf(0L, minOf(target - nowNanos, 3_600_000_000_000L))
         if (mp < MIN_PACKET_BYTES && waitNanos < NO_PACKET_POLL_NANOS) {
             waitNanos = NO_PACKET_POLL_NANOS
@@ -2196,14 +2152,14 @@ class StreamConn(val cfg: StreamConfig) {
         }
     }
 
-    // MARK: - Sending, 1ms PacingQuantum Batching & Window Refills (`conn.go:1120-1662`)
+    // MARK: - Sending, PacingQuantum Batching & Window Refills
 
     private fun windowOpen(size: Int): Boolean {
-        var w = cc.cwnd()
-        if (supply.isNotEmpty() && supply[0].tail && cc.mode != StreamBBR.Mode.PROBE_RTT) {
+        var w = pv.window
+        if (supply.isNotEmpty() && supply[0].tail && !pv.probeRTT) {
             w *= 2
         }
-        return inflight + size <= w
+        return pvInFlight + size + cfg.overhead <= w
     }
 
     private fun paceMaySend(nowNanos: Long): Boolean =
@@ -2225,24 +2181,39 @@ class StreamConn(val cfg: StreamConfig) {
         return false
     }
 
+    private fun reporting() {
+        val cb = cfg.reporting ?: return
+        if (ackNow || ackDueNanos != null) {
+            cb(repeating && !news)
+        }
+    }
+
+    private fun creditLeft(): Long = connPeerMax - uMin(connSent, connPeerMax)
+
+    private fun freeConnWindow(): Long {
+        val held = connRecvd - uMin(connConsumed, connRecvd)
+        return cfg.connWindow - uMin(held, cfg.connWindow)
+    }
+
     private fun wantSend(): Boolean {
         if (ctrl.isNotEmpty() || probesDue > 0 || pingDue || supply.isNotEmpty()) return true
-        val connCredit = uGT(connPeerMax, connSent)
+        val left = creditLeft()
         val (hasDg, snap) = sharedLock.withLock {
             dgOut.isNotEmpty() to ArrayList(streams.values)
         }
         if (hasDg) return true
         for (s in snap) {
-            if (s.withLock<Boolean> { s.hasSendableLocked(connCredit) }) return true
+            if (s.withLock<Boolean> { s.hasSendableLocked(left) }) return true
         }
         return false
     }
 
     private fun queueAckFrequency() {
-        if (srtt <= 0.0) return
+        if (pv.srttNanos == 0L) return
+        if (listed == 0 && backlog == 0L && openStreamCount == 0) return
         val mp = maxOf(MIN_PACKET_BYTES, cfg.maxPacket())
-        val every = (cc.cwnd() / (4 * mp)).coerceIn(1, ACK_EVERY)
-        val delayNanos = secondsToNanos(srtt / 4.0).coerceIn(1_000_000L, secondsToNanos(cfg.maxAckDelaySeconds))
+        val every = (pv.window / (4 * mp)).coerceIn(1, ACK_EVERY)
+        val delayNanos = (pv.srttNanos / 4L).coerceIn(1_000_000L, secondsToNanos(cfg.maxAckDelaySeconds))
         if (every == afThresh && delayNanos > (afDelayNanos * 3L) / 4L && delayNanos < (afDelayNanos * 5L) / 4L) {
             return
         }
@@ -2254,7 +2225,8 @@ class StreamConn(val cfg: StreamConfig) {
 
     private fun queueWindowUpdates(nowNanos: Long) {
         backlog = 0L
-        val rttNanos = secondsToNanos(if (srtt > 0.0) srtt else cfg.initialRTTSeconds)
+        val rttN = rttNanos()
+        val renew = maxOf(freeConnWindow() / WINDOW_STEP, 1L)
         val ss = allStreamsSnapshot()
         var consumedSum = 0L
         val resets = ArrayList<Pair<TsubasaStream, Int>>()
@@ -2267,12 +2239,15 @@ class StreamConn(val cfg: StreamConfig) {
                 if (!this.resetSent && !this.resetRecv) {
                     backlog += (this.finOffLocked() - this.sendNext)
                 }
-                this.readerPaceLocked(nowNanos, rttNanos)
+                this.readerPaceLocked(nowNanos, rttN)
+                this.step = renew
                 val limit = this.recvLimitLocked()
                 if (!this.finRecv && !this.resetRecv && !this.resetSent &&
-                    uGE(limit, this.recvMax + this.windowLocked() / WINDOW_STEP)
+                    (uGE(limit, this.recvMax + this.windowLocked() / WINDOW_STEP) ||
+                        uGE(this.consumed, this.said + this.step))
                 ) {
-                    this.recvMax = limit
+                    this.recvMax = uMax(this.recvMax, limit)
+                    this.said = this.consumed
                     ctrl.addLast(CtrlFrame(StreamFrameType.MAX_DATA, id = this.id, max = this.recvMax))
                 }
             }
@@ -2286,8 +2261,9 @@ class StreamConn(val cfg: StreamConfig) {
             }
         }
         connConsumed = connConsumedBase + consumedSum
-        if (uGE(connConsumed + cfg.connWindow, connRecvMax + cfg.connWindow / WINDOW_STEP)) {
-            connRecvMax = connConsumed + cfg.connWindow
+        val next = connConsumed + cfg.connWindow
+        if (uGE(next, connRecvMax + maxOf(freeConnWindow() / WINDOW_STEP, 1L))) {
+            connRecvMax = next
             ctrl.addLast(CtrlFrame(StreamFrameType.MAX_DATA, id = 0L, max = connRecvMax))
         }
     }
@@ -2298,25 +2274,20 @@ class StreamConn(val cfg: StreamConfig) {
         queueAckFrequency()
         try {
             stripesReview(now)
-            if (backlog == 0L && inflight > 0) {
+            if (backlog == 0L && listed > 0) {
                 quiet(now, held = false)
             }
-            if (inflight == 0 && backlog > 0L && uLE(backlog, MAX_SHORT_BURST.toLong()) && burstLeft <= 0) {
-                val rtt = if (srtt > 0.0) srtt else cfg.initialRTTSeconds
+            if (listed == 0 && backlog > 0L && uLE(backlog, MAX_SHORT_BURST.toLong()) && burstLeft <= 0) {
+                val rttSec = rttNanos() * 1e-9
                 burstLeft = backlog.toInt()
-                burstRate = backlog.toDouble() / maxOf(0.001, rtt / 4.0)
+                burstRate = backlog.toDouble() / maxOf(0.001, rttSec / 4.0)
             }
             val mp0 = maxOf(0, cfg.maxPacket())
-            val waiting = backlog + supply.size.toLong() * mp0.toLong()
-            val bdp = cc.bdp()
-            if ((cc.bandwidth > 0.0 && uLT(inflight.toLong() + waiting, bdp.toLong())) ||
-                (cc.bandwidth == 0.0 && uLT(waiting, mp0.toLong()) && inflight < cc.cwnd())
-            ) {
-                val cand = delivered + inflight.toLong() + waiting + 1L
-                appLimitedUntil = uMax(appLimitedUntil, cand)
-            }
+            val waiting = minOf(backlog + supply.size.toLong() * mp0.toLong(), 1L shl 30).toInt()
+            limited = path.offer(waiting, now)
 
             for (iter in 0 until 1024) {
+                reporting()
                 val mp = cfg.maxPacket()
                 if (mp < MIN_PACKET_BYTES) return
                 val probe = probesDue > 0
@@ -2329,13 +2300,16 @@ class StreamConn(val cfg: StreamConfig) {
                         quiet(now, held = false)
                     } else if (!cwndOK) {
                         quiet(now, held = true)
+                    } else if (heldAtNanos == null) {
+                        heldAtNanos = now
                     }
                     return
                 }
                 val (sent, eliciting) = sendPacket(now, mp, withData = true)
                 if (!sent) {
                     if (cwndOK && !hasUnsent()) {
-                        appLimitedUntil = delivered + inflight.toLong() + 1L
+                        path.dry()
+                        limited = true
                         quiet(now, held = false)
                     }
                     return
@@ -2345,6 +2319,11 @@ class StreamConn(val cfg: StreamConfig) {
                 }
                 if (!eliciting) {
                     return
+                }
+                val ha = heldAtNanos
+                if (ha != null) {
+                    path.gap(now - ha)
+                    heldAtNanos = null
                 }
                 now = System.nanoTime()
             }
@@ -2385,7 +2364,6 @@ class StreamConn(val cfg: StreamConfig) {
         if ((ackNow || (ackDueNanos != null && allowData)) && arr.hasArrivals) {
             val ackBuf = StreamByteBuf(128)
             appendTallyReport(ackBuf, nowNanos)
-            appendSeenReport(ackBuf)
             val ackBytes = ackBuf.toByteArray()
             val n = before(ackBytes.size)
             val symLen = repPair?.coded?.size ?: 0
@@ -2402,22 +2380,6 @@ class StreamConn(val cfg: StreamConfig) {
             } else {
                 reports = ackBytes
                 hasAck = true
-            }
-        }
-
-        var saw = hasAck
-        val nSeen = before(StreamWireConstants.SEEN_ROOM)
-        val symLen = repPair?.coded?.size ?: 0
-        if (!hasAck &&
-            (seenSaid >= StreamWireConstants.SEEN_EVERY || !seenOnce) &&
-            (rep == null || nSeen + StreamWireConstants.REPAIR_HEADER + symLen <= maxPacket) &&
-            (need == 0 || nSeen + need <= maxPacket - StreamWireConstants.MEMBER_ROOM)
-        ) {
-            val seenBuf = StreamByteBuf(16)
-            appendSeenReport(seenBuf)
-            if (seenBuf.size > 0) {
-                reports = seenBuf.toByteArray()
-                saw = true
             }
         }
 
@@ -2462,28 +2424,10 @@ class StreamConn(val cfg: StreamConfig) {
             elicitedNoAck = 0
             reportsSent(nowNanos)
         }
-        if (saw) {
-            seenSaid = 0
-            seenOnce = true
-        }
         if (frames.isEmpty()) {
-            // Reports alone: unnumbered, rollback `pn`!
             pn -= 1L
-            emit(b.sliceUntil(ownOffset))
+            emit(b.sliceUntil(ownOffset), filler = true)
             return true to false
-        }
-
-        val pktData = b.toByteArray()
-        val ownBytes = if (isMember) {
-            if (ownOffset == 0) pktData else b.sliceFrom(ownOffset)
-        } else EMPTY_BYTES
-        emit(pktData)
-
-        pingDue = false
-        lastSendAtNanos = nowNanos
-        if (inflight == 0) {
-            firstSentAtNanos = nowNanos
-            deliveredAtNanos = nowNanos
         }
 
         var carries = rep != null
@@ -2496,18 +2440,21 @@ class StreamConn(val cfg: StreamConfig) {
                 }
             }
         }
-        val limited = appLimitedUntil > 0L || !carries || cc.mode == StreamBBR.Mode.PROBE_RTT
+
+        val pktData = b.toByteArray()
+        val ownBytes = if (isMember) {
+            if (ownOffset == 0) pktData else b.sliceFrom(ownOffset)
+        } else EMPTY_BYTES
+        emit(pktData, filler = !carries)
+
+        pingDue = false
+        lastSendAtNanos = nowNanos
+
         val sp = SentPacket(
             pn = curPN,
             atNanos = nowNanos,
             size = pktData.size,
             frames = frames,
-            delivered = delivered,
-            deliveredAtNanos = deliveredAtNanos,
-            firstSentAtNanos = firstSentAtNanos,
-            appLimited = limited,
-            phase = cc.phase(limited),
-            cycle = cc.cycleID(limited),
             mark = mark
         )
         if (rep != null) {
@@ -2523,11 +2470,11 @@ class StreamConn(val cfg: StreamConfig) {
 
         unacked.add(sp)
         listed += pktData.size
-        inflight += pktData.size
+        val wireSize = pktData.size + cfg.overhead
+        pvInFlight += wireSize
         lastElicitingNanos = nowNanos
 
-        val rtt = if (srtt > 0.0) srtt else cfg.initialRTTSeconds
-        var rate = cc.pacingRate(rtt)
+        var rate = pv.pacing
         if (burstLeft > 0) {
             rate = maxOf(rate, burstRate)
             burstLeft -= pktData.size
@@ -2535,7 +2482,7 @@ class StreamConn(val cfg: StreamConfig) {
             rate = maxOf(rate, rep.burstRate)
         }
         if (rate > 0.0) {
-            val gapNanos = secondsToNanos(pktData.size.toDouble() / rate)
+            val gapNanos = secondsToNanos(wireSize.toDouble() / rate)
             val floor = nowNanos - 2_000_000L
             if ((nextSendNanos - floor) < 0L) {
                 nextSendNanos = floor
@@ -2545,14 +2492,17 @@ class StreamConn(val cfg: StreamConfig) {
         return true to true
     }
 
-    private fun emit(pkt: ByteArray) {
+    private fun emit(pkt: ByteArray, filler: Boolean) {
         sentBytesTotal += pkt.size.toLong()
         sentPacketsTotal += 1L
-        if (cfg.sendBatch != null) {
+        if (cfg.sendBatchWithFiller != null || cfg.sendBatch != null) {
             outq.add(pkt)
+            outFiller.add(filler)
             if (outq.size >= MAX_BATCH) {
                 flushOutq()
             }
+        } else if (cfg.sendWithFiller != null) {
+            cfg.sendWithFiller.invoke(pkt, filler)
         } else {
             cfg.send(pkt)
         }
@@ -2560,15 +2510,25 @@ class StreamConn(val cfg: StreamConfig) {
 
     private fun flushOutq() {
         if (outq.isEmpty()) return
-        val batcher = cfg.sendBatch
-        if (batcher != null) {
-            batcher(ArrayList(outq))
-        } else {
-            for (i in outq.indices) {
-                cfg.send(outq[i])
+        val batchWithFiller = cfg.sendBatchWithFiller
+        val batchPlain = cfg.sendBatch
+        when {
+            batchWithFiller != null -> {
+                val fillers = BooleanArray(outFiller.size) { outFiller[it] }
+                batchWithFiller(ArrayList(outq), fillers)
+            }
+            batchPlain != null -> {
+                batchPlain(ArrayList(outq))
+            }
+            cfg.sendWithFiller != null -> {
+                for (i in outq.indices) cfg.sendWithFiller.invoke(outq[i], outFiller[i])
+            }
+            else -> {
+                for (i in outq.indices) cfg.send(outq[i])
             }
         }
         outq.clear()
+        outFiller.clear()
     }
 
     private fun wakeWriters() {
@@ -2688,15 +2648,7 @@ class StreamConn(val cfg: StreamConfig) {
                 if (room <= 0) return@withLock
 
                 val fo = this.finOffLocked()
-                var end = fo
-                var limit = this.peerMax
-                if (uGT(connPeerMax, connSent)) {
-                    val cl = this.sendNext + (connPeerMax - connSent)
-                    if (uLT(cl, limit)) limit = cl
-                } else {
-                    limit = this.sendNext
-                }
-                if (uGT(end, limit)) end = limit
+                val end = uMin(fo, this.sendLimitLocked(creditLeft()))
 
                 val off: Long
                 val n: Long
@@ -2783,7 +2735,6 @@ class StreamConn(val cfg: StreamConfig) {
         }
     }
 
-    /** Takes what arrives for a forgotten stream as read so the peer gets the connection window back (`conn.go:1719`). */
     internal fun lateData(id: Long, end: Long) {
         sharedLock.withLock {
             val g = forgotten[id]
@@ -2798,33 +2749,33 @@ class StreamConn(val cfg: StreamConfig) {
 
     private fun publish(nowNanos: Long) {
         lossPermille.set((loss.share * 1000.0).toInt())
-        if (inflight > 0 && lastPublishNanos != 0L && (nowNanos - lastPublishNanos) < PUBLISH_INTERVAL_NANOS) {
+        if (listed > 0 && lastPublishNanos != 0L && (nowNanos - lastPublishNanos) < PUBLISH_INTERVAL_NANOS) {
             return
         }
         lastPublishNanos = nowNanos
+        val v = pv
         val base = StreamStats(
-            srttMs = srtt * 1000.0,
-            minRttMs = minRTT * 1000.0,
-            bandwidthBps = cc.bandwidth,
-            cwnd = cc.cwnd(),
-            inflight = inflight,
+            srttMs = v.srttSeconds * 1000.0,
+            minRttMs = v.minRttSeconds * 1000.0,
+            bandwidthBps = v.bandwidth,
+            cwnd = v.window,
+            inflight = v.inFlight,
             streams = 0,
             tailRepairs = repairsSent,
             tailRebuilt = rebuiltCount,
             lost = lostCount,
             ptos = ptoTotal,
-            lossRate = if (cc.fateRuns > 0) cc.lossDown else -1.0,
+            lossRate = if (v.lossKnown) v.lossBelow else -1.0,
             packetLoss = loss.share,
-            spurious = spurious,
             stripes = stripesClosed,
             stripePackets = stripePackets,
             repairedStripes = repairedCount,
             repairsIn = repairsIn,
             repairsLate = repairsLate,
             repairsOver = repairsOver,
-            kneeBps = cc.knee,
-            mode = cc.mode.wireName,
-            filled = cc.filled
+            kneeBps = v.knee,
+            mode = v.mode,
+            filled = v.filled
         )
         sharedLock.withLock {
             publishedStats = base.copy(streams = streams.size)

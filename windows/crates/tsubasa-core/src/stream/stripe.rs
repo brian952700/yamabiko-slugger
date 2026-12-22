@@ -1,6 +1,7 @@
 use crate::fec::FECBlock;
+pub use crate::stream::bbr::binom_row;
+use crate::stream::bbr::{too_few, too_many};
 use std::collections::VecDeque;
-use std::sync::OnceLock;
 use std::time::Duration;
 
 // MARK: - Stripe Constants (100% aligned with `internal/stream/stripe.go`)
@@ -18,6 +19,7 @@ pub const MAX_LOSS: f64 = 0.8;
 pub const REPAIR_HEADER: usize = 1 + 10 + 2 + 2 + 4 + 3; // 22 bytes max
 pub const MEMBER_ROOM: usize = 1 + 2 + 3; // 6 bytes max
 pub const REPORT_REPEAT: usize = 3;
+pub const REPORT_MOST: usize = 16;
 pub const MARK_DELAY: Duration = Duration::from_secs(1);
 pub const MAX_RECV_SPAN: u64 = 1 << 18;
 pub const MAX_RECV_SETS: usize = 1 << 12;
@@ -26,10 +28,7 @@ pub const LOSS_SPAN: usize = 512;
 pub const LOSS_RECENT: usize = 64;
 pub const LOSS_HINT: usize = 64;
 
-pub const SEEN_EVERY: usize = 16;
-pub const SEEN_ROOM: usize = 5;
-
-// MARK: - Adaptive Loss Estimator with 64-Packet 3-Sigma Regime-Shift Reset (`lossShare`)
+// MARK: - Adaptive Loss Estimator with Exact Binomial Regime-Shift Reset (`lossShare`)
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct LossShare {
@@ -66,21 +65,20 @@ impl LossShare {
         if self.filled < LOSS_RECENT {
             return;
         }
-        let late = (self.recent.count_ones() as f64) / (LOSS_RECENT as f64);
+        let k = self.recent.count_ones() as usize;
         if self.settle > 0 {
             self.settle -= 1;
             if self.settle == 0 {
-                self.share = late;
+                self.share = (k as f64) / (LOSS_RECENT as f64);
                 self.seen = LOSS_RECENT;
             }
             return;
         }
         if self.seen > LOSS_RECENT {
-            let min_p = 1.0 / (LOSS_RECENT as f64);
+            let min_p = 1.0 / (LOSS_SPAN as f64);
             let p = self.share.clamp(min_p, 1.0 - min_p);
-            let d = late - self.share;
-            if d * d > 9.0 * p * (1.0 - p) / (LOSS_RECENT as f64) {
-                self.share = late;
+            if too_few(LOSS_RECENT, k, p) || too_many(LOSS_RECENT, k, p) {
+                self.share = (k as f64) / (LOSS_RECENT as f64);
                 self.seen = LOSS_RECENT;
                 self.settle = LOSS_RECENT;
             }
@@ -103,62 +101,7 @@ impl LossShare {
     }
 }
 
-// MARK: - Binomial Tail Coverage (`covered` & Mode-Centered `binom_row`)
-
-const LN_FACT_MAX: usize = 2048;
-
-fn ln_fact(x: usize) -> f64 {
-    static TABLE: OnceLock<Box<[f64; LN_FACT_MAX + 1]>> = OnceLock::new();
-    let tbl = TABLE.get_or_init(|| {
-        let mut arr = Box::new([0.0f64; LN_FACT_MAX + 1]);
-        let mut acc = 0.0f64;
-        for k in 1..=LN_FACT_MAX {
-            acc += (k as f64).ln();
-            arr[k] = acc;
-        }
-        arr
-    });
-    if x <= LN_FACT_MAX {
-        tbl[x]
-    } else {
-        // Stirling expansion with 1/(12n) - 1/(360n^3) correction for x > 2048.
-        let xf = (x + 1) as f64;
-        (xf - 0.5) * xf.ln() - xf + 0.5 * (2.0 * std::f64::consts::PI).ln() + 1.0 / (12.0 * xf)
-            - 1.0 / (360.0 * xf * xf * xf)
-    }
-}
-
-pub fn binom_row(n: usize, q: f64) -> Vec<f64> {
-    let mut row = vec![0.0; n + 1];
-    if n == 0 {
-        row[0] = 1.0;
-        return row;
-    }
-    if q <= 0.0 {
-        row[0] = 1.0;
-        return row;
-    }
-    if q >= 1.0 {
-        row[n] = 1.0;
-        return row;
-    }
-    let mut mode = (((n + 1) as f64) * q) as usize;
-    if mode > n {
-        mode = n;
-    }
-    let log_p = ln_fact(n) - ln_fact(mode) - ln_fact(n - mode)
-        + (mode as f64) * q.ln()
-        + ((n - mode) as f64) * (-q).ln_1p();
-    row[mode] = log_p.exp();
-    let odds = q / (1.0 - q);
-    for i in mode..n {
-        row[i + 1] = row[i] * ((n - i) as f64) / ((i + 1) as f64) * odds;
-    }
-    for i in (1..=mode).rev() {
-        row[i - 1] = row[i] * (i as f64) / ((n - i + 1) as f64) / odds;
-    }
-    row
-}
+// MARK: - Binomial Tail Coverage (`covered`)
 
 pub fn covered(p: f64, need: isize, srcs: usize, reps: usize) -> f64 {
     if need <= 0 && srcs == 0 {

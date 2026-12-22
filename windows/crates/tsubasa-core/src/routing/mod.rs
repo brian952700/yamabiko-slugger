@@ -1,7 +1,9 @@
 pub mod dns_interceptor;
+pub mod refuse6;
 pub mod split_rule_data;
 
 pub use dns_interceptor::PacketDNSInterceptor;
+pub use refuse6::Refuser6;
 
 use base64::Engine as _;
 use parking_lot::RwLock;

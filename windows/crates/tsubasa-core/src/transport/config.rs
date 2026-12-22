@@ -333,6 +333,8 @@ pub enum TsubasaEngineError {
     SocketFailed(String),
     #[error("握手超时，服务器无响应")]
     HandshakeTimeout,
+    #[error("协议版本不匹配（客户端需 Wire v2，服务端支持 v{peer_min}..=v{peer_max}，请升级服务端至 310.29+）")]
+    UnsupportedVersion { peer_min: u8, peer_max: u8 },
     #[error("握手失败: {0}")]
     HandshakeFailed(String),
     #[error("连接已取消")]

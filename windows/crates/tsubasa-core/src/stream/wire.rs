@@ -2,11 +2,11 @@ use crate::stream::stripe::{MEMBER_ROOM, REPAIR_HEADER, STRIPE_MAX};
 use crate::stream::tally::{HeldStripe, Tally, MAX_STRIPES_NAMED};
 use std::collections::VecDeque;
 
-// MARK: - rc.3 Stream Wire Framing (`tsubasa/internal/stream/wire.go`)
+// MARK: - Wire v2 Stream Framing (`tsubasa/internal/stream/wire.go`)
 //
 // Packet layout:
 //   packet = [ 0x00 | n uv | report[n] ] [ pn uv | below uv | frame... ]
-//   report = TALLY (0x0D) | SEEN (0x0C) | GONE (0x0F)
+//   report = TALLY (0x0D) | GONE (0x0F)
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -20,7 +20,6 @@ pub enum StreamFrameType {
     AckFreq = 0x09,
     Datagram = 0x0A,
     Member = 0x0B,
-    Seen = 0x0C,
     Tally = 0x0D,
     Windows = 0x0E,
     Gone = 0x0F,
@@ -39,7 +38,6 @@ impl StreamFrameType {
             0x09 => Some(Self::AckFreq),
             0x0A => Some(Self::Datagram),
             0x0B => Some(Self::Member),
-            0x0C => Some(Self::Seen),
             0x0D => Some(Self::Tally),
             0x0E => Some(Self::Windows),
             0x0F => Some(Self::Gone),
@@ -49,7 +47,7 @@ impl StreamFrameType {
 
     #[inline]
     pub fn is_report(self) -> bool {
-        matches!(self, Self::Tally | Self::Seen | Self::Gone)
+        matches!(self, Self::Tally | Self::Gone)
     }
 }
 
@@ -188,12 +186,6 @@ impl StreamWireCodec {
         Self::append_uvarint(out, off);
     }
 
-    pub fn append_seen(out: &mut Vec<u8>, lost: u64, of: u64) {
-        out.push(StreamFrameType::Seen as u8);
-        Self::append_uvarint(out, lost);
-        Self::append_uvarint(out, of);
-    }
-
     pub fn append_repair(
         out: &mut Vec<u8>,
         first: u64,
@@ -211,15 +203,12 @@ impl StreamWireCodec {
         out.extend_from_slice(coded);
     }
 
+    /// Wire v2 shrunk `fTally` (`0x0D`): 3 leading uvarints (`largest`, `largest+1-settled`, `largest+1-next`) + `(2n+more)` + `n` stripes.
     pub fn append_tally(out: &mut Vec<u8>, t: &Tally) {
         out.push(StreamFrameType::Tally as u8);
         Self::append_uvarint(out, t.largest);
-        Self::append_uvarint(out, t.delay);
         Self::append_uvarint(out, t.largest + 1 - t.settled);
         Self::append_uvarint(out, t.largest + 1 - t.next);
-        Self::append_uvarint(out, t.missing);
-        Self::append_uvarint(out, t.bytes);
-        Self::append_uvarint(out, t.ahead);
         let mut n = (t.stripes.len() as u64) << 1;
         if t.more {
             n |= 1;
@@ -342,13 +331,6 @@ fn parse_frames(buf: &[u8], out: &mut Vec<StreamWireFrame>, reports: bool) -> Op
             StreamFrameType::Tally => {
                 f.tally = Some(read_tally(buf, &mut idx)?);
             }
-            StreamFrameType::Seen => {
-                f.off = read_uvarint(buf, &mut idx)?;
-                f.max = read_uvarint(buf, &mut idx)?;
-                if f.off > f.max {
-                    return None;
-                }
-            }
             StreamFrameType::AckFreq => {
                 f.id = read_uvarint(buf, &mut idx)?;
                 f.max = read_uvarint(buf, &mut idx)?;
@@ -380,12 +362,8 @@ fn parse_frames(buf: &[u8], out: &mut Vec<StreamWireFrame>, reports: bool) -> Op
 
 fn read_tally(buf: &[u8], idx: &mut usize) -> Option<Tally> {
     let largest = read_uvarint(buf, idx)?;
-    let delay = read_uvarint(buf, idx)?;
     let settled_off = read_uvarint(buf, idx)?;
     let next_off = read_uvarint(buf, idx)?;
-    let missing = read_uvarint(buf, idx)?;
-    let bytes = read_uvarint(buf, idx)?;
-    let ahead = read_uvarint(buf, idx)?;
     let n = read_uvarint(buf, idx)?;
     let largest_plus_one = largest.checked_add(1)?;
     if settled_off > largest_plus_one
@@ -441,12 +419,8 @@ fn read_tally(buf: &[u8], idx: &mut usize) -> Option<Tally> {
     }
     Some(Tally {
         largest,
-        delay,
         settled,
         next,
-        missing,
-        bytes,
-        ahead,
         stripes,
         more,
     })
@@ -660,15 +634,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rc3_packet_split_reports_and_numbered_body() {
+    fn wire_v2_packet_split_shrunk_tally_and_no_fseen() {
+        // Legacy fSeen (0x0C) must be rejected as unknown.
+        assert_eq!(StreamFrameType::from_u8(0x0C), None);
+        let mut legacy_seen = Vec::new();
+        StreamWireCodec::report_part(&mut legacy_seen, &[0x0C, 0x01, 0x02]);
+        assert!(StreamWireCodec::parse_packet(&legacy_seen).is_none());
+
         let tally = Tally {
             largest: 300,
-            delay: 1450,
             settled: 295,
             next: 240,
-            missing: 4,
-            bytes: 350_000,
-            ahead: 6_000,
             stripes: vec![
                 HeldStripe {
                     first: 193,
@@ -688,7 +664,6 @@ mod tests {
 
         let mut reports = Vec::new();
         StreamWireCodec::append_tally(&mut reports, &tally);
-        StreamWireCodec::append_seen(&mut reports, 12, 128);
 
         // 1. Report-only packet
         let mut rep_only = Vec::new();
@@ -697,21 +672,18 @@ mod tests {
         let (pn, below, frames) = StreamWireCodec::parse_packet(&rep_only).expect("parse report");
         assert_eq!(pn, 0);
         assert_eq!(below, 0);
-        assert_eq!(frames.len(), 2);
+        assert_eq!(frames.len(), 1);
         assert_eq!(frames[0].tally.as_ref(), Some(&tally));
-        assert_eq!(frames[1].frame_type, StreamFrameType::Seen);
-        assert_eq!(frames[1].off, 12);
-        assert_eq!(frames[1].max, 128);
 
         // 2. Combined report + numbered stripe member packet
         let mut pkt = Vec::new();
         StreamWireCodec::report_part(&mut pkt, &reports);
         let own_start = pkt.len();
-        StreamWireCodec::append_uvarint(&mut pkt, 42); // pn
-        StreamWireCodec::append_uvarint(&mut pkt, 10); // below (watermark = 32)
+        StreamWireCodec::append_uvarint(&mut pkt, 42);
+        StreamWireCodec::append_uvarint(&mut pkt, 10);
         StreamWireCodec::append_windows(&mut pkt, 4 << 20, 16 << 20);
         StreamWireCodec::append_open(&mut pkt, 1, "example.com:443");
-        StreamWireCodec::append_stream(&mut pkt, 1, 0, b"hello rc.3", true);
+        StreamWireCodec::append_stream(&mut pkt, 1, 0, b"hello v2", true);
         StreamWireCodec::append_member(&mut pkt, 10, 10);
 
         let own = StreamWireCodec::own_part(&pkt).expect("own_part");
@@ -720,16 +692,13 @@ mod tests {
         let (pn2, below2, frames2) = StreamWireCodec::parse_packet(&pkt).expect("parse combined");
         assert_eq!(pn2, 42);
         assert_eq!(below2, 10);
-        assert_eq!(frames2.len(), 6);
-        assert_eq!(frames2[2].frame_type, StreamFrameType::Windows);
-        assert_eq!(frames2[2].id, 4 << 20);
-        assert_eq!(frames2[2].max, 16 << 20);
-        assert_eq!(frames2[3].addr, "example.com:443");
-        assert_eq!(frames2[4].data, b"hello rc.3");
-        assert!(frames2[4].fin);
-        assert_eq!(frames2[5].frame_type, StreamFrameType::Member);
+        assert_eq!(frames2.len(), 5);
+        assert_eq!(frames2[1].frame_type, StreamFrameType::Windows);
+        assert_eq!(frames2[2].addr, "example.com:443");
+        assert_eq!(frames2[3].data, b"hello v2");
+        assert!(frames2[3].fin);
+        assert_eq!(frames2[4].frame_type, StreamFrameType::Member);
 
-        // Rebuilt ownPart parses identically without reports
         let (pn3, below3, frames3) = StreamWireCodec::parse_packet(own).expect("parse own");
         assert_eq!(pn3, 42);
         assert_eq!(below3, 10);

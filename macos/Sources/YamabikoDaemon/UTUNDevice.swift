@@ -30,6 +30,7 @@ final class UTUNDevice: @unchecked Sendable {
 
     private let readSource: DispatchSourceRead
     private let queue: DispatchQueue
+    private let refuser6 = Refuser6()
 
     private struct RouteState {
         var closed: Bool = false
@@ -141,6 +142,7 @@ final class UTUNDevice: @unchecked Sendable {
             var bytes = [UInt8](repeating: 0, count: 4096)
         }
         let readBufBox = ReadBufferBox()
+        let refuser = self.refuser6
         src.setEventHandler {
             autoreleasepool {
                 var batch: [Data] = []
@@ -150,12 +152,32 @@ final class UTUNDevice: @unchecked Sendable {
                         Darwin.read(sock, raw.baseAddress, raw.count)
                     }
                     if n <= 4 { break }
-                    // Check 4-byte BE protocol family == AF_INET (2)
-                    if readBufBox.bytes[0] == 0 && readBufBox.bytes[1] == 0 && readBufBox.bytes[2] == 0 && readBufBox.bytes[3] == UInt8(AF_INET) {
+                    guard readBufBox.bytes[0] == 0 && readBufBox.bytes[1] == 0 && readBufBox.bytes[2] == 0 else {
+                        continue
+                    }
+                    let fam = readBufBox.bytes[3]
+                    if fam == UInt8(AF_INET) {
                         let pkt = readBufBox.bytes.withUnsafeBytes { raw in
                             Data(bytes: raw.baseAddress!.advanced(by: 4), count: n - 4)
                         }
                         batch.append(pkt)
+                    } else if fam == UInt8(AF_INET6) {
+                        let pkt = readBufBox.bytes.withUnsafeBytes { raw in
+                            Data(bytes: raw.baseAddress!.advanced(by: 4), count: n - 4)
+                        }
+                        if let reply = refuser.refuse(pkt) {
+                            var hdr6: [UInt8] = [0, 0, 0, UInt8(AF_INET6)]
+                            reply.withUnsafeBytes { raw in
+                                guard let base = raw.baseAddress else { return }
+                                hdr6.withUnsafeMutableBytes { hdrRaw in
+                                    var iov = [
+                                        iovec(iov_base: hdrRaw.baseAddress, iov_len: 4),
+                                        iovec(iov_base: UnsafeMutableRawPointer(mutating: base), iov_len: reply.count),
+                                    ]
+                                    _ = Darwin.writev(sock, &iov, 2)
+                                }
+                            }
+                        }
                     }
                 }
                 if !batch.isEmpty {
@@ -256,6 +278,11 @@ final class UTUNDevice: @unchecked Sendable {
             _ = Self.runCmd("/sbin/route", ["-n", "change", "-net", "\(tunNetwork)/\(prefixLen)", "-interface", name])
             _ = Self.runCmd("/sbin/route", ["-n", "add", "-net", "0.0.0.0/1", "-interface", name])
             _ = Self.runCmd("/sbin/route", ["-n", "add", "-net", "128.0.0.0/1", "-interface", name])
+            // Sink global IPv6 traffic into utunX so Refuser6 returns instant TCPv6 RST / ICMPv6 Unreachable
+            // and macOS Happy Eyeballs falls back to IPv4 in <1 ms instead of leaking or stalling on IPv6.
+            _ = Self.runCmd("/sbin/ifconfig", [name, "inet6", "fd00:10:9::2/64", "up"])
+            _ = Self.runCmd("/sbin/route", ["-n", "add", "-inet6", "::/1", "-interface", name])
+            _ = Self.runCmd("/sbin/route", ["-n", "add", "-inet6", "8000::/1", "-interface", name])
 
             // Update DNS on primary network service: virtual Smart-DNS in Rule Mode, remote DNS in Global Mode.
             let targetDNS = ruleMode
@@ -321,6 +348,8 @@ final class UTUNDevice: @unchecked Sendable {
         guard info.0 else { return }
         _ = Self.runCmd("/sbin/route", ["-n", "delete", "-net", "0.0.0.0/1", "-interface", name])
         _ = Self.runCmd("/sbin/route", ["-n", "delete", "-net", "128.0.0.0/1", "-interface", name])
+        _ = Self.runCmd("/sbin/route", ["-n", "delete", "-inet6", "::/1", "-interface", name])
+        _ = Self.runCmd("/sbin/route", ["-n", "delete", "-inet6", "8000::/1", "-interface", name])
         if let gw = info.1 {
             if !info.5.isEmpty {
                 Self.applyBulkRoutesViaPFRoute(cidrs: info.5, gatewayIP: gw, add: false)

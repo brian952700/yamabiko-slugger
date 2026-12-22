@@ -1,7 +1,10 @@
 package com.theslugger.tsubasa.transport
 
+import com.theslugger.tsubasa.crypto.TsubasaCryptoException
 import com.theslugger.tsubasa.crypto.TsubasaInitiator
 import com.theslugger.tsubasa.crypto.TsubasaSession
+import com.theslugger.tsubasa.link.LinkEvent
+import com.theslugger.tsubasa.link.TsubasaLink
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.DataInputStream
@@ -12,10 +15,10 @@ import java.net.InetSocketAddress
 import java.net.Socket
 import java.security.SecureRandom
 import java.security.cert.X509Certificate
-import java.util.concurrent.ScheduledExecutorService
-import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.ReentrantLock
 import javax.net.ssl.SNIHostName
 import javax.net.ssl.SSLContext
@@ -25,25 +28,51 @@ import javax.net.ssl.SSLSocketFactory
 import javax.net.ssl.TrustManager
 import javax.net.ssl.X509TrustManager
 import kotlin.concurrent.withLock
+import kotlin.random.Random
 
 /**
- * Length-delimited TCP / TLS stream transport matching Swift `TCPTLSStream` and
- * Go `tsubasa/streamconn`: `[uint16_be len][message bytes]`.
+ * Length-delimited TCP / TLS stream transport matching Go `tsubasa/relay/stream.go` (v310.29):
+ * - Wire framing `[uint16_be len][message bytes]`
+ * - Async `streamPulse` writer + timer threads (NEVER writes synchronously inside `readLoop()`)
+ * - Uses `link.setLossless(5s)` + `link.tell()` + `link.pathProbes()` + `link.ask()` + `link.isSilent()`
+ * - Tracks `connectedAtNanos` so sessions lasting >= 200ms reconnect immediately.
  */
 internal class TCPTLSStream private constructor(
     private val socket: Socket,
     private val out: OutputStream,
     private val inp: DataInputStream,
-    private val scheduler: ScheduledExecutorService,
+    val connectedAtNanos: Long,
     private val onMessage: (ByteArray) -> Unit,
     private val onDisconnect: (String) -> Unit
 ) {
     companion object {
-        private const val STREAM_BEAT_MS = 5000L
-        private const val STREAM_DEAD_SEC = 20.0
+        const val STREAM_BEAT_MS = 5_000L
+        const val STREAM_BEAT_NANOS = STREAM_BEAT_MS * 1_000_000L
+        const val RECONNECT_IMMEDIATE_THRESHOLD_NANOS = 200_000_000L // 200ms
+        private const val PATH_TICK_MS = 10L
+        private const val PATH_ACK_INTERVAL_MS = 250L
+        private const val JITTER_SPREAD = 0.20
         private const val HANDSHAKE_TIMEOUT_MS = 10_000
 
-        data class DialResult(val session: TsubasaSession, val stream: TCPTLSStream)
+        data class DialResult(
+            val session: TsubasaSession,
+            val stream: TCPTLSStream,
+            val rttNanos: Long
+        )
+
+        private fun jitteredNanos(baseNanos: Long): Long {
+            val factor = Random.nextDouble(1.0 - JITTER_SPREAD, 1.0 + JITTER_SPREAD)
+            return maxOf(10_000_000L, (baseNanos.toDouble() * factor).toLong())
+        }
+
+        private fun containsUnsupportedVersion(t: Throwable?): TsubasaCryptoException.UnsupportedVersion? {
+            var cur = t
+            while (cur != null) {
+                if (cur is TsubasaCryptoException.UnsupportedVersion) return cur
+                cur = cur.cause
+            }
+            return null
+        }
 
         fun dialAndHandshake(
             endpoint: ServerEndpoint,
@@ -51,7 +80,6 @@ internal class TCPTLSStream private constructor(
             sni: String,
             insecure: Boolean,
             protector: ((Socket) -> Boolean)?,
-            scheduler: ScheduledExecutorService,
             onMessage: (ByteArray) -> Unit,
             onDisconnect: (String) -> Unit
         ): DialResult {
@@ -64,12 +92,13 @@ internal class TCPTLSStream private constructor(
 
             val trimmedSNI = sni.trim()
             if (trimmedSNI.isNotEmpty()) {
-                return dialOnce(addr, endpoint.port, psk, useTLS = true, sni = trimmedSNI, insecure = insecure, protector = protector, scheduler = scheduler, onMessage = onMessage, onDisconnect = onDisconnect)
+                return dialOnce(addr, endpoint.port, psk, useTLS = true, sni = trimmedSNI, insecure = insecure, protector = protector, onMessage = onMessage, onDisconnect = onDisconnect)
             }
             return try {
-                dialOnce(addr, endpoint.port, psk, useTLS = true, sni = "", insecure = true, protector = protector, scheduler = scheduler, onMessage = onMessage, onDisconnect = onDisconnect)
+                dialOnce(addr, endpoint.port, psk, useTLS = true, sni = "", insecure = true, protector = protector, onMessage = onMessage, onDisconnect = onDisconnect)
             } catch (e: Exception) {
-                dialOnce(addr, endpoint.port, psk, useTLS = false, sni = "", insecure = false, protector = protector, scheduler = scheduler, onMessage = onMessage, onDisconnect = onDisconnect)
+                if (containsUnsupportedVersion(e) != null) throw e
+                dialOnce(addr, endpoint.port, psk, useTLS = false, sni = "", insecure = false, protector = protector, onMessage = onMessage, onDisconnect = onDisconnect)
             }
         }
 
@@ -81,7 +110,6 @@ internal class TCPTLSStream private constructor(
             sni: String,
             insecure: Boolean,
             protector: ((Socket) -> Boolean)?,
-            scheduler: ScheduledExecutorService,
             onMessage: (ByteArray) -> Unit,
             onDisconnect: (String) -> Unit
         ): DialResult {
@@ -125,14 +153,24 @@ internal class TCPTLSStream private constructor(
 
                 val initiator = TsubasaInitiator(psk, caps = 0L)
                 val hello = initiator.makeHello()
+                val hsSent = System.nanoTime()
                 writeFramed(out, hello)
 
                 val resp = readFramed(inp)
-                val session = initiator.finish(resp)
+                val session = try {
+                    initiator.finish(resp)
+                } catch (u: TsubasaCryptoException.UnsupportedVersion) {
+                    throw TsubasaEngineException(
+                        "协议版本不兼容：服务端支持 v${u.peerMin}..v${u.peerMax}，客户端需要 Wire v2（请同步更新服务端或客户端）",
+                        u
+                    )
+                }
+                val now = System.nanoTime()
+                val rttNanos = maxOf(1_000L, now - hsSent)
 
                 activeSock.soTimeout = 0
-                val stream = TCPTLSStream(activeSock, out, inp, scheduler, onMessage, onDisconnect)
-                return DialResult(session, stream)
+                val stream = TCPTLSStream(activeSock, out, inp, now, onMessage, onDisconnect)
+                return DialResult(session, stream, rttNanos)
             } catch (e: Exception) {
                 try { raw.close() } catch (_: Exception) {}
                 if (e is TsubasaEngineException) throw e
@@ -165,11 +203,19 @@ internal class TCPTLSStream private constructor(
     }
 
     private val writeLock = ReentrantLock()
-    private val stateLock = ReentrantLock()
     private val closed = AtomicBoolean(false)
-    private var lastRXNanos = System.nanoTime()
-    private var peerArmed = false
-    private var pulseFuture: ScheduledFuture<*>? = null
+    private val lastRXNanos = AtomicLong(connectedAtNanos)
+    private val pulseStarted = AtomicBoolean(false)
+
+    // Async pulse signaling + bounded outbound control queue (`relay/stream.go:80-171`).
+    private val pulseLock = ReentrantLock()
+    private val pulseCond = pulseLock.newCondition()
+    private var sayPending = false
+    private val pulseOutQueue = LinkedBlockingQueue<List<ByteArray>>(16)
+
+    @Volatile private var pulseLink: TsubasaLink? = null
+    private var pulseWriterThread: Thread? = null
+    private var pulseTimerThread: Thread? = null
 
     private val readerThread = Thread({ readLoop() }, "yamabiko-tcp-rx").apply {
         isDaemon = true
@@ -179,6 +225,8 @@ internal class TCPTLSStream private constructor(
     init {
         readerThread.start()
     }
+
+    val sessionAgeNanos: Long get() = maxOf(0L, System.nanoTime() - connectedAtNanos)
 
     private fun readLoop() {
         try {
@@ -193,28 +241,103 @@ internal class TCPTLSStream private constructor(
         }
     }
 
-    fun startPulse(makeKeepalive: () -> ByteArray) {
-        stateLock.withLock {
-            if (closed.get()) return
-            pulseFuture?.cancel(false)
-            pulseFuture = scheduler.scheduleAtFixedRate({
-                val silentDead = stateLock.withLock {
-                    if (closed.get()) false
-                    else peerArmed && (System.nanoTime() - lastRXNanos) * 1e-9 > STREAM_DEAD_SEC
+    /**
+     * Starts async `streamPulse` (matching Go `startStreamPulse` in `relay/stream.go:93-171`).
+     * Both writer and timer run on separate threads from `readLoop` so synchronous writes never
+     * occur inside `readLoop`, eliminating bidirectional full-buffer deadlocks.
+     */
+    fun startPulse(link: TsubasaLink, beatMs: Long = STREAM_BEAT_MS) {
+        if (!pulseStarted.compareAndSet(false, true) || closed.get()) return
+        pulseLink = link
+        val beatNanos = maxOf(100L, beatMs) * 1_000_000L
+
+        val writer = Thread({
+            try {
+                while (!closed.get()) {
+                    val batch = pulseOutQueue.poll(250, TimeUnit.MILLISECONDS) ?: continue
+                    for (w in batch) {
+                        if (closed.get()) return@Thread
+                        send(w)
+                    }
                 }
-                if (silentDead) {
-                    triggerDisconnect("stream silent > ${STREAM_DEAD_SEC.toInt()}s")
-                } else {
-                    send(makeKeepalive())
+            } catch (_: InterruptedException) {
+            }
+        }, "yamabiko-tcp-pulse-tx").apply {
+            isDaemon = true
+        }
+        pulseWriterThread = writer
+        writer.start()
+
+        val timer = Thread({
+            val began = connectedAtNanos
+            var keepNanos = jitteredNanos(beatNanos)
+            try {
+                while (!closed.get()) {
+                    val now = System.nanoTime()
+                    val sentRaw = link.sentAtNanos()
+                    val sentAt = if (sentRaw != 0L) sentRaw else began
+
+                    val ws = ArrayList<ByteArray>()
+                    ws.addAll(link.tell())
+                    ws.addAll(link.pathProbes(now))
+                    if (!link.isAsking && (now - sentAt) >= keepNanos) {
+                        keepNanos = jitteredNanos(beatNanos)
+                        ws.addAll(link.ask())
+                    }
+                    if (ws.isNotEmpty()) {
+                        // Non-blocking enqueue: a stuck TCP writer must never hide silence detection!
+                        pulseOutQueue.offer(ws)
+                    }
+                    if (link.isSilent(now)) {
+                        triggerDisconnect("stream silent: peer unanswered")
+                        return@Thread
+                    }
+
+                    val nextNanos = when {
+                        link.isAsking || link.isDue -> PATH_TICK_MS * 1_000_000L
+                        else -> {
+                            val rem = maxOf(PATH_TICK_MS * 1_000_000L, keepNanos - (now - sentAt))
+                            minOf(PATH_ACK_INTERVAL_MS * 1_000_000L, rem)
+                        }
+                    }
+
+                    pulseLock.withLock {
+                        if (closed.get()) return@Thread
+                        if (sayPending) {
+                            sayPending = false
+                        } else {
+                            pulseCond.awaitNanos(nextNanos)
+                            sayPending = false
+                        }
+                    }
                 }
-            }, STREAM_BEAT_MS, STREAM_BEAT_MS, TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+            }
+        }, "yamabiko-tcp-pulse").apply {
+            isDaemon = true
+        }
+        pulseTimerThread = timer
+        timer.start()
+    }
+
+    /**
+     * Called from `readLoop` after decoding a message (`relay/stream.go:188`).
+     * NEVER writes to the socket synchronously; only wakes async `streamPulse` when `EventAnswer` is present.
+     */
+    fun heard(events: List<LinkEvent>) {
+        lastRXNanos.set(System.nanoTime())
+        for (ev in events) {
+            if (ev is LinkEvent.Answer) {
+                signalPulse()
+                return
+            }
         }
     }
 
-    fun noteAuthenticated(sawKeepalive: Boolean) {
-        stateLock.withLock {
-            lastRXNanos = System.nanoTime()
-            if (sawKeepalive) peerArmed = true
+    fun signalPulse() {
+        pulseLock.withLock {
+            sayPending = true
+            pulseCond.signalAll()
         }
     }
 
@@ -232,20 +355,24 @@ internal class TCPTLSStream private constructor(
 
     fun close() {
         if (closed.compareAndSet(false, true)) {
-            stateLock.withLock {
-                pulseFuture?.cancel(false)
-                pulseFuture = null
-            }
+            stopPulseThreads()
             try { socket.close() } catch (_: Exception) {}
         }
     }
 
+    private fun stopPulseThreads() {
+        pulseLock.withLock {
+            sayPending = true
+            pulseCond.signalAll()
+        }
+        pulseTimerThread?.interrupt()
+        pulseWriterThread?.interrupt()
+        pulseOutQueue.clear()
+    }
+
     private fun triggerDisconnect(reason: String) {
         if (closed.compareAndSet(false, true)) {
-            stateLock.withLock {
-                pulseFuture?.cancel(false)
-                pulseFuture = null
-            }
+            stopPulseThreads()
             try { socket.close() } catch (_: Exception) {}
             onDisconnect(reason)
         }

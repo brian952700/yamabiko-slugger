@@ -1,6 +1,6 @@
 import Foundation
 
-// MARK: - Receiver Cumulative Account & Tally Reports (bit-exact with `tsubasa/internal/stream/tally.go` rc.3)
+// MARK: - Receiver Cumulative Account & Tally Reports (bit-exact with `tsubasa/internal/stream/tally.go` v310.29)
 
 enum StreamTallyConstants {
     static let arrivalSpan = 4096
@@ -15,29 +15,23 @@ struct StreamHeldStripe: Equatable, Sendable {
     var repairs: Int
 }
 
+/// Wire v2 slim `TALLY (0x0D)` frame: 3 leading uvarints (`largest`, `settledOff`, `nextOff`) + stripes.
 struct StreamTally: Equatable, Sendable {
     var largest: UInt64 = 0
-    var delay: UInt64 = 0   // microseconds since `largest` arrived
     var settled: UInt64 = 0 // below this packet number nothing more is waited for
     var next: UInt64 = 0    // every packet below `next` (from watermark up) is arrived or rebuilt
-    var missing: UInt64 = 0 // numbers below `settled` that never arrived
-    var bytes: UInt64 = 0   // cumulative bytes of all arrived numbered packets
-    var ahead: UInt64 = 0   // bytes of arrived packets at or above `settled`
     var stripes: [StreamHeldStripe] = []
     var more: Bool = false
 }
 
 enum StreamTallyCodec {
-    /// Writes a `TALLY (0x0D)` frame matching Go `appendTally` byte-for-byte.
+    /// Writes a v310.29 `TALLY (0x0D)` frame matching Go `appendTally` byte-for-byte:
+    /// `0x0D | largest uv | largest+1-settled uv | largest+1-next uv | 2n+more uv | n stripes`
     static func appendTally(_ out: inout [UInt8], _ t: StreamTally) {
         out.append(StreamFrameType.tally.rawValue)
         StreamWireCodec.appendUvarint(&out, t.largest)
-        StreamWireCodec.appendUvarint(&out, t.delay)
         StreamWireCodec.appendUvarint(&out, (t.largest &+ 1) &- t.settled)
         StreamWireCodec.appendUvarint(&out, (t.largest &+ 1) &- t.next)
-        StreamWireCodec.appendUvarint(&out, t.missing)
-        StreamWireCodec.appendUvarint(&out, t.bytes)
-        StreamWireCodec.appendUvarint(&out, t.ahead)
         var n = UInt64(t.stripes.count) << 1
         if t.more {
             n |= 1
@@ -60,16 +54,12 @@ enum StreamTallyCodec {
         }
     }
 
-    /// Reads a `TALLY (0x0D)` frame body (after the `0x0D` type byte) matching Go `readTally`.
+    /// Reads a v310.29 `TALLY (0x0D)` frame body (after the `0x0D` type byte) matching Go `readTally`.
     static func readTally(_ r: inout StreamWireReader) -> StreamTally? {
         var t = StreamTally()
         t.largest = r.readUv()
-        t.delay = r.readUv()
         let settledOff = r.readUv()
         let nextOff = r.readUv()
-        t.missing = r.readUv()
-        t.bytes = r.readUv()
-        t.ahead = r.readUv()
         let n = r.readUv()
         let stripeCount = n >> 1
         if r.failed
@@ -126,19 +116,20 @@ struct StreamTopMark {
     let at: ContinuousClock.Instant
 }
 
+/// Slimmed `[Bool]` arrival tracker matching `tsubasa/internal/stream/tally.go` v310.29.
 struct StreamArrivals {
     private(set) var top: UInt64 = 0
     private(set) var topAt: ContinuousClock.Instant? = nil
     private(set) var settled: UInt64 = 0
     var next: UInt64 = 0
 
-    private var sizes: [UInt16] = []
-    private var sizesHead: Int = 0
+    private var here: [Bool] = []
+    private var hereHead: Int = 0
     private(set) var open: Int = 0
 
-    private(set) var missing: UInt64 = 0
-    private(set) var bytes: UInt64 = 0
-    private(set) var ahead: UInt64 = 0
+    /// Numbers passed by the settled mark, and those that had not arrived (`back` sizing fallback).
+    private(set) var passed: UInt64 = 0
+    private(set) var gone: UInt64 = 0
 
     private var tops: [StreamTopMark] = []
     private var past: Int = 0
@@ -152,7 +143,7 @@ struct StreamArrivals {
         max(lateSec, lateWasSec)
     }
 
-    mutating func add(pn: UInt64, size: Int, now: ContinuousClock.Instant, fresh: Bool) {
+    mutating func add(pn: UInt64, now: ContinuousClock.Instant, fresh: Bool) {
         if settled == 0 {
             settled = 1
         }
@@ -161,24 +152,16 @@ struct StreamArrivals {
                 _ = settleTo(pn - UInt64(StreamTallyConstants.arrivalSpan))
             }
             let i = Int(pn - settled)
-            while (sizes.count - sizesHead) <= i {
-                sizes.append(0)
+            while (here.count - hereHead) <= i {
+                here.append(false)
                 open += 1
             }
-            if sizes[sizesHead + i] != 0 {
-                return // duplicate already recorded above settled
+            if here[hereHead + i] {
+                return
             }
-            let clamped = UInt16(min(max(size, 1), 65535))
-            sizes[sizesHead + i] = clamped
+            here[hereHead + i] = true
             open -= 1
-            ahead &+= UInt64(clamped)
-            bytes &+= UInt64(clamped)
-        } else if fresh {
-            bytes &+= UInt64(max(0, size))
-            if missing > 0 {
-                missing &-= 1
-            }
-        } else {
+        } else if !fresh {
             return
         }
 
@@ -204,7 +187,6 @@ struct StreamArrivals {
             return
         }
 
-        // Out-of-order arrival: binary search first topMark strictly above `pn`.
         var lo = 0
         var hi = tops.count
         while lo < hi {
@@ -244,31 +226,29 @@ struct StreamArrivals {
         }
         var lost = false
         let n = w - settled
-        let avail = UInt64(sizes.count - sizesHead)
+        passed &+= n
+        let avail = UInt64(here.count - hereHead)
         let take = Int(min(n, avail))
         for k in 0..<take {
-            let s = sizes[sizesHead + k]
-            if s != 0 {
-                ahead = ahead >= UInt64(s) ? (ahead - UInt64(s)) : 0
-            } else {
+            if !here[hereHead + k] {
                 open -= 1
-                missing &+= 1
+                gone &+= 1
                 lost = true
             }
         }
         if n > avail {
-            missing &+= (n - avail)
             lost = true
-            sizes.removeAll(keepingCapacity: true)
-            sizesHead = 0
+            gone &+= (n - avail)
+            here.removeAll(keepingCapacity: true)
+            hereHead = 0
         } else {
-            sizesHead += take
-            if sizesHead == sizes.count {
-                sizes.removeAll(keepingCapacity: true)
-                sizesHead = 0
-            } else if sizesHead >= 1024 && sizesHead >= sizes.count - sizesHead {
-                sizes.removeFirst(sizesHead)
-                sizesHead = 0
+            hereHead += take
+            if hereHead == here.count {
+                here.removeAll(keepingCapacity: true)
+                hereHead = 0
+            } else if hereHead >= 1024 && hereHead >= here.count - hereHead {
+                here.removeFirst(hereHead)
+                hereHead = 0
             }
         }
         settled = w
@@ -290,7 +270,4 @@ struct StreamFarState {
     var largest: UInt64 = 0
     var settled: UInt64 = 0
     var next: UInt64 = 0
-    var bytes: UInt64 = 0
-    var ahead: UInt64 = 0
-    var missing: UInt64 = 0
 }

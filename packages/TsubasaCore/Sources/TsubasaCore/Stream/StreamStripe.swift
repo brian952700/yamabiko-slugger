@@ -1,7 +1,7 @@
 import Darwin
 import Foundation
 
-// MARK: - Stripe Erasure Coding, LossShare & Receiver Store (`tsubasa/internal/stream/stripe.go` rc.3)
+// MARK: - Stripe Erasure Coding, LossShare & Receiver Store (`tsubasa/internal/stream/stripe.go` v310.29)
 
 enum StreamStripeConstants {
     static let stripeMin = 64
@@ -15,14 +15,14 @@ enum StreamStripeConstants {
     static let certain: Double = 0.999
     static let maxLoss: Double = 0.8
     static let reportRepeat = 3
+    static let reportMost = 16
     static let markDelaySec: Double = 1.0
-    static let seenEvery = 16
     static let lossSpan = 512
     static let lossRecent = 64
     static let lossHint = 64
 }
 
-// MARK: - Adaptive 512/64 Loss Share Estimator (with 3-Sigma Step-Change Reset)
+// MARK: - Adaptive 512/64 Loss Share Estimator (with Exact Binomial Step-Change Reset)
 
 struct StreamLossShare {
     var share: Double = 0
@@ -56,24 +56,26 @@ struct StreamLossShare {
         if filled < StreamStripeConstants.lossRecent {
             return
         }
-        let late = Double(recent.nonzeroBitCount) / Double(StreamStripeConstants.lossRecent)
+        let k = recent.nonzeroBitCount
         if settle > 0 {
             settle -= 1
             if settle == 0 {
-                share = late
+                share = Double(k) / Double(StreamStripeConstants.lossRecent)
                 seen = StreamStripeConstants.lossRecent
             }
             return
         }
-        if seen > StreamStripeConstants.lossRecent {
-            let minP = 1.0 / Double(StreamStripeConstants.lossRecent)
-            let p = min(max(share, minP), 1.0 - minP)
-            let d = late - share
-            if d * d > 9.0 * p * (1.0 - p) / Double(StreamStripeConstants.lossRecent) {
-                share = late
-                seen = StreamStripeConstants.lossRecent
-                settle = StreamStripeConstants.lossRecent
-            }
+        if seen <= StreamStripeConstants.lossRecent {
+            return
+        }
+        let edge = 1.0 / Double(StreamStripeConstants.lossSpan)
+        let p = min(max(share, edge), 1.0 - edge)
+        if CCChance.tooFew(n: StreamStripeConstants.lossRecent, k: k, q: p)
+            || CCChance.tooMany(n: StreamStripeConstants.lossRecent, k: k, q: p)
+        {
+            share = Double(k) / Double(StreamStripeConstants.lossRecent)
+            seen = StreamStripeConstants.lossRecent
+            settle = StreamStripeConstants.lossRecent
         }
     }
 
@@ -132,45 +134,18 @@ enum StreamStripeMath {
     }
 
     static func binomRow(n: Int, q: Double) -> [Double] {
-        var row = [Double](repeating: 0, count: n + 1)
-        if n == 0 {
-            row[0] = 1.0
-            return row
-        }
+        if n == 0 { return [1.0] }
         if q <= 0.0 {
+            var row = [Double](repeating: 0, count: n + 1)
             row[0] = 1.0
             return row
         }
         if q >= 1.0 {
+            var row = [Double](repeating: 0, count: n + 1)
             row[n] = 1.0
             return row
         }
-        var mode = Int(Double(n + 1) * q)
-        if mode > n {
-            mode = n
-        }
-        @inline(__always)
-        func lg(_ x: Int) -> Double {
-            var sign: Int32 = 0
-            return lgamma_r(Double(x) + 1.0, &sign)
-        }
-        row[mode] = exp(
-            lg(n) - lg(mode) - lg(n - mode)
-                + Double(mode) * log(q)
-                + Double(n - mode) * log1p(-q)
-        )
-        let odds = q / (1.0 - q)
-        if mode < n {
-            for i in mode..<n {
-                row[i + 1] = row[i] * Double(n - i) / Double(i + 1) * odds
-            }
-        }
-        if mode > 0 {
-            for i in stride(from: mode, through: 1, by: -1) {
-                row[i - 1] = row[i] * Double(i) / Double(n - i + 1) / odds
-            }
-        }
-        return row
+        return CCChance.binomRow(n: n, q: q)
     }
 }
 

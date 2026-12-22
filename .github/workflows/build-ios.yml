@@ -238,6 +238,7 @@ jobs:
           mkdir -p "$OUT_DIR"
 
           if [ "$SIGNED" = "true" ]; then
+            KEYCHAIN="$RUNNER_TEMP/ios-signing.keychain-db"
             xcodebuild archive \
               -project ios/Yamabiko.xcodeproj \
               -scheme Yamabiko \
@@ -252,6 +253,7 @@ jobs:
               CODE_SIGN_IDENTITY="$SIGN_ID" \
               APP_PROFILE_SPECIFIER="$APP_UUID" \
               EXT_PROFILE_SPECIFIER="$EXT_UUID" \
+              OTHER_CODE_SIGN_FLAGS="--keychain $KEYCHAIN" \
               | tee "$RUNNER_TEMP/archive.log" | tail -n 80
 
             EXPORT_METHOD="$DIST_MODE"

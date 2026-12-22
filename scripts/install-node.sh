@@ -1,36 +1,37 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Yamabiko / Tsubasa 自建节点一键部署脚本 (v300.04-yamabiko / 纯净原版 300.04 + 双栈 TLS)
+# Yamabiko / Tsubasa 自建节点一键部署脚本 (v310.29-yamabiko / 纯净原版 310.29 + Wire Protocol v2 + 双栈 TLS)
 #
 # 功能特性:
-#   - 严格基于上游 AFK-in-RL/tsubasa v300.04 正式版（含 AVX2 FEC 1.4-1.9x 加速、resume/bbr/link 内核修复与 a17fa40 测速防窗口耗尽修复），零改动协议栈核心，仅附加 QUIC/DTLS 混淆与 TCP/TLS 伪装兼容层
-#   - 开启 -streams (rc.3 条带流 BBR + Stripe-FEC + TALLY/SEEN)、-multi (多设备)、-fec (AVX2/GFNI/NEON HARQ)、-obfs (QUIC 混淆)
+#   - 严格基于上游 AFK-in-RL/tsubasa v310.29 正式版（Wire Protocol v2、随路 TLV 控制面、每路径统一 BBR/CarefulResume、暂停流防饿死、-conn-window 窗口限幅、-control 控制面），零改动协议栈核心，仅附加 QUIC/DTLS 混淆与 TCP/TLS 伪装兼容层
+#   - 开启 -streams (端到端流 BBR + Stripe-FEC + 精简 TALLY)、-multi (多设备)、-fec (AVX2/GFNI/NEON HARQ)、-obfs (QUIC 混淆)、-control (本地控制面)
 #   - 自动配置持久化 nftables IPv4/IPv6 双栈 UDP 端口跳跃 (默认 15000-15999 -> :15300)
 #   - 默认自动生成自签 ECDSA P-256 证书 (/etc/tsubasa/tls/server.{crt,key})，开箱即用 UDP + TCP/TLS 双栈回落 + HTTP 伪装
 #   - 可选 --domain 自动申请 Let's Encrypt 证书并开启续签自动重启，或 --cert/--key 复用已有证书
 #   - 自动放行本机已启用的 UFW / firewalld / iptables 的 UDP 与 TCP 端口
-#   - 自动适配低内存 VPS (编译降并发/临时 swap + 运行期 GOMEMLIMIT)
+#   - 自动适配低内存 VPS (编译降并发/临时 swap + 运行期 LZ4 zram + GOMEMLIMIT + -conn-window 16M)
 #   - 零破坏性共存：不降级已有高内核缓冲，不触碰 nginx/xray/sshd 等现有服务
 #   - 部署完毕自动验收并输出可直接导入全平台 Yamabiko 客户端的 tsubasa:// 链接
 #
 # 用法示例:
-#   bash yamabiko-node-install.sh                                  # 默认一键安装 (UDP + TCP/TLS 双栈 + 端口跳跃)
-#   bash yamabiko-node-install.sh --name 香港节点                   # 指定客户端显示备注名
-#   bash yamabiko-node-install.sh --domain vpn.example.com         # 使用 Let's Encrypt 证书开启 CA 认证 TCP/TLS 回落
-#   bash yamabiko-node-install.sh --port 25300 --hop 25000-25999   # 自定义端口与跳跃段
-#   bash yamabiko-node-install.sh --no-hop                         # 关闭端口跳跃
-#   bash yamabiko-node-install.sh --upgrade                        # 无损升级二进制 (保留密钥与配置)
-#   bash yamabiko-node-install.sh --show-link                      # 重新打印 tsubasa:// 分享链接
-#   bash yamabiko-node-install.sh --status                         # 查看运行状态、网卡与跳跃计数
-#   bash yamabiko-node-install.sh --uninstall                      # 完整卸载节点服务与配置
+#   bash yamabiko-node-install.sh                                     # 默认一键安装 (UDP + TCP/TLS 双栈 + 端口跳跃)
+#   bash yamabiko-node-install.sh --name 香港节点                      # 指定客户端显示备注名
+#   bash yamabiko-node-install.sh --domain vpn.example.com            # 使用 Let's Encrypt 证书开启 CA 认证 TCP/TLS 回落
+#   bash yamabiko-node-install.sh --port 25300 --hop 25000-25999      # 自定义端口与跳跃段
+#   bash yamabiko-node-install.sh --no-hop                            # 关闭端口跳跃
+#   bash yamabiko-node-install.sh --upgrade                           # 无损升级二进制 (保留密钥与配置)
+#   bash yamabiko-node-install.sh --upgrade --allow-protocol-upgrade  # 确认从 Wire v1 跨代升级至 Wire v2
+#   bash yamabiko-node-install.sh --show-link                         # 重新打印 tsubasa:// 分享链接
+#   bash yamabiko-node-install.sh --status                            # 查看运行状态、在线用户/流统计、网卡与跳跃计数
+#   bash yamabiko-node-install.sh --uninstall                         # 完整卸载节点服务与配置
 # ==============================================================================
 
 set -euo pipefail
 
 # ---------- 默认参数 ----------
 TSUBASA_REPO="https://github.com/AFK-in-RL/tsubasa.git"
-TSUBASA_REF="v300.04"
-BUILD_VERSION="300.04-yamabiko"
+TSUBASA_REF="v310.29"
+BUILD_VERSION="310.29-yamabiko"
 FALLBACK_GO_VER="go1.27.5"
 
 BIN_PATH="/usr/local/bin/tsubasa-tun"
@@ -40,6 +41,7 @@ DEFAULT_TLS_CERT="${TLS_DIR}/server.crt"
 DEFAULT_TLS_KEY="${TLS_DIR}/server.key"
 ENV_FILE="${CONF_DIR}/tun.env"
 HOP_NFT_FILE="${CONF_DIR}/porthop.nft"
+CONTROL_SOCK="/run/tsubasa/control.sock"
 TUN_SERVICE="/etc/systemd/system/tsubasa-tun.service"
 HOP_SERVICE="/etc/systemd/system/tsubasa-porthop.service"
 SYSCTL_FILE="/etc/sysctl.d/99-tsubasa.conf"
@@ -61,6 +63,7 @@ RESET_PSK="0"
 NODE_NAME=""
 WAN_IF=""
 PREBUILT_BIN=""
+ALLOW_PROTOCOL_UPGRADE="0"
 
 BUILD_TMP_DIR=""
 TEMP_SWAP_FILE=""
@@ -116,13 +119,14 @@ Yamabiko / Tsubasa 自建节点一键部署脚本
   --name <备注名>          分享链接 #后的节点名称 (默认自动检测地区/主机名)
   --tun-addr <CIDR>        服务端 TUN 网段 (默认: 10.9.0.1/24)
   --wan-if <网卡名>        手动指定公网出口网卡 (默认自动识别默认路由网卡)
-  --ref <tag/branch>       上游 tsubasa 源码版本 (默认: main / rc.3 rebuilt)
+  --ref <tag/branch>       上游 tsubasa 源码版本 (默认: v310.29)
   --binary <路径>          直接使用预编译好的 tsubasa-tun 二进制 (跳过 Go 编译)
 
 运维动作:
   --upgrade                无损升级服务端二进制并平滑重启 (保留原配置与密钥)
+  --allow-protocol-upgrade 配合 --upgrade 使用，确认从 Wire Protocol v1 跨代升级至 v2 (将断开旧版 v1 客户端)
   --show-link              打印当前节点的 tsubasa:// 导入链接
-  --status                 查看服务状态、虚拟网卡、端口跳跃计数与近期日志
+  --status                 查看服务状态、控制面用户/流统计、虚拟网卡、端口跳跃计数与近期日志
   --uninstall              完整卸载 tsubasa-tun、端口跳跃服务与配置文件
   -h, --help               显示本帮助信息
 EOF
@@ -147,6 +151,7 @@ parse_args() {
             --ref)        [[ $# -ge 2 ]] || die "--ref 需要参数"; TSUBASA_REF="$2"; shift 2 ;;
             --binary)     [[ $# -ge 2 ]] || die "--binary 需要参数"; PREBUILT_BIN="$2"; shift 2 ;;
             --upgrade)    ACTION="upgrade"; shift ;;
+            --allow-protocol-upgrade) ALLOW_PROTOCOL_UPGRADE="1"; shift ;;
             --show-link)  ACTION="show-link"; shift ;;
             --status)     ACTION="status"; shift ;;
             --uninstall)  ACTION="uninstall"; shift ;;
@@ -274,6 +279,138 @@ version_ge() {
     printf '%s\n%s\n' "$2" "$1" | sort -V -C
 }
 
+detect_wire_protocol() {
+    local bin="$1"
+    [[ -x "${bin}" ]] || return 0
+    local out
+    if ! out="$("${bin}" -version 2>&1)"; then
+        return 0
+    fi
+    if [[ "${out}" =~ wire[[:space:]]+protocol[[:space:]]+([0-9]+) ]]; then
+        echo "${BASH_REMATCH[1]}"
+    elif [[ "${out}" == *"tsubasa-tun"* ]]; then
+        echo "1"
+    fi
+}
+
+abort_protocol_upgrade() {
+    local cur_ver="$1"
+    local target_desc="$2"
+    printf '\n' >&2
+    printf "${C_RED}======================================================================${C_RESET}\n" >&2
+    printf "${C_RED}${C_BOLD}  [安全拦截] 检测到跨代 Wire Protocol 升级 (v1 -> v2)，已中止操作！${C_RESET}\n" >&2
+    printf "${C_RED}======================================================================${C_RESET}\n" >&2
+    printf "${C_RED}  当前服务端 : %s${C_RESET}\n" "${cur_ver}" >&2
+    printf "${C_RED}  目标版本   : %s (wire protocol 2)${C_RESET}\n" "${target_desc}" >&2
+    printf '\n' >&2
+    printf "${C_RED}  警告: Wire Protocol v2 与旧版 v1 客户端不兼容！${C_RESET}\n" >&2
+    printf "${C_RED}  直接升级后，所有尚未升级到 v3.1.0+ (Wire v2) 的客户端将被立即断开且无法重连。${C_RESET}\n" >&2
+    printf '\n' >&2
+    printf "  如确认已准备好同步升级客户端并执行跨代升级，请显式附加 ${C_BOLD}--allow-protocol-upgrade${C_RESET} 重新运行:\n" >&2
+    printf "    ${C_CYAN}sudo bash %s --upgrade --allow-protocol-upgrade${C_RESET}\n" "$0" >&2
+    printf "${C_RED}======================================================================${C_RESET}\n\n" >&2
+    exit 1
+}
+
+check_protocol_upgrade_guardrail() {
+    local stage="$1"
+    local candidate_bin="${2:-}"
+    [[ -x "${BIN_PATH}" ]] || return 0
+
+    local cur_proto cur_ver target_proto="" target_desc=""
+    cur_proto="$(detect_wire_protocol "${BIN_PATH}")"
+    cur_ver="$("${BIN_PATH}" -version 2>&1 || echo "${BIN_PATH}")"
+
+    if [[ "${stage}" == "pre" ]]; then
+        if [[ -n "${PREBUILT_BIN}" ]]; then
+            target_proto="$(detect_wire_protocol "${PREBUILT_BIN}")"
+            target_desc="$("${PREBUILT_BIN}" -version 2>&1 || echo "${PREBUILT_BIN}")"
+        else
+            target_desc="${TSUBASA_REF} / ${BUILD_VERSION}"
+            if [[ "${TSUBASA_REF}" =~ ^v?30[0-9] || "${TSUBASA_REF}" =~ ^v?[12]\. ]]; then
+                target_proto="1"
+            else
+                target_proto="2"
+            fi
+        fi
+    else
+        [[ -n "${candidate_bin}" && -x "${candidate_bin}" ]] || return 0
+        target_proto="$(detect_wire_protocol "${candidate_bin}")"
+        target_desc="$("${candidate_bin}" -version 2>&1 || echo "${candidate_bin}")"
+    fi
+
+    if [[ "${cur_proto}" == "1" && "${target_proto}" == "2" ]]; then
+        if [[ "${ALLOW_PROTOCOL_UPGRADE}" != "1" ]]; then
+            abort_protocol_upgrade "${cur_ver}" "${target_desc}"
+        fi
+        if [[ "${stage}" == "pre" ]]; then
+            warn "已传入 --allow-protocol-upgrade，允许从 Wire Protocol v1 跨代升级至 v2（旧版 v1 客户端将断开，需同步升级至 v3.1.0+）"
+        fi
+    fi
+}
+
+extract_control_sock() {
+    local flags="${1:-}"
+    local sock=""
+    if [[ -n "${flags}" ]]; then
+        sock="$(printf '%s' "${flags}" | sed -nE 's/.*-control[[:space:]]+unix:([^[:space:]]+).*/\1/p')"
+    fi
+    echo "${sock:-${CONTROL_SOCK}}"
+}
+
+compute_gateway_nft_tables() {
+    local tun_addr="$1"
+    [[ -n "${tun_addr}" ]] || return 0
+    if command -v python3 >/dev/null 2>&1; then
+        python3 - "${tun_addr}" <<'PY'
+import ipaddress, sys
+for part in sys.argv[1].split(","):
+    part = part.strip()
+    if not part:
+        continue
+    try:
+        net = ipaddress.ip_network(part, strict=False)
+    except ValueError:
+        continue
+    fam = "ip6" if net.version == 6 else "ip"
+    tbl = "tsubasa_gw_" + net.with_prefixlen.replace(".", "_").replace("/", "_").replace(":", "_")
+    print(f"{fam} {tbl}")
+PY
+    else
+        local part a b c d prefix tbl
+        local -a _parts
+        IFS=',' read -r -a _parts <<< "${tun_addr}"
+        for part in "${_parts[@]}"; do
+            part="${part// /}"
+            if [[ "${part}" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)\.([0-9]+)/([0-9]+)$ ]]; then
+                a="${BASH_REMATCH[1]}"; b="${BASH_REMATCH[2]}"; c="${BASH_REMATCH[3]}"; d="${BASH_REMATCH[4]}"; prefix="${BASH_REMATCH[5]}"
+                if (( prefix == 24 )); then d=0
+                elif (( prefix == 16 )); then c=0; d=0
+                elif (( prefix == 8 )); then b=0; c=0; d=0
+                fi
+                tbl="tsubasa_gw_${a}_${b}_${c}_${d}_${prefix}"
+                echo "ip ${tbl}"
+            fi
+        done
+    fi
+}
+
+ensure_systemd_runtime_dir() {
+    [[ -f "${TUN_SERVICE}" ]] || return 0
+    if ! grep -qE '^[[:space:]]*RuntimeDirectory=' "${TUN_SERVICE}"; then
+        python3 - "${TUN_SERVICE}" <<'PY'
+import sys
+from pathlib import Path
+p = Path(sys.argv[1])
+text = p.read_text()
+if "[Service]\n" in text:
+    text = text.replace("[Service]\n", "[Service]\nRuntimeDirectory=tsubasa\nRuntimeDirectoryMode=0750\n", 1)
+    p.write_text(text)
+PY
+        systemctl daemon-reload
+    fi
+}
+
 # ---------- 1. 安装基础依赖 ----------
 install_deps() {
     local need_certbot="$1"
@@ -339,10 +476,13 @@ ensure_go() {
     ok "Go 安装完成: $(go version)"
 }
 
-# ---------- 3. 拉取源码、打 0 Hz 省电补丁并编译 ----------
+# ---------- 3. 拉取源码、打 Yamabiko 兼容补丁并编译 ----------
 build_or_install_binary() {
     if [[ -n "${PREBUILT_BIN}" ]]; then
         info "使用本地预编译二进制: ${PREBUILT_BIN}"
+        if [[ "${ACTION}" == "upgrade" ]]; then
+            check_protocol_upgrade_guardrail "post" "${PREBUILT_BIN}"
+        fi
         if [[ -f "${BIN_PATH}" ]]; then
             cp -a "${BIN_PATH}" "${BIN_PATH}.bak"
         fi
@@ -360,7 +500,7 @@ build_or_install_binary() {
     req_go="$(awk '/^go[[:space:]]+[0-9]/ {print $2; exit}' "${BUILD_TMP_DIR}/src/go.mod" || echo "1.27.3")"
     ensure_go "${req_go}"
 
-    info "应用 Yamabiko ${BUILD_VERSION} 兼容补丁（仅 QUIC/DTLS 混淆 + TCP/TLS 伪装 + GOMEMLIMIT 缓冲，协议栈 100% 原版 v300.04）..."
+    info "应用 Yamabiko ${BUILD_VERSION} 兼容补丁（仅 QUIC/DTLS 混淆 + TCP/TLS 伪装 + GOMEMLIMIT 缓冲，协议栈 100% 原版 v310.29）..."
     python3 - "${BUILD_TMP_DIR}/src" <<'PY'
 import sys
 from pathlib import Path
@@ -395,8 +535,6 @@ patch('internal/obfs/obfs.go', [
 patch('streamconn/streamconn.go', [
     ('\t"io"\n\t"net"\n\t"sync"\n\t"time"\n',
      '\t"io"\n\t"net"\n\t"os"\n\t"sync"\n\t"time"\n'),
-    ('\tbinary.BigEndian.PutUint16(b, uint16(len(p)))\n\tcopy(b[2:], p)\n\tfor len(b) > 0 {\n\t\tn, err := s.c.Write(b)\n',
-     '\tbinary.BigEndian.PutUint16(b, uint16(len(p)))\n\tcopy(b[2:], p)\n\treturn s.writeAllLocked(b)\n}\n\n// WriteMsgs writes multiple length-prefixed messages coalesced into contiguous\n// underlying writes (up to 64 KiB per write). This is wire-identical to calling\n// WriteMsg for each message, while slashing TLS record overhead and syscalls\n// under multi-stream high-throughput traffic.\nfunc (s *Conn) WriteMsgs(msgs [][]byte) error {\n\tif len(msgs) == 0 {\n\t\treturn nil\n\t}\n\tif len(msgs) == 1 {\n\t\treturn s.WriteMsg(msgs[0])\n\t}\n\tfor _, p := range msgs {\n\t\tif len(p) > s.max {\n\t\t\treturn fmt.Errorf("streamconn: message %d exceeds max %d", len(p), s.max)\n\t\t}\n\t}\n\ts.wmu.Lock()\n\tdefer s.wmu.Unlock()\n\tconst maxChunk = 64 * 1024\n\tbuf := s.wbuf[:0]\n\tfor _, p := range msgs {\n\t\tneed := 2 + len(p)\n\t\tif len(buf) > 0 && len(buf)+need > maxChunk {\n\t\t\tif err := s.writeAllLocked(buf); err != nil {\n\t\t\t\ts.wbuf = buf[:0]\n\t\t\t\treturn err\n\t\t\t}\n\t\t\tbuf = buf[:0]\n\t\t}\n\t\toff := len(buf)\n\t\tif cap(buf) < off+need {\n\t\t\tgrown := make([]byte, off+need, max(off+need, maxChunk))\n\t\t\tcopy(grown, buf)\n\t\t\tbuf = grown\n\t\t} else {\n\t\t\tbuf = buf[:off+need]\n\t\t}\n\t\tbinary.BigEndian.PutUint16(buf[off:], uint16(len(p)))\n\t\tcopy(buf[off+2:], p)\n\t}\n\ts.wbuf = buf[:0]\n\tif len(buf) > 0 {\n\t\treturn s.writeAllLocked(buf)\n\t}\n\treturn nil\n}\n\nfunc (s *Conn) writeAllLocked(b []byte) error {\n\tfor len(b) > 0 {\n\t\tn, err := s.c.Write(b)\n'),
     ('\t\treturn nil, err\n\t}\n\treturn &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}, nil\n}\n',
      '\t\treturn nil, err\n\t}\n\treturn &tls.Config{\n\t\tCertificates: []tls.Certificate{cert},\n\t\tMinVersion:   tls.VersionTLS12,\n\t\tNextProtos:   []string{"http/1.1"},\n\t}, nil\n}\n\n// ServerTLSConfigFiles builds a server TLS config from cert/key file paths that\n// automatically hot-reloads whenever the certificate file\'s mtime changes (e.g.\n// when Hysteria2 / Certbot / acme.sh renews a Let\'s Encrypt certificate).\nfunc ServerTLSConfigFiles(certFile, keyFile string) (*tls.Config, error) {\n\tinitial, err := tls.LoadX509KeyPair(certFile, keyFile)\n\tif err != nil {\n\t\treturn nil, err\n\t}\n\tvar initMod time.Time\n\tif fi, serr := os.Stat(certFile); serr == nil {\n\t\tinitMod = fi.ModTime()\n\t}\n\tvar (\n\t\tmu       sync.RWMutex\n\t\tcur      = &initial\n\t\tlastMod  = initMod\n\t\tlastStat = time.Now()\n\t)\n\tgetCert := func(*tls.ClientHelloInfo) (*tls.Certificate, error) {\n\t\tmu.RLock()\n\t\tc := cur\n\t\tstale := time.Since(lastStat) >= time.Minute\n\t\tmu.RUnlock()\n\t\tif !stale {\n\t\t\treturn c, nil\n\t\t}\n\t\tmu.Lock()\n\t\tdefer mu.Unlock()\n\t\tif time.Since(lastStat) < time.Minute {\n\t\t\treturn cur, nil\n\t\t}\n\t\tlastStat = time.Now()\n\t\tfi, err := os.Stat(certFile)\n\t\tif err == nil && !fi.ModTime().Equal(lastMod) {\n\t\t\tif fresh, lerr := tls.LoadX509KeyPair(certFile, keyFile); lerr == nil {\n\t\t\t\tcur = &fresh\n\t\t\t\tlastMod = fi.ModTime()\n\t\t\t}\n\t\t}\n\t\treturn cur, nil\n\t}\n\treturn &tls.Config{\n\t\tGetCertificate: getCert,\n\t\tMinVersion:     tls.VersionTLS12,\n\t\tNextProtos:     []string{"http/1.1"},\n\t}, nil\n}\n'),
 ])
@@ -412,8 +550,8 @@ patch('relay/obfswire.go', [
 ])
 
 patch('relay/relay.go', [
-    ('\tWorkers    int            // Server: parallel receive workers via SO_REUSEPORT (Linux; <=1 -> single)\n\tAutotune   time.Duration  // Client: sweep CC/FEC configs by scorecard, re-tune this often (0 = off)\n\tObfs       bool           // wrap the wire in the PSK-keyed obfuscation layer (set on both ends)\n\tObfsPrefix string         // obfs prefix: "" / "none" (random) or "tls" (each datagram begins like a TLS record)\n\t// Look is how the wire looks to someone watching it. "": as Obfs says. "quic":\n\t// a session opens as a browser\'s QUIC handshake and every packet after is a\n',
-     '\tWorkers    int            // Server: parallel receive workers via SO_REUSEPORT (Linux; <=1 -> single)\n\tAutotune   time.Duration  // Client: sweep CC/FEC configs by scorecard, re-tune this often (0 = off)\n\tObfs          bool   // wrap the wire in the PSK-keyed obfuscation layer (set on both ends)\n\tObfsPrefix    string // obfs prefix: "" / "none" (random), "tls", "quic", or "dtls"\n\tTCPMasquerade string // Server (TCP/TLS): optional HTTP reverse-proxy target URL for non-tsubasa probes\n\t// Look is how the wire looks to someone watching it. "": as Obfs says. "quic":\n\t// a session opens as a browser\'s QUIC handshake and every packet after is a\n'),
+    ('\tWorkers    int           // Server: parallel receive workers via SO_REUSEPORT (Linux; <=1 -> single)\n\tAutotune   time.Duration // Client: sweep CC/FEC configs by scorecard, re-tune this often (0 = off)\n\tObfs       bool          // wrap the wire in the PSK-keyed obfuscation layer (set on both ends)\n\tObfsPrefix string        // obfs prefix: "" / "none" (random) or "tls" (each datagram begins like a TLS record)\n\t// Look is how the wire looks to someone watching it. "": as Obfs says. "quic":\n\t// a session opens as a browser\'s QUIC handshake and every packet after is a\n',
+     '\tWorkers       int           // Server: parallel receive workers via SO_REUSEPORT (Linux; <=1 -> single)\n\tAutotune      time.Duration // Client: sweep CC/FEC configs by scorecard, re-tune this often (0 = off)\n\tObfs          bool          // wrap the wire in the PSK-keyed obfuscation layer (set on both ends)\n\tObfsPrefix    string        // obfs prefix: "" / "none" (random), "tls", "quic", or "dtls"\n\tTCPMasquerade string        // Server (TCP/TLS): optional HTTP reverse-proxy target URL for non-tsubasa probes\n\t// Look is how the wire looks to someone watching it. "": as Obfs says. "quic":\n\t// a session opens as a browser\'s QUIC handshake and every packet after is a\n'),
 ])
 
 patch('relay/stream.go', [
@@ -445,7 +583,7 @@ patch('cmd/tsubasa-tun/modeflags.go', [
      'var (\n\tclientOnlyFlags = []string{"server", "calibrate", "pmtu", "paths", "keepalive", "hop", "metrics", "routes", "look-name", "via", "via-password"}\n\tserverOnlyFlags = []string{"listen", "streams", "tail-repair", "gateway", "multi", "tcp-listen", "tcp-cert", "tcp-key", "tcp-masquerade", "idle", "look-site", "carry-listen", "carry-password", "max-rate", "client-to-client"}\n)\n\n'),
 ])
 
-print("Yamabiko 300.04-yamabiko (pure upstream v300.04) compat patches applied cleanly.")
+print("Yamabiko 310.29-yamabiko (pure upstream v310.29) compat patches applied cleanly.")
 PY
 
     # 低内存 VPS 编译保护 (避免 512M 内存机编译 OOM)
@@ -477,6 +615,10 @@ PY
             -ldflags "-s -w -X github.com/AFK-in-RL/tsubasa/version.Version=${BUILD_VERSION}" \
             -o "${BUILD_TMP_DIR}/tsubasa-tun" ./cmd/tsubasa-tun
     )
+
+    if [[ "${ACTION}" == "upgrade" ]]; then
+        check_protocol_upgrade_guardrail "post" "${BUILD_TMP_DIR}/tsubasa-tun"
+    fi
 
     if [[ -f "${BIN_PATH}" ]]; then
         cp -a "${BIN_PATH}" "${BIN_PATH}.bak"
@@ -632,12 +774,17 @@ configure_services() {
     fi
     final_name="$(sanitize_name "${final_name}")"
 
-    # 组装服务端启动参数 (默认同时启用 UDP + TCP/TLS 双栈与 HTTP 主动探测伪装)
+    # 组装服务端启动参数 (默认同时启用 UDP + TCP/TLS 双栈、HTTP 主动探测伪装与本地控制面)
+    local bin_help=""
+    bin_help="$("${BIN_PATH}" -h 2>&1 || true)"
     local flags="-mode server -listen :${PORT} -tcp-listen :${TCP_PORT} -tcp-cert ${CERT_PATH} -tcp-key ${KEY_PATH}"
-    if [[ -n "${TCP_MASQUERADE}" ]] && ("${BIN_PATH}" -h 2>&1 || true) | grep -q -- '-tcp-masquerade'; then
+    if [[ -n "${TCP_MASQUERADE}" ]] && printf '%s' "${bin_help}" | grep -q -- '-tcp-masquerade'; then
         flags="${flags} -tcp-masquerade ${TCP_MASQUERADE}"
     fi
     flags="${flags} -tun-addr ${TUN_ADDR} -gateway -multi -streams -fec -obfs -obfs-prefix quic"
+    if printf '%s' "${bin_help}" | grep -q -- '-control'; then
+        flags="${flags} -control unix:${CONTROL_SOCK}"
+    fi
 
     # 自签证书保持 SNI 为空，客户端回落 TCP/TLS 时自动协商免 CA 校验 TLS (内层仍由 X25519+PSK 强认证)；
     # 仅使用 --domain 或自定义 --cert 时写入真实 SNI。
@@ -649,13 +796,17 @@ configure_services() {
         fi
     fi
 
-    # 按主机内存自动配置 GOMEMLIMIT + GOGC，防止 512 MiB 等小内存 VPS 在百兆多流突发测速时 OOM 或 GC 抖动
+    # 按主机内存自动配置 GOMEMLIMIT + GOGC + -conn-window，防止 512 MiB 等小内存 VPS 在百兆多流突发测速时 OOM 或 GC 抖动
     local ram_mb swap_mb avail_mb gomem="768MiB" gogc="100"
     ram_mb="$(get_ram_mb)"
     swap_mb="$(get_swap_mb)"
     if (( ram_mb <= 600 )); then
         gomem="200MiB"
         gogc="100"
+        if printf '%s' "${bin_help}" | grep -q -- '-conn-window'; then
+            flags="${flags} -conn-window 16M"
+            info "检测到小内存 VPS (${ram_mb} MiB RAM)，自动附加 -conn-window 16M（单客户端 recvCap 上限 68 MiB -> 36 MiB）"
+        fi
         # 优先挂载 512 MiB LZ4 zram (纯内存压缩、零磁盘 IO，高优先级 pri=100)，避免突发测速换出到磁盘拖慢速度
         if modprobe zram num_devices=1 2>/dev/null && ! swapon --show 2>/dev/null | grep -q '/dev/zram0'; then
             cat > /usr/local/sbin/setup-zram.sh <<'ZEOF'
@@ -726,6 +877,7 @@ SEOF
         echo "YAMABIKO_PORT=${PORT}"
         echo "YAMABIKO_TCP_PORT=${TCP_PORT}"
         echo "YAMABIKO_HOP=${hop_meta}"
+        echo "YAMABIKO_TUN_ADDR=${TUN_ADDR}"
         echo "YAMABIKO_SNI=${sni_val}"
         echo "YAMABIKO_NODE_NAME=${final_name}"
     } > "${ENV_FILE}"
@@ -739,6 +891,8 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+RuntimeDirectory=tsubasa
+RuntimeDirectoryMode=0750
 EnvironmentFile=/etc/tsubasa/tun.env
 ExecStart=/bin/sh -c 'exec /usr/local/bin/tsubasa-tun $TSUBASA_FLAGS'
 Restart=on-failure
@@ -903,10 +1057,12 @@ verify_deployment() {
         journalctl -u tsubasa-porthop.service -n 20 --no-pager >&2 || true
         exit 1
     fi
-    local udp_ok="no" tcp_ok="no"
+    local udp_ok="no" tcp_ok="no" ctl_info="" ctl_sock
     if ss -H -ulnp 2>/dev/null | grep -qE "(:|\])${PORT}[[:space:]]"; then udp_ok="yes"; fi
     if ss -H -tlnp 2>/dev/null | grep -qE "(:|\])${TCP_PORT}[[:space:]]"; then tcp_ok="yes"; fi
-    ok "服务验收通过: tsubasa-tun=active, tsub0=$(ip -4 -o addr show dev tsub0 | awk '{print $4; exit}'), UDP:${PORT}=${udp_ok}, TCP:${TCP_PORT}=${tcp_ok}"
+    ctl_sock="$(extract_control_sock "$(read_env_var TSUBASA_FLAGS)")"
+    if [[ -S "${ctl_sock}" ]]; then ctl_info=", control=${ctl_sock}"; fi
+    ok "服务验收通过: tsubasa-tun=active, tsub0=$(ip -4 -o addr show dev tsub0 | awk '{print $4; exit}'), UDP:${PORT}=${udp_ok}, TCP:${TCP_PORT}=${tcp_ok}${ctl_info}"
 }
 
 # ---------- 10. 输出 tsubasa:// 分享链接 ----------
@@ -974,6 +1130,9 @@ print_share_link() {
     else
         printf "  TCP/TLS    : 未开启 (纯 UDP 模式)\n"
     fi
+    if printf '%s' "${flags}" | grep -qE '(^|[[:space:]])-control([[:space:]]|$)'; then
+        printf "  控制接口   : unix:%s (--status 可查 /v1/users 与 /v1/flows)\n" "$(extract_control_sock "${flags}")"
+    fi
     printf "  连接密钥   : %s\n" "${psk}"
     printf '\n'
     printf "${C_CYAN}  一键导入链接 (iOS / macOS / Android / Windows 通用):${C_RESET}\n"
@@ -993,14 +1152,21 @@ do_upgrade() {
     require_root
     require_linux_systemd
     [[ -f "${ENV_FILE}" ]] || die "未检测到已安装的配置 ${ENV_FILE}，请直接执行安装命令"
+    if [[ -n "${PREBUILT_BIN}" ]]; then
+        [[ -f "${PREBUILT_BIN}" ]] || die "预编译二进制不存在: ${PREBUILT_BIN}"
+    fi
+
+    # 跨代 Wire Protocol 升级门禁 (v1 -> v2 必须显式传入 --allow-protocol-upgrade)
+    check_protocol_upgrade_guardrail "pre"
 
     install_deps 0
     detect_wan_if 2>/dev/null || true
     build_or_install_binary
     configure_sysctl
 
-    local cur_flags existing_port existing_tcp_port existing_hop need_fw="0"
+    local cur_flags existing_port existing_tcp_port existing_hop existing_tun_addr need_fw="0" bin_help="" ram_mb
     cur_flags="$(read_env_var TSUBASA_FLAGS)"
+    bin_help="$("${BIN_PATH}" -h 2>&1 || true)"
     existing_port="$(read_env_var YAMABIKO_PORT)"
     if [[ -z "${existing_port}" ]]; then
         existing_port="$(printf '%s' "${cur_flags}" | sed -nE 's/.*-listen[[:space:]]+[^[:space:]]*:([0-9]+).*/\1/p')"
@@ -1012,6 +1178,12 @@ do_upgrade() {
         existing_tcp_port="$(printf '%s' "${cur_flags}" | sed -nE 's/.*-tcp-listen[[:space:]]+[^[:space:]]*:([0-9]+).*/\1/p')"
     fi
     TCP_PORT="${TCP_PORT:-${existing_tcp_port:-${PORT}}}"
+
+    existing_tun_addr="$(read_env_var YAMABIKO_TUN_ADDR)"
+    if [[ -z "${existing_tun_addr}" ]]; then
+        existing_tun_addr="$(printf '%s' "${cur_flags}" | sed -nE 's/.*-tun-addr[[:space:]]+([^[:space:]]+).*/\1/p')"
+    fi
+    existing_tun_addr="${existing_tun_addr:-${TUN_ADDR}}"
 
     existing_hop="$(read_env_var YAMABIKO_HOP)"
     if [[ -n "${existing_hop}" && "${existing_hop}" != "off" ]]; then
@@ -1029,7 +1201,7 @@ do_upgrade() {
         cur_flags="${cur_flags} -streams"
     fi
 
-    # 若老配置仍使用 -obfs-prefix none，自动升级为双向对称 -obfs-prefix quic（Unwrap 无关模式，100% 兼容老客户端）
+    # 若老配置仍使用 -obfs-prefix none，自动升级为双向对称 -obfs-prefix quic（Unwrap 无关模式）
     if [[ -n "${cur_flags}" ]] && printf '%s' "${cur_flags}" | grep -qE '(^|[[:space:]])-obfs-prefix[[:space:]]+none([[:space:]]|$)'; then
         info "检测到旧版配置使用 -obfs-prefix none，自动升级为双向对称 -obfs-prefix quic 混淆..."
         cur_flags="$(printf '%s' "${cur_flags}" | sed -E 's/((^|[[:space:]])-obfs-prefix[[:space:]]+)none(([[:space:]]|$))/\1quic\3/g')"
@@ -1040,32 +1212,57 @@ do_upgrade() {
         info "检测到旧版配置未开启 TCP/TLS 双栈，自动配置自签 ECDSA P-256 证书并启用双栈回落..."
         setup_tls_cert
         cur_flags="${cur_flags} -tcp-listen :${TCP_PORT} -tcp-cert ${CERT_PATH} -tcp-key ${KEY_PATH}"
-        if [[ -n "${TCP_MASQUERADE}" ]] && ("${BIN_PATH}" -h 2>&1 || true) | grep -q -- '-tcp-masquerade'; then
+        if [[ -n "${TCP_MASQUERADE}" ]] && printf '%s' "${bin_help}" | grep -q -- '-tcp-masquerade'; then
             cur_flags="${cur_flags} -tcp-masquerade ${TCP_MASQUERADE}"
         fi
         need_fw="1"
     fi
 
+    # 若支持 -control 且尚未配置，确保 systemd RuntimeDirectory=tsubasa 并自动开启本地控制面
+    if [[ -n "${cur_flags}" ]] && printf '%s' "${bin_help}" | grep -q -- '-control'; then
+        ensure_systemd_runtime_dir
+        if ! printf '%s' "${cur_flags}" | grep -qE '(^|[[:space:]])-control([[:space:]]|$)'; then
+            info "自动开启本地控制面接口 (-control unix:${CONTROL_SOCK})..."
+            cur_flags="${cur_flags} -control unix:${CONTROL_SOCK}"
+        fi
+    fi
+
+    # 小内存 VPS (<=600 MiB RAM) 自动追加 -conn-window 16M
+    ram_mb="$(get_ram_mb)"
+    if (( ram_mb <= 600 )) && [[ -n "${cur_flags}" ]] \
+       && ! printf '%s' "${cur_flags}" | grep -qE '(^|[[:space:]])-conn-window([[:space:]]|$)' \
+       && printf '%s' "${bin_help}" | grep -q -- '-conn-window'; then
+        info "检测到小内存 VPS (${ram_mb} MiB RAM)，自动追加 -conn-window 16M（单客户端 recvCap 上限 68 MiB -> 36 MiB）..."
+        cur_flags="${cur_flags} -conn-window 16M"
+    fi
+
     if [[ -n "${cur_flags}" ]]; then
-        python3 - "${ENV_FILE}" "${cur_flags}" "${TCP_PORT}" <<'PY'
+        python3 - "${ENV_FILE}" "${cur_flags}" "${TCP_PORT}" "${existing_tun_addr}" <<'PY'
 import sys
 from pathlib import Path
 p = Path(sys.argv[1])
 new_flags = sys.argv[2]
 tcp_port = sys.argv[3]
+tun_addr = sys.argv[4]
 lines = p.read_text().splitlines()
 out = []
 has_tcp_port = False
+has_tun_addr = False
 for line in lines:
     if line.startswith("TSUBASA_FLAGS="):
         out.append("TSUBASA_FLAGS=" + new_flags)
     elif line.startswith("YAMABIKO_TCP_PORT="):
         out.append("YAMABIKO_TCP_PORT=" + tcp_port)
         has_tcp_port = True
+    elif line.startswith("YAMABIKO_TUN_ADDR="):
+        out.append("YAMABIKO_TUN_ADDR=" + tun_addr)
+        has_tun_addr = True
     else:
         out.append(line)
 if not has_tcp_port:
     out.append("YAMABIKO_TCP_PORT=" + tcp_port)
+if not has_tun_addr:
+    out.append("YAMABIKO_TUN_ADDR=" + tun_addr)
 p.write_text("\n".join(out) + "\n")
 PY
         chmod 0600 "${ENV_FILE}"
@@ -1090,12 +1287,85 @@ do_status() {
     printf "tun 服务  : %s\n" "$(systemctl is-active tsubasa-tun.service 2>/dev/null || true)"
     printf "跳跃服务  : %s\n" "$(systemctl is-active tsubasa-porthop.service 2>/dev/null || echo '未启用')"
     printf "虚拟网卡  : %s\n" "$(ip -4 -o addr show dev tsub0 2>/dev/null | awk '{print $4; exit}' || echo '未启动')"
-    local udp_listen tcp_listen
+    local udp_listen tcp_listen ctl_sock cur_flags
+    cur_flags="$(read_env_var TSUBASA_FLAGS)"
+    ctl_sock="$(extract_control_sock "${cur_flags}")"
     udp_listen="$(ss -H -ulnp 2>/dev/null | awk '/tsubasa-tun/ {print $4}' | paste -sd, - || true)"
     tcp_listen="$(ss -H -tlnp 2>/dev/null | awk '/tsubasa-tun/ {print $4}' | paste -sd, - || true)"
     printf "UDP 监听  : %s\n" "${udp_listen:-无}"
     printf "TCP 监听  : %s\n" "${tcp_listen:-无}"
+    if [[ -S "${ctl_sock}" ]]; then
+        printf "控制接口  : %s (已就绪)\n" "${ctl_sock}"
+    else
+        printf "控制接口  : 未就绪 (%s)\n" "${ctl_sock}"
+    fi
     printf "可用内存  : %s MiB / %s MiB\n" "$(awk '/MemAvailable/ {print int($2/1024)}' /proc/meminfo 2>/dev/null || echo '?')" "$(get_ram_mb)"
+
+    if [[ -S "${ctl_sock}" ]] && command -v curl >/dev/null 2>&1; then
+        local users_json flows_json
+        users_json="$(curl -fsS --max-time 2 --unix-socket "${ctl_sock}" "http://localhost/v1/users" 2>/dev/null || true)"
+        flows_json="$(curl -fsS --max-time 2 --unix-socket "${ctl_sock}" "http://localhost/v1/flows" 2>/dev/null || true)"
+
+        printf "\n${C_BOLD}--- 控制面用户统计 (/v1/users) ---${C_RESET}\n"
+        if [[ -z "${users_json}" ]]; then
+            printf "  (查询失败或控制接口无响应)\n"
+        elif command -v python3 >/dev/null 2>&1; then
+            python3 - "${users_json}" <<'PY'
+import json, sys
+def fmt_bytes(n):
+    n = float(n or 0)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if n < 1024 or unit == "TiB":
+            return f"{int(n)} B" if unit == "B" else f"{n:.2f} {unit}"
+        n /= 1024
+try:
+    users = json.loads(sys.argv[1])
+except Exception:
+    print(" ", sys.argv[1])
+    sys.exit(0)
+if not users:
+    print("  暂无活跃用户记录")
+else:
+    for u in users:
+        name = u.get("name") or "(shared)"
+        print(f"  用户={name}  会话={u.get('sessions', 0)}  活跃流={u.get('flows', 0)}  上行={fmt_bytes(u.get('bytes_from_client'))}  下行={fmt_bytes(u.get('bytes_to_client'))}  自={u.get('since', '-')}")
+PY
+        else
+            printf "  %s\n" "${users_json}"
+        fi
+
+        printf "\n${C_BOLD}--- 控制面活跃连接流 (/v1/flows) ---${C_RESET}\n"
+        if [[ -z "${flows_json}" ]]; then
+            printf "  (查询失败或控制接口无响应)\n"
+        elif command -v python3 >/dev/null 2>&1; then
+            python3 - "${flows_json}" <<'PY'
+import json, sys
+def fmt_bytes(n):
+    n = float(n or 0)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if n < 1024 or unit == "TiB":
+            return f"{int(n)} B" if unit == "B" else f"{n:.2f} {unit}"
+        n /= 1024
+try:
+    flows = json.loads(sys.argv[1])
+except Exception:
+    print(" ", sys.argv[1])
+    sys.exit(0)
+if not flows:
+    print("  暂无活跃连接流")
+else:
+    print(f"  当前活跃流总数: {len(flows)}")
+    ordered = sorted(flows, key=lambda f: (f.get("bytes_from_client", 0) + f.get("bytes_to_client", 0)), reverse=True)
+    for f in ordered[:20]:
+        user = f.get("user") or "(shared)"
+        print(f"  [{f.get('kind', '?')}] {user} -> {f.get('to', '?')}  上行={fmt_bytes(f.get('bytes_from_client'))}  下行={fmt_bytes(f.get('bytes_to_client'))}")
+    if len(flows) > 20:
+        print(f"  ... 其余 {len(flows) - 20} 条已省略")
+PY
+        else
+            printf "  %s\n" "${flows_json}"
+        fi
+    fi
 
     if nft list table inet tsubasa_hop >/dev/null 2>&1; then
         printf "\n${C_BOLD}--- 端口跳跃计数 (nft inet tsubasa_hop) ---${C_RESET}\n"
@@ -1115,6 +1385,17 @@ do_status() {
 do_uninstall() {
     require_root
     info "开始卸载 Yamabiko / Tsubasa 节点..."
+
+    # 在删除配置目录前提取本节点 TUN 子网与控制面 socket 路径，确保精准隔离清理
+    local cur_flags tun_addr_cfg ctl_sock
+    cur_flags="$(read_env_var TSUBASA_FLAGS)"
+    tun_addr_cfg="$(read_env_var YAMABIKO_TUN_ADDR)"
+    if [[ -z "${tun_addr_cfg}" && -n "${cur_flags}" ]]; then
+        tun_addr_cfg="$(printf '%s' "${cur_flags}" | sed -nE 's/.*-tun-addr[[:space:]]+([^[:space:]]+).*/\1/p')"
+    fi
+    tun_addr_cfg="${tun_addr_cfg:-${TUN_ADDR}}"
+    ctl_sock="$(extract_control_sock "${cur_flags}")"
+
     systemctl disable --now tsubasa-porthop.service 2>/dev/null || true
     systemctl disable --now tsubasa-tun.service 2>/dev/null || true
     rm -f "${HOP_SERVICE}" "${TUN_SERVICE}" "${SYSCTL_FILE}" "${CERTBOT_HOOK}"
@@ -1123,12 +1404,16 @@ do_uninstall() {
     nft delete table inet tsubasa_hop 2>/dev/null || true
     nft delete table ip tsubasa_hop 2>/dev/null || true
     nft delete table ip6 tsubasa_hop 2>/dev/null || true
-    # 清理残留网关 NAT 表 (如有)
-    local tbl
-    for tbl in $(nft list tables ip 2>/dev/null | awk '$2=="ip" && $3 ~ /^tsubasa_gw/ {print $3}'); do
-        nft delete table ip "${tbl}" 2>/dev/null || true
-    done
+    # 严格按本节点 TUN 子网表名清理残留网关 NAT 表，不触碰宿主机其他实例的 tsubasa_gw_* 表
+    local gw_fam gw_tbl
+    while read -r gw_fam gw_tbl; do
+        [[ -n "${gw_fam}" && -n "${gw_tbl}" ]] || continue
+        nft delete table "${gw_fam}" "${gw_tbl}" 2>/dev/null || true
+    done < <(compute_gateway_nft_tables "${tun_addr_cfg}")
 
+    if [[ -S "${ctl_sock}" ]]; then
+        rm -f "${ctl_sock}" 2>/dev/null || true
+    fi
     rm -rf "${CONF_DIR}"
     rm -f "${BIN_PATH}" "${BIN_PATH}.bak"
     ok "卸载完成 (未触碰 nginx / xray / TLS 证书 / Go 工具链)"

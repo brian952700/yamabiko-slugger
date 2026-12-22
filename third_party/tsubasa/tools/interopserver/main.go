@@ -1,13 +1,16 @@
-// Localhost-only Go tsubasa test server (v1.3.0-yamabiko / rc.3 Stripe-Streams)
+// Localhost-only Go tsubasa test server (310.29-yamabiko / Wire Protocol v2)
 // used by Swift, Kotlin, and Rust TsubasaCore live interop tests.
 // Launches:
-//   1. UDP echo upstream + TCP echo & bulk download upstreams
-//   2. Real tsubasa UDP relay.Server (QUIC obfs + FEC + HARQ + Reorder + rc.3 Stripe-Streams)
-//   3. Multi-path-preserving lossy UDP proxies:
-//      - lossy_port: ~14% packet drop (-drop-every, default 7)
-//      - lossy30_port: ~30% bidirectional packet drop
-//   4. Packet-only fallback UDP relay.Server (no_stream_port, Streams=false)
-//   5. Real tsubasa TCP/TLS relay.StreamServer (ephemeral self-signed cert)
+//  1. UDP echo upstream + TCP echo, bulk download, and upload sink upstreams
+//  2. Real tsubasa UDP relay.Server (QUIC obfs + FEC + HARQ + Reorder + Wire v2 Streams)
+//  3. Multi-path-preserving lossy UDP proxies:
+//     - lossy_port: ~14% packet drop (-drop-every, default 7)
+//     - lossy14_bidir_port: ~14% bidirectional packet drop
+//     - lossy30_port: ~30% bidirectional packet drop
+//  4. Packet-only fallback UDP relay.Server (no_stream_port, Streams=false)
+//  5. Real tsubasa TCP/TLS relay.StreamServer (ephemeral self-signed cert, 5s streamPulse)
+//  6. Simulated v1-only UDP responder (v1_reject_port, Speak(1,1)) for VersionError tests
+//
 // Prints JSON with listening ports on stdout, then serves until EOF on stdin or SIGTERM.
 package main
 
@@ -24,6 +27,7 @@ import (
 	"encoding/pem"
 	"flag"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"math/big"
 	"net"
@@ -33,9 +37,11 @@ import (
 	"time"
 
 	"github.com/AFK-in-RL/tsubasa/crypto"
+	"github.com/AFK-in-RL/tsubasa/internal/obfs"
 	"github.com/AFK-in-RL/tsubasa/relay"
 	"github.com/AFK-in-RL/tsubasa/sizing"
 	"github.com/AFK-in-RL/tsubasa/streamconn"
+	"github.com/AFK-in-RL/tsubasa/version"
 )
 
 func selfSignedTLS(sni string) (*tls.Config, error) {
@@ -85,6 +91,41 @@ func startUDPEcho(ctx context.Context) (*net.UDPAddr, error) {
 		}
 	}()
 	return c.LocalAddr().(*net.UDPAddr), nil
+}
+
+// startV1RejectServer listens on UDP with QUIC obfs and a Responder that only
+// speaks Wire Protocol v1 (Speak(1, 1)). Any Wire v2 client handshake init gets
+// back an authenticated sid=0 VersionError response advertising PeerMin=1, PeerMax=1.
+func startV1RejectServer(ctx context.Context, psk []byte) (int, error) {
+	c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		return 0, err
+	}
+	resp := crypto.NewResponder(psk)
+	resp.Speak(1, 1)
+	obf := obfs.New(psk, obfs.ModeQUIC)
+	go func() {
+		<-ctx.Done()
+		_ = c.Close()
+	}()
+	go func() {
+		buf := make([]byte, 65535)
+		for {
+			n, addr, err := c.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			inner, err := obf.Unwrap(buf[:n])
+			if err != nil {
+				continue
+			}
+			reply, _, _ := resp.Accept(inner)
+			if len(reply) > 0 {
+				_, _ = c.WriteToUDP(obf.Wrap(reply), addr)
+			}
+		}
+	}()
+	return c.LocalAddr().(*net.UDPAddr).Port, nil
 }
 
 type proxyFlow struct {
@@ -286,6 +327,43 @@ func startTCPBulk(ctx context.Context, bindIP string) (string, error) {
 	return ln.Addr().String(), nil
 }
 
+// startTCPSink reads all uploaded bytes until client FIN/EOF, then responds
+// with 12 bytes: [byte_count:u64 BE][fnv32a:u32 BE] for full-duplex upload verification.
+func startTCPSink(ctx context.Context, bindIP string) (string, error) {
+	ln, err := net.Listen("tcp4", net.JoinHostPort(bindIP, "0"))
+	if err != nil {
+		return "", err
+	}
+	go func() {
+		<-ctx.Done()
+		_ = ln.Close()
+	}()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				h := fnv.New32a()
+				n, err := io.Copy(h, conn)
+				if err != nil {
+					return
+				}
+				var out [12]byte
+				binary.BigEndian.PutUint64(out[0:8], uint64(n))
+				binary.BigEndian.PutUint32(out[8:12], h.Sum32())
+				_, _ = conn.Write(out[:])
+				if tc, ok := conn.(*net.TCPConn); ok {
+					_ = tc.CloseWrite()
+				}
+			}(c)
+		}
+	}()
+	return ln.Addr().String(), nil
+}
+
 func main() {
 	password := flag.String("password", "yamabiko-test-secret", "shared password")
 	sni := flag.String("sni", "interop.test.local", "TLS SNI")
@@ -341,14 +419,23 @@ func main() {
 	noStreamSrv := relay.NewServer(noStreamSock, echoAddr, noStreamCfg)
 	go func() { _ = noStreamSrv.Run(ctx) }()
 
+	v1RejectPort, err := startV1RejectServer(ctx, psk)
+	if err != nil {
+		panic(err)
+	}
+
 	tcpEchoAddr := ""
 	tcpBulkAddr := ""
+	tcpSinkAddr := ""
 	if lanIP := pickRoutableIPv4(); lanIP != "" {
 		if addr, err := startTCPEcho(ctx, lanIP); err == nil {
 			tcpEchoAddr = addr
 		}
 		if addr, err := startTCPBulk(ctx, lanIP); err == nil {
 			tcpBulkAddr = addr
+		}
+		if addr, err := startTCPSink(ctx, lanIP); err == nil {
+			tcpSinkAddr = addr
 		}
 	}
 
@@ -364,7 +451,7 @@ func main() {
 		panic(err)
 	}
 
-	// 14% bidirectional loss port & 30% bidirectional loss port for rc.3 Stripe-Streams stress interop.
+	// 14% bidirectional loss port & 30% bidirectional loss port for Wire v2 Streams stress interop.
 	lossy14BidirPort, err := startLossyProxy(ctx, udpAddr, 1, 7, 1, 7)
 	if err != nil {
 		panic(err)
@@ -390,15 +477,20 @@ func main() {
 	go func() { _ = streamSrv.Run(ctx) }()
 
 	info := map[string]any{
-		"udp_port":           udpAddr.Port,
-		"lossy_port":         lossyPort,
-		"lossy14_bidir_port": lossy14BidirPort,
-		"lossy30_port":       lossy30Port,
-		"no_stream_port":     noStreamSock.LocalAddr().(*net.UDPAddr).Port,
-		"tls_port":           tcpAddr.Port,
-		"sni":                *sni,
-		"tcp_echo_addr":      tcpEchoAddr,
-		"tcp_bulk_addr":      tcpBulkAddr,
+		"udp_port":             udpAddr.Port,
+		"lossy_port":           lossyPort,
+		"lossy14_bidir_port":   lossy14BidirPort,
+		"lossy30_port":         lossy30Port,
+		"no_stream_port":       noStreamSock.LocalAddr().(*net.UDPAddr).Port,
+		"v1_reject_port":       v1RejectPort,
+		"tls_port":             tcpAddr.Port,
+		"sni":                  *sni,
+		"tcp_echo_addr":        tcpEchoAddr,
+		"tcp_bulk_addr":        tcpBulkAddr,
+		"tcp_sink_addr":        tcpSinkAddr,
+		"protocol_version":     crypto.Version,
+		"min_protocol_version": crypto.MinVersion,
+		"version":              version.Version,
 	}
 	raw, _ := json.Marshal(info)
 	fmt.Println(string(raw))

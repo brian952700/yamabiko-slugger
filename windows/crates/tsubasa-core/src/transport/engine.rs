@@ -1,11 +1,13 @@
-use crate::crypto::{CAP_OLD_STREAM, CAP_STREAM, PSK_SIZE};
+use crate::crypto::{CAP_STREAM, PSK_SIZE};
 use crate::link::{
     jittered_duration, HARQConfig, LinkEvent, ReorderBuffer, SizeWindowCalibrator, TsubasaLink,
+    REPORT_EVERY,
 };
 use crate::obfs::{ObfsMode, Obfuscator, OVERHEAD as OBFS_OVERHEAD};
 use crate::routing::SplitRules;
 use crate::stream::{
-    LocalTCPBridge, StreamConfig, StreamConn, StreamError, StreamStats, TsubasaStream,
+    LocalTCPBridge, PathEstimator, StreamConfig, StreamConn, StreamError, StreamStats,
+    TsubasaStream,
 };
 use crate::transport::tcp_tls::TCPTLSStream;
 use crate::transport::udp_multipath::UDPMultiPath;
@@ -17,6 +19,7 @@ use crate::wire::{DropWindow, ProbeSpec, SizingParams, SizingPolicy};
 use parking_lot::Mutex;
 use rand::Rng;
 use std::net::Ipv4Addr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -175,6 +178,9 @@ struct CoreState {
     last_fec_symbols: u64,
     calm_fec: CalmFecState,
     last_paths_desc: String,
+    stream_late: u64,
+    stream_answers: u64,
+    stream_began: Option<Instant>,
     timer_stop: Option<Arc<tokio::sync::Notify>>,
 }
 
@@ -224,6 +230,9 @@ impl Default for CoreState {
             last_fec_symbols: 0,
             calm_fec: CalmFecState::default(),
             last_paths_desc: String::new(),
+            stream_late: 0,
+            stream_answers: 0,
+            stream_began: None,
             timer_stop: None,
         }
     }
@@ -231,7 +240,7 @@ impl Default for CoreState {
 
 type DeliverFn = Arc<dyn Fn(Vec<Vec<u8>>) + Send + Sync>;
 
-/// Pure Rust `tsubasa-stealth` VPN Tunnel Engine (100% wire-compatible with Go/Swift/Kotlin).
+/// Pure Rust `tsubasa-stealth` VPN Tunnel Engine (Wire v2, 100% compatible with Go `v310.29`).
 pub struct TsubasaEngine {
     self_weak: Weak<Self>,
     rt: tokio::runtime::Handle,
@@ -239,10 +248,13 @@ pub struct TsubasaEngine {
     reorder: Mutex<Option<ReorderBuffer>>,
     deliver: Mutex<Option<DeliverFn>>,
     logger: Arc<RingLogger>,
+    idle_wake: Arc<tokio::sync::Notify>,
+    timers_disarmed: Arc<AtomicBool>,
+    idle_timer_turns: Arc<AtomicU64>,
 }
 
 impl TsubasaEngine {
-    pub const ENGINE_VERSION: &'static str = "3.0.1-rust";
+    pub const ENGINE_VERSION: &'static str = "3.1.0-rust";
 
     #[inline]
     fn note_tx_locked(st: &mut CoreState, now: Instant) {
@@ -255,6 +267,25 @@ impl TsubasaEngine {
         }
     }
 
+    /// Arms the active-gear timer loop if it has disarmed to 0 Hz idle.
+    #[inline]
+    fn arm_active_timers(&self) {
+        if self.timers_disarmed.load(Ordering::SeqCst) {
+            self.timers_disarmed.store(false, Ordering::SeqCst);
+            self.idle_wake.notify_one();
+        }
+    }
+
+    /// Returns whether the background fast/FEC/failover timers are currently disarmed at 0 Hz.
+    pub fn is_timers_disarmed(&self) -> bool {
+        self.timers_disarmed.load(Ordering::Acquire)
+    }
+
+    /// Monotonic counter incremented each time the background timer task wakes to execute a tick.
+    pub fn idle_timer_turns(&self) -> u64 {
+        self.idle_timer_turns.load(Ordering::Relaxed)
+    }
+
     pub fn new(rt: tokio::runtime::Handle) -> Arc<Self> {
         Arc::new_cyclic(|weak| Self {
             self_weak: weak.clone(),
@@ -263,6 +294,9 @@ impl TsubasaEngine {
             reorder: Mutex::new(None),
             deliver: Mutex::new(None),
             logger: Arc::new(RingLogger::new(RingLogger::DEFAULT_CAPACITY)),
+            idle_wake: Arc::new(tokio::sync::Notify::new()),
+            timers_disarmed: Arc::new(AtomicBool::new(false)),
+            idle_timer_turns: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -326,11 +360,15 @@ impl TsubasaEngine {
             st.last_fec_link_id = 0;
             st.last_fec_symbols = 0;
             st.calm_fec = CalmFecState::default();
+            st.stream_late = 0;
+            st.stream_answers = 0;
+            st.stream_began = None;
         }
+        self.timers_disarmed.store(false, Ordering::SeqCst);
 
         let mode = cfg.transport.to_ascii_lowercase();
         self.logger.log(format!(
-            "--- connecting {} (transport={} obfs={} hop={} paths={} mtu={} engine=rust) ---",
+            "--- connecting {} (transport={} obfs={} hop={} paths={} mtu={} engine=rust wire=v2) ---",
             cfg.server, mode, cfg.obfs_prefix, cfg.port_hop, cfg.paths, cfg.tun_mtu
         ));
 
@@ -345,6 +383,7 @@ impl TsubasaEngine {
                 .await
             {
                 Ok(()) => Ok(()),
+                Err(e @ TsubasaEngineError::UnsupportedVersion { .. }) => Err(e),
                 Err(e) => {
                     if self.is_stopped() {
                         Err(e)
@@ -396,6 +435,8 @@ impl TsubasaEngine {
         if let Some(tm) = old_timer {
             tm.notify_waiters();
         }
+        self.timers_disarmed.store(false, Ordering::SeqCst);
+        self.idle_wake.notify_waiters();
         *self.reorder.lock() = None;
         *self.deliver.lock() = None;
         match old_tr {
@@ -467,20 +508,31 @@ impl TsubasaEngine {
             }
             let old = st.stream_conn.take();
             let token: u32 = rand::thread_rng().gen_range(1..=u32::MAX);
-            let init_rtt = link.min_rtt_s();
+            link.want_reports(REPORT_EVERY);
+            let hs_rtt_s = link.handshake_rtt().as_secs_f64();
+            let min_rtt_s = link.min_rtt_s();
+            let init_rtt = if min_rtt_s > 0.0 {
+                min_rtt_s
+            } else if hs_rtt_s > 0.0 {
+                hs_rtt_s.clamp(0.020, 0.300)
+            } else {
+                0.300
+            };
             let init_mss = link.max_stream_payload();
+            let overhead = link.stream_overhead();
 
             let weak_send = self.self_weak.clone();
             let weak_batch = self.self_weak.clone();
             let weak_mp = self.self_weak.clone();
-            let weak_arr = self.self_weak.clone();
+            let weak_path = self.self_weak.clone();
+            let weak_rep = self.self_weak.clone();
             let logger_ref = Arc::clone(&self.logger);
 
             let mut sc_cfg = StreamConfig::new(
-                Arc::new(move |pkt: &[u8]| {
+                Arc::new(move |pkt: &[u8], filler: bool| {
                     weak_send
                         .upgrade()
-                        .is_some_and(|eng| eng.send_stream_packet(token, pkt))
+                        .is_some_and(|eng| eng.send_stream_packet(token, pkt, filler))
                 }),
                 Arc::new(move || {
                     weak_mp
@@ -488,17 +540,24 @@ impl TsubasaEngine {
                         .map_or(0, |eng| eng.max_stream_packet())
                 }),
             );
-            sc_cfg.send_batch = Some(Arc::new(move |pkts: &[Vec<u8>]| {
+            sc_cfg.path = Arc::new(move || {
+                weak_path
+                    .upgrade()
+                    .and_then(|eng| eng.current_steady())
+                    .unwrap_or_else(|| Arc::new(PathEstimator::new()))
+            });
+            sc_cfg.overhead = overhead;
+            sc_cfg.send_batch = Some(Arc::new(move |pkts: &[Vec<u8>], fillers: &[bool]| {
                 weak_batch
                     .upgrade()
-                    .is_some_and(|eng| eng.send_stream_batch(token, pkts))
+                    .is_some_and(|eng| eng.send_stream_batch(token, pkts, fillers))
             }));
-            sc_cfg.arrived = Some(Arc::new(move || {
-                weak_arr
-                    .upgrade()
-                    .map_or((0, 0), |eng| eng.link_arrived())
+            sc_cfg.reporting = Some(Arc::new(move |again: bool| {
+                if let Some(eng) = weak_rep.upgrade() {
+                    eng.stream_report_now(again);
+                }
             }));
-            sc_cfg.initial_rtt_s = if init_rtt > 0.0 { init_rtt } else { 0.300 };
+            sc_cfg.initial_rtt_s = init_rtt;
             sc_cfg.initial_mss = if init_mss > 0 { init_mss } else { 1200 };
             sc_cfg.tail_repair = true;
             sc_cfg.idle_timeout_s = 110.0;
@@ -506,6 +565,12 @@ impl TsubasaEngine {
             sc_cfg.log = Some(Arc::new(move |msg: String| logger_ref.log(msg)));
 
             let sc = StreamConn::new(sc_cfg, &self.rt);
+            let sc_wake = Arc::downgrade(&sc);
+            link.on_report(Arc::new(move || {
+                if let Some(sc) = sc_wake.upgrade() {
+                    sc.wake();
+                }
+            }));
             st.stream_conn = Some(Arc::clone(&sc));
             st.stream_token = token;
             st.stream_server = server;
@@ -514,6 +579,7 @@ impl TsubasaEngine {
         if let Some(old) = old_to_close {
             old.close();
         }
+        self.arm_active_timers();
         Some(conn)
     }
 
@@ -525,12 +591,23 @@ impl TsubasaEngine {
         st.link.as_ref().map_or(0, |l| l.max_stream_payload())
     }
 
-    fn link_arrived(&self) -> (u64, u64) {
-        let link = self.state.lock().link.clone();
-        link.map_or((0, 0), |l| l.arrived())
+    fn current_steady(&self) -> Option<Arc<PathEstimator>> {
+        let st = self.state.lock();
+        if !st.running {
+            return None;
+        }
+        st.link.as_ref().map(|l| l.steady())
     }
 
-    fn send_stream_packet(&self, token: u32, pkt: &[u8]) -> bool {
+    fn stream_report_now(&self, again: bool) {
+        let link = self.state.lock().link.clone();
+        if let Some(l) = link {
+            l.report_now(again);
+            self.arm_active_timers();
+        }
+    }
+
+    fn send_stream_packet(&self, token: u32, pkt: &[u8], filler: bool) -> bool {
         let now = Instant::now();
         let (link, wire) = {
             let mut st = self.state.lock();
@@ -549,13 +626,15 @@ impl TsubasaEngine {
             st.bytes_up = st.bytes_up.wrapping_add(pkt.len() as u64);
             (link, wire)
         };
-        let Ok(sealed) = link.encode_stream(token, pkt) else {
+        let Ok(sealed) = link.encode_stream(token, pkt, filler) else {
             return false;
         };
-        wire.send(&sealed)
+        let ok = wire.send(&sealed);
+        self.arm_active_timers();
+        ok
     }
 
-    fn send_stream_batch(&self, token: u32, pkts: &[Vec<u8>]) -> bool {
+    fn send_stream_batch(&self, token: u32, pkts: &[Vec<u8>], fillers: &[bool]) -> bool {
         if pkts.is_empty() {
             return true;
         }
@@ -579,8 +658,9 @@ impl TsubasaEngine {
             (link, wire)
         };
         let mut all_ok = true;
-        for pkt in pkts {
-            match link.encode_stream(token, pkt) {
+        for (i, pkt) in pkts.iter().enumerate() {
+            let filler = fillers.get(i).copied().unwrap_or(false);
+            match link.encode_stream(token, pkt, filler) {
                 Ok(sealed) => {
                     if !wire.send(&sealed) {
                         all_ok = false;
@@ -591,6 +671,7 @@ impl TsubasaEngine {
                 }
             }
         }
+        self.arm_active_timers();
         all_ok
     }
 
@@ -645,8 +726,13 @@ impl TsubasaEngine {
             }
         }
         if total_bytes > 0 {
-            let mut st = self.state.lock();
-            st.bytes_up = st.bytes_up.wrapping_add(total_bytes);
+            {
+                let mut st = self.state.lock();
+                st.bytes_up = st.bytes_up.wrapping_add(total_bytes);
+            }
+            if matches!(transport, ActiveTransport::Udp(_)) {
+                self.arm_active_timers();
+            }
         }
     }
 
@@ -805,7 +891,7 @@ impl TsubasaEngine {
             me_rx.handle_inbound_batch(batch, false);
         });
 
-        let (session, wire, rtt_ms) = UDPMultiPath::dial_and_handshake(
+        let (session, wire, hs_rtt) = UDPMultiPath::dial_and_handshake(
             endpoint,
             psk,
             cfg.paths,
@@ -819,6 +905,8 @@ impl TsubasaEngine {
             on_batch,
         )
         .await?;
+        let rtt_ms = hs_rtt.as_millis() as u64;
+        let seeded_rtt = hs_rtt.clamp(Duration::from_millis(20), Duration::from_millis(300));
 
         let (saved_win, saved_max_wire) = {
             let st = self.state.lock();
@@ -833,6 +921,7 @@ impl TsubasaEngine {
             TsubasaLink::new(session, saved_win, saved_max_wire, SizingPolicy::Auto)
                 .map_err(|e| TsubasaEngineError::InvalidConfig(e.to_string()))?,
         );
+        link.set_handshake_rtt(seeded_rtt);
         if cfg.fec_enabled {
             link.enable_fec(cfg.fec_gen, cfg.fec_min);
             if cfg.fec_harq {
@@ -842,10 +931,10 @@ impl TsubasaEngine {
         if obf.is_some() {
             link.enable_obfs(OBFS_OVERHEAD);
         }
+        link.want_reports(REPORT_EVERY);
         if wire.path_count() > 1 {
             link.open_paths(wire.path_count());
         }
-        link.enable_acks();
 
         let rb = if cfg.reorder || wire.path_count() > 1 {
             let mut b = ReorderBuffer::new(0, 256, Duration::from_millis(40));
@@ -869,12 +958,12 @@ impl TsubasaEngine {
             .map(u32::from)
             .unwrap_or(0x0101_0101);
 
-        let (old_tr, old_cal, stream_to_ping, stream_to_close) = {
+        let (old_tr, old_link, old_cal, stream_to_ping, stream_to_close) = {
             let mut st = self.state.lock();
             let now = Instant::now();
             let old_t = std::mem::replace(&mut st.transport, ActiveTransport::Udp(Arc::clone(&wire)));
             let prev_c = st.calibrator.replace(Arc::clone(&calibrator));
-            st.link = Some(Arc::clone(&link));
+            let prev_l = st.link.replace(Arc::clone(&link));
             st.last_hs = now;
             st.last_rx = now;
             st.last_progress_rx = now;
@@ -922,8 +1011,11 @@ impl TsubasaEngine {
                 st.stream_server.clear();
                 (None, old_sc)
             };
-            (old_t, prev_c, to_ping, to_close)
+            (old_t, prev_l, prev_c, to_ping, to_close)
         };
+        if let Some(ref old_l) = old_link {
+            link.inherit_rate(old_l);
+        }
         if let Some(c) = old_cal {
             c.stop();
         }
@@ -943,29 +1035,37 @@ impl TsubasaEngine {
             if has_streams { "on" } else { "off" }
         ));
         if !has_streams {
-            if link.peer_announced(CAP_OLD_STREAM) {
-                self.logger.log(
-                    "peer only announced legacy rc.2 streams (CAP_OLD_STREAM); falling back to direct IP-over-UDP packet mode",
-                );
-            } else {
-                self.logger.log(
-                    "peer did not announce rc.3 CAP_STREAM; falling back to direct IP-over-UDP packet mode",
-                );
-            }
+            self.logger.log(
+                "peer did not announce Wire v2 CAP_STREAM; falling back to direct IP-over-UDP packet mode",
+            );
         }
 
-        // Push SHAPECFG immediately on RTT #1 to cap server egress MTU cleanly.
-        wire.send(&link.encode_shape_cfg(saved_win, saved_max_wire));
+        // Push SHAPECFG / FEC declarations immediately on RTT #1 (also piggybacks FIELD_EVERY).
+        if let Some(pkt) = link.encode_shape_cfg(saved_win, saved_max_wire) {
+            wire.send(&pkt);
+        }
 
         if cfg.fec_enabled && cfg.fec_harq {
-            wire.send(&link.encode_fec_keep(cfg.fec_min, false));
+            if let Some(pkt) = link.encode_fec_keep(cfg.fec_min, false) {
+                wire.send(&pkt);
+            }
             self.state.lock().announced_harq_link_id = link.id();
         }
+        for pkt in link.tell() {
+            wire.send(&pkt);
+        }
 
-        // Rebind surviving StreamConn token to the new UDP session immediately (`relay/streams.go:605`).
+        // Rebind surviving StreamConn token & report wake callback to the new UDP session (`relay/streams.go:641`).
         if let Some(sc) = stream_to_ping {
+            let sc_wake = Arc::downgrade(&sc);
+            link.on_report(Arc::new(move || {
+                if let Some(sc) = sc_wake.upgrade() {
+                    sc.wake();
+                }
+            }));
             sc.ping();
         }
+        self.arm_active_timers();
 
         let me_req = Arc::clone(self);
         let me_res = Arc::clone(self);
@@ -982,6 +1082,7 @@ impl TsubasaEngine {
                 }
                 if let (Some(l), ActiveTransport::Udp(w)) = (link, tr) {
                     if let Ok(pkt) = l.encode_probe_req(gen, &specs) {
+                        me_req.arm_active_timers();
                         return w.send(&pkt);
                     }
                 }
@@ -998,7 +1099,10 @@ impl TsubasaEngine {
                 if let Some(l) = link {
                     let _ = l.set_window(win, max_w);
                     if let ActiveTransport::Udp(w) = tr {
-                        w.send(&l.encode_shape_cfg(win, max_w));
+                        if let Some(pkt) = l.encode_shape_cfg(win, max_w) {
+                            w.send(&pkt);
+                            me_res.arm_active_timers();
+                        }
                     }
                 }
                 me_res
@@ -1019,7 +1123,7 @@ impl TsubasaEngine {
     ) -> Result<(), TsubasaEngineError> {
         let me_rx = Arc::clone(self);
         let me_disc = Arc::clone(self);
-        let (session, stream) = TCPTLSStream::dial_and_handshake(
+        let (session, stream, hs_rtt) = TCPTLSStream::dial_and_handshake(
             endpoint,
             psk,
             &cfg.tcp_sni,
@@ -1027,8 +1131,7 @@ impl TsubasaEngine {
             &self.rt,
             Arc::new(move |msg| me_rx.handle_inbound_batch(vec![msg], true)),
             Arc::new(move |reason| {
-                me_disc.logger.log(format!("TCP/TLS disconnected ({reason})"));
-                me_disc.trigger_reconnect(reason, false, 0);
+                me_disc.on_stream_disconnected(reason);
             }),
         )
         .await?;
@@ -1042,9 +1145,18 @@ impl TsubasaEngine {
             )
             .map_err(|e| TsubasaEngineError::InvalidConfig(e.to_string()))?,
         );
+        link.set_handshake_rtt(hs_rtt.clamp(Duration::from_millis(20), Duration::from_millis(300)));
+        link.set_lossless(TCPTLSStream::STREAM_BEAT);
+        link.want_reports(REPORT_EVERY);
 
         let (old_tr, old_cal, old_sc, old_br) = {
             let mut st = self.state.lock();
+            if let (ActiveTransport::Stream(_), Some(ref prev_l)) = (&st.transport, &st.link) {
+                let (late, answers) = prev_l.lateness();
+                st.stream_late = late;
+                st.stream_answers = answers;
+            }
+            link.seed_lateness(st.stream_late, st.stream_answers);
             let now = Instant::now();
             let old_t = std::mem::replace(&mut st.transport, ActiveTransport::Stream(Arc::clone(&stream)));
             let prev_c = st.calibrator.take();
@@ -1059,6 +1171,7 @@ impl TsubasaEngine {
             st.tx_unanswered_since = None;
             st.all_dead_since = None;
             st.consecutive_dead_udps = 0;
+            st.stream_began = Some(now);
             (old_t, prev_c, prev_sc, prev_br)
         };
         if let Some(br) = old_br {
@@ -1073,23 +1186,44 @@ impl TsubasaEngine {
         *self.reorder.lock() = None;
         self.retire_old_transport(old_tr);
 
-        let link_weak = Arc::downgrade(&link);
         let me_disc2 = Arc::clone(self);
         stream.start_pulse(
             &self.rt,
-            Arc::new(move || link_weak.upgrade().map(|l| l.keepalive()).unwrap_or_default()),
+            Arc::clone(&link),
             Arc::new(move |reason| {
-                me_disc2.logger.log(format!("TCP/TLS disconnected ({reason})"));
-                me_disc2.trigger_reconnect(reason, false, 0);
+                me_disc2.on_stream_disconnected(reason);
             }),
         );
+        // Push initial FIELD_EVERY declaration asynchronously via pulse.
+        stream.notify_say();
 
         self.logger.log(format!(
-            "TCP/TLS connected session={} sni={}",
+            "TCP/TLS connected session={} rtt={}ms sni={}",
             link.id(),
+            hs_rtt.as_millis(),
             if cfg.tcp_sni.is_empty() { "none" } else { &cfg.tcp_sni }
         ));
         Ok(())
+    }
+
+    fn on_stream_disconnected(self: &Arc<Self>, reason: String) {
+        let initial_wait_ms = {
+            let mut st = self.state.lock();
+            if let (ActiveTransport::Stream(_), Some(ref l)) = (&st.transport, &st.link) {
+                let (late, answers) = l.lateness();
+                st.stream_late = late;
+                st.stream_answers = answers;
+            }
+            // Immediate reconnect (0ms) for sessions that carried traffic >= 200ms (`relay/stream.go:785`).
+            let age = st.stream_began.map_or(Duration::ZERO, |t| t.elapsed());
+            if age >= Duration::from_millis(200) {
+                0
+            } else {
+                200
+            }
+        };
+        self.logger.log(format!("TCP/TLS disconnected ({reason})"));
+        self.trigger_reconnect(reason, false, initial_wait_ms);
     }
 
     fn retire_old_transport(&self, old: ActiveTransport) {
@@ -1126,7 +1260,7 @@ impl TsubasaEngine {
         let mut any_decoded = false;
         let mut saw_progress = false;
         let mut saw_data = false;
-        let mut saw_stream_ka = false;
+        let mut saw_stream_answer = false;
         let mut stream_bytes_down = 0u64;
         let mut stream_packets: Vec<Vec<u8>> = Vec::new();
         let mut to_deliver = Vec::with_capacity(batch.len());
@@ -1187,19 +1321,27 @@ impl TsubasaEngine {
                         saw_progress = true;
                         let _ = link.set_window(win, max_wire);
                     }
-                    LinkEvent::Ack { .. } => {
+                    LinkEvent::Answer { path } => {
                         saw_progress = true;
-                    }
-                    LinkEvent::Keepalive => {
                         if is_stream {
-                            saw_stream_ka = true;
+                            // Never write synchronously inside the TCP read loop (`relay/stream.go:185`).
+                            saw_stream_answer = true;
+                        } else if let Some(w) = link.tell_on(path) {
+                            Self::send_wire(&w, &transport);
                         }
                     }
+                    LinkEvent::Keepalive { .. } => {}
                     LinkEvent::Probe { gen, size } => {
                         saw_progress = true;
                         if let Some(ref cal) = calibrator {
                             cal.on_probe(gen, size);
                         }
+                    }
+                    LinkEvent::Carry { .. }
+                    | LinkEvent::Ports { .. }
+                    | LinkEvent::Hops { .. }
+                    | LinkEvent::Place { .. } => {
+                        saw_progress = true;
                     }
                 }
             }
@@ -1230,7 +1372,9 @@ impl TsubasaEngine {
         }
         if is_stream {
             if let ActiveTransport::Stream(ref s) = transport {
-                s.note_authenticated(saw_stream_ka);
+                if saw_stream_answer || link.is_due() {
+                    s.notify_say();
+                }
             }
         }
         if !ordered.is_empty() {
@@ -1239,7 +1383,7 @@ impl TsubasaEngine {
                 for (seq, payload) in ordered {
                     to_deliver.extend(rb.push(seq, payload, now));
                 }
-                to_deliver.extend(rb.flush(now));
+                to_deliver.extend(rb.release(now));
             } else {
                 for (_, payload) in ordered {
                     to_deliver.push(payload);
@@ -1248,6 +1392,9 @@ impl TsubasaEngine {
         }
         if !to_deliver.is_empty() {
             self.deliver_down(to_deliver);
+        }
+        if !is_stream && self.next_active_sleep(now).is_some() {
+            self.arm_active_timers();
         }
     }
 
@@ -1296,6 +1443,43 @@ impl TsubasaEngine {
         }
     }
 
+    /// Computes the next sleep duration for the 2-gear UDP active loop, or `None` when completely
+    /// idle so the timer task parks at 0 Hz until woken by TX, RX, or coarse keepalive.
+    fn next_active_sleep(&self, now: Instant) -> Option<Duration> {
+        let link = {
+            let st = self.state.lock();
+            if !st.running || !matches!(st.transport, ActiveTransport::Udp(_)) {
+                return None;
+            }
+            st.link.clone()?
+        };
+        let reorder_wait = self
+            .reorder
+            .lock()
+            .as_ref()
+            .and_then(|rb| rb.deadline())
+            .map(|dl| dl.saturating_duration_since(now));
+
+        let asking_or_due = link.is_asking() || link.is_due();
+        let pending_fec = link.has_pending_fec() || link.has_pending_harq();
+        let multipath_busy = link.is_multipath() && link.is_busy();
+
+        let base = if asking_or_due {
+            Some(Duration::from_millis(10))
+        } else if pending_fec || multipath_busy {
+            Some(Duration::from_millis(25))
+        } else {
+            None
+        };
+
+        match (base, reorder_wait) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
     fn install_timers(self: &Arc<Self>) {
         let stop_sig = Arc::new(tokio::sync::Notify::new());
         let (cfg, ka_s) = {
@@ -1309,45 +1493,65 @@ impl TsubasaEngine {
             (st.config.clone(), st.keepalive_s)
         };
         let Some(cfg) = cfg else { return };
+        self.timers_disarmed.store(false, Ordering::SeqCst);
 
-        // 25ms fast tick: FEC flush + HARQ NACK scan + Reorder flush + path probes + ACKs (250ms)
+        // 2-gear 0 Hz idle-disarming UDP timer loop:
+        // - Active gear: runs FEC flush, HARQ NACK scan, exact ReorderBuffer release, path_probes,
+        //   tell(), jittered ~2s FEC adaptation, and silent()/unanswered failover checks.
+        // - Idle gear: when `!has_pending_fast_work()`, sets `timers_disarmed = true` and parks
+        //   completely on `idle_wake` / `stop` at 0 Hz (zero CPU/timer wakeups).
         {
             let me = Arc::clone(self);
             let stop = Arc::clone(&stop_sig);
+            let fec_enabled = cfg.fec_enabled;
             self.rt.spawn(async move {
-                let mut iv = tokio::time::interval(Duration::from_millis(25));
-                iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                let mut next_fec_adapt = Instant::now() + jittered_duration(Duration::from_secs(2));
+                let mut last_failover = Instant::now();
                 loop {
-                    tokio::select! {
-                        _ = iv.tick() => {
-                            if me.is_stopped() { break; }
-                            me.on_fast_and_probe_tick();
+                    if me.is_stopped() {
+                        break;
+                    }
+                    me.idle_timer_turns.fetch_add(1, Ordering::Relaxed);
+                    me.on_fast_and_probe_tick();
+                    let now = Instant::now();
+                    if fec_enabled && now >= next_fec_adapt {
+                        me.on_fec_adapt_tick();
+                        next_fec_adapt = now + jittered_duration(Duration::from_secs(2));
+                    }
+                    if now.saturating_duration_since(last_failover) >= Duration::from_millis(500) {
+                        me.on_failover_tick();
+                        last_failover = now;
+                    }
+
+                    if let Some(wait) = me.next_active_sleep(Instant::now()) {
+                        let wait = wait.max(Duration::from_millis(1));
+                        tokio::select! {
+                            biased;
+                            _ = stop.notified() => break,
+                            _ = tokio::time::sleep(wait) => {}
+                            _ = me.idle_wake.notified() => {}
                         }
-                        _ = stop.notified() => break,
+                    } else {
+                        // Dekker check-after-store to eliminate any check-then-sleep lost wakeup.
+                        me.timers_disarmed.store(true, Ordering::SeqCst);
+                        if me.next_active_sleep(Instant::now()).is_some() {
+                            me.timers_disarmed.store(false, Ordering::SeqCst);
+                            continue;
+                        }
+                        tokio::select! {
+                            biased;
+                            _ = stop.notified() => break,
+                            _ = me.idle_wake.notified() => {
+                                me.timers_disarmed.store(false, Ordering::SeqCst);
+                            }
+                        }
                     }
                 }
+                me.timers_disarmed.store(false, Ordering::SeqCst);
             });
         }
 
-        // ±30% jittered FEC adaptation tick (`rc.3` `fecbeat_test.go`: silent when idle)
-        if cfg.fec_enabled {
-            let me = Arc::clone(self);
-            let stop = Arc::clone(&stop_sig);
-            self.rt.spawn(async move {
-                loop {
-                    let wait = jittered_duration(Duration::from_secs(2));
-                    tokio::select! {
-                        _ = tokio::time::sleep(wait) => {
-                            if me.is_stopped() { break; }
-                            me.on_fec_adapt_tick();
-                        }
-                        _ = stop.notified() => break,
-                    }
-                }
-            });
-        }
-
-        // ±30% jittered idle-since-last-TX keepalive tick
+        // ±30% jittered coarse idle-since-last-TX keepalive tick (UDP only; TCP/TLS uses streamPulse).
         if ka_s > 0.0 {
             let me = Arc::clone(self);
             let stop = Arc::clone(&stop_sig);
@@ -1363,8 +1567,9 @@ impl TsubasaEngine {
                     };
                     if !rem.is_zero() {
                         tokio::select! {
-                            _ = tokio::time::sleep(rem) => {}
+                            biased;
                             _ = stop.notified() => break,
+                            _ = tokio::time::sleep(rem) => {}
                         }
                     }
                     if me.is_stopped() {
@@ -1386,34 +1591,17 @@ impl TsubasaEngine {
                     };
                     if let Some((Some(l), ActiveTransport::Udp(w))) = send_ka {
                         w.send(&l.keepalive());
+                        me.arm_active_timers();
                         cur_period = jittered_duration(base_period);
-                    }
-                }
-            });
-        }
-
-        // 1s failover watchdog
-        {
-            let me = Arc::clone(self);
-            let stop = Arc::clone(&stop_sig);
-            self.rt.spawn(async move {
-                let mut iv = tokio::time::interval(Duration::from_secs(1));
-                iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                iv.tick().await;
-                loop {
-                    tokio::select! {
-                        _ = iv.tick() => {
-                            if me.is_stopped() { break; }
-                            me.on_failover_tick();
-                        }
-                        _ = stop.notified() => break,
+                    } else {
+                        cur_period = jittered_duration(base_period);
                     }
                 }
             });
         }
     }
 
-    fn on_fast_and_probe_tick(&self) {
+    fn on_fast_and_probe_tick(self: &Arc<Self>) {
         let (link, tr, cfg, announced_id, tick) = {
             let mut st = self.state.lock();
             st.ack_tick_count = st.ack_tick_count.wrapping_add(1);
@@ -1434,7 +1622,9 @@ impl TsubasaEngine {
                 wire.send(&w);
             }
             if cfg.fec_harq && announced_id != link.id() {
-                wire.send(&link.encode_fec_keep(cfg.fec_min, false));
+                if let Some(pkt) = link.encode_fec_keep(cfg.fec_min, false) {
+                    wire.send(&pkt);
+                }
                 self.state.lock().announced_harq_link_id = link.id();
             }
             for w in link.nack_scan() {
@@ -1445,7 +1635,7 @@ impl TsubasaEngine {
         let flushed = {
             let mut rb = self.reorder.lock();
             rb.as_mut()
-                .map(|b| b.flush(Instant::now()))
+                .map(|b| b.release(Instant::now()))
                 .unwrap_or_default()
         };
         if !flushed.is_empty() {
@@ -1455,10 +1645,12 @@ impl TsubasaEngine {
         for w in link.path_probes() {
             wire.send(&w);
         }
-        if tick.is_multiple_of(10) && link.has_received() {
-            for w in link.encode_acks() {
-                wire.send(&w);
-            }
+        for w in link.tell() {
+            wire.send(&w);
+        }
+        if link.silent() {
+            self.on_udp_silent("UDP statistical silence (all paths unanswered)");
+            return;
         }
         if link.is_multipath() && tick.is_multiple_of(400) {
             let desc = link
@@ -1488,6 +1680,35 @@ impl TsubasaEngine {
             if changed {
                 self.logger.log(format!("paths: {desc}"));
             }
+        }
+    }
+
+    fn on_udp_silent(self: &Arc<Self>, reason: &str) {
+        let now = Instant::now();
+        let escalate = {
+            let mut st = self.state.lock();
+            if !st.running || st.reconnecting || !matches!(st.transport, ActiveTransport::Udp(_)) {
+                return;
+            }
+            let Some(cfg) = st.config.clone() else {
+                return;
+            };
+            if now.saturating_duration_since(st.last_hs).as_secs_f64() > 30.0 {
+                st.consecutive_dead_udps = 1;
+            } else {
+                st.consecutive_dead_udps += 1;
+            }
+            st.all_dead_since = None;
+            cfg.transport.eq_ignore_ascii_case("auto") && st.consecutive_dead_udps >= 2
+        };
+        if escalate {
+            self.logger
+                .log(format!("{reason} (repeat in auto mode) -> escalating to TCP/TLS"));
+            self.trigger_reconnect(reason.to_string(), true, 0);
+        } else {
+            self.logger
+                .log(format!("{reason} -> make-before-break UDP reconnect"));
+            self.trigger_reconnect(reason.to_string(), false, 0);
         }
     }
 
@@ -1535,7 +1756,7 @@ impl TsubasaEngine {
         let (r, loss, symbols, k) =
             link.adapt_redundancy(cfg.fec_gen, cfg.fec_min, cfg.fec_max, cfg.fec_target);
         let loss_ppm = (loss * 1_000_000.0) as usize;
-        let pkt = if level == CalmFecState::LEVEL_REST {
+        let maybe_pkt = if level == CalmFecState::LEVEL_REST {
             link.encode_fec_rest(cfg.fec_min)
         } else if symbols == 0 {
             link.encode_fec_keep(cfg.fec_min, level == CalmFecState::LEVEL_WIDE)
@@ -1544,7 +1765,9 @@ impl TsubasaEngine {
         } else {
             link.encode_fec_cfg(r, loss_ppm)
         };
-        wire.send(&pkt);
+        if let Some(pkt) = maybe_pkt {
+            wire.send(&pkt);
+        }
 
         let log_line = {
             let mut st = self.state.lock();
@@ -1721,6 +1944,7 @@ impl TsubasaEngine {
                         if try_stream_first {
                             match me.establish_stream(&ep, &psk, &cfg).await {
                                 Ok(()) => Ok(()),
+                                Err(e @ TsubasaEngineError::UnsupportedVersion { .. }) => Err(e),
                                 Err(e) => {
                                     if me.is_stopped() {
                                         return;
@@ -1737,6 +1961,7 @@ impl TsubasaEngine {
                                 .await
                             {
                                 Ok(()) => Ok(()),
+                                Err(e @ TsubasaEngineError::UnsupportedVersion { .. }) => Err(e),
                                 Err(e) => {
                                     if me.is_stopped() {
                                         return;
@@ -1760,6 +1985,12 @@ impl TsubasaEngine {
                 match res {
                     Ok(()) => {
                         me.install_timers();
+                        return;
+                    }
+                    Err(TsubasaEngineError::UnsupportedVersion { peer_min, peer_max }) => {
+                        me.logger.log(format!(
+                            "reconnect aborted: Wire v2 version mismatch (server supports v{peer_min}..=v{peer_max})"
+                        ));
                         return;
                     }
                     Err(e) => {

@@ -1,19 +1,25 @@
 import Foundation
 
-/// Receive-side resequencing buffer for inner DATA/FRAG frames, matching
-/// `tsubasa/internal/reorder/reorder.go`.
+/// Fixed power-of-2 ring receive-side resequencing buffer for inner DATA/FRAG frames,
+/// matching `tsubasa/internal/reorder/reorder.go` (v310.29).
+///
+/// Zero per-packet heap dictionary allocations on `push`, and exposes `nextDeadline`
+/// (`nil` when `held == 0`) so callers can disarm timers cleanly at 0 Hz.
 public final class ReorderBuffer {
-    private struct Pending {
-        let payload: Data
-        let at: ContinuousClock.Instant
+    private struct Slot {
+        var payload: Data = Data()
+        var at: ContinuousClock.Instant = .now
+        var full: Bool = false
     }
 
     private let start: UInt32
-    private var next: UInt32
-    private let maxDepth: Int
+    private var head: UInt32
+    private var ring: [Slot]
+    private let mask: UInt32
+    private var held: Int = 0
+    private var span: UInt32 = 0
+    private var since: ContinuousClock.Instant?
     private let hold: Duration
-    private var buf: [UInt32: Pending] = [:]
-    private var oldest: ContinuousClock.Instant?
 
     private var lateWindow: Duration = .zero
     private var skipped: [UInt32: ContinuousClock.Instant] = [:]
@@ -21,15 +27,28 @@ public final class ReorderBuffer {
     private var skipHead: Int = 0
 
     public init(start: UInt32 = 0, maxDepth: Int = 256, hold: Duration = .milliseconds(40)) {
+        var n = 8
+        while n < maxDepth {
+            n *= 2
+        }
         self.start = start
-        self.next = start
-        self.maxDepth = max(8, maxDepth)
+        self.head = start
+        self.ring = [Slot](repeating: Slot(), count: n)
+        self.mask = UInt32(n - 1)
         self.hold = hold < .milliseconds(1) ? .milliseconds(1) : hold
     }
 
-    @inline(__always)
-    private static func seqLess(_ a: UInt32, _ b: UInt32) -> Bool {
-        Int32(bitPattern: a &- b) < 0
+    /// Capacity of the fixed power-of-2 ring.
+    public var capacity: Int { ring.count }
+
+    /// How many out-of-order packets are currently held.
+    public var pendingCount: Int { held }
+
+    /// Exact one-shot deadline when the missing head packet will be given up,
+    /// or `nil` when `held == 0` (so idle timers disarm to 0 Hz).
+    public var nextDeadline: ContinuousClock.Instant? {
+        guard held > 0, let since else { return nil }
+        return since.advanced(by: hold)
     }
 
     public func acceptLate(_ window: Duration) {
@@ -41,61 +60,146 @@ public final class ReorderBuffer {
         }
     }
 
-    public var pendingCount: Int { buf.count }
-
     public func reset() {
-        next = start
-        oldest = nil
-        buf.removeAll(keepingCapacity: true)
+        head = start
+        held = 0
+        span = 0
+        since = nil
+        for i in 0..<ring.count {
+            if ring[i].full {
+                ring[i] = Slot()
+            }
+        }
         skipped.removeAll(keepingCapacity: true)
         skipOrder.removeAll(keepingCapacity: true)
         skipHead = 0
     }
 
     public func push(seq: UInt32, payload: Data, now: ContinuousClock.Instant = .now) -> [Data] {
-        if seq == next {
-            var out: [Data] = [payload]
-            next &+= 1
-            out.append(contentsOf: drain())
-            return out
+        var out: [Data] = []
+        push(seq: seq, payload: payload, now: now) { out.append($0) }
+        return out
+    }
+
+    public func push(seq: UInt32, payload: Data, now: ContinuousClock.Instant = .now, emit: (Data) -> Void) {
+        let d = seq &- head
+        if d == 0 {
+            emit(payload)
+            head &+= 1
+            if span > 0 {
+                span &-= 1
+            }
+            retire(emit: emit)
+            return
         }
-        if Self.seqLess(seq, next) {
+        if Int32(bitPattern: d) < 0 {
             if let at = skipped.removeValue(forKey: seq) {
                 if (now - at) <= lateWindow {
-                    return [payload]
+                    emit(payload)
                 }
             }
-            return []
+            return
         }
-        if buf[seq] == nil {
-            if buf.isEmpty || oldest == nil {
-                oldest = now
-            }
-            buf[seq] = Pending(payload: payload, at: now)
+        let ringLen = UInt32(ring.count)
+        if d >= ringLen {
+            skipTo(seq &- ringLen &+ 1, now: now, emit: emit)
+            push(seq: seq, payload: payload, now: now, emit: emit)
+            return
         }
-        if buf.count >= maxDepth {
-            return skipToFirst(now: now)
+        let idx = Int(seq & mask)
+        if ring[idx].full {
+            return
         }
-        return []
+        ring[idx] = Slot(payload: payload, at: now, full: true)
+        if held == 0 {
+            since = now
+        }
+        held += 1
+        if d &+ 1 > span {
+            span = d &+ 1
+        }
     }
 
+    /// Gives up missing head packets whose hold deadline has elapsed and returns newly deliverable payloads.
     public func flush(now: ContinuousClock.Instant = .now) -> [Data] {
-        guard !buf.isEmpty, let oldest else { return [] }
-        if (now - oldest) < hold { return [] }
-        return skipToFirst(now: now)
+        release(now: now)
     }
 
-    private func skipToFirst(now: ContinuousClock.Instant) -> [Data] {
-        guard !buf.isEmpty else { return [] }
-        let first = minSeq()
-        noteSkipped(from: next, to: first, now: now)
-        next = first
-        return drain()
+    public func release(now: ContinuousClock.Instant = .now) -> [Data] {
+        var out: [Data] = []
+        release(now: now) { out.append($0) }
+        return out
+    }
+
+    public func release(now: ContinuousClock.Instant = .now, emit: (Data) -> Void) {
+        while held > 0, let s = since, (now - s) >= hold {
+            var first = head
+            while !ring[Int(first & mask)].full {
+                first &+= 1
+            }
+            skipTo(first, now: now, emit: emit)
+        }
+    }
+
+    private func skipTo(_ to: UInt32, now: ContinuousClock.Instant, emit: (Data) -> Void) {
+        var gap = head
+        let walk = min(to &- head, span)
+        var i: UInt32 = 0
+        while i < walk {
+            let seq = head &+ i
+            let idx = Int(seq & mask)
+            if ring[idx].full {
+                noteSkipped(from: gap, to: seq, now: now)
+                let p = ring[idx].payload
+                ring[idx] = Slot()
+                held -= 1
+                emit(p)
+                gap = seq &+ 1
+            }
+            i &+= 1
+        }
+        noteSkipped(from: gap, to: to, now: now)
+        span &-= walk
+        head = to
+        retire(emit: emit)
+    }
+
+    private func retire(emit: (Data) -> Void) {
+        while span > 0 {
+            let idx = Int(head & mask)
+            if !ring[idx].full {
+                break
+            }
+            let p = ring[idx].payload
+            ring[idx] = Slot()
+            held -= 1
+            head &+= 1
+            span &-= 1
+            emit(p)
+        }
+        if held == 0 {
+            span = 0
+            since = nil
+            return
+        }
+        var oldest: ContinuousClock.Instant?
+        var i: UInt32 = 0
+        while i < span {
+            let idx = Int((head &+ i) & mask)
+            if ring[idx].full {
+                let at = ring[idx].at
+                if oldest == nil || at < oldest! {
+                    oldest = at
+                }
+            }
+            i &+= 1
+        }
+        since = oldest
     }
 
     private func noteSkipped(from rawFrom: UInt32, to: UInt32, now: ContinuousClock.Instant) {
-        guard lateWindow > .zero else { return }
-        let limit = UInt32(4 * maxDepth)
+        guard lateWindow > .zero, rawFrom != to else { return }
+        let limit = UInt32(4 * ring.count)
         var from = rawFrom
         if (to &- from) > limit {
             from = to &- limit
@@ -120,41 +224,5 @@ public final class ReorderBuffer {
             skipOrder.removeFirst(skipHead)
             skipHead = 0
         }
-    }
-
-    private func drain() -> [Data] {
-        var out: [Data] = []
-        while let p = buf.removeValue(forKey: next) {
-            out.append(p.payload)
-            next &+= 1
-        }
-        refreshOldest()
-        return out
-    }
-
-    private func minSeq() -> UInt32 {
-        var first = true
-        var m: UInt32 = 0
-        for s in buf.keys {
-            if first || Self.seqLess(s, m) {
-                m = s
-                first = false
-            }
-        }
-        return m
-    }
-
-    private func refreshOldest() {
-        if buf.isEmpty {
-            oldest = nil
-            return
-        }
-        var m: ContinuousClock.Instant?
-        for p in buf.values {
-            if m == nil || p.at < m! {
-                m = p.at
-            }
-        }
-        oldest = m
     }
 }

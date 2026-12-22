@@ -27,6 +27,26 @@ func mulAddGFNI512(m uint64, dst, src *byte, n int)
 //go:noescape
 func mulGFNI512(m uint64, dst, src *byte, n int)
 
+//go:generate go run gen_sum.go
+
+//go:noescape
+func sumGFNI512(dst *byte, n int, srcs *[]byte, nsrc int, c0 *byte, tab *[256]uint64)
+
+//go:noescape
+func sum2GFNI512(dst0, dst1 *byte, n int, srcs *[]byte, nsrc int, c0, c1 *byte, tab *[256]uint64)
+
+//go:noescape
+func sum4GFNI512(dst0, dst1, dst2, dst3 *byte, n int, srcs *[]byte, nsrc int, c0, c1, c2, c3 *byte, tab *[256]uint64)
+
+//go:noescape
+func sumInGFNI512(dst *byte, n int, srcs *[]byte, nsrc int, c0 *byte, tab *[256]uint64, l int)
+
+//go:noescape
+func sumIn2GFNI512(dst0, dst1 *byte, n int, srcs *[]byte, nsrc int, c0, c1 *byte, tab *[256]uint64, l int)
+
+//go:noescape
+func sumIn4GFNI512(dst0, dst1, dst2, dst3 *byte, n int, srcs *[]byte, nsrc int, c0, c1, c2, c3 *byte, tab *[256]uint64, l int)
+
 //go:noescape
 func mulAddGFNI(m uint64, dst, src *byte, n int)
 
@@ -55,6 +75,29 @@ var affine = func() *[256]uint64 {
 	return &t
 }()
 
+// sumRuns adds every source into the one, two or four destinations, of
+// whole runs of 64 bytes, each times its coefficient in the destination's
+// row: laid out where l is 0, else those of length l where they are (sumBy).
+func sumRuns(dsts, srcs, coeffs [][]byte, l int) {
+	d := func(j int) *byte { return unsafe.SliceData(dsts[j]) }
+	c := func(j int) *byte { return unsafe.SliceData(coeffs[j]) }
+	n, s, k := len(dsts[0])/64, unsafe.SliceData(srcs), len(srcs)
+	switch {
+	case l == 0 && len(dsts) == 1:
+		sumGFNI512(d(0), n, s, k, c(0), affine)
+	case l == 0 && len(dsts) == 2:
+		sum2GFNI512(d(0), d(1), n, s, k, c(0), c(1), affine)
+	case l == 0:
+		sum4GFNI512(d(0), d(1), d(2), d(3), n, s, k, c(0), c(1), c(2), c(3), affine)
+	case len(dsts) == 1:
+		sumInGFNI512(d(0), n, s, k, c(0), affine, l)
+	case len(dsts) == 2:
+		sumIn2GFNI512(d(0), d(1), n, s, k, c(0), c(1), affine, l)
+	default:
+		sumIn4GFNI512(d(0), d(1), d(2), d(3), n, s, k, c(0), c(1), c(2), c(3), affine, l)
+	}
+}
+
 var kernels = func() []kernel {
 	// x/sys/cpu reports AVX2 only where the system keeps the wide registers
 	// across switches of thread, which the 256-bit GFNI form needs as well.
@@ -73,7 +116,8 @@ var kernels = func() []kernel {
 			},
 			mul: func(dst, src []byte, c byte) {
 				mulGFNI512(affine[c], unsafe.SliceData(dst), unsafe.SliceData(src), len(dst))
-			}},
+			},
+			group: 4},
 		{name: "gfni", block: 32, usable: cpu.X86.HasAVX2 && gfni, why: "no GFNI with AVX2",
 			mulAdd: func(dst, src []byte, c byte) {
 				mulAddGFNI(affine[c], unsafe.SliceData(dst), unsafe.SliceData(src), len(dst))
@@ -81,7 +125,7 @@ var kernels = func() []kernel {
 			mul: func(dst, src []byte, c byte) {
 				mulGFNI(affine[c], unsafe.SliceData(dst), unsafe.SliceData(src), len(dst))
 			}},
-		{name: "avx2", block: 32, usable: cpu.X86.HasAVX2, why: "no AVX2",
+		{name: "avx2", block: 32, tail: true, usable: cpu.X86.HasAVX2, why: "no AVX2",
 			mulAdd: func(dst, src []byte, c byte) {
 				mulAddAVX2(&nibbles[c], unsafe.SliceData(dst), unsafe.SliceData(src), len(dst))
 			},

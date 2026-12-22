@@ -75,6 +75,9 @@ func newBatchWriter(w packetWire) *batchWriter {
 // write sends bufs[i] to addrs[i], all of them unless the socket fails;
 // segmented runs only if segment says they may go.
 func (b *batchWriter) write(bufs [][]byte, addrs []*net.UDPAddr, segment bool) error {
+	if b.set != nil && b.set.known.Load() == 0 {
+		b = b.per[0] // every flow is answered from the first socket
+	}
 	if b.set != nil {
 		for i := 0; i < len(bufs); {
 			j := i + 1

@@ -127,14 +127,50 @@ pub fn gf_scale_scalar(v: &mut [u8], c: u8) {
 mod simd_x86 {
     use std::arch::x86_64::*;
 
+    /// 32 zeros followed by 32 `0xFF`: the 32 bytes starting at `rem` keep the last `rem` bytes.
+    /// Matches upstream `internal/fec/kernel_amd64.s` `last<>`.
+    static LAST_MASK: [u8; 64] = [
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    ];
+
     #[target_feature(enable = "avx2")]
-    pub unsafe fn xor_avx2(mut dst: *mut u8, mut src: *const u8, blocks32: usize) {
-        for _ in 0..blocks32 {
+    pub unsafe fn xor_avx2(mut dst: *mut u8, mut src: *const u8, len: usize) {
+        debug_assert!(len >= 32);
+        let rem = len & 31;
+        let mut whole = len;
+        if rem != 0 {
+            let tail_s = _mm256_loadu_si256(src.add(len - 32) as *const __m256i);
+            let tail_m = _mm256_loadu_si256(LAST_MASK.as_ptr().add(rem) as *const __m256i);
+            let tail_d = _mm256_loadu_si256(dst.add(len - 32) as *const __m256i);
+            let masked = _mm256_and_si256(tail_s, tail_m);
+            _mm256_storeu_si256(dst.add(len - 32) as *mut __m256i, _mm256_xor_si256(tail_d, masked));
+            whole -= rem;
+        }
+        if (whole & 32) != 0 {
             let s = _mm256_loadu_si256(src as *const __m256i);
             let d = _mm256_loadu_si256(dst as *const __m256i);
             _mm256_storeu_si256(dst as *mut __m256i, _mm256_xor_si256(d, s));
             src = src.add(32);
             dst = dst.add(32);
+            whole -= 32;
+        }
+        while whole >= 64 {
+            let s0 = _mm256_loadu_si256(src as *const __m256i);
+            let s1 = _mm256_loadu_si256(src.add(32) as *const __m256i);
+            let d0 = _mm256_loadu_si256(dst as *const __m256i);
+            let d1 = _mm256_loadu_si256(dst.add(32) as *const __m256i);
+            _mm256_storeu_si256(dst as *mut __m256i, _mm256_xor_si256(d0, s0));
+            _mm256_storeu_si256(dst.add(32) as *mut __m256i, _mm256_xor_si256(d1, s1));
+            src = src.add(64);
+            dst = dst.add(64);
+            whole -= 64;
         }
     }
 
@@ -149,20 +185,41 @@ mod simd_x86 {
         }
     }
 
+    /// Upstream `mulAddAVX2` (`internal/fec/kernel_amd64.s`):
+    /// handles ALL `len >= 32` bytes via masked overlapping tail-first + 64B unrolled main loop,
+    /// eliminating SSSE3 table reload and scalar tail completely.
     #[target_feature(enable = "avx2")]
     pub unsafe fn add_mul_avx2(
         tab: &[u8; 32],
         mut dst: *mut u8,
         mut src: *const u8,
-        blocks32: usize,
+        len: usize,
     ) {
+        debug_assert!(len >= 32);
         let lo_128 = _mm_loadu_si128(tab.as_ptr() as *const __m128i);
         let hi_128 = _mm_loadu_si128(tab.as_ptr().add(16) as *const __m128i);
         let tbl_lo = _mm256_broadcastsi128_si256(lo_128);
         let tbl_hi = _mm256_broadcastsi128_si256(hi_128);
         let mask = _mm256_set1_epi8(0x0F);
 
-        for _ in 0..blocks32 {
+        let rem = len & 31;
+        let mut whole = len;
+        if rem != 0 {
+            let s = _mm256_loadu_si256(src.add(len - 32) as *const __m256i);
+            let lo = _mm256_and_si256(s, mask);
+            let hi = _mm256_and_si256(_mm256_srli_epi64(s, 4), mask);
+            let prod = _mm256_xor_si256(
+                _mm256_shuffle_epi8(tbl_lo, lo),
+                _mm256_shuffle_epi8(tbl_hi, hi),
+            );
+            let tail_m = _mm256_loadu_si256(LAST_MASK.as_ptr().add(rem) as *const __m256i);
+            let masked = _mm256_and_si256(prod, tail_m);
+            let d = _mm256_loadu_si256(dst.add(len - 32) as *const __m256i);
+            _mm256_storeu_si256(dst.add(len - 32) as *mut __m256i, _mm256_xor_si256(d, masked));
+            whole -= rem;
+        }
+
+        if (whole & 32) != 0 {
             let s = _mm256_loadu_si256(src as *const __m256i);
             let lo = _mm256_and_si256(s, mask);
             let hi = _mm256_and_si256(_mm256_srli_epi64(s, 4), mask);
@@ -174,18 +231,67 @@ mod simd_x86 {
             _mm256_storeu_si256(dst as *mut __m256i, _mm256_xor_si256(d, prod));
             src = src.add(32);
             dst = dst.add(32);
+            whole -= 32;
+        }
+
+        while whole >= 64 {
+            let s0 = _mm256_loadu_si256(src as *const __m256i);
+            let s1 = _mm256_loadu_si256(src.add(32) as *const __m256i);
+
+            let lo0 = _mm256_and_si256(s0, mask);
+            let hi0 = _mm256_and_si256(_mm256_srli_epi64(s0, 4), mask);
+            let p0 = _mm256_xor_si256(
+                _mm256_shuffle_epi8(tbl_lo, lo0),
+                _mm256_shuffle_epi8(tbl_hi, hi0),
+            );
+
+            let lo1 = _mm256_and_si256(s1, mask);
+            let hi1 = _mm256_and_si256(_mm256_srli_epi64(s1, 4), mask);
+            let p1 = _mm256_xor_si256(
+                _mm256_shuffle_epi8(tbl_lo, lo1),
+                _mm256_shuffle_epi8(tbl_hi, hi1),
+            );
+
+            let d0 = _mm256_loadu_si256(dst as *const __m256i);
+            let d1 = _mm256_loadu_si256(dst.add(32) as *const __m256i);
+            _mm256_storeu_si256(dst as *mut __m256i, _mm256_xor_si256(d0, p0));
+            _mm256_storeu_si256(dst.add(32) as *mut __m256i, _mm256_xor_si256(d1, p1));
+
+            src = src.add(64);
+            dst = dst.add(64);
+            whole -= 64;
         }
     }
 
     #[target_feature(enable = "avx2")]
-    pub unsafe fn scale_avx2(tab: &[u8; 32], mut v: *mut u8, blocks32: usize) {
+    pub unsafe fn scale_avx2(tab: &[u8; 32], mut v: *mut u8, len: usize) {
+        debug_assert!(len >= 32);
         let lo_128 = _mm_loadu_si128(tab.as_ptr() as *const __m128i);
         let hi_128 = _mm_loadu_si128(tab.as_ptr().add(16) as *const __m128i);
         let tbl_lo = _mm256_broadcastsi128_si256(lo_128);
         let tbl_hi = _mm256_broadcastsi128_si256(hi_128);
         let mask = _mm256_set1_epi8(0x0F);
 
-        for _ in 0..blocks32 {
+        let rem = len & 31;
+        let mut whole = len;
+        if rem != 0 {
+            let s = _mm256_loadu_si256(v.add(len - 32) as *const __m256i);
+            let lo = _mm256_and_si256(s, mask);
+            let hi = _mm256_and_si256(_mm256_srli_epi64(s, 4), mask);
+            let prod = _mm256_xor_si256(
+                _mm256_shuffle_epi8(tbl_lo, lo),
+                _mm256_shuffle_epi8(tbl_hi, hi),
+            );
+            let tail_m = _mm256_loadu_si256(LAST_MASK.as_ptr().add(rem) as *const __m256i);
+            let blended = _mm256_or_si256(
+                _mm256_and_si256(prod, tail_m),
+                _mm256_andnot_si256(tail_m, s),
+            );
+            _mm256_storeu_si256(v.add(len - 32) as *mut __m256i, blended);
+            whole -= rem;
+        }
+
+        if (whole & 32) != 0 {
             let s = _mm256_loadu_si256(v as *const __m256i);
             let lo = _mm256_and_si256(s, mask);
             let hi = _mm256_and_si256(_mm256_srli_epi64(s, 4), mask);
@@ -195,6 +301,31 @@ mod simd_x86 {
             );
             _mm256_storeu_si256(v as *mut __m256i, prod);
             v = v.add(32);
+            whole -= 32;
+        }
+
+        while whole >= 64 {
+            let s0 = _mm256_loadu_si256(v as *const __m256i);
+            let s1 = _mm256_loadu_si256(v.add(32) as *const __m256i);
+
+            let lo0 = _mm256_and_si256(s0, mask);
+            let hi0 = _mm256_and_si256(_mm256_srli_epi64(s0, 4), mask);
+            let p0 = _mm256_xor_si256(
+                _mm256_shuffle_epi8(tbl_lo, lo0),
+                _mm256_shuffle_epi8(tbl_hi, hi0),
+            );
+
+            let lo1 = _mm256_and_si256(s1, mask);
+            let hi1 = _mm256_and_si256(_mm256_srli_epi64(s1, 4), mask);
+            let p1 = _mm256_xor_si256(
+                _mm256_shuffle_epi8(tbl_lo, lo1),
+                _mm256_shuffle_epi8(tbl_hi, hi1),
+            );
+
+            _mm256_storeu_si256(v as *mut __m256i, p0);
+            _mm256_storeu_si256(v.add(32) as *mut __m256i, p1);
+            v = v.add(64);
+            whole -= 64;
         }
     }
 
@@ -248,14 +379,43 @@ mod simd_x86 {
 mod simd_neon {
     use std::arch::aarch64::*;
 
+    static LAST_MASK16: [u8; 32] = [
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    ];
+
     #[target_feature(enable = "neon")]
-    pub unsafe fn xor_neon(mut dst: *mut u8, mut src: *const u8, blocks16: usize) {
-        for _ in 0..blocks16 {
+    pub unsafe fn xor_neon(mut dst: *mut u8, mut src: *const u8, len: usize) {
+        debug_assert!(len >= 16);
+        let rem = len & 15;
+        let mut whole = len;
+        if rem != 0 {
+            let s = vld1q_u8(src.add(len - 16));
+            let m = vld1q_u8(LAST_MASK16.as_ptr().add(rem));
+            let d = vld1q_u8(dst.add(len - 16));
+            vst1q_u8(dst.add(len - 16), veorq_u8(d, vandq_u8(s, m)));
+            whole -= rem;
+        }
+        if (whole & 16) != 0 {
             let s = vld1q_u8(src);
             let d = vld1q_u8(dst);
             vst1q_u8(dst, veorq_u8(d, s));
             src = src.add(16);
             dst = dst.add(16);
+            whole -= 16;
+        }
+        while whole >= 32 {
+            let s0 = vld1q_u8(src);
+            let s1 = vld1q_u8(src.add(16));
+            let d0 = vld1q_u8(dst);
+            let d1 = vld1q_u8(dst.add(16));
+            vst1q_u8(dst, veorq_u8(d0, s0));
+            vst1q_u8(dst.add(16), veorq_u8(d1, s1));
+            src = src.add(32);
+            dst = dst.add(32);
+            whole -= 32;
         }
     }
 
@@ -264,13 +424,26 @@ mod simd_neon {
         tab: &[u8; 32],
         mut dst: *mut u8,
         mut src: *const u8,
-        blocks16: usize,
+        len: usize,
     ) {
+        debug_assert!(len >= 16);
         let tbl_lo = vld1q_u8(tab.as_ptr());
         let tbl_hi = vld1q_u8(tab.as_ptr().add(16));
         let mask = vdupq_n_u8(0x0F);
 
-        for _ in 0..blocks16 {
+        let rem = len & 15;
+        let mut whole = len;
+        if rem != 0 {
+            let s = vld1q_u8(src.add(len - 16));
+            let lo = vandq_u8(s, mask);
+            let hi = vshrq_n_u8::<4>(s);
+            let prod = veorq_u8(vqtbl1q_u8(tbl_lo, lo), vqtbl1q_u8(tbl_hi, hi));
+            let tail_m = vld1q_u8(LAST_MASK16.as_ptr().add(rem));
+            let d = vld1q_u8(dst.add(len - 16));
+            vst1q_u8(dst.add(len - 16), veorq_u8(d, vandq_u8(prod, tail_m)));
+            whole -= rem;
+        }
+        if (whole & 16) != 0 {
             let s = vld1q_u8(src);
             let lo = vandq_u8(s, mask);
             let hi = vshrq_n_u8::<4>(s);
@@ -279,22 +452,71 @@ mod simd_neon {
             vst1q_u8(dst, veorq_u8(d, prod));
             src = src.add(16);
             dst = dst.add(16);
+            whole -= 16;
+        }
+        while whole >= 32 {
+            let s0 = vld1q_u8(src);
+            let s1 = vld1q_u8(src.add(16));
+            let p0 = veorq_u8(
+                vqtbl1q_u8(tbl_lo, vandq_u8(s0, mask)),
+                vqtbl1q_u8(tbl_hi, vshrq_n_u8::<4>(s0)),
+            );
+            let p1 = veorq_u8(
+                vqtbl1q_u8(tbl_lo, vandq_u8(s1, mask)),
+                vqtbl1q_u8(tbl_hi, vshrq_n_u8::<4>(s1)),
+            );
+            let d0 = vld1q_u8(dst);
+            let d1 = vld1q_u8(dst.add(16));
+            vst1q_u8(dst, veorq_u8(d0, p0));
+            vst1q_u8(dst.add(16), veorq_u8(d1, p1));
+            src = src.add(32);
+            dst = dst.add(32);
+            whole -= 32;
         }
     }
 
     #[target_feature(enable = "neon")]
-    pub unsafe fn scale_neon(tab: &[u8; 32], mut v: *mut u8, blocks16: usize) {
+    pub unsafe fn scale_neon(tab: &[u8; 32], mut v: *mut u8, len: usize) {
+        debug_assert!(len >= 16);
         let tbl_lo = vld1q_u8(tab.as_ptr());
         let tbl_hi = vld1q_u8(tab.as_ptr().add(16));
         let mask = vdupq_n_u8(0x0F);
 
-        for _ in 0..blocks16 {
+        let rem = len & 15;
+        let mut whole = len;
+        if rem != 0 {
+            let s = vld1q_u8(v.add(len - 16));
+            let lo = vandq_u8(s, mask);
+            let hi = vshrq_n_u8::<4>(s);
+            let prod = veorq_u8(vqtbl1q_u8(tbl_lo, lo), vqtbl1q_u8(tbl_hi, hi));
+            let tail_m = vld1q_u8(LAST_MASK16.as_ptr().add(rem));
+            vst1q_u8(v.add(len - 16), vbslq_u8(tail_m, prod, s));
+            whole -= rem;
+        }
+        if (whole & 16) != 0 {
             let s = vld1q_u8(v);
             let lo = vandq_u8(s, mask);
             let hi = vshrq_n_u8::<4>(s);
             let prod = veorq_u8(vqtbl1q_u8(tbl_lo, lo), vqtbl1q_u8(tbl_hi, hi));
             vst1q_u8(v, prod);
             v = v.add(16);
+            whole -= 16;
+        }
+        while whole >= 32 {
+            let s0 = vld1q_u8(v);
+            let s1 = vld1q_u8(v.add(16));
+            let p0 = veorq_u8(
+                vqtbl1q_u8(tbl_lo, vandq_u8(s0, mask)),
+                vqtbl1q_u8(tbl_hi, vshrq_n_u8::<4>(s0)),
+            );
+            let p1 = veorq_u8(
+                vqtbl1q_u8(tbl_lo, vandq_u8(s1, mask)),
+                vqtbl1q_u8(tbl_hi, vshrq_n_u8::<4>(s1)),
+            );
+            vst1q_u8(v, p0);
+            vst1q_u8(v.add(16), p1);
+            v = v.add(32);
+            whole -= 32;
         }
     }
 }
@@ -308,30 +530,29 @@ pub fn gf_add_mul(dst: &mut [u8], src: &[u8], c: u8) {
     if len == 0 {
         return;
     }
+    #[allow(unused_mut)]
     let mut done = 0usize;
 
     if c == 1 {
         #[cfg(target_arch = "x86_64")]
         {
             if len >= 32 && std::arch::is_x86_feature_detected!("avx2") {
-                let b32 = len / 32;
-                unsafe { simd_x86::xor_avx2(dst.as_mut_ptr(), src.as_ptr(), b32) };
-                done = b32 * 32;
+                unsafe { simd_x86::xor_avx2(dst.as_mut_ptr(), src.as_ptr(), len) };
+                return;
             }
-            if len - done >= 16 {
-                let b16 = (len - done) / 16;
+            if len >= 16 {
+                let b16 = len / 16;
                 unsafe {
-                    simd_x86::xor_sse2(dst.as_mut_ptr().add(done), src.as_ptr().add(done), b16);
+                    simd_x86::xor_sse2(dst.as_mut_ptr(), src.as_ptr(), b16);
                 }
-                done += b16 * 16;
+                done = b16 * 16;
             }
         }
         #[cfg(target_arch = "aarch64")]
         {
             if len >= 16 {
-                let b16 = len / 16;
-                unsafe { simd_neon::xor_neon(dst.as_mut_ptr(), src.as_ptr(), b16) };
-                done = b16 * 16;
+                unsafe { simd_neon::xor_neon(dst.as_mut_ptr(), src.as_ptr(), len) };
+                return;
             }
         }
         for i in done..len {
@@ -346,30 +567,23 @@ pub fn gf_add_mul(dst: &mut [u8], src: &[u8], c: u8) {
     #[cfg(target_arch = "x86_64")]
     {
         if len >= 32 && std::arch::is_x86_feature_detected!("avx2") {
-            let b32 = len / 32;
-            unsafe { simd_x86::add_mul_avx2(nib, dst.as_mut_ptr(), src.as_ptr(), b32) };
-            done = b32 * 32;
+            unsafe { simd_x86::add_mul_avx2(nib, dst.as_mut_ptr(), src.as_ptr(), len) };
+            return;
         }
-        if len - done >= 16 && std::arch::is_x86_feature_detected!("ssse3") {
-            let b16 = (len - done) / 16;
+        if len >= 16 && std::arch::is_x86_feature_detected!("ssse3") {
+            let b16 = len / 16;
             unsafe {
-                simd_x86::add_mul_ssse3(
-                    nib,
-                    dst.as_mut_ptr().add(done),
-                    src.as_ptr().add(done),
-                    b16,
-                );
+                simd_x86::add_mul_ssse3(nib, dst.as_mut_ptr(), src.as_ptr(), b16);
             }
-            done += b16 * 16;
+            done = b16 * 16;
         }
     }
 
     #[cfg(target_arch = "aarch64")]
     {
         if len >= 16 {
-            let b16 = len / 16;
-            unsafe { simd_neon::add_mul_neon(nib, dst.as_mut_ptr(), src.as_ptr(), b16) };
-            done = b16 * 16;
+            unsafe { simd_neon::add_mul_neon(nib, dst.as_mut_ptr(), src.as_ptr(), len) };
+            return;
         }
     }
 
@@ -391,6 +605,7 @@ pub fn gf_scale(v: &mut [u8], c: u8) {
         return;
     }
     let len = v.len();
+    #[allow(unused_mut)]
     let mut done = 0usize;
     let tables = gf_tables();
     let nib = &tables.nibbles[c as usize];
@@ -398,23 +613,21 @@ pub fn gf_scale(v: &mut [u8], c: u8) {
     #[cfg(target_arch = "x86_64")]
     {
         if len >= 32 && std::arch::is_x86_feature_detected!("avx2") {
-            let b32 = len / 32;
-            unsafe { simd_x86::scale_avx2(nib, v.as_mut_ptr(), b32) };
-            done = b32 * 32;
+            unsafe { simd_x86::scale_avx2(nib, v.as_mut_ptr(), len) };
+            return;
         }
-        if len - done >= 16 && std::arch::is_x86_feature_detected!("ssse3") {
-            let b16 = (len - done) / 16;
-            unsafe { simd_x86::scale_ssse3(nib, v.as_mut_ptr().add(done), b16) };
-            done += b16 * 16;
+        if len >= 16 && std::arch::is_x86_feature_detected!("ssse3") {
+            let b16 = len / 16;
+            unsafe { simd_x86::scale_ssse3(nib, v.as_mut_ptr(), b16) };
+            done = b16 * 16;
         }
     }
 
     #[cfg(target_arch = "aarch64")]
     {
         if len >= 16 {
-            let b16 = len / 16;
-            unsafe { simd_neon::scale_neon(nib, v.as_mut_ptr(), b16) };
-            done = b16 * 16;
+            unsafe { simd_neon::scale_neon(nib, v.as_mut_ptr(), len) };
+            return;
         }
     }
 
@@ -1662,6 +1875,32 @@ mod tests {
                 Some(halves[idx].as_slice()),
                 "rebuilt symbol {idx} mismatch"
             );
+        }
+    }
+
+    #[test]
+    fn gf_simd_bit_exact_all_lengths_0_to_2048() {
+        let coeffs: [u8; 8] = [0, 1, 2, 3, 17, 113, 199, 255];
+        for len in 0..=2048usize {
+            let src: Vec<u8> = (0..len)
+                .map(|i| ((i.wrapping_mul(37).wrapping_add(11)) & 0xFF) as u8)
+                .collect();
+            let base: Vec<u8> = (0..len)
+                .map(|i| ((i.wrapping_mul(73).wrapping_add(19)) & 0xFF) as u8)
+                .collect();
+            for &c in &coeffs {
+                let mut d_simd = base.clone();
+                let mut d_ref = base.clone();
+                gf_add_mul(&mut d_simd, &src, c);
+                gf_add_mul_scalar(&mut d_ref, &src, c);
+                assert_eq!(d_simd, d_ref, "gf_add_mul len={len} coeff={c}");
+
+                let mut s_simd = src.clone();
+                let mut s_ref = src.clone();
+                gf_scale(&mut s_simd, c);
+                gf_scale_scalar(&mut s_ref, c);
+                assert_eq!(s_simd, s_ref, "gf_scale len={len} coeff={c}");
+            }
         }
     }
 }

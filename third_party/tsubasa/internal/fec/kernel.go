@@ -7,18 +7,23 @@ package fec
 // on amd64 GFNI at 512 bits and at 256, and AVX2; on arm64 NEON, with and
 // without the three-way exclusive-or of the SHA-3 instructions. Anything
 // older, or of another kind, uses the table of products in Go, which is what
-// the kernels are checked against, coefficient by coefficient.
+// the kernels are checked against, coefficient by coefficient. Apple's
+// processors add a sixth, which adds many sources at once (amx_arm64.go).
 //
 // Both functions take slices of equal length, a multiple of block and not
 // empty (a kernel whose block is 1 takes any length). mulAdd does
 // dst[i] ^= c*src[i]; mul does dst[i] = c*src[i], and dst may be src.
 type kernel struct {
 	name   string
-	block  int // a power of two
+	block  int  // a power of two
+	tail   bool // mulAdd takes any length from block up
 	usable bool
 	why    string // when not usable: what the processor lacks
 	mulAdd func(dst, src []byte, c byte)
 	mul    func(dst, src []byte, c byte)
+	// group, where not 0, says the kernel adds every source into one, two or
+	// group destinations at once, over whole runs of 64 bytes (sumRuns).
+	group int
 }
 
 // best is the kernel in use: the first usable one of this architecture's, or

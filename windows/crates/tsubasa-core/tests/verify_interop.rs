@@ -9,21 +9,25 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tsubasa_core::crypto::handshake_key;
-use tsubasa_core::stream::bbr::{BbrMode, RateSample, StreamBBR};
+use tsubasa_core::stream::bbr::{AckReport, PathEstimator};
 use tsubasa_core::stream::stripe::{covered, LossShare, STRIPE_MAX};
 use tsubasa_core::stream::tally::{Arrivals, HeldStripe, Tally};
 use tsubasa_core::stream::wire::{StreamByteQueue, StreamFrameType, StreamWireCodec};
+use tsubasa_core::wire::{FIELD_HOPS, FIELD_REPORT};
 use tsubasa_core::{
-    decode_hex, derive_psk_hex, encode_hex, fec_rebuild, gf_kernel_name, BlockRepair, FECBlock,
-    FECDecoder, FECEncoder, FrameCodec, FrameType, NodeConfig, ObfsMode, Obfuscator, ReorderBuffer,
-    RepairMeta, ReplayVerdict, ReplayWindow, SplitRules, StreamConfig, StreamConn, StreamError,
-    TsubasaEngine, TsubasaInitiator, TsubasaResponder, TunnelConfig, CAP_DATAGRAM, CAP_OLD_STREAM,
-    CAP_STREAM,
+    decode_hex, derive_psk_hex, encode_hex, fec_rebuild, gf_kernel_name, AckPayload, BlockRepair,
+    FECBlock, FECDecoder, FECEncoder, FrameCodec, FrameError, FrameType, HopStatus, NodeConfig,
+    ObfsMode, Obfuscator, Refuser6, ReorderBuffer, RepairMeta, ReplayVerdict, ReplayWindow,
+    SplitRules, StreamConfig, StreamConn, StreamError, TsubasaCryptoError, TsubasaEngine,
+    TsubasaEngineError, TsubasaInitiator, TsubasaResponder, TunnelConfig, CAP_DATAGRAM, CAP_HOPS,
+    CAP_STREAM, FLAG_FIELDS, FLAG_WANT, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION,
 };
 
 #[test]
 fn golden_vectors_vs_go_and_split_rules() {
-    assert_eq!(TsubasaEngine::ENGINE_VERSION, "3.0.1-rust");
+    assert_eq!(TsubasaEngine::ENGINE_VERSION, "3.1.0-rust");
+    assert_eq!(PROTOCOL_VERSION, 2);
+    assert_eq!(MIN_PROTOCOL_VERSION, 2);
     let kernel = gf_kernel_name();
     println!("[INFO] Active GF(256) SIMD kernel: {kernel}");
     #[cfg(target_arch = "aarch64")]
@@ -58,20 +62,20 @@ fn golden_vectors_vs_go_and_split_rules() {
     );
     assert_eq!(CAP_STREAM, 1 << 3);
     assert_eq!(CAP_DATAGRAM, 1 << 4);
-    assert_eq!(CAP_OLD_STREAM, (1 << 1) | (1 << 2));
+    assert_eq!(CAP_HOPS, 1 << 6);
 
     let init = TsubasaInitiator::new(&psk, CAP_STREAM | CAP_DATAGRAM).unwrap();
     let init_wire = init.make_hello().unwrap();
     assert!(
         (128..=280).contains(&init_wire.len()),
-        "unexpected rc.3 Init length {}",
+        "unexpected Wire v2 Init length {}",
         init_wire.len()
     );
-    let resp = TsubasaResponder::new(&psk, CAP_OLD_STREAM).unwrap();
+    let resp = TsubasaResponder::new(&psk, CAP_HOPS).unwrap();
     let (resp_wire, srv_sess) = resp.accept(&init_wire).unwrap();
     let cli_sess = init.finish(&resp_wire).unwrap();
     assert!(!cli_sess.has_capability(CAP_STREAM));
-    assert!(cli_sess.peer_announced(CAP_OLD_STREAM));
+    assert!(cli_sess.peer_announced(CAP_HOPS));
     assert!(srv_sess.peer_announced(CAP_STREAM));
     let w0 = srv_sess.seal(0, b"pkt0");
     let _w1 = srv_sess.seal(0, b"pkt1");
@@ -79,6 +83,24 @@ fn golden_vectors_vs_go_and_split_rules() {
     let _ = cli_sess.open_packet(&w0).unwrap();
     let _ = cli_sess.open_packet(&w2).unwrap();
     assert_eq!(cli_sess.arrived(), (2, 3));
+
+    // Wire v2 sid=0 version refusal against a v1-only responder (Speak(1, 1)).
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let mut v1_resp = TsubasaResponder::new(&psk, 0).unwrap();
+    v1_resp.speak(1, 1);
+    let (refusal_wire, opt_sess) = v1_resp.accept_or_refuse_at(&init_wire, now_unix).unwrap();
+    assert!(opt_sess.is_none());
+    assert!(refusal_wire.len() >= 32 + 16);
+    assert!(matches!(
+        init.finish(&refusal_wire),
+        Err(TsubasaCryptoError::UnsupportedVersion {
+            peer_min: 1,
+            peer_max: 1
+        })
+    ));
 
     // 3. Obfuscator QUIC/DTLS/TLS/Plain
     let expected_inner = decode_hex("12345678aabbccdd0102030405060708090a").unwrap();
@@ -167,24 +189,56 @@ fn golden_vectors_vs_go_and_split_rules() {
     assert_eq!(rebuilt_map[&0], s0);
     assert_eq!(rebuilt_map[&2], s2);
 
-    // FrameCodec rc.3 FecCfgRest/Keep/Wide + Ports + Stream
-    let fc_rest = FrameCodec::build_fec_cfg(
-        1,
-        0,
-        FrameCodec::FEC_CFG_HARQ | FrameCodec::FEC_CFG_REST | FrameCodec::FEC_CFG_WIDE,
-        0,
-    );
-    let parsed_fc = FrameCodec::parse(&fc_rest).unwrap();
-    assert_eq!(parsed_fc.frame_type, FrameType::FecCfg);
-    assert_ne!(parsed_fc.fec_flags & FrameCodec::FEC_CFG_REST, 0);
-    assert_ne!(parsed_fc.fec_flags & FrameCodec::FEC_CFG_WIDE, 0);
+    // Wire v2 FrameCodec flags + trailing TLV fields + 37B FieldReport + 13B FieldHops + v1 rejection
+    let mut fields = Vec::new();
+    let ack = AckPayload {
+        path: 2,
+        ctr: 0x0200_0000_0000_0042,
+        packets: 100,
+        bytes: 120_000,
+        recv_at_micros: 987_654_321,
+        hold_micros: 1500,
+    };
+    let ack_raw = FrameCodec::encode_ack(ack);
+    assert_eq!(ack_raw.len(), FrameCodec::ACK_LEN);
+    FrameCodec::append_field(&mut fields, FIELD_REPORT, &ack_raw).unwrap();
+    let hop = HopStatus {
+        hop: 1,
+        min_rtt_ms: 25,
+        loss_q16: 655,
+        btl_bw_kbps: 50_000,
+        win_lo: 200,
+        win_hi: 400,
+    };
+    let hop_raw = FrameCodec::encode_hop(hop);
+    assert_eq!(hop_raw.len(), FrameCodec::HOP_LEN);
+    FrameCodec::append_field(&mut fields, FIELD_HOPS, &hop_raw).unwrap();
 
-    let ports_raw = [0x10u8, 2, 0x3B, 0xC4, 0x3B, 0xC5];
-    let parsed_ports = FrameCodec::parse(&ports_raw).unwrap();
-    assert_eq!(parsed_ports.frame_type, FrameType::Ports);
-    assert_eq!(parsed_ports.ports, vec![15300, 15301]);
+    let mut base = FrameCodec::build_keepalive_want(0);
+    assert_eq!(base[0], FrameType::Keepalive as u8 | FLAG_WANT);
+    base = FrameCodec::join_fields(base, &fields).unwrap();
+    assert_ne!(base[0] & FLAG_FIELDS, 0);
+    let (bare, body, f_slice, want) = FrameCodec::split_fields(&base).unwrap();
+    assert_eq!(bare, FrameType::Keepalive as u8);
+    assert!(want);
+    assert_eq!(FrameCodec::parse_body(bare, body).unwrap().frame_type, FrameType::Keepalive);
+    let (t1, v1, rest1) = FrameCodec::next_field(f_slice).unwrap().unwrap();
+    assert_eq!(t1, FIELD_REPORT);
+    assert_eq!(FrameCodec::parse_ack(v1).unwrap(), ack);
+    let (t2, v2, rest2) = FrameCodec::next_field(rest1).unwrap().unwrap();
+    assert_eq!(t2, FIELD_HOPS);
+    assert_eq!(FrameCodec::parse_hops(v2).unwrap(), vec![hop]);
+    assert!(rest2.is_empty());
 
-    // 5. ReplayWindow & ReorderBuffer
+    // All removed v1 frame types must be rejected cleanly.
+    for old_type in [0x06u8, 0x09, 0x0A, 0x0B, 0x0C, 0x10] {
+        assert!(matches!(
+            FrameCodec::parse(&[old_type, 0, 0, 0, 0, 0, 0]),
+            Err(FrameError::UnknownType(_))
+        ));
+    }
+
+    // 5. ReplayWindow & fixed 256-slot ReorderBuffer (exact one-shot deadline) & Refuser6
     let mut rw = ReplayWindow::new();
     assert_eq!(rw.admit(0), ReplayVerdict::Accepted);
     assert_eq!(rw.admit(0), ReplayVerdict::Duplicate);
@@ -195,12 +249,31 @@ fn golden_vectors_vs_go_and_split_rules() {
     let mut rb = ReorderBuffer::new(0, 16, Duration::from_millis(40));
     rb.accept_late(Duration::from_secs(1));
     let t0 = Instant::now();
+    assert!(rb.deadline().is_none());
     assert_eq!(rb.push(0, vec![0], t0), vec![vec![0]]);
+    assert!(rb.deadline().is_none());
     assert!(rb.push(2, vec![2], t0).is_empty());
+    assert!(rb.deadline().is_some());
     assert_eq!(rb.push(1, vec![1], t0), vec![vec![1], vec![2]]);
+    assert!(rb.deadline().is_none());
     assert!(rb.push(4, vec![4], t0).is_empty());
-    assert_eq!(rb.flush(t0 + Duration::from_millis(45)), vec![vec![4]]);
+    assert_eq!(rb.release(t0 + Duration::from_millis(45)), vec![vec![4]]);
+    assert!(rb.deadline().is_none());
     assert_eq!(rb.push(3, vec![3], t0 + Duration::from_millis(100)), vec![vec![3]]);
+
+    // Refuser6 smoke check (TCPv6 SYN -> RST|ACK).
+    let mut r6 = Refuser6::new();
+    let mut syn6 = vec![0u8; 60];
+    syn6[0] = 0x60;
+    syn6[4..6].copy_from_slice(&20u16.to_be_bytes());
+    syn6[6] = 6;
+    syn6[7] = 64;
+    syn6[8..24].copy_from_slice(&std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1).octets());
+    syn6[24..40].copy_from_slice(&std::net::Ipv6Addr::new(0x2606, 0x4700, 0, 0, 0, 0, 0, 1).octets());
+    syn6[52] = 5 << 4;
+    syn6[53] = 0x02;
+    let rst6 = r6.refuse(&syn6, t0).expect("Refuser6 TCP RST");
+    assert_eq!(rst6[53], 0x14);
 
     // 6. SplitRules & NodeConfig URI roundtrip
     let rules = SplitRules::shared();
@@ -279,15 +352,11 @@ fn fec_high_throughput_and_memory_cap_stress() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stream_wire_bbr_stripe_tally_and_unit_tests() {
-    // 1. rc.3 StreamWireCodec roundtrip for report prefix + numbered body
+    // 1. Wire v2 StreamWireCodec roundtrip for shrunk 3-uvarint fTally (no fSeen) + numbered body
     let tally = Tally {
         largest: 16_385,
-        delay: 1234,
         settled: 16_380,
         next: 16_300,
-        missing: 5,
-        bytes: 1_500_000,
-        ahead: 4_800,
         stripes: vec![
             HeldStripe {
                 first: 16_257,
@@ -306,7 +375,6 @@ async fn stream_wire_bbr_stripe_tally_and_unit_tests() {
     };
     let mut reports = Vec::new();
     StreamWireCodec::append_tally(&mut reports, &tally);
-    StreamWireCodec::append_seen(&mut reports, 8, 64);
 
     let mut pkt = Vec::new();
     StreamWireCodec::report_part(&mut pkt, &reports);
@@ -322,39 +390,38 @@ async fn stream_wire_bbr_stripe_tally_and_unit_tests() {
     StreamWireCodec::append_ping(&mut pkt);
     StreamWireCodec::append_member(&mut pkt, 12, 12);
 
-    let (pn, below, frames) = StreamWireCodec::parse_packet(&pkt).expect("parse rc.3 packet");
+    let (pn, below, frames) = StreamWireCodec::parse_packet(&pkt).expect("parse v2 stream packet");
     assert_eq!(pn, 16_385);
     assert_eq!(below, 128);
-    assert_eq!(frames.len(), 11);
+    assert_eq!(frames.len(), 10);
     assert_eq!(frames[0].tally.as_ref(), Some(&tally));
-    assert_eq!((frames[1].off, frames[1].max), (8, 64));
-    assert_eq!(frames[2].frame_type, StreamFrameType::Windows);
-    assert_eq!(frames[3].addr, "example.com:443");
-    assert_eq!(frames[4].data, b"hello");
-    assert!(frames[4].fin);
-    assert_eq!(frames[8].data, b"quic-dgram");
-    assert_eq!(frames[10].frame_type, StreamFrameType::Member);
+    assert_eq!(frames[1].frame_type, StreamFrameType::Windows);
+    assert_eq!(frames[2].addr, "example.com:443");
+    assert_eq!(frames[3].data, b"hello");
+    assert!(frames[3].fin);
+    assert_eq!(frames[7].data, b"quic-dgram");
+    assert_eq!(frames[9].frame_type, StreamFrameType::Member);
 
-    // 2. Arrivals OOO lateness & LossShare 64-packet 3-sigma regime-shift reset
+    // 2. Slim Arrivals OOO lateness & exact binomial (5e-4) LossShare regime-shift reset
     let t0 = Instant::now();
     let mut arr = Arrivals::new();
-    arr.add(1, 1200, t0, true);
-    arr.add(3, 1200, t0 + Duration::from_millis(5), true);
-    assert!(arr.settle(t0 + Duration::from_millis(5))); // pn=2 missing -> settled=4, lost=true
+    arr.add(1, t0, true);
+    arr.add(3, t0 + Duration::from_millis(5), true);
+    assert!(arr.settle(t0 + Duration::from_millis(5))); // pn=2 missing -> settled=4
     assert_eq!(arr.settled, 4);
-    assert_eq!(arr.missing, 1);
-    // Late arrival of pn=2 20ms after pn=3 records 20ms lateness and decrements missing
-    arr.add(2, 1200, t0 + Duration::from_millis(25), true);
-    assert_eq!(arr.missing, 0);
+    assert_eq!(arr.gone, 1);
+    // Late arrival of pn=2 20ms after pn=3 records 20ms lateness (v310.29 slim arrivals keeps gone=1)
+    arr.add(2, t0 + Duration::from_millis(25), true);
+    assert_eq!(arr.gone, 1);
     assert_eq!(arr.lateness(), Duration::from_millis(20));
-    arr.add(5, 1200, t0 + Duration::from_millis(30), true);
+    arr.add(5, t0 + Duration::from_millis(30), true);
     assert!(!arr.settle(t0 + Duration::from_millis(40))); // within 20ms wait, pn=4 not yet lost
     assert!(arr.settle(t0 + Duration::from_millis(55))); // past 20ms wait, pn=4 settled as missing
 
     let mut ls = LossShare::default();
     ls.fates(512, 384); // 75% burst loss
     assert!(ls.share > 0.70);
-    ls.fates(128, 6); // sudden drop to ~4.7% loss -> 3-sigma reset within 64..128 packets!
+    ls.fates(128, 6); // sudden drop to ~4.7% loss -> exact binomial reset within 64..128 packets!
     assert!(ls.share < 0.12, "LossShare failed to reset after regime shift: {}", ls.share);
     assert!(covered(0.20, 4, 0, 12) > 0.97);
     assert_eq!(STRIPE_MAX, 256);
@@ -371,35 +438,39 @@ async fn stream_wire_bbr_stripe_tally_and_unit_tests() {
     assert_eq!(bq.read(10), b"XYefgh");
     assert!(bq.is_empty());
 
-    // 4. StreamBBR startup -> drain -> probeBW & uncapped random-loss compensation
-    let mut bbr = StreamBBR::new(1200, t0);
-    assert_eq!(bbr.mode, BbrMode::Startup);
+    // 4. Unified PathEstimator: Startup -> Drain -> ProbeBW + receiver-clock delivery rate
+    let est = PathEstimator::new_at(t0);
+    est.sizes(1200);
     let mut delivered = 0u64;
-    for r in 1..=8u64 {
-        let now = t0 + Duration::from_millis(r * 40);
-        let prior = delivered;
-        delivered += 100_000;
-        bbr.on_ack(
-            now,
-            delivered,
-            RateSample {
-                rate: 10_000_000.0,
-                prior_delivered: prior,
-                app_limited: false,
-                rtt: 0.040,
+    let mut ctr = 1u64;
+    for r in 0..8u64 {
+        let send_t = t0 + Duration::from_millis(r * 40);
+        est.on_send(ctr, 1200, send_t, false);
+        let c_end = ctr + 1;
+        est.on_send(c_end, 1200, send_t + Duration::from_millis(20), false);
+        delivered += 200_000;
+        est.on_ack(
+            AckReport {
+                ctr: c_end,
+                number: c_end,
+                packets: c_end,
+                bytes: delivered,
+                recv_at_micros: (r * 40 + 40) * 1000,
+                hold_micros: 0,
             },
-            100_000,
+            send_t + Duration::from_millis(60),
         );
+        ctr += 2;
     }
-    assert!(bbr.filled);
-    bbr.fate_of(0, 45_000.0, 55_000.0); // 55% non-congestive random loss (past old 40% cap!)
-    assert!(bbr.loss_factor() > 2.20);
+    let view = est.view();
+    assert!(view.bandwidth > 1_000_000.0);
+    assert_eq!(view.min_rtt, Duration::from_millis(40));
 
-    // 5. Synthetic rc.3 2-half stripe rebuild on StreamConn receiver
+    // 5. Synthetic Wire v2 2-half stripe rebuild on StreamConn receiver
     let sent_from_conn = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
     let sent_cap = Arc::clone(&sent_from_conn);
     let mut sc_cfg = StreamConfig::new(
-        Arc::new(move |p: &[u8]| {
+        Arc::new(move |p: &[u8], _filler: bool| {
             sent_cap.lock().push(p.to_vec());
             true
         }),
@@ -488,12 +559,31 @@ struct InteropPorts {
     lossy30_port: u16,
     #[serde(default)]
     no_stream_port: u16,
+    #[serde(default)]
+    v1_reject_port: u16,
     tls_port: u16,
     sni: String,
     #[serde(default)]
     tcp_echo_addr: String,
     #[serde(default)]
     tcp_bulk_addr: String,
+    #[serde(default)]
+    tcp_sink_addr: String,
+    #[serde(default)]
+    protocol_version: u8,
+    #[serde(default)]
+    min_protocol_version: u8,
+    #[serde(default)]
+    version: String,
+}
+
+fn fnv1a_32(data: &[u8]) -> u32 {
+    let mut h: u32 = 2166136261;
+    for &b in data {
+        h ^= b as u32;
+        h = h.wrapping_mul(16777619);
+    }
+    h
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -656,6 +746,12 @@ async fn live_end_to_end_rust_vs_real_go_interopserver() {
         .expect("read interopserver ports");
     let ports: InteropPorts =
         serde_json::from_str(first_line.trim()).expect("parse interop ports");
+    assert_eq!(ports.protocol_version, 2, "expected Go interopserver Wire v2");
+    assert_eq!(ports.min_protocol_version, 2, "expected Go interopserver MinVersion=2");
+    println!(
+        "[INFO] Connected to Go interopserver {} (Wire v{}..=v{})",
+        ports.version, ports.min_protocol_version, ports.protocol_version
+    );
 
     let psk_hex = "9f2ee840e09cbe2d00c6f3d6982347a83ef08ecc8e975dad3e9179977099a039".to_string();
     let handle = tokio::runtime::Handle::current();
@@ -732,10 +828,41 @@ async fn live_end_to_end_rust_vs_real_go_interopserver() {
         for (k, v) in &sent {
             assert_eq!(got.get(k), Some(v));
         }
-        assert_eq!(snap.version, "3.0.1-rust");
+        assert_eq!(snap.version, "3.1.0-rust");
         assert_eq!(snap.transport, "udp+bbr");
-        assert!(streams_ok, "rc.3 CAP_STREAM (1<<3) must be negotiated against Go 1.3.0-yamabiko");
+        assert!(streams_ok, "Wire v2 CAP_STREAM (1<<3) must be negotiated against Go v310.29");
         assert_eq!(snap.paths.len(), 4);
+    }
+
+    // A2. Wire v1 Rejection (`v1_reject_port`): must surface UnsupportedVersion(1..=1) immediately without fallback
+    if ports.v1_reject_port != 0 {
+        let engine = TsubasaEngine::new(handle.clone());
+        let mut cfg = make_cfg("Go-V1-Reject", ports.v1_reject_port, 1);
+        cfg.transport = "auto".into();
+        let t0 = Instant::now();
+        let err = engine
+            .start(cfg, Arc::new(|_| {}))
+            .await
+            .expect_err("Wire v2 client must reject v1-only server");
+        let elapsed = t0.elapsed();
+        assert!(
+            matches!(
+                err,
+                TsubasaEngineError::UnsupportedVersion {
+                    peer_min: 1,
+                    peer_max: 1
+                }
+            ),
+            "expected UnsupportedVersion(1..=1), got: {err:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "v1 refusal should fail fast without timeout/fallback (took {elapsed:?})"
+        );
+        println!(
+            "[PASS] Wire v1 server cleanly rejected in {}ms with: {err}",
+            elapsed.as_millis()
+        );
     }
 
     // B. 14% Loss Packet-Mode GF(256) FEC + HARQ Recovery
@@ -778,13 +905,15 @@ async fn live_end_to_end_rust_vs_real_go_interopserver() {
         assert!(snap.stats.recovered > 0);
     }
 
-    // C. TCP/TLS StreamServer Fallback
+    // C. TCP/TLS StreamServer Fallback + >12s Silence Survival (Wire v2 streamPulse FlagWant -> FieldReport)
     {
         let engine = TsubasaEngine::new(handle.clone());
         let received = Arc::new(Mutex::new(HashMap::<u32, Vec<u8>>::new()));
-        let notify = Arc::new(tokio::sync::Notify::new());
+        let notify1 = Arc::new(tokio::sync::Notify::new());
+        let notify2 = Arc::new(tokio::sync::Notify::new());
         let rec_cb = Arc::clone(&received);
-        let n_cb = Arc::clone(&notify);
+        let n1_cb = Arc::clone(&notify1);
+        let n2_cb = Arc::clone(&notify2);
 
         let mut cfg = make_cfg("Go-TCP-TLS", ports.tls_port, 1);
         cfg.transport = "tcp".into();
@@ -807,25 +936,43 @@ async fn live_end_to_end_rust_vs_real_go_interopserver() {
                         }
                     }
                     if m.len() >= 40 {
-                        n_cb.notify_one();
+                        n1_cb.notify_one();
+                    }
+                    if m.len() >= 80 {
+                        n2_cb.notify_one();
                     }
                 }),
             )
             .await
             .expect("TCP/TLS start");
 
-        let mut sent = HashMap::new();
         for i in 0..40u32 {
-            let p = make_fake_ipv4(i, 300);
-            sent.insert(i, p.clone());
-            engine.push_packets(&[p]);
+            engine.push_packets(&[make_fake_ipv4(i, 300)]);
         }
-        let _ = tokio::time::timeout(Duration::from_secs(5), notify.notified()).await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), notify1.notified()).await;
+        assert_eq!(received.lock().len(), 40);
+
+        // Hold stream completely silent for 13 seconds (>2x 5s streamBeat) so Go StreamServer
+        // sends FlagWant probes and Rust async streamPulse answers with FieldReport (zero disconnect!).
+        tokio::time::sleep(Duration::from_secs(13)).await;
+        let mid_snap = engine.telemetry_snapshot();
+        assert!(mid_snap.running, "TCP/TLS stream must survive >12s silence");
+
+        for i in 40..80u32 {
+            engine.push_packets(&[make_fake_ipv4(i, 300)]);
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(5), notify2.notified()).await;
         let got = received.lock().clone();
         let snap = engine.telemetry_snapshot();
+        let logs = engine.logs_snapshot().logs;
         engine.stop();
-        assert_eq!(got.len(), 40);
+        assert_eq!(got.len(), 80, "all 40 post-silence TCP/TLS packets must echo intact");
         assert_eq!(snap.transport, "tcp/tls");
+        assert!(
+            !logs.iter().any(|l| l.contains("TCP/TLS disconnected")),
+            "TCP/TLS stream unexpectedly disconnected during 13s silence: {logs:?}"
+        );
+        println!("[PASS] TCP/TLS StreamServer Wire v2 async streamPulse survived 13s silence + 80/80 echo");
     }
 
     // D. Graceful Backward-Compatible Fallback when Server Lacks CAP_STREAM (`no_stream_port`)
@@ -927,8 +1074,117 @@ async fn live_end_to_end_rust_vs_real_go_interopserver() {
                     assert_eq!(b, want, "concurrent stream {k} byte mismatch at {i}");
                 }
             }
+            // E-1b: Full-duplex simultaneous 2 MiB download (`tcp_bulk_addr`) + 1 MiB upload (`tcp_sink_addr`)
+            if !ports.tcp_sink_addr.is_empty() {
+                let down_len = 2 * 1024 * 1024usize;
+                let up_len = 1024 * 1024usize;
+                let up_buf: Vec<u8> = (0..up_len)
+                    .map(|i| ((i.wrapping_mul(53).wrapping_add(11)) & 0xFF) as u8)
+                    .collect();
+                let want_fnv = fnv1a_32(&up_buf);
+
+                let dl_s = engine.open_stream(&ports.tcp_bulk_addr).expect("open fdx down");
+                let ul_s = engine.open_stream(&ports.tcp_sink_addr).expect("open fdx up");
+
+                let t0 = Instant::now();
+                let dl_task = tokio::spawn(async move {
+                    dl_s.write(&(down_len as u32).to_be_bytes()).await.unwrap();
+                    let mut got = Vec::with_capacity(down_len);
+                    while got.len() < down_len {
+                        let c = dl_s.read(65536, Some(Duration::from_secs(15))).await.unwrap();
+                        if c.is_empty() {
+                            break;
+                        }
+                        got.extend_from_slice(&c);
+                    }
+                    dl_s.close();
+                    got
+                });
+                let ul_task = tokio::spawn(async move {
+                    ul_s.write(&up_buf).await.unwrap();
+                    ul_s.close_write();
+                    let mut hdr = Vec::with_capacity(12);
+                    while hdr.len() < 12 {
+                        let c = ul_s.read(64, Some(Duration::from_secs(15))).await.unwrap();
+                        if c.is_empty() {
+                            break;
+                        }
+                        hdr.extend_from_slice(&c);
+                    }
+                    ul_s.close();
+                    hdr
+                });
+
+                let (dl_bytes, ul_hdr) = tokio::join!(dl_task, ul_task);
+                let dl_bytes = dl_bytes.unwrap();
+                let ul_hdr = ul_hdr.unwrap();
+                let elapsed_ms = t0.elapsed().as_millis().max(1);
+                assert_eq!(dl_bytes.len(), down_len, "full-duplex download truncated");
+                for (i, &b) in dl_bytes.iter().enumerate() {
+                    let want = ((i.wrapping_mul(31).wrapping_add(17)) & 0xFF) as u8;
+                    assert_eq!(b, want, "full-duplex download mismatch at {i}");
+                }
+                assert_eq!(ul_hdr.len(), 12, "tcp_sink_addr must return 12B [count:u64][fnv32a:u32]");
+                let got_cnt = u64::from_be_bytes(ul_hdr[0..8].try_into().unwrap());
+                let got_fnv = u32::from_be_bytes(ul_hdr[8..12].try_into().unwrap());
+                assert_eq!(got_cnt, up_len as u64);
+                assert_eq!(got_fnv, want_fnv);
+                println!(
+                    "[PASS] Full-duplex Wire v2 Streams (2 MiB down + 1 MiB up via tcp_sink_addr): {elapsed_ms}ms (fnv32a={got_fnv:#010x})"
+                );
+            }
+
+            // E-1c: 4 paused downloads must NOT block a 5th active stream (Wire v2 paused-stream fix!)
+            {
+                let mut paused = Vec::new();
+                for _ in 0..4 {
+                    let ps = engine
+                        .open_stream(&ports.tcp_bulk_addr)
+                        .expect("open paused download");
+                    // Request 16 MiB each and intentionally DO NOT read them!
+                    ps.write(&(16 * 1024 * 1024u32).to_be_bytes()).await.unwrap();
+                    paused.push(ps);
+                }
+                // Let paused streams saturate their per-stream windows.
+                tokio::time::sleep(Duration::from_millis(300)).await;
+
+                let active_len = 1024 * 1024usize;
+                let active_s = engine
+                    .open_stream(&ports.tcp_bulk_addr)
+                    .expect("open 5th active stream");
+                let t0 = Instant::now();
+                active_s
+                    .write(&(active_len as u32).to_be_bytes())
+                    .await
+                    .unwrap();
+                let mut acc = Vec::with_capacity(active_len);
+                while acc.len() < active_len {
+                    let c = active_s
+                        .read(65536, Some(Duration::from_secs(10)))
+                        .await
+                        .expect("5th active stream must not stall behind 4 paused downloads");
+                    if c.is_empty() {
+                        break;
+                    }
+                    acc.extend_from_slice(&c);
+                }
+                let elapsed_ms = t0.elapsed().as_millis().max(1);
+                active_s.close();
+                for ps in paused {
+                    ps.close();
+                }
+                assert_eq!(acc.len(), active_len);
+                for (i, &b) in acc.iter().enumerate() {
+                    let want = ((i.wrapping_mul(31).wrapping_add(17)) & 0xFF) as u8;
+                    assert_eq!(b, want, "5th active stream byte mismatch at {i}");
+                }
+                println!(
+                    "[PASS] 4 paused 16 MiB downloads did NOT block 5th active 1 MiB stream ({elapsed_ms}ms)"
+                );
+            }
+
             engine.stop();
-            println!("[PASS] Rust rc.3 single per-session StreamConn on steady path (1 lone + 4 concurrent multiplexed)");
+            println!("[PASS] Rust Wire v2 single per-session StreamConn on steady path (1 lone + 4 concurrent + fdx + 4 paused)");
         }
 
         // E-2: 14% Bidirectional Loss (4 paths): 256 KiB bidirectional upload+echo + 2 MiB bulk download!
@@ -1032,7 +1288,7 @@ async fn live_end_to_end_rust_vs_real_go_interopserver() {
             assert!(st.rebuilt > 0, "expected rc.3 stripe rebuilds under 14% loss");
             let mbps = (received.len() as f64 * 8.0) / (elapsed_ms as f64 * 1000.0);
             println!(
-                "[PASS] Rust rc.3 Stripe-Streams 256 KiB bidir + 2 MiB bulk over 14% bidir loss: {}ms ({:.1} Mbps, rebuilt={}, repairs_sent={}, lost={})",
+                "[PASS] Rust Wire v2 Stripe-Streams 256 KiB bidir + 2 MiB bulk over 14% bidir loss: {}ms ({:.1} Mbps, rebuilt={}, repairs_sent={}, lost={})",
                 elapsed_ms, mbps, st.rebuilt, st.repairs, st.lost
             );
             engine.stop();
@@ -1131,7 +1387,7 @@ async fn live_end_to_end_rust_vs_real_go_interopserver() {
             let st = engine.stream_stats().expect("stream stats");
             assert!(st.rebuilt > 0, "expected rc.3 stripe rebuilds under 30% loss");
             println!(
-                "[PASS] Rust rc.3 Stripe-Streams 128 KiB bidir + 1 MiB bulk over 30% bidir loss: {}ms (rebuilt={}, repairs_sent={}, lost={})",
+                "[PASS] Rust Wire v2 Stripe-Streams 128 KiB bidir + 1 MiB bulk over 30% bidir loss: {}ms (rebuilt={}, repairs_sent={}, lost={})",
                 elapsed_ms, st.rebuilt, st.repairs, st.lost
             );
             engine.stop();
@@ -1242,7 +1498,7 @@ async fn live_end_to_end_rust_vs_real_go_interopserver() {
                 engine.stop();
                 assert_eq!(got_payload, expected_payload);
                 println!(
-                    "[PASS] Rust LocalTCPBridge -> rc.3 TsubasaStream -> Go 1.3.0-yamabiko ({} B)",
+                    "[PASS] Rust LocalTCPBridge -> Wire v2 TsubasaStream -> Go 310.29-yamabiko ({} B)",
                     got_payload.len()
                 );
             }
@@ -1282,24 +1538,31 @@ async fn live_end_to_end_rust_vs_real_go_interopserver() {
         assert_eq!(echoed, data);
         s.close();
 
-        // Allow 1.0s markDelay watermark ping + 2.0s multipath busy tail + 0.25s final ACK to settle.
-        tokio::time::sleep(Duration::from_millis(3700)).await;
+        // Allow 1.0s markDelay watermark ping + 2.0s multipath busy tail + 0.5s final reports/calib to settle.
+        tokio::time::sleep(Duration::from_millis(3800)).await;
 
+        assert!(
+            engine.is_timers_disarmed(),
+            "2-gear idle disarm must be active (timers_disarmed == true) after settle"
+        );
+        let turns_before = engine.idle_timer_turns();
         tx_pkts.store(0, Ordering::SeqCst);
         rx_pkts.store(0, Ordering::SeqCst);
         tokio::time::sleep(Duration::from_secs(8)).await;
         let idle_tx = tx_pkts.load(Ordering::SeqCst);
         let idle_rx = rx_pkts.load(Ordering::SeqCst);
+        let turns_delta = engine.idle_timer_turns().saturating_sub(turns_before);
+        let still_disarmed = engine.is_timers_disarmed();
 
         engine.stop();
         tap_stop.notify_waiters();
 
         assert_eq!(
-            (idle_tx, idle_rx),
-            (0, 0),
-            "8-second 0 Hz idle redline violated! Expected (tx=0, rx=0), got (tx={idle_tx}, rx={idle_rx})"
+            (idle_tx, idle_rx, turns_delta, still_disarmed),
+            (0, 0, 0, true),
+            "8-second strict 0 Hz idle redline violated! Expected (tx=0, rx=0, timer_turns=0, disarmed=true), got (tx={idle_tx}, rx={idle_rx}, timer_turns={turns_delta}, disarmed={still_disarmed})"
         );
-        println!("[PASS] Live Full-Stack 8-Second Strict 0 Hz Idle Verified: tx=0, rx=0!");
+        println!("[PASS] Live Full-Stack 8-Second Strict 0 Hz Idle Verified: tx=0, rx=0, timer_turns=0, disarmed=true!");
     }
 
     let _ = child.kill();

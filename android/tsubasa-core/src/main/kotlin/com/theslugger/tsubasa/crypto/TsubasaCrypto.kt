@@ -19,8 +19,15 @@ sealed class TsubasaCryptoException(message: String) : Exception(message) {
     class WrongSession : TsubasaCryptoException("crypto: wrong session id")
     class MalformedHandshake : TsubasaCryptoException("crypto: malformed handshake")
     class InvalidPSKLength : TsubasaCryptoException("crypto: PSK must be 32 bytes")
-    class UnsupportedVersion(val peerMin: Int, val peerMax: Int) :
-        TsubasaCryptoException("crypto: peer speaks protocol versions $peerMin...$peerMax")
+    class UnsupportedVersion(
+        val peerMin: Int,
+        val peerMax: Int,
+        val localMin: Int = TsubasaCrypto.MIN_PROTOCOL_VERSION.toInt() and 0xFF,
+        val localMax: Int = TsubasaCrypto.PROTOCOL_VERSION.toInt() and 0xFF,
+        val refusalResponse: ByteArray? = null
+    ) : TsubasaCryptoException(
+        "crypto: protocol version mismatch (peer speaks v$peerMin..v$peerMax, local requires v$localMin..v$localMax)"
+    )
     class InvalidPublicKey : TsubasaCryptoException("crypto: invalid X25519 public key")
 }
 
@@ -30,14 +37,14 @@ object TsubasaCrypto {
     const val HS_PAD_MAX = 280
     const val PSK_SIZE = 32
     const val MAX_PATHS = 16
-    const val PROTOCOL_VERSION: Byte = 1
-    const val MIN_PROTOCOL_VERSION: Byte = 1
+    const val PROTOCOL_VERSION: Byte = 2
+    const val MIN_PROTOCOL_VERSION: Byte = 2
 
     const val CAP_PQ: Long = 1L shl 0
     const val CAP_STREAM: Long = 1L shl 3
     const val CAP_DATAGRAM: Long = 1L shl 4
     const val CAP_CARRY: Long = 1L shl 5
-    const val CAP_OLD_STREAM: Long = (1L shl 1) or (1L shl 2)
+    const val CAP_HOPS: Long = 1L shl 6
 
     internal const val PUB_SIZE = 32
     internal const val NONCE_SIZE = 12
@@ -394,12 +401,12 @@ class TsubasaSession internal constructor(
 /** 1-RTT X25519 + PSK Handshake Initiator (Client). */
 class TsubasaInitiator(
     private val psk: ByteArray,
-    private val caps: Long = TsubasaCrypto.CAP_STREAM or TsubasaCrypto.CAP_DATAGRAM
+    private val caps: Long = TsubasaCrypto.CAP_STREAM or TsubasaCrypto.CAP_DATAGRAM,
+    private val minVer: Byte = TsubasaCrypto.MIN_PROTOCOL_VERSION,
+    private val maxVer: Byte = TsubasaCrypto.PROTOCOL_VERSION
 ) {
     private val privKey: ByteArray
     private val pubKey: ByteArray
-    private val minVer: Byte = TsubasaCrypto.MIN_PROTOCOL_VERSION
-    private val maxVer: Byte = TsubasaCrypto.PROTOCOL_VERSION
 
     init {
         if (psk.size != TsubasaCrypto.PSK_SIZE) {
@@ -473,8 +480,10 @@ class TsubasaInitiator(
         if (sid == 0L) {
             if (parsed.versions.size == 2) {
                 throw TsubasaCryptoException.UnsupportedVersion(
-                    parsed.versions[0].toInt() and 0xFF,
-                    parsed.versions[1].toInt() and 0xFF
+                    peerMin = parsed.versions[0].toInt() and 0xFF,
+                    peerMax = parsed.versions[1].toInt() and 0xFF,
+                    localMin = minVer.toInt() and 0xFF,
+                    localMax = maxVer.toInt() and 0xFF
                 )
             }
             throw TsubasaCryptoException.MalformedHandshake()
@@ -503,10 +512,10 @@ class TsubasaInitiator(
 /** 1-RTT X25519 + PSK Handshake Responder (Server / Test Peer, matching Go `crypto.Responder`). */
 class TsubasaResponder(
     private val psk: ByteArray,
-    private val caps: Long = TsubasaCrypto.CAP_STREAM or TsubasaCrypto.CAP_DATAGRAM
-) {
-    private val minVer: Int = TsubasaCrypto.MIN_PROTOCOL_VERSION.toInt() and 0xFF
+    private val caps: Long = TsubasaCrypto.CAP_STREAM or TsubasaCrypto.CAP_DATAGRAM,
+    private val minVer: Int = TsubasaCrypto.MIN_PROTOCOL_VERSION.toInt() and 0xFF,
     private val maxVer: Int = TsubasaCrypto.PROTOCOL_VERSION.toInt() and 0xFF
+) {
     private val lock = ReentrantLock()
     private val seen = HashMap<String, Long>()
 
@@ -561,7 +570,15 @@ class TsubasaResponder(
 
         val version = minOf(peerMax, maxVer)
         if (version < peerMin || version < minVer) {
-            throw TsubasaCryptoException.UnsupportedVersion(peerMin, peerMax)
+            val none = TsubasaCrypto.randomBytes(TsubasaCrypto.PUB_SIZE)
+            val refusal = buildResponse(ephC, none, nowUnix, 0L, byteArrayOf(minVer.toByte(), maxVer.toByte()))
+            throw TsubasaCryptoException.UnsupportedVersion(
+                peerMin = peerMin,
+                peerMax = peerMax,
+                localMin = minVer,
+                localMax = maxVer,
+                refusalResponse = refusal
+            )
         }
 
         val privS = X25519.generatePrivateKey()
@@ -581,6 +598,17 @@ class TsubasaResponder(
             peerCaps = parsed.caps
         )
 
+        val resp = buildResponse(ephC, ephS, nowUnix, sid, byteArrayOf(version.toByte()))
+        return AcceptResult(resp, session)
+    }
+
+    private fun buildResponse(
+        ephC: ByteArray,
+        ephS: ByteArray,
+        nowUnix: Long,
+        sid: Long,
+        versions: ByteArray
+    ): ByteArray {
         val respNonce = TsubasaCrypto.randomBytes(TsubasaCrypto.NONCE_SIZE)
         val targetLen = TsubasaCrypto.randHandshakeLen()
         val respPt = ByteArray(targetLen - TsubasaCrypto.HS_RESP_HEAD - TsubasaCrypto.TAG_SIZE)
@@ -591,7 +619,7 @@ class TsubasaResponder(
         respPt[9] = (sid ushr 16).toByte()
         respPt[10] = (sid ushr 8).toByte()
         respPt[11] = sid.toByte()
-        TsubasaCrypto.putFields(respPt, 12, byteArrayOf(version.toByte()), caps)
+        TsubasaCrypto.putFields(respPt, 12, versions, caps)
 
         val bind = ByteArray(ephC.size + ephS.size)
         System.arraycopy(ephC, 0, bind, 0, ephC.size)
@@ -607,6 +635,6 @@ class TsubasaResponder(
         System.arraycopy(ephS, 0, resp, 0, TsubasaCrypto.PUB_SIZE)
         System.arraycopy(respNonce, 0, resp, TsubasaCrypto.PUB_SIZE, TsubasaCrypto.NONCE_SIZE)
         System.arraycopy(ctAndTag, 0, resp, TsubasaCrypto.HS_RESP_HEAD, ctAndTag.size)
-        return AcceptResult(resp, session)
+        return resp
     }
 }

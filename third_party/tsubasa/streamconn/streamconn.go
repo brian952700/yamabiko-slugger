@@ -88,57 +88,6 @@ func (s *Conn) WriteMsg(p []byte) error {
 	b := s.wbuf[:need]
 	binary.BigEndian.PutUint16(b, uint16(len(p)))
 	copy(b[2:], p)
-	return s.writeAllLocked(b)
-}
-
-// WriteMsgs writes multiple length-prefixed messages coalesced into contiguous
-// underlying writes (up to 64 KiB per write). This is wire-identical to calling
-// WriteMsg for each message, while slashing TLS record overhead and syscalls
-// under multi-stream high-throughput traffic.
-func (s *Conn) WriteMsgs(msgs [][]byte) error {
-	if len(msgs) == 0 {
-		return nil
-	}
-	if len(msgs) == 1 {
-		return s.WriteMsg(msgs[0])
-	}
-	for _, p := range msgs {
-		if len(p) > s.max {
-			return fmt.Errorf("streamconn: message %d exceeds max %d", len(p), s.max)
-		}
-	}
-	s.wmu.Lock()
-	defer s.wmu.Unlock()
-	const maxChunk = 64 * 1024
-	buf := s.wbuf[:0]
-	for _, p := range msgs {
-		need := 2 + len(p)
-		if len(buf) > 0 && len(buf)+need > maxChunk {
-			if err := s.writeAllLocked(buf); err != nil {
-				s.wbuf = buf[:0]
-				return err
-			}
-			buf = buf[:0]
-		}
-		off := len(buf)
-		if cap(buf) < off+need {
-			grown := make([]byte, off+need, max(off+need, maxChunk))
-			copy(grown, buf)
-			buf = grown
-		} else {
-			buf = buf[:off+need]
-		}
-		binary.BigEndian.PutUint16(buf[off:], uint16(len(p)))
-		copy(buf[off+2:], p)
-	}
-	s.wbuf = buf[:0]
-	if len(buf) > 0 {
-		return s.writeAllLocked(buf)
-	}
-	return nil
-}
-
-func (s *Conn) writeAllLocked(b []byte) error {
 	for len(b) > 0 {
 		n, err := s.c.Write(b)
 		if n > 0 {

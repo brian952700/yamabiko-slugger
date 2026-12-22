@@ -124,3 +124,55 @@ func TestRebuildTakesWhatItNeeds(t *testing.T) {
 		}
 	}
 }
+
+// Repairs made together are the repairs made one by one, whatever the count.
+func TestBlockRepairsTogetherAreTheRepairsOneByOne(t *testing.T) {
+	rng := rand.New(rand.NewSource(14))
+	src := make([][]byte, 40)
+	for i := range src {
+		src[i] = make([]byte, 1+rng.Intn(700))
+		rng.Read(src[i])
+	}
+	b := NewBlock(src)
+	for _, n := range []int{1, 2, 3, 4, 5, 9} {
+		for i, rep := range b.Repairs(3, n) {
+			seed, coded := b.Repair(3 + i)
+			if rep.Seed != seed || !bytes.Equal(rep.Coded, coded) {
+				t.Fatalf("repair %d of %d made together differs from the one made alone", i, n)
+			}
+		}
+	}
+}
+
+// A block of sources of few lengths, as a stripe's halves are, which the
+// kernel that has sum adds where they are, makes the repairs the field does.
+func TestBlockOfFewLengthsRepairsAsTheFieldDoes(t *testing.T) {
+	rng := rand.New(rand.NewSource(15))
+	with(t, func(name string) {
+		for _, sizes := range [][]int{{1}, {601, 600}, {64, 63, 1, 0}, {1454, 1453, 700, 62}, {5, 6, 7, 8, 9}} {
+			src := make([][]byte, 2+rng.Intn(300))
+			for i := range src {
+				b := make([]byte, sizes[rng.Intn(len(sizes))]+64)
+				rng.Read(b)
+				off := rng.Intn(64)
+				src[i] = b[off : off+len(b)-64 : off+len(b)-64]
+			}
+			blk := NewBlock(src)
+			if inPlace := blk.syms == nil; inPlace != (best != nil && best.group > 0 && len(sizes) <= 4) {
+				t.Fatalf("%s, sources of %v bytes: kept where they are %v", name, sizes, inPlace)
+			}
+			for i, rep := range blk.Repairs(5, 6) {
+				c := genCoeffsMixed(repairSeed(0, 5+i), len(src))
+				want := make([]byte, blk.E())
+				for s, sym := range padded(src, blk.E()) {
+					for x := range want {
+						want[x] ^= product(c[s], sym[x])
+					}
+				}
+				if !bytes.Equal(rep.Coded, want) {
+					t.Fatalf("%s, sources of %v bytes: repair %d differs", name, sizes, 5+i)
+				}
+			}
+		}
+	})
+}

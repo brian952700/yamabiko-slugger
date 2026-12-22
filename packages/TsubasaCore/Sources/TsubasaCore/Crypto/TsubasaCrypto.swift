@@ -26,7 +26,7 @@ public enum TsubasaCryptoError: Error, LocalizedError, Equatable {
         case .wrongSession: return "crypto: wrong session id"
         case .malformedHandshake: return "crypto: malformed handshake"
         case .invalidPSKLength: return "crypto: PSK must be 32 bytes"
-        case .unsupportedVersion(let lo, let hi): return "crypto: peer speaks protocol versions \(lo)...\(hi)"
+        case .unsupportedVersion(let lo, let hi): return "crypto: unsupported protocol version (peer supports v\(lo)...v\(hi), local requires v\(TsubasaCrypto.minProtocolVersion)...v\(TsubasaCrypto.protocolVersion))"
         case .invalidPublicKey: return "crypto: invalid X25519 public key"
         }
     }
@@ -39,14 +39,14 @@ public enum TsubasaCrypto {
     public static let hsPadMax = 280
     public static let pskSize = 32
     public static let maxPaths = 16
-    public static let protocolVersion: UInt8 = 1
-    public static let minProtocolVersion: UInt8 = 1
+    public static let protocolVersion: UInt8 = 2
+    public static let minProtocolVersion: UInt8 = 2
 
     public static let capPQ: UInt64 = 1 << 0
     public static let capStream: UInt64 = 1 << 3
     public static let capDatagram: UInt64 = 1 << 4
     public static let capCarry: UInt64 = 1 << 5
-    public static let capOldStream: UInt64 = (1 << 1) | (1 << 2)
+    public static let capHops: UInt64 = 1 << 6
 
     static let pubSize = 32
     static let nonceSize = 12
@@ -457,14 +457,19 @@ public final class TsubasaInitiator {
 
     /// `caps = 0` performs the clean 1-RTT X25519+PSK handshake (omitting `CapPQ`,
     /// avoiding the 28-packet ML-KEM-768 burst on mobile 5G/CGNAT).
-    public init(psk: Data, caps: UInt64 = 0) throws {
+    public init(
+        psk: Data,
+        caps: UInt64 = 0,
+        minVersion: UInt8 = TsubasaCrypto.minProtocolVersion,
+        maxVersion: UInt8 = TsubasaCrypto.protocolVersion
+    ) throws {
         guard psk.count == TsubasaCrypto.pskSize else {
             throw TsubasaCryptoError.invalidPSKLength
         }
         self.psk = psk
         self.privKey = Curve25519.KeyAgreement.PrivateKey()
-        self.minVer = TsubasaCrypto.minProtocolVersion
-        self.maxVer = TsubasaCrypto.protocolVersion
+        self.minVer = minVersion
+        self.maxVer = maxVersion
         self.caps = caps
     }
 
@@ -588,13 +593,18 @@ public final class TsubasaResponder: @unchecked Sendable {
     private let caps: UInt64
     private let seenLock = OSAllocatedUnfairLock<[Data: Int64]>(initialState: [:])
 
-    public init(psk: Data, caps: UInt64 = TsubasaCrypto.capStream | TsubasaCrypto.capDatagram) throws {
+    public init(
+        psk: Data,
+        caps: UInt64 = TsubasaCrypto.capStream | TsubasaCrypto.capDatagram,
+        minVersion: UInt8 = TsubasaCrypto.minProtocolVersion,
+        maxVersion: UInt8 = TsubasaCrypto.protocolVersion
+    ) throws {
         guard psk.count == TsubasaCrypto.pskSize else {
             throw TsubasaCryptoError.invalidPSKLength
         }
         self.psk = psk
-        self.minVer = TsubasaCrypto.minProtocolVersion
-        self.maxVer = TsubasaCrypto.protocolVersion
+        self.minVer = minVersion
+        self.maxVer = maxVersion
         self.caps = caps
     }
 
@@ -714,5 +724,45 @@ public final class TsubasaResponder: @unchecked Sendable {
         respOut.append(sealed.ciphertext)
         respOut.append(sealed.tag)
         return (respOut, sess)
+    }
+
+    /// Like `accept(hello:nowUnix:)`, but on protocol version mismatch returns an authenticated
+    /// `sid = 0` rejection response advertising `[minVer, maxVer]` and `nil` session (matching Go `Responder.Accept`).
+    public func acceptAllowingReject(
+        hello pkt: Data,
+        nowUnix: Int64 = Int64(Date().timeIntervalSince1970)
+    ) throws -> (response: Data, session: TsubasaSession?) {
+        do {
+            let (resp, sess) = try accept(hello: pkt, nowUnix: nowUnix)
+            return (resp, sess)
+        } catch TsubasaCryptoError.unsupportedVersion {
+            let base = pkt.startIndex
+            let ephC = Data(pkt[(base + 4)..<(base + 4 + TsubasaCrypto.pubSize)])
+            let ephS = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+            let respNonceData = TsubasaCrypto.randomBytes(TsubasaCrypto.nonceSize)
+            let respNonce = try AES.GCM.Nonce(data: respNonceData)
+            let targetLen = TsubasaCrypto.randHandshakeLen()
+            let respPtLen = targetLen - TsubasaCrypto.hsRespHead - TsubasaCrypto.tagSize
+            var respPt = [UInt8](repeating: 0, count: respPtLen)
+            let nowU = UInt64(bitPattern: nowUnix)
+            for i in 0..<8 {
+                respPt[i] = UInt8(truncatingIfNeeded: nowU >> UInt64((7 - i) * 8))
+            }
+            // sid == 0 signals a version rejection advertising [minVer, maxVer].
+            TsubasaCrypto.putFields(into: &respPt, offset: 12, versions: [minVer, maxVer], caps: caps)
+
+            var bind = Data(capacity: ephC.count + ephS.count)
+            bind.append(ephC)
+            bind.append(ephS)
+            let respKey = TsubasaCrypto.handshakeKey(psk: psk, bind: bind)
+            let sealed = try AES.GCM.seal(respPt, using: respKey, nonce: respNonce, authenticating: ephS)
+
+            var respOut = Data(capacity: targetLen)
+            respOut.append(ephS)
+            respOut.append(respNonceData)
+            respOut.append(sealed.ciphertext)
+            respOut.append(sealed.tag)
+            return (respOut, nil)
+        }
     }
 }

@@ -16,13 +16,13 @@ pub const HS_PAD_MIN: usize = 128;
 pub const HS_PAD_MAX: usize = 280;
 pub const PSK_SIZE: usize = 32;
 pub const MAX_PATHS: usize = 16;
-pub const PROTOCOL_VERSION: u8 = 1;
-pub const MIN_PROTOCOL_VERSION: u8 = 1;
+pub const PROTOCOL_VERSION: u8 = 2;
+pub const MIN_PROTOCOL_VERSION: u8 = 2;
 pub const CAP_PQ: u64 = 1 << 0;
 pub const CAP_STREAM: u64 = 1 << 3;
 pub const CAP_DATAGRAM: u64 = 1 << 4;
 pub const CAP_CARRY: u64 = 1 << 5;
-pub const CAP_OLD_STREAM: u64 = (1 << 1) | (1 << 2);
+pub const CAP_HOPS: u64 = 1 << 6;
 
 const PUB_SIZE: usize = 32;
 const NONCE_SIZE: usize = 12;
@@ -455,6 +455,13 @@ impl TsubasaInitiator {
         })
     }
 
+    /// Overrides the protocol version range offered in the hello (for tests / interop checks).
+    pub fn offer(&mut self, min_ver: u8, max_ver: u8) -> &mut Self {
+        self.min_ver = min_ver;
+        self.max_ver = max_ver;
+        self
+    }
+
     pub fn make_hello(&self) -> Result<Vec<u8>, TsubasaCryptoError> {
         self.make_hello_at(unix_now())
     }
@@ -594,15 +601,24 @@ impl TsubasaResponder {
         })
     }
 
+    /// Overrides the protocol version range spoken by this responder (for tests).
+    pub fn speak(&mut self, min_ver: u8, max_ver: u8) -> &mut Self {
+        self.min_ver = min_ver;
+        self.max_ver = max_ver;
+        self
+    }
+
     pub fn accept(&self, pkt: &[u8]) -> Result<(Vec<u8>, TsubasaSession), TsubasaCryptoError> {
         self.accept_at(pkt, unix_now())
     }
 
-    pub fn accept_at(
+    /// Accepts an init packet; if versions do not overlap, returns `Ok((refusal_wire, None))`
+    /// carrying `sid = 0` and `[min_ver, max_ver]` matching Go `Responder.Accept`.
+    pub fn accept_or_refuse_at(
         &self,
         pkt: &[u8],
         now_unix: i64,
-    ) -> Result<(Vec<u8>, TsubasaSession), TsubasaCryptoError> {
+    ) -> Result<(Vec<u8>, Option<TsubasaSession>), TsubasaCryptoError> {
         if pkt.len() < HS_INIT_MIN {
             return Err(TsubasaCryptoError::ShortPacket);
         }
@@ -642,18 +658,46 @@ impl TsubasaResponder {
         if versions.len() != 2 || versions[0] > versions[1] {
             return Err(TsubasaCryptoError::MalformedHandshake);
         }
-        let version = versions[1].min(self.max_ver);
-        if version < versions[0] || version < self.min_ver {
-            return Err(TsubasaCryptoError::UnsupportedVersion {
-                peer_min: versions[0],
-                peer_max: versions[1],
-            });
-        }
 
         let mut raw_secret = [0u8; 32];
         rand::thread_rng().fill_bytes(&mut raw_secret);
         let secret = StaticSecret::from(raw_secret);
         let eph_s = PublicKey::from(&secret).to_bytes();
+
+        let version = versions[1].min(self.max_ver);
+        if version < versions[0] || version < self.min_ver {
+            let mut resp_nonce = [0u8; NONCE_SIZE];
+            rand::thread_rng().fill_bytes(&mut resp_nonce);
+            let target_len = rand_handshake_len();
+            let resp_pt_len = target_len - HS_RESP_HEAD - TAG_SIZE;
+            let mut resp_pt = vec![0u8; resp_pt_len];
+            resp_pt[0..8].copy_from_slice(&(now_unix as u64).to_be_bytes());
+            // sid = 0 signals version refusal
+            resp_pt[8..12].copy_from_slice(&0u32.to_be_bytes());
+            put_fields(&mut resp_pt, 12, &[self.min_ver, self.max_ver], 0);
+
+            let mut bind = [0u8; 64];
+            bind[0..32].copy_from_slice(&eph_c);
+            bind[32..64].copy_from_slice(&eph_s);
+            let resp_key = handshake_key(&self.psk, &bind);
+            let resp_cipher =
+                Aes256Gcm::new_from_slice(&resp_key).map_err(|_| TsubasaCryptoError::AuthFailed)?;
+            let resp_ct = resp_cipher
+                .encrypt(
+                    Nonce::from_slice(&resp_nonce),
+                    Payload {
+                        msg: &resp_pt,
+                        aad: &eph_s,
+                    },
+                )
+                .map_err(|_| TsubasaCryptoError::AuthFailed)?;
+            let mut resp = Vec::with_capacity(target_len);
+            resp.extend_from_slice(&eph_s);
+            resp.extend_from_slice(&resp_nonce);
+            resp.extend_from_slice(&resp_ct);
+            return Ok((resp, None));
+        }
+
         let peer_pub = PublicKey::from(eph_c);
         let dh = secret.diffie_hellman(&peer_pub);
         if !dh.was_contributory() {
@@ -702,7 +746,22 @@ impl TsubasaResponder {
         resp.extend_from_slice(&eph_s);
         resp.extend_from_slice(&resp_nonce);
         resp.extend_from_slice(&resp_ct);
-        Ok((resp, sess))
+        Ok((resp, Some(sess)))
+    }
+
+    pub fn accept_at(
+        &self,
+        pkt: &[u8],
+        now_unix: i64,
+    ) -> Result<(Vec<u8>, TsubasaSession), TsubasaCryptoError> {
+        let (resp, sess) = self.accept_or_refuse_at(pkt, now_unix)?;
+        match sess {
+            Some(s) => Ok((resp, s)),
+            None => Err(TsubasaCryptoError::UnsupportedVersion {
+                peer_min: self.min_ver,
+                peer_max: self.max_ver,
+            }),
+        }
     }
 }
 
@@ -711,12 +770,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn handshake_padding_128_to_280_and_rc3_capabilities() {
+    fn handshake_v2_capabilities_and_version_refusal() {
+        assert_eq!(PROTOCOL_VERSION, 2);
+        assert_eq!(MIN_PROTOCOL_VERSION, 2);
         assert_eq!(CAP_PQ, 1 << 0);
         assert_eq!(CAP_STREAM, 1 << 3);
         assert_eq!(CAP_DATAGRAM, 1 << 4);
         assert_eq!(CAP_CARRY, 1 << 5);
-        assert_eq!(CAP_OLD_STREAM, (1 << 1) | (1 << 2));
+        assert_eq!(CAP_HOPS, 1 << 6);
 
         let psk = [0x42u8; PSK_SIZE];
         let mut min_seen = usize::MAX;
@@ -737,36 +798,44 @@ mod tests {
         assert!(distinct.len() > 80, "handshake sizes must vary across 128..=280");
         assert!(min_seen <= 135 && max_seen >= 273);
 
-        // 1. rc.3 responder (CAP_STREAM | CAP_DATAGRAM) -> negotiates new CAP_STREAM
-        let init_rc3 = TsubasaInitiator::new(&psk, CAP_STREAM | CAP_DATAGRAM).unwrap();
-        let resp_rc3 = TsubasaResponder::new(&psk, CAP_PQ | CAP_STREAM | CAP_DATAGRAM).unwrap();
-        let hello = init_rc3.make_hello().unwrap();
-        let (resp_pkt, srv_sess) = resp_rc3.accept(&hello).unwrap();
-        let cli_sess = init_rc3.finish(&resp_pkt).unwrap();
+        // 1. Wire v2 handshake negotiates version=2 and CAP_STREAM | CAP_DATAGRAM | CAP_HOPS.
+        let init_v2 = TsubasaInitiator::new(&psk, CAP_STREAM | CAP_DATAGRAM | CAP_HOPS).unwrap();
+        let resp_v2 =
+            TsubasaResponder::new(&psk, CAP_PQ | CAP_STREAM | CAP_DATAGRAM | CAP_HOPS).unwrap();
+        let hello = init_v2.make_hello().unwrap();
+        let (resp_pkt, srv_sess) = resp_v2.accept(&hello).unwrap();
+        let cli_sess = init_v2.finish(&resp_pkt).unwrap();
+        assert_eq!(cli_sess.version, 2);
+        assert_eq!(srv_sess.version, 2);
         assert!(cli_sess.has_capability(CAP_STREAM));
         assert!(cli_sess.has_capability(CAP_DATAGRAM));
+        assert!(cli_sess.has_capability(CAP_HOPS));
         assert!(!cli_sess.has_capability(CAP_PQ));
-        assert!(!cli_sess.peer_announced(CAP_OLD_STREAM));
         assert!(srv_sess.has_capability(CAP_STREAM));
 
-        // 2. Legacy rc.2 responder (CAP_OLD_STREAM only) -> CAP_STREAM is NOT negotiated,
-        //    peer_announced(CAP_OLD_STREAM) is true, and data packets flow normally!
-        let init_legacy = TsubasaInitiator::new(&psk, CAP_STREAM | CAP_DATAGRAM).unwrap();
-        let resp_legacy = TsubasaResponder::new(&psk, CAP_OLD_STREAM).unwrap();
-        let hello_leg = init_legacy.make_hello().unwrap();
-        let (resp_leg_pkt, srv_leg) = resp_legacy.accept(&hello_leg).unwrap();
-        let cli_leg = init_legacy.finish(&resp_leg_pkt).unwrap();
-        assert!(!cli_leg.has_capability(CAP_STREAM));
-        assert!(!cli_leg.has_capability(CAP_DATAGRAM));
-        assert!(cli_leg.peer_announced(CAP_OLD_STREAM));
+        // 2. Wire v1 responder refuses v2 initiator with sid=0 -> UnsupportedVersion { 1, 1 }.
+        let init_v2b = TsubasaInitiator::new(&psk, CAP_STREAM | CAP_DATAGRAM).unwrap();
+        let mut resp_v1 = TsubasaResponder::new(&psk, CAP_STREAM).unwrap();
+        resp_v1.speak(1, 1);
+        let hello_v2b = init_v2b.make_hello().unwrap();
+        let (refusal, sess_none) = resp_v1.accept_or_refuse_at(&hello_v2b, unix_now()).unwrap();
+        assert!(sess_none.is_none());
+        let err = init_v2b.finish(&refusal).err().expect("must fail with UnsupportedVersion");
+        assert_eq!(
+            err,
+            TsubasaCryptoError::UnsupportedVersion {
+                peer_min: 1,
+                peer_max: 1
+            }
+        );
 
         // Verify Session::arrived() counts admitted packets vs highest counter + 1
-        let w0 = cli_leg.seal(0, b"pkt-0");
-        let _w1_dropped = cli_leg.seal(0, b"pkt-1");
-        let w2 = cli_leg.seal(0, b"pkt-2");
-        assert_eq!(srv_leg.open_packet(&w0).unwrap().0, b"pkt-0");
-        assert_eq!(srv_leg.open_packet(&w2).unwrap().0, b"pkt-2");
-        assert!(srv_leg.open_packet(&w2).is_err()); // duplicate does not advance got
-        assert_eq!(srv_leg.arrived(), (2, 3));
+        let w0 = cli_sess.seal(0, b"pkt-0");
+        let _w1_dropped = cli_sess.seal(0, b"pkt-1");
+        let w2 = cli_sess.seal(0, b"pkt-2");
+        assert_eq!(srv_sess.open_packet(&w0).unwrap().0, b"pkt-0");
+        assert_eq!(srv_sess.open_packet(&w2).unwrap().0, b"pkt-2");
+        assert!(srv_sess.open_packet(&w2).is_err());
+        assert_eq!(srv_sess.arrived(), (2, 3));
     }
 }

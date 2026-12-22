@@ -1,6 +1,6 @@
 package com.theslugger.tsubasa.stream
 
-// MARK: - rc.3 Stream Wire Framing & Data Structures (bit-exact with `tsubasa/internal/stream/wire.go`)
+// MARK: - v310.29 Stream Wire Framing & Data Structures (bit-exact with `tsubasa/internal/stream/wire.go`)
 
 internal val EMPTY_BYTES = ByteArray(0)
 
@@ -59,6 +59,10 @@ internal class StreamByteBuf(initialCapacity: Int = 1280) {
     }
 }
 
+/**
+ * v310.29 stream frame types (`wire.go:34-48`).
+ * Note: legacy `fSeen (0x0C)` is removed in Wire v2.
+ */
 internal enum class StreamFrameType(val code: Byte) {
     STREAM(0x01),
     MAX_DATA(0x03),
@@ -69,13 +73,12 @@ internal enum class StreamFrameType(val code: Byte) {
     ACK_FREQ(0x09),
     DATAGRAM(0x0A),
     MEMBER(0x0B),
-    SEEN(0x0C),
     TALLY(0x0D),
     WINDOWS(0x0E),
     GONE(0x0F);
 
     val isReport: Boolean
-        get() = this == TALLY || this == SEEN || this == GONE
+        get() = this == TALLY || this == GONE
 
     companion object {
         private val byCode = arrayOfNulls<StreamFrameType>(16).apply {
@@ -95,8 +98,6 @@ internal object StreamWireConstants {
     const val STREAM_FRAME_OVERHEAD = 1 + 1 + 10 + 10 + 10 // 32 bytes worst-case
     const val MEMBER_ROOM = 1 + 2 + 3                      // 6 bytes worst-case
     const val REPAIR_HEADER = 1 + 10 + 2 + 2 + 4 + 3       // 22 bytes worst-case
-    const val SEEN_EVERY = 16
-    const val SEEN_ROOM = 5
     const val DATAGRAM_OVERHEAD = 64
 
     const val STRIPE_MIN = 64
@@ -235,7 +236,6 @@ internal object StreamWireCodec {
         out.appendByte(v.toInt())
     }
 
-    /** Prepends `[0x00 | len(reports) uv | reports]` when `reports` is non-empty (`wire.go:214`). */
     fun appendReportPart(out: StreamByteBuf, reports: ByteArray) {
         if (reports.isEmpty()) return
         out.appendByte(0x00)
@@ -243,10 +243,6 @@ internal object StreamWireCodec {
         out.appendBytes(reports)
     }
 
-    /**
-     * Strips any leading `[0x00 | n uv | report[n]]` prefix and returns the packet's
-     * own numbered content (`[pn uv | below uv | frame...]`), or `null` if malformed (`wire.go:223`).
-     */
     fun ownPart(packet: ByteArray): ByteArray? {
         if (packet.isEmpty() || packet[0] != 0.toByte()) return packet
         val r = StreamWireReader(packet, 1, packet.size)
@@ -323,25 +319,19 @@ internal object StreamWireCodec {
         out.appendBytes(coded)
     }
 
-    fun appendSeen(out: StreamByteBuf, lost: Long, of: Long) {
-        out.appendByte(StreamFrameType.SEEN.code.toInt())
-        appendUvarint(out, lost)
-        appendUvarint(out, of)
-    }
-
     fun appendGone(out: StreamByteBuf) {
         out.appendByte(StreamFrameType.GONE.code.toInt())
     }
 
+    /**
+     * Slim v310.29 `fTally (0x0D)`: 3 leading uvarints (`largest`, `largest+1-settled`, `largest+1-next`)
+     * + `2*n + more` + stripes (`tally.go:34-61`).
+     */
     fun appendTally(out: StreamByteBuf, t: StreamTally) {
         out.appendByte(StreamFrameType.TALLY.code.toInt())
         appendUvarint(out, t.largest)
-        appendUvarint(out, t.delay)
         appendUvarint(out, t.largest + 1L - t.settled)
         appendUvarint(out, t.largest + 1L - t.next)
-        appendUvarint(out, t.missing)
-        appendUvarint(out, t.bytes)
-        appendUvarint(out, t.ahead)
         var n = (t.stripes.size.toLong() shl 1)
         if (t.more) n = n or 1L
         appendUvarint(out, n)
@@ -365,12 +355,8 @@ internal object StreamWireCodec {
 
     fun readTally(r: StreamWireReader): StreamTally? {
         val largest = r.readUv()
-        val delay = r.readUv()
         val settledDelta = r.readUv()
         val nextDelta = r.readUv()
-        val missing = r.readUv()
-        val bytes = r.readUv()
-        val ahead = r.readUv()
         val n = r.readUv()
         if (r.failed ||
             uGT(settledDelta, largest + 1L) ||
@@ -410,22 +396,13 @@ internal object StreamWireCodec {
         }
         return StreamTally(
             largest = largest,
-            delay = delay,
             settled = settled,
             next = next,
-            missing = missing,
-            bytes = bytes,
-            ahead = ahead,
             stripes = stripes,
             more = more
         )
     }
 
-    /**
-     * Parses an `rc.3` stream packet:
-     * `packet = [ 0x00 | n uv | report[n] ] [ pn uv | below uv | frame... ]`
-     * matching `tsubasa/internal/stream/wire.go:parsePacket` bit-for-bit.
-     */
     fun parsePacket(packet: ByteArray): ParsedStreamPacket? {
         val out = ArrayList<StreamWireFrame>(4)
         val hdr = LongArray(2)
@@ -433,10 +410,6 @@ internal object StreamWireCodec {
         return ParsedStreamPacket(pn = hdr[0], below = hdr[1], frames = out)
     }
 
-    /**
-     * Zero-allocation-per-packet parser into caller-reused [out] list and 2-element [headerOut]
-     * (`headerOut[0] = pn`, `headerOut[1] = below`), matching upstream `v301.01` `parsePacketInto`.
-     */
     fun parsePacketInto(
         packet: ByteArray,
         out: MutableList<StreamWireFrame>,
@@ -512,12 +485,6 @@ internal object StreamWireCodec {
                 StreamFrameType.TALLY -> {
                     val t = readTally(r) ?: return false
                     f.tally = t
-                }
-
-                StreamFrameType.SEEN -> {
-                    f.off = r.readUv()
-                    f.max = r.readUv()
-                    if (uGT(f.off, f.max)) return false
                 }
 
                 StreamFrameType.ACK_FREQ -> {
@@ -813,7 +780,11 @@ internal class StreamByteQueue {
     }
 
     private fun compactIfNeeded() {
-        if (headChunk > 0 && headChunk >= chunks.size - headChunk) {
+        if (headChunk >= chunks.size) {
+            chunks.clear()
+            headChunk = 0
+            headOffset = 0
+        } else if (headChunk >= 64 && headChunk * 2 >= chunks.size) {
             chunks.subList(0, headChunk).clear()
             headChunk = 0
         }

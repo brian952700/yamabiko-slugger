@@ -246,8 +246,20 @@ final class MacAppState {
             }
             showToast("已连接到「\(node.name)」")
         } catch {
-            showToast("连接失败：\(error.localizedDescription)")
+            showToast(Self.formatConnectionError(error.localizedDescription))
         }
+    }
+
+    private static func formatConnectionError(_ raw: String) -> String {
+        let lower = raw.lowercased()
+        if lower.contains("unsupported protocol version")
+            || lower.contains("wire v2")
+            || lower.contains("protocol version")
+            || raw.contains("版本不匹配")
+        {
+            return "服务端/客户端协议版本不匹配（需 Wire v2），请同步更新"
+        }
+        return "连接失败：\(raw)"
     }
 
     func disconnect() async {

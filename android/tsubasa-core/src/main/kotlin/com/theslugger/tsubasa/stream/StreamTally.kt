@@ -1,8 +1,8 @@
 package com.theslugger.tsubasa.stream
 
 /**
- * Cumulative receiver ledger & measured out-of-order settling account (`TALLY` / `0x0D`),
- * matching `tsubasa/internal/stream/tally.go` (`rc.3`) bit-for-bit.
+ * Slim v310.29 cumulative receiver ledger & measured out-of-order settling account (`TALLY` / `0x0D`),
+ * matching `tsubasa/internal/stream/tally.go` bit-for-bit.
  */
 internal data class HeldStripe(
     val first: Long,
@@ -13,12 +13,8 @@ internal data class HeldStripe(
 
 internal data class StreamTally(
     val largest: Long,
-    val delay: Long,
     val settled: Long,
     val next: Long,
-    val missing: Long,
-    val bytes: Long,
-    val ahead: Long,
     val stripes: List<HeldStripe> = emptyList(),
     val more: Boolean = false
 )
@@ -26,10 +22,7 @@ internal data class StreamTally(
 internal class FarState(
     var largest: Long = 0L,
     var settled: Long = 0L,
-    var next: Long = 0L,
-    var bytes: Long = 0L,
-    var ahead: Long = 0L,
-    var missing: Long = 0L
+    var next: Long = 0L
 )
 
 internal class StreamArrivals {
@@ -49,17 +42,15 @@ internal class StreamArrivals {
         private set
     var next: Long = 0L
 
-    private var sizes = IntArray(256)
-    private var sizesHead = 0
-    private var sizesLen = 0
+    private var here = BooleanArray(256)
+    private var hereHead = 0
+    private var hereLen = 0
 
     var open: Int = 0
         private set
-    var missing: Long = 0L
+    var passed: Long = 0L
         private set
-    var bytes: Long = 0L
-        private set
-    var ahead: Long = 0L
+    var gone: Long = 0L
         private set
 
     private val tops = ArrayList<TopMark>(64)
@@ -73,38 +64,32 @@ internal class StreamArrivals {
 
     fun latenessNanos(): Long = maxOf(lateNanos, lateWasNanos)
 
-    private fun ensureSizesCapacity(extra: Int) {
-        if (sizesHead + sizesLen + extra <= sizes.size) return
-        if (sizesHead > 0 && sizesLen + extra <= sizes.size) {
-            System.arraycopy(sizes, sizesHead, sizes, 0, sizesLen)
-            sizes.fill(0, sizesLen, sizes.size)
-            sizesHead = 0
+    private fun ensureHereCapacity(extra: Int) {
+        if (hereHead + hereLen + extra <= here.size) return
+        if (hereHead > 0 && hereLen + extra <= here.size) {
+            System.arraycopy(here, hereHead, here, 0, hereLen)
+            here.fill(false, hereLen, here.size)
+            hereHead = 0
             return
         }
-        var nextCap = sizes.size shl 1
-        while (nextCap < sizesLen + extra) nextCap = nextCap shl 1
-        val nextArr = IntArray(nextCap)
-        if (sizesLen > 0) {
-            System.arraycopy(sizes, sizesHead, nextArr, 0, sizesLen)
+        var nextCap = here.size shl 1
+        while (nextCap < hereLen + extra) nextCap = nextCap shl 1
+        val nextArr = BooleanArray(nextCap)
+        if (hereLen > 0) {
+            System.arraycopy(here, hereHead, nextArr, 0, hereLen)
         }
-        sizes = nextArr
-        sizesHead = 0
+        here = nextArr
+        hereHead = 0
     }
 
-    private fun sizesAppendZero() {
-        ensureSizesCapacity(1)
-        sizes[sizesHead + sizesLen] = 0
-        sizesLen += 1
-    }
-
-    private fun sizesGet(index: Int): Int = sizes[sizesHead + index]
-
-    private fun sizesSet(index: Int, value: Int) {
-        sizes[sizesHead + index] = value
+    private fun hereAppendFalse() {
+        ensureHereCapacity(1)
+        here[hereHead + hereLen] = false
+        hereLen += 1
     }
 
     /** Records an arrived numbered packet (`tally.go:167`). */
-    fun add(pn: Long, size: Int, nowNanos: Long, fresh: Boolean) {
+    fun add(pn: Long, nowNanos: Long, fresh: Boolean) {
         if (settled == 0L) {
             settled = 1L
         }
@@ -113,24 +98,16 @@ internal class StreamArrivals {
                 settleTo(pn - ARRIVAL_SPAN.toLong())
             }
             val i = (pn - settled).toInt()
-            while (sizesLen <= i) {
-                sizesAppendZero()
+            while (hereLen <= i) {
+                hereAppendFalse()
                 open += 1
             }
-            if (sizesGet(i) != 0) {
-                return // already recorded
+            if (here[hereHead + i]) {
+                return
             }
-            val clamped = size.coerceIn(1, 65535)
-            sizesSet(i, clamped)
+            here[hereHead + i] = true
             open -= 1
-            ahead += clamped.toLong()
-            bytes += clamped.toLong()
-        } else if (fresh) {
-            bytes += size.toLong()
-            if (missing > 0L) {
-                missing -= 1L
-            }
-        } else {
+        } else if (!fresh) {
             return
         }
 
@@ -156,7 +133,6 @@ internal class StreamArrivals {
             return
         }
 
-        // Out of order: measure lateness relative to the earliest higher-numbered top arrival.
         var lo = 0
         var hi = tops.size
         while (lo < hi) {
@@ -182,11 +158,17 @@ internal class StreamArrivals {
         while (i < tops.size && (tops[i].atNanos - before) <= 0L) {
             i += 1
         }
-        if (i == past) return false
-        return settleTo(tops[i - 1].n + 1L)
+        var lost = if (i > past) settleTo(tops[i - 1].n + 1L) else false
+        // When zero open gaps remain, every packet up through `top` has already arrived:
+        // advance `settled` to `top + 1` immediately so the peer does not hold its final packet
+        // unsettled and fire exponential PTO PINGs whenever `latenessNanos() > ackDelayNanos`.
+        if (open == 0 && hasArrivals && uLE(settled, top)) {
+            if (settleTo(top + 1L)) lost = true
+        }
+        return lost
     }
 
-    /** Advances `settled` up to `w` (`tally.go:235`). */
+    /** Advances `settled` up to `w` (`tally.go:228`). */
     fun settleTo(w: Long): Boolean {
         if (settled == 0L) {
             settled = 1L
@@ -196,28 +178,27 @@ internal class StreamArrivals {
         }
         var lost = false
         val n = w - settled
-        val take = minOf(n, sizesLen.toLong()).toInt()
+        passed += n
+        val take = minOf(n, hereLen.toLong()).toInt()
         for (k in 0 until take) {
-            val s = sizes[sizesHead + k]
-            sizes[sizesHead + k] = 0
-            if (s != 0) {
-                ahead -= s.toLong()
-            } else {
+            val arrived = here[hereHead + k]
+            here[hereHead + k] = false
+            if (!arrived) {
                 open -= 1
-                missing += 1L
+                gone += 1L
                 lost = true
             }
         }
-        if (uGT(n, sizesLen.toLong())) {
-            missing += (n - sizesLen.toLong())
+        if (uGT(n, hereLen.toLong())) {
+            gone += (n - hereLen.toLong())
             lost = true
-            sizesHead = 0
-            sizesLen = 0
+            hereHead = 0
+            hereLen = 0
         } else {
-            sizesHead += take
-            sizesLen -= take
-            if (sizesLen == 0) {
-                sizesHead = 0
+            hereHead += take
+            hereLen -= take
+            if (hereLen == 0) {
+                hereHead = 0
             }
         }
         settled = w
@@ -227,7 +208,7 @@ internal class StreamArrivals {
         return lost
     }
 
-    /** Next timestamp at which `settled` will pass an open gap, or `null` if none (`tally.go:268`). */
+    /** Next timestamp at which `settled` will pass an open gap, or `null` if none (`tally.go:260`). */
     fun settleDueNanos(): Long? {
         if (open == 0 || past >= tops.size) return null
         return tops[past].atNanos + latenessNanos()

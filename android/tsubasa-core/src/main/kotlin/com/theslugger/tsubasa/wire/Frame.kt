@@ -1,22 +1,23 @@
 package com.theslugger.tsubasa.wire
 
+import java.io.ByteArrayOutputStream
+
+/**
+ * Wire Protocol v2 inner frame types (low 6 bits of `plain[0]`).
+ * Legacy v1 frames (`0x06`, `0x09`, `0x0A`, `0x0B`, `0x0C`, `0x10`) are removed.
+ */
 enum class FrameType(val code: Byte) {
+    NONE(0x00),
     DATA(0x01),
     FRAG(0x02),
     KEEPALIVE(0x03),
     PROBE_REQ(0x04),
     PROBE(0x05),
-    SHAPE_CFG(0x06),
     FEC_DATA(0x07),
     FEC_REPAIR(0x08),
-    FEC_CFG(0x09),
-    ACK(0x0A),
-    STATUS(0x0B),
-    FEC_DATA_R(0x0C),
     NACK(0x0D),
     KEM(0x0E),
-    STREAM(0x0F),
-    PORTS(0x10);
+    STREAM(0x0F);
 
     companion object {
         private val byCode = entries.associateBy { it.code }
@@ -38,6 +39,18 @@ data class AckPayload(
     val holdMicros: Long
 )
 
+data class SplitFieldsResult(
+    val body: ByteArray,
+    val fields: ByteArray,
+    val want: Boolean
+)
+
+data class NextFieldResult(
+    val tag: Int,
+    val value: ByteArray,
+    val nextOffset: Int
+)
+
 class ParsedFrame(val type: FrameType) {
     var data: ByteArray = ByteArray(0)
     var seq: Long = 0L // UInt32
@@ -48,44 +61,57 @@ class ParsedFrame(val type: FrameType) {
     var gen: Long = 0L
     var probeSize: Int = 0
     var specs: List<ProbeSpec> = emptyList()
-    var winLo: Int = 0
-    var winHi: Int = 0
-    var maxWire: Int = 0
 
     var fecGen: Long = 0L
     var fecIdx: Int = 0
     var fecK: Int = 0
     var fecE: Int = 0
     var fecSeed: Long = 0L
-    var fecRGen: Long = 0L
-    var repair: ByteArray = ByteArray(0)
-    var redundancy: Int = 0
-    var fecLossQ16: Int = 0
-    var fecFlags: Int = 0
     var nacks: List<NackEntry> = emptyList()
-
-    var ack: AckPayload? = null
 
     var token: Long = 0L // UInt32
     var keep: Int = 0
-    var ports: IntArray? = null
-    var carry: Int = 0
+
+    var kemKind: Int = 0
+    var kemN: Int = 0
+    var kemIdx: Int = 0
+    var kemSeed: Long = 0L
 }
 
 object FrameCodec {
+    // First-byte flags (Wire Protocol v2)
+    const val FLAG_FIELDS: Int = 0x80
+    const val FLAG_WANT: Int = 0x40
+    const val TYPE_BITS: Int = 0x3F
+
+    // Trailing TLV field tags (`frame.go:58-97`)
+    const val FIELD_REPORT: Int = 0x01
+    const val FIELD_SEEN: Int = 0x02
+    const val FIELD_WANT_HOPS: Int = 0x03
+    const val FIELD_HOPS: Int = 0x04
+
+    const val FIELD_FEC: Int = 0x10
+    const val FIELD_SHAPE: Int = 0x11
+    const val FIELD_CARRY: Int = 0x12
+    const val FIELD_PORTS: Int = 0x13
+    const val FIELD_ADDRS4: Int = 0x14
+    const val FIELD_ADDRS6: Int = 0x15
+    const val FIELD_PLACE: Int = 0x16
+    const val FIELD_EVERY: Int = 0x17
+
+    const val FIELD_DECL_LO: Int = FIELD_FEC
+    const val FIELD_DECL_HI: Int = FIELD_EVERY
+
+    const val HOP_LEN = 13
+    const val ACK_LEN = 37 // path(1) + ctr(8) + pkts(8) + bytes(8) + recvAt(8) + hold(4)
+
+    // Inner frame header lengths
     const val DATA_HDR = 7
     const val FRAG_HDR = 13
     const val PROBE_REQ_HDR = 6
     const val PROBE_HDR = 7
-    const val SHAPE_CFG_LEN = 7
     const val FEC_DATA_HDR = 7
     const val FEC_REPAIR_HDR = 13
-    const val FEC_CFG_LEN = 5
-    const val FEC_CFG_FLAGS_LEN = 6
-    const val ACK_LEN = 38
-    const val STATUS_LEN = 14
-    const val FEC_DATA_R_HDR = 9
-    const val EMB_REPAIR_HDR = 12
     const val NACK_HDR = 2
     const val NACK_ENTRY_LEN = 7
     const val KEM_HDR = 9
@@ -97,8 +123,87 @@ object FrameCodec {
     const val FEC_CFG_WIDE = 1 shl 3
 
     const val KEEP_MOVED = 1
-    const val KEEP_IN_PLACE = 2
     const val MAX_PORTS = 64
+
+    fun splitFields(plain: ByteArray): SplitFieldsResult {
+        if (plain.isEmpty()) throw FrameException("frame: truncated")
+        val first = plain[0].toInt() and 0xFF
+        val want = (first and FLAG_WANT) != 0
+        val body: ByteArray
+        val fields: ByteArray
+        if ((first and FLAG_FIELDS) != 0) {
+            if (plain.size < 3) throw FrameException("frame: fields out of bounds")
+            val n = readBE16(plain, plain.size - 2)
+            if (n > plain.size - 3) throw FrameException("frame: fields out of bounds")
+            val fieldsStart = plain.size - 2 - n
+            fields = plain.copyOfRange(fieldsStart, plain.size - 2)
+            body = plain.copyOfRange(0, fieldsStart)
+        } else {
+            fields = ByteArray(0)
+            body = plain.copyOf()
+        }
+        body[0] = (first and TYPE_BITS).toByte()
+        return SplitFieldsResult(body = body, fields = fields, want = want)
+    }
+
+    fun fieldsLen(fields: ByteArray): Int = if (fields.isEmpty()) 0 else fields.size + 2
+
+    fun joinFields(body: ByteArray, fields: ByteArray): ByteArray {
+        require(body.isNotEmpty()) { "frame: empty body" }
+        val out = ByteArray(body.size + fields.size + 2)
+        System.arraycopy(body, 0, out, 0, body.size)
+        if (fields.isNotEmpty()) {
+            System.arraycopy(fields, 0, out, body.size, fields.size)
+        }
+        putBE16(out, body.size + fields.size, fields.size)
+        out[0] = ((out[0].toInt() and 0xFF) or FLAG_FIELDS).toByte()
+        return out
+    }
+
+    fun appendField(buf: ByteArrayOutputStream, tag: Int, value: ByteArray) {
+        require(value.size <= 255) { "frame: a field of more than 255 bytes" }
+        buf.write(tag and 0xFF)
+        buf.write(value.size and 0xFF)
+        if (value.isNotEmpty()) buf.write(value)
+    }
+
+    fun nextField(buf: ByteArray, offset: Int): NextFieldResult? {
+        if (buf.size - offset < 2) return null
+        val len = buf[offset + 1].toInt() and 0xFF
+        if (buf.size - offset < 2 + len) return null
+        val tag = buf[offset].toInt() and 0xFF
+        val value = buf.copyOfRange(offset + 2, offset + 2 + len)
+        return NextFieldResult(tag = tag, value = value, nextOffset = offset + 2 + len)
+    }
+
+    fun encodeAck(a: AckPayload): ByteArray {
+        val out = ByteArray(ACK_LEN)
+        out[0] = a.path.toByte()
+        putBE64(out, 1, a.ctr)
+        putBE64(out, 9, a.packets)
+        putBE64(out, 17, a.bytes)
+        putBE64(out, 25, a.recvAtMicros)
+        putBE32(out, 33, a.holdMicros)
+        return out
+    }
+
+    fun parseAck(v: ByteArray): AckPayload? {
+        if (v.size < ACK_LEN) return null
+        return AckPayload(
+            path = v[0].toInt() and 0xFF,
+            ctr = readBE64(v, 1),
+            packets = readBE64(v, 9),
+            bytes = readBE64(v, 17),
+            recvAtMicros = readBE64(v, 25),
+            holdMicros = readBE32(v, 33)
+        )
+    }
+
+    fun buildNone(padTo: Int = 1): ByteArray {
+        val out = ByteArray(maxOf(1, padTo))
+        out[0] = FrameType.NONE.code
+        return out
+    }
 
     fun buildData(data: ByteArray, seq: Long, padTo: Int = 0): ByteArray {
         if (data.size > 0xFFFF) throw FrameException("frame: out of bounds")
@@ -140,35 +245,11 @@ object FrameCodec {
         return out
     }
 
-    fun buildPortsAsk(carry: Int): ByteArray =
-        byteArrayOf(FrameType.PORTS.code, 0, (carry and 0xFF).toByte())
-
-    fun buildPorts(ports: IntArray): ByteArray {
-        val n = minOf(ports.size, MAX_PORTS)
-        val out = ByteArray(2 + 2 * n)
-        out[0] = FrameType.PORTS.code
-        out[1] = n.toByte()
-        for (i in 0 until n) {
-            putBE16(out, 2 + 2 * i, ports[i] and 0xFFFF)
-        }
-        return out
-    }
-
     fun buildKeepMoved(sid: Long): ByteArray {
         val out = ByteArray(6)
         out[0] = FrameType.KEEPALIVE.code
         out[1] = KEEP_MOVED.toByte()
         putBE32(out, 2, sid)
-        return out
-    }
-
-    fun buildKeepInPlace(datagram: ByteArray): ByteArray {
-        if (datagram.size > 0xFFFF) throw FrameException("frame: out of bounds")
-        val out = ByteArray(4 + datagram.size)
-        out[0] = FrameType.KEEPALIVE.code
-        out[1] = KEEP_IN_PLACE.toByte()
-        putBE16(out, 2, datagram.size)
-        if (datagram.isNotEmpty()) System.arraycopy(datagram, 0, out, 4, datagram.size)
         return out
     }
 
@@ -192,15 +273,6 @@ object FrameCodec {
         out[0] = FrameType.PROBE.code
         putBE32(out, 1, gen)
         putBE16(out, 5, size)
-        return out
-    }
-
-    fun buildShapeCfg(winLo: Int, winHi: Int, maxWire: Int, padTo: Int = 0): ByteArray {
-        val out = ByteArray(maxOf(padTo, SHAPE_CFG_LEN))
-        out[0] = FrameType.SHAPE_CFG.code
-        putBE16(out, 1, winLo)
-        putBE16(out, 3, winHi)
-        putBE16(out, 5, maxWire)
         return out
     }
 
@@ -229,55 +301,6 @@ object FrameCodec {
         putBE16(out, 7, e)
         putBE32(out, 9, seed)
         if (coded.isNotEmpty()) System.arraycopy(coded, 0, out, FEC_REPAIR_HDR, coded.size)
-        return out
-    }
-
-    fun buildFecDataR(
-        gen: Long,
-        idx: Int,
-        inner: ByteArray,
-        rGen: Long,
-        rK: Int,
-        rE: Int,
-        rSeed: Long,
-        coded: ByteArray,
-        padTo: Int = 0
-    ): ByteArray {
-        if (inner.size > 0xFFFF || coded.size != rE) throw FrameException("frame: out of bounds")
-        val off = FEC_DATA_R_HDR + inner.size
-        val need = off + EMB_REPAIR_HDR + coded.size
-        val out = ByteArray(maxOf(padTo, need))
-        out[0] = FrameType.FEC_DATA_R.code
-        putBE32(out, 1, gen)
-        putBE16(out, 5, idx)
-        putBE16(out, 7, inner.size)
-        if (inner.isNotEmpty()) System.arraycopy(inner, 0, out, FEC_DATA_R_HDR, inner.size)
-        putBE32(out, off, rGen)
-        putBE16(out, off + 4, rK)
-        putBE16(out, off + 6, rE)
-        putBE32(out, off + 8, rSeed)
-        if (coded.isNotEmpty()) System.arraycopy(coded, 0, out, off + EMB_REPAIR_HDR, coded.size)
-        return out
-    }
-
-    fun buildAck(a: AckPayload, padTo: Int = 0): ByteArray {
-        val out = ByteArray(maxOf(padTo, ACK_LEN))
-        out[0] = FrameType.ACK.code
-        out[1] = a.path.toByte()
-        putBE64(out, 2, a.ctr)
-        putBE64(out, 10, a.packets)
-        putBE64(out, 18, a.bytes)
-        putBE64(out, 26, a.recvAtMicros)
-        putBE32(out, 34, a.holdMicros)
-        return out
-    }
-
-    fun buildFecCfg(redundancy: Int, lossQ16: Int, flags: Int, padTo: Int = 0): ByteArray {
-        val out = ByteArray(maxOf(padTo, FEC_CFG_FLAGS_LEN))
-        out[0] = FrameType.FEC_CFG.code
-        putBE16(out, 1, redundancy)
-        putBE16(out, 3, lossQ16)
-        out[5] = flags.toByte()
         return out
     }
 
@@ -314,6 +337,7 @@ object FrameCodec {
             ?: throw FrameException("frame: unknown type 0x%02x".format(plain[0].toInt() and 0xFF))
 
         return when (ft) {
+            FrameType.NONE -> ParsedFrame(FrameType.NONE)
             FrameType.DATA -> {
                 if (count < DATA_HDR) throw FrameException("frame: truncated")
                 val n = readBE16(plain, 1)
@@ -343,12 +367,6 @@ object FrameCodec {
                 if (count >= 6 && (plain[1].toInt() and 0xFF) == KEEP_MOVED) {
                     keep = KEEP_MOVED
                     token = readBE32(plain, 2)
-                } else if (count >= 4 && (plain[1].toInt() and 0xFF) == KEEP_IN_PLACE) {
-                    val n = readBE16(plain, 2)
-                    if (4 + n <= count) {
-                        keep = KEEP_IN_PLACE
-                        data = plain.copyOfRange(4, 4 + n)
-                    }
                 }
             }
             FrameType.PROBE_REQ -> {
@@ -373,38 +391,12 @@ object FrameCodec {
                     probeSize = readBE16(plain, 5)
                 }
             }
-            FrameType.SHAPE_CFG -> {
-                if (count < SHAPE_CFG_LEN) throw FrameException("frame: truncated")
-                ParsedFrame(FrameType.SHAPE_CFG).apply {
-                    winLo = readBE16(plain, 1)
-                    winHi = readBE16(plain, 3)
-                    maxWire = readBE16(plain, 5)
-                }
-            }
             FrameType.FEC_DATA -> {
                 if (count < FEC_DATA_HDR) throw FrameException("frame: truncated")
                 ParsedFrame(FrameType.FEC_DATA).apply {
                     fecGen = readBE32(plain, 1)
                     fecIdx = readBE16(plain, 5)
                     data = plain.copyOfRange(FEC_DATA_HDR, count)
-                }
-            }
-            FrameType.FEC_DATA_R -> {
-                if (count < FEC_DATA_R_HDR) throw FrameException("frame: truncated")
-                val innerLen = readBE16(plain, 7)
-                val off = FEC_DATA_R_HDR + innerLen
-                if (off + EMB_REPAIR_HDR > count) throw FrameException("frame: out of bounds")
-                val rE = readBE16(plain, off + 6)
-                if (off + EMB_REPAIR_HDR + rE > count) throw FrameException("frame: out of bounds")
-                ParsedFrame(FrameType.FEC_DATA_R).apply {
-                    fecGen = readBE32(plain, 1)
-                    fecIdx = readBE16(plain, 5)
-                    data = plain.copyOfRange(FEC_DATA_R_HDR, off)
-                    fecRGen = readBE32(plain, off)
-                    fecK = readBE16(plain, off + 4)
-                    fecE = rE
-                    fecSeed = readBE32(plain, off + 8)
-                    repair = plain.copyOfRange(off + EMB_REPAIR_HDR, off + EMB_REPAIR_HDR + rE)
                 }
             }
             FrameType.FEC_REPAIR -> {
@@ -419,16 +411,6 @@ object FrameCodec {
                     data = plain.copyOfRange(FEC_REPAIR_HDR, FEC_REPAIR_HDR + e)
                 }
             }
-            FrameType.FEC_CFG -> {
-                if (count < FEC_CFG_LEN) throw FrameException("frame: truncated")
-                ParsedFrame(FrameType.FEC_CFG).apply {
-                    redundancy = readBE16(plain, 1)
-                    fecLossQ16 = readBE16(plain, 3)
-                    if (count >= FEC_CFG_FLAGS_LEN) {
-                        fecFlags = plain[5].toInt() and 0xFF
-                    }
-                }
-            }
             FrameType.NACK -> {
                 if (count < NACK_HDR) throw FrameException("frame: truncated")
                 val n = plain[1].toInt() and 0xFF
@@ -440,28 +422,17 @@ object FrameCodec {
                 }
                 ParsedFrame(FrameType.NACK).apply { nacks = list }
             }
-            FrameType.ACK -> {
-                if (count < ACK_LEN) throw FrameException("frame: truncated")
-                ParsedFrame(FrameType.ACK).apply {
-                    ack = AckPayload(
-                        path = plain[1].toInt() and 0xFF,
-                        ctr = readBE64(plain, 2),
-                        packets = readBE64(plain, 10),
-                        bytes = readBE64(plain, 18),
-                        recvAtMicros = readBE64(plain, 26),
-                        holdMicros = readBE32(plain, 34)
-                    )
-                }
-            }
-            FrameType.STATUS -> {
-                if (count < STATUS_LEN) throw FrameException("frame: truncated")
-                ParsedFrame(FrameType.STATUS)
-            }
             FrameType.KEM -> {
                 if (count < KEM_HDR) throw FrameException("frame: truncated")
                 val n = plain[8].toInt() and 0xFF
                 if (KEM_HDR + n > count) throw FrameException("frame: out of bounds")
-                ParsedFrame(FrameType.KEM)
+                ParsedFrame(FrameType.KEM).apply {
+                    kemKind = plain[1].toInt() and 0xFF
+                    kemN = plain[2].toInt() and 0xFF
+                    kemIdx = plain[3].toInt() and 0xFF
+                    kemSeed = readBE32(plain, 4)
+                    data = plain.copyOfRange(KEM_HDR, KEM_HDR + n)
+                }
             }
             FrameType.STREAM -> {
                 if (count < STREAM_HDR) throw FrameException("frame: truncated")
@@ -472,37 +443,22 @@ object FrameCodec {
                     data = plain.copyOfRange(STREAM_HDR, STREAM_HDR + n)
                 }
             }
-            FrameType.PORTS -> {
-                if (count < 3) throw FrameException("frame: truncated")
-                val n = plain[1].toInt() and 0xFF
-                if (n == 0) {
-                    ParsedFrame(FrameType.PORTS).apply {
-                        carry = plain[2].toInt() and 0xFF
-                    }
-                } else {
-                    if (n > MAX_PORTS || 2 + 2 * n > count) throw FrameException("frame: out of bounds")
-                    val arr = IntArray(n) { i -> readBE16(plain, 2 + 2 * i) }
-                    ParsedFrame(FrameType.PORTS).apply {
-                        ports = arr
-                    }
-                }
-            }
         }
     }
 
-    private fun putBE16(p: ByteArray, off: Int, v: Int) {
+    internal fun putBE16(p: ByteArray, off: Int, v: Int) {
         p[off] = (v ushr 8).toByte()
         p[off + 1] = v.toByte()
     }
 
-    private fun putBE32(p: ByteArray, off: Int, v: Long) {
+    internal fun putBE32(p: ByteArray, off: Int, v: Long) {
         p[off] = (v ushr 24).toByte()
         p[off + 1] = (v ushr 16).toByte()
         p[off + 2] = (v ushr 8).toByte()
         p[off + 3] = v.toByte()
     }
 
-    private fun putBE64(p: ByteArray, off: Int, v: Long) {
+    internal fun putBE64(p: ByteArray, off: Int, v: Long) {
         p[off] = (v ushr 56).toByte()
         p[off + 1] = (v ushr 48).toByte()
         p[off + 2] = (v ushr 40).toByte()
@@ -513,16 +469,16 @@ object FrameCodec {
         p[off + 7] = v.toByte()
     }
 
-    private fun readBE16(d: ByteArray, off: Int): Int =
+    internal fun readBE16(d: ByteArray, off: Int): Int =
         ((d[off].toInt() and 0xFF) shl 8) or (d[off + 1].toInt() and 0xFF)
 
-    private fun readBE32(d: ByteArray, off: Int): Long =
+    internal fun readBE32(d: ByteArray, off: Int): Long =
         ((d[off].toLong() and 0xFFL) shl 24) or
             ((d[off + 1].toLong() and 0xFFL) shl 16) or
             ((d[off + 2].toLong() and 0xFFL) shl 8) or
             (d[off + 3].toLong() and 0xFFL)
 
-    private fun readBE64(d: ByteArray, off: Int): Long {
+    internal fun readBE64(d: ByteArray, off: Int): Long {
         var v = 0L
         for (i in 0 until 8) {
             v = (v shl 8) or (d[off + i].toLong() and 0xFFL)

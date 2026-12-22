@@ -5,16 +5,96 @@ package relay
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/AFK-in-RL/tsubasa/crypto"
 	"github.com/AFK-in-RL/tsubasa/internal/obfs"
+	"github.com/AFK-in-RL/tsubasa/streamconn"
 )
+
+func TestStealth(t *testing.T) {
+	t.Run("ObfsQUICAndDTLS", TestObfsQUICAndDTLS)
+	t.Run("StreamServerHTTPMasquerade", TestStreamServerHTTPMasquerade)
+	t.Run("ConfigAcceptsQUICAndDTLS", func(t *testing.T) {
+		for _, pfx := range []string{"none", "tls", "quic", "dtls"} {
+			cfg := probeCfg()
+			cfg.Obfs = true
+			cfg.ObfsPrefix = pfx
+			if err := cfg.Validate(); err != nil {
+				t.Fatalf("ObfsPrefix=%q rejected: %v", pfx, err)
+			}
+		}
+		cfg := probeCfg()
+		cfg.Obfs = true
+		cfg.ObfsPrefix = "quic"
+		if got := cfg.obfsMode(); got != obfs.ModeQUIC {
+			t.Fatalf("obfsMode(quic) = %v, want ModeQUIC", got)
+		}
+		cfg.ObfsPrefix = "dtls"
+		if got := cfg.obfsMode(); got != obfs.ModeDTLS {
+			t.Fatalf("obfsMode(dtls) = %v, want ModeDTLS", got)
+		}
+	})
+	t.Run("ServerTLSConfigFilesALPN", func(t *testing.T) {
+		priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tmpl := &x509.Certificate{
+			SerialNumber: big.NewInt(1),
+			Subject:      pkix.Name{CommonName: "stealth.local"},
+			DNSNames:     []string{"stealth.local"},
+			NotBefore:    time.Now().Add(-time.Hour),
+			NotAfter:     time.Now().Add(time.Hour),
+			KeyUsage:     x509.KeyUsageDigitalSignature,
+			ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		}
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		keyDER, err := x509.MarshalECPrivateKey(priv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dir := t.TempDir()
+		certPath := filepath.Join(dir, "cert.pem")
+		keyPath := filepath.Join(dir, "key.pem")
+		if err := os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		tlsConf, err := streamconn.ServerTLSConfigFiles(certPath, keyPath)
+		if err != nil {
+			t.Fatalf("ServerTLSConfigFiles: %v", err)
+		}
+		if len(tlsConf.NextProtos) != 1 || tlsConf.NextProtos[0] != "http/1.1" {
+			t.Fatalf("NextProtos = %v, want [http/1.1]", tlsConf.NextProtos)
+		}
+		if tlsConf.GetCertificate == nil {
+			t.Fatal("GetCertificate callback is nil")
+		}
+		if cert, err := tlsConf.GetCertificate(nil); err != nil || cert == nil {
+			t.Fatalf("GetCertificate() = (%v, %v), want valid cert", cert, err)
+		}
+	})
+}
 
 func TestObfsQUICAndDTLS(t *testing.T) {
 	psk := bytes.Repeat([]byte{0x5a}, crypto.PSKSize)

@@ -16,8 +16,10 @@ import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.util.Log
+import com.theslugger.tsubasa.crypto.TsubasaCryptoException
 import com.theslugger.tsubasa.routing.IPv4CIDR
 import com.theslugger.tsubasa.routing.PacketDNSInterceptor
+import com.theslugger.tsubasa.routing.Refuser6
 import com.theslugger.tsubasa.routing.SplitRules
 import com.theslugger.tsubasa.transport.ServerEndpoint
 import com.theslugger.tsubasa.transport.TsubasaEngine
@@ -89,6 +91,7 @@ class YamabikoVpnService : VpnService() {
     private val stopping = AtomicBoolean(false)
     private var engine: TsubasaEngine? = null
     private var dnsInterceptor: PacketDNSInterceptor? = null
+    private val refuser6 = Refuser6()
     private var tunFd: ParcelFileDescriptor? = null
     private var readerThread: Thread? = null
     private var writerThread: Thread? = null
@@ -240,13 +243,18 @@ class YamabikoVpnService : VpnService() {
                             Thread.sleep(1)
                             continue
                         }
-                        if (((buf[0].toInt() ushr 4) and 0x0F) == 4) {
+                        val version = (buf[0].toInt() ushr 4) and 0x0F
+                        if (version == 4) {
                             rxPkts += 1L
                             val pkt = buf.copyOf(n)
                             if (interceptor != null && interceptor.interceptOutboundSingle(pkt)) {
                                 continue
                             }
                             eng.pushPacket(pkt)
+                        } else if (version == 6) {
+                            refuser6.refuse(buf.copyOf(n), System.nanoTime())?.let { reply ->
+                                enqueueToTun(listOf(reply))
+                            }
                         }
                     }
                 } catch (e: Exception) {
@@ -279,7 +287,21 @@ class YamabikoVpnService : VpnService() {
             YamabikoTileService.requestTileRefresh(this)
         } catch (e: Exception) {
             Log.e(TAG, "Tunnel start failed", e)
-            stopTunnelInternal(e.message ?: "连接失败")
+            var cur: Throwable? = e
+            var versionErr: TsubasaCryptoException.UnsupportedVersion? = null
+            while (cur != null) {
+                if (cur is TsubasaCryptoException.UnsupportedVersion) {
+                    versionErr = cur
+                    break
+                }
+                cur = cur.cause
+            }
+            val uiMsg = if (versionErr != null) {
+                "协议版本不兼容：服务端支持 v${versionErr.peerMin}..v${versionErr.peerMax}，客户端需要 Wire v2（请同步更新服务端或客户端）"
+            } else {
+                e.message ?: "连接失败"
+            }
+            stopTunnelInternal(uiMsg)
             stopSelf()
         }
     }
@@ -305,6 +327,19 @@ class YamabikoVpnService : VpnService() {
             .setBlocking(true)
             .setMtu(mtu)
             .addAddress(tunIP, prefixLen)
+
+        // Add IPv6 sink address & route so IPv6 traffic enters TUN (answered immediately by Refuser6
+        // with TCPv6 RST / ICMPv6 Unreachable instead of leaking outside VPN).
+        try {
+            b.addAddress("fd00:7473:7562::2", 128)
+            b.addRoute("::", 0)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                try { b.excludeRoute(IpPrefix(InetAddress.getByName("fe80::"), 10)) } catch (_: Exception) {}
+                try { b.excludeRoute(IpPrefix(InetAddress.getByName("ff00::"), 8)) } catch (_: Exception) {}
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "IPv6 sink route setup skipped: ${e.message}")
+        }
 
         for (d in dnsList) {
             try { b.addDnsServer(d.trim()) } catch (_: Exception) {}

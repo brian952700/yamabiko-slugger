@@ -57,6 +57,7 @@ final class VPNManager {
     @ObservationIgnored private var lastBytesUp: UInt64 = 0
     @ObservationIgnored private var lastSampleDate: Date?
     @ObservationIgnored private var isSceneActive: Bool = true
+    @ObservationIgnored private var expectingTunnelStart: Bool = false
     @ObservationIgnored private let configURL: URL
     @ObservationIgnored private let rulesCacheURL: URL
 
@@ -218,11 +219,13 @@ final class VPNManager {
             try await mgr.loadFromPreferences()
 
             resetMetricsBuffers()
+            expectingTunnelStart = true
             try mgr.connection.startVPNTunnel()
             syncStatusFromCachedManager()
             startTelemetryLoopIfNeeded()
         } catch {
-            showToast("连接失败：\(error.localizedDescription)")
+            expectingTunnelStart = false
+            showToast(Self.formatConnectionError(error.localizedDescription))
         }
     }
 
@@ -231,6 +234,7 @@ final class VPNManager {
         isBusy = true
         defer { isBusy = false }
 
+        expectingTunnelStart = false
         manager?.connection.stopVPNTunnel()
         syncStatusFromCachedManager()
         resetMetricsBuffers()
@@ -498,7 +502,11 @@ final class VPNManager {
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                let prevStatus = self.vpnStatus
                 self.syncStatusFromCachedManager()
+                if self.vpnStatus == .connected {
+                    self.expectingTunnelStart = false
+                }
                 if self.isConnectedOrConnecting {
                     self.startTelemetryLoopIfNeeded()
                 } else {
@@ -506,6 +514,10 @@ final class VPNManager {
                     self.telemetryTask = nil
                     if self.vpnStatus == .disconnected {
                         self.resetMetricsBuffers()
+                        if self.expectingTunnelStart || prevStatus == .connecting || prevStatus == .reasserting {
+                            self.expectingTunnelStart = false
+                            await self.surfaceLastDisconnectErrorIfAny()
+                        }
                     }
                 }
             }
@@ -552,6 +564,31 @@ final class VPNManager {
         }
         vpnStatus = conn.status
         connectedDate = conn.connectedDate
+    }
+
+    private func surfaceLastDisconnectErrorIfAny() async {
+        guard let conn = manager?.connection else { return }
+        let err: Error? = await withCheckedContinuation { continuation in
+            conn.fetchLastDisconnectError { error in
+                continuation.resume(returning: error)
+            }
+        }
+        guard let err else { return }
+        let msg = err.localizedDescription
+        guard !msg.isEmpty else { return }
+        showToast(Self.formatConnectionError(msg))
+    }
+
+    private static func formatConnectionError(_ raw: String) -> String {
+        let lower = raw.lowercased()
+        if lower.contains("unsupported protocol version")
+            || lower.contains("wire v2")
+            || lower.contains("protocol version")
+            || raw.contains("版本不匹配")
+        {
+            return "服务端/客户端协议版本不匹配（需 Wire v2），请同步更新"
+        }
+        return "连接失败：\(raw)"
     }
 
     private func sendProviderMessage(session: NETunnelProviderSession, payload: Data) async -> Data? {

@@ -1,34 +1,32 @@
 import Foundation
 
 public enum FrameType: UInt8, Sendable {
+    /// No frame: a datagram made to carry trailing TLV fields when nothing else is going.
+    case none = 0x00
     case data = 0x01
     case frag = 0x02
     case keepalive = 0x03
     case probeReq = 0x04
     case probe = 0x05
-    case shapeCfg = 0x06
     case fecData = 0x07
     case fecRepair = 0x08
-    case fecCfg = 0x09
-    case ack = 0x0A
-    case status = 0x0B
-    case fecDataR = 0x0C
     case nack = 0x0D
     case kem = 0x0E
     case stream = 0x0F
-    case ports = 0x10
 }
 
-public enum FrameError: Error, LocalizedError {
+public enum FrameError: Error, LocalizedError, Equatable {
     case truncated
     case unknownType(UInt8)
     case outOfBounds
+    case fieldsOutOfBounds
 
     public var errorDescription: String? {
         switch self {
         case .truncated: return "frame: truncated"
         case .unknownType(let t): return "frame: unknown type 0x\(String(format: "%02x", t))"
         case .outOfBounds: return "frame: field out of bounds"
+        case .fieldsOutOfBounds: return "frame: fields out of bounds"
         }
     }
 }
@@ -53,6 +51,7 @@ public struct NackEntry: Equatable, Sendable {
     }
 }
 
+/// One end's `FieldReport` value: what has arrived on one path of a session.
 public struct AckPayload: Equatable, Sendable {
     public let path: UInt8
     public let ctr: UInt64
@@ -83,9 +82,6 @@ public struct ParsedFrame: Sendable {
     public var gen: UInt32 = 0
     public var probeSize: UInt16 = 0
     public var specs: [ProbeSpec] = []
-    public var winLo: UInt16 = 0
-    public var winHi: UInt16 = 0
-    public var maxWire: UInt16 = 0
 
     // FEC
     public var fecGen: UInt32 = 0
@@ -93,43 +89,54 @@ public struct ParsedFrame: Sendable {
     public var fecK: UInt16 = 0
     public var fecE: UInt16 = 0
     public var fecSeed: UInt32 = 0
-    public var fecRGen: UInt32 = 0
-    public var repair: Data = Data()
-    public var redundancy: UInt16 = 0
-    public var fecLossQ16: UInt16 = 0
-    public var fecFlags: UInt8 = 0
     public var nacks: [NackEntry] = []
 
-    // ACK
-    public var ack: AckPayload?
+    // KEM
+    public var kemKind: UInt8 = 0
+    public var kemN: UInt8 = 0
+    public var kemIdx: UInt8 = 0
+    public var kemSeed: UInt32 = 0
 
-    // STATUS
-    public var hop: UInt8 = 0
-    public var minRTTms: UInt16 = 0
-    public var lossQ16: UInt16 = 0
-    public var btlBwKbps: UInt32 = 0
-
-    // STREAM / KEEPALIVE / PORTS
+    // STREAM / KEEPALIVE
     public var token: UInt32 = 0
     public var keep: UInt8 = 0
-    public var ports: [UInt16] = []
-    public var carry: UInt8 = 0
 }
 
 public enum FrameCodec {
+    // Wire v2 header flags in plain[0]
+    public static let flagFields: UInt8 = 0x80
+    public static let flagWant: UInt8 = 0x40
+    public static let typeBits: UInt8 = 0x3F
+
+    // Wire v2 TLV field tags
+    public static let fieldReport: UInt8 = 0x01
+    public static let fieldSeen: UInt8 = 0x02
+    public static let fieldWantHops: UInt8 = 0x03
+    public static let fieldHops: UInt8 = 0x04
+
+    // Versioned declaration tags (0x10...0x17)
+    public static let fieldFEC: UInt8 = 0x10
+    public static let fieldShape: UInt8 = 0x11
+    public static let fieldCarry: UInt8 = 0x12
+    public static let fieldPorts: UInt8 = 0x13
+    public static let fieldAddrs4: UInt8 = 0x14
+    public static let fieldAddrs6: UInt8 = 0x15
+    public static let fieldPlace: UInt8 = 0x16
+    public static let fieldEvery: UInt8 = 0x17
+
+    public static let fieldDeclLo: UInt8 = fieldFEC
+    public static let fieldDeclHi: UInt8 = fieldEvery
+
+    public static let hopLen = 13
+    /// FieldReport value length: path(1) + ctr(8) + packets(8) + bytes(8) + recvAt(8) + hold(4) = 37B.
+    public static let ackLen = 37
+
     public static let dataHdr = 7
     public static let fragHdr = 13
     public static let probeReqHdr = 6
     public static let probeHdr = 7
-    public static let shapeCfgLen = 7
     public static let fecDataHdr = 7
     public static let fecRepairHdr = 13
-    public static let fecCfgLen = 5
-    public static let fecCfgFlagsLen = 6
-    public static let ackLen = 38
-    public static let statusLen = 14
-    public static let fecDataRHdr = 9
-    public static let embRepairHdr = 12
     public static let nackHdr = 2
     public static let nackEntryLen = 7
     public static let kemHdr = 9
@@ -141,8 +148,128 @@ public enum FrameCodec {
     public static let fecCfgWide: UInt8 = 1 << 3
 
     public static let keepMoved: UInt8 = 1
-    public static let keepInPlace: UInt8 = 2
     public static let maxPorts = 64
+
+    // MARK: - Wire v2 Trailing TLV Fields
+
+    /// Splits a Wire v2 plaintext into `(body, fields, want)` without losing zero padding.
+    /// `body[0]` has the high flag bits masked off (`& 0x3F`).
+    public static func splitFields(_ plain: Data) throws -> (body: Data, fields: Data, want: Bool) {
+        guard !plain.isEmpty else { throw FrameError.truncated }
+        let base = plain.startIndex
+        let first = plain[base]
+        let want = (first & flagWant) != 0
+        var body: Data
+        let fields: Data
+        if (first & flagFields) != 0 {
+            guard plain.count >= 3 else { throw FrameError.fieldsOutOfBounds }
+            let n = Int(readBE16(plain, base + plain.count - 2))
+            guard n <= plain.count - 3 else { throw FrameError.fieldsOutOfBounds }
+            let splitEnd = base + plain.count - 2 - n
+            fields = Data(plain[splitEnd..<(base + plain.count - 2)])
+            body = Data(plain[base..<splitEnd])
+        } else {
+            fields = Data()
+            body = Data(plain)
+        }
+        body[body.startIndex] = first & typeBits
+        return (body, fields, want)
+    }
+
+    /// How many bytes appending `fields` adds to a plaintext (0 when empty, else `fields.count + 2`).
+    public static func fieldsLen(_ fields: [UInt8]) -> Int {
+        fields.isEmpty ? 0 : fields.count + 2
+    }
+
+    public static func fieldsLen(_ fields: Data) -> Int {
+        fields.isEmpty ? 0 : fields.count + 2
+    }
+
+    /// Appends trailing TLV `fields` + `fieldsLen u16 BE` behind `body` and sets `flagFields` in byte 0.
+    public static func joinFields(body: Data, fields: [UInt8]) -> Data {
+        guard !fields.isEmpty else { return body }
+        precondition(!body.isEmpty && fields.count <= 0xFFFF)
+        var out = Data(capacity: body.count + fields.count + 2)
+        out.append(body)
+        out.append(contentsOf: fields)
+        out.append(UInt8(truncatingIfNeeded: fields.count >> 8))
+        out.append(UInt8(truncatingIfNeeded: fields.count))
+        out[out.startIndex] |= flagFields
+        return out
+    }
+
+    public static func joinFields(body: Data, fields: Data) -> Data {
+        guard !fields.isEmpty else { return body }
+        precondition(!body.isEmpty && fields.count <= 0xFFFF)
+        var out = Data(capacity: body.count + fields.count + 2)
+        out.append(body)
+        out.append(fields)
+        out.append(UInt8(truncatingIfNeeded: fields.count >> 8))
+        out.append(UInt8(truncatingIfNeeded: fields.count))
+        out[out.startIndex] |= flagFields
+        return out
+    }
+
+    /// Appends one TLV field (`tag u8 | len u8 | value[len]`).
+    public static func appendField(_ b: inout [UInt8], tag: UInt8, value: [UInt8]) {
+        precondition(value.count <= 255, "frame: field longer than 255 bytes")
+        b.append(tag)
+        b.append(UInt8(value.count))
+        b.append(contentsOf: value)
+    }
+
+    /// Appends one TLV field from a `Data` value.
+    public static func appendField(_ b: inout [UInt8], tag: UInt8, value: Data) {
+        precondition(value.count <= 255, "frame: field longer than 255 bytes")
+        b.append(tag)
+        b.append(UInt8(value.count))
+        b.append(contentsOf: value)
+    }
+
+    /// Reads the next TLV field from `b`, returning `(tag, value, rest)` or `nil` when empty/truncated.
+    public static func nextField(_ b: Data) -> (tag: UInt8, value: Data, rest: Data)? {
+        guard b.count >= 2 else { return nil }
+        let base = b.startIndex
+        let tag = b[base]
+        let len = Int(b[base + 1])
+        guard b.count >= 2 + len else { return nil }
+        let val = b[(base + 2)..<(base + 2 + len)]
+        let rest = b[(base + 2 + len)..<b.endIndex]
+        return (tag, val, rest)
+    }
+
+    /// Encodes `AckPayload` as a 37-byte `FieldReport` value.
+    public static func appendAck(_ b: inout [UInt8], _ a: AckPayload) {
+        b.append(a.path)
+        appendBE64(&b, a.ctr)
+        appendBE64(&b, a.packets)
+        appendBE64(&b, a.bytes)
+        appendBE64(&b, a.recvAtMicros)
+        appendBE32(&b, a.holdMicros)
+    }
+
+    /// Decodes a 37-byte `FieldReport` value into `AckPayload`.
+    public static func parseAck(_ v: Data) -> AckPayload? {
+        guard v.count >= ackLen else { return nil }
+        let base = v.startIndex
+        return AckPayload(
+            path: v[base],
+            ctr: readBE64(v, base + 1),
+            packets: readBE64(v, base + 9),
+            bytes: readBE64(v, base + 17),
+            recvAtMicros: readBE64(v, base + 25),
+            holdMicros: readBE32(v, base + 33)
+        )
+    }
+
+    // MARK: - Frame Builders
+
+    public static func buildNone(padTo: Int = 1) -> Data {
+        let len = max(1, padTo)
+        var out = Data(count: len)
+        out[0] = FrameType.none.rawValue
+        return out
+    }
 
     public static func buildData(_ data: Data, seq: UInt32, padTo: Int = 0) throws -> Data {
         guard data.count <= 0xFFFF else { throw FrameError.outOfBounds }
@@ -197,6 +324,17 @@ public enum FrameCodec {
         return out
     }
 
+    public static func buildKeepMoved(sid: UInt32) -> Data {
+        var out = Data(count: 6)
+        out.withUnsafeMutableBytes { raw in
+            let p = raw.bindMemory(to: UInt8.self)
+            p[0] = FrameType.keepalive.rawValue
+            p[1] = keepMoved
+            putBE32(p, 2, sid)
+        }
+        return out
+    }
+
     public static func buildProbeReq(gen: UInt32, specs: [ProbeSpec], padTo: Int = 0) throws -> Data {
         guard specs.count <= 255 else { throw FrameError.outOfBounds }
         let need = probeReqHdr + 3 * specs.count
@@ -224,19 +362,6 @@ public enum FrameCodec {
             p[0] = FrameType.probe.rawValue
             putBE32(p, 1, gen)
             putBE16(p, 5, size)
-        }
-        return out
-    }
-
-    public static func buildShapeCfg(winLo: UInt16, winHi: UInt16, maxWire: UInt16, padTo: Int = 0) -> Data {
-        let totalLen = max(padTo, shapeCfgLen)
-        var out = Data(count: totalLen)
-        out.withUnsafeMutableBytes { raw in
-            let p = raw.bindMemory(to: UInt8.self)
-            p[0] = FrameType.shapeCfg.rawValue
-            putBE16(p, 1, winLo)
-            putBE16(p, 3, winHi)
-            putBE16(p, 5, maxWire)
         }
         return out
     }
@@ -280,73 +405,6 @@ public enum FrameCodec {
         return out
     }
 
-    public static func buildFecDataR(
-        gen: UInt32,
-        idx: UInt16,
-        inner: Data,
-        rGen: UInt32,
-        rK: UInt16,
-        rE: UInt16,
-        rSeed: UInt32,
-        coded: Data,
-        padTo: Int = 0
-    ) throws -> Data {
-        guard inner.count <= 0xFFFF, coded.count == Int(rE) else {
-            throw FrameError.outOfBounds
-        }
-        let off = fecDataRHdr + inner.count
-        let need = off + embRepairHdr + coded.count
-        let totalLen = max(padTo, need)
-        var out = Data(count: totalLen)
-        out.withUnsafeMutableBytes { raw in
-            let p = raw.bindMemory(to: UInt8.self)
-            p[0] = FrameType.fecDataR.rawValue
-            putBE32(p, 1, gen)
-            putBE16(p, 5, idx)
-            putBE16(p, 7, UInt16(inner.count))
-            putBE32(p, off, rGen)
-            putBE16(p, off + 4, rK)
-            putBE16(p, off + 6, rE)
-            putBE32(p, off + 8, rSeed)
-        }
-        if !inner.isEmpty {
-            out.replaceSubrange(fecDataRHdr..<(fecDataRHdr + inner.count), with: inner)
-        }
-        if !coded.isEmpty {
-            out.replaceSubrange((off + embRepairHdr)..<(off + embRepairHdr + coded.count), with: coded)
-        }
-        return out
-    }
-
-    public static func buildAck(_ a: AckPayload, padTo: Int = 0) -> Data {
-        let totalLen = max(padTo, ackLen)
-        var out = Data(count: totalLen)
-        out.withUnsafeMutableBytes { raw in
-            let p = raw.bindMemory(to: UInt8.self)
-            p[0] = FrameType.ack.rawValue
-            p[1] = a.path
-            putBE64(p, 2, a.ctr)
-            putBE64(p, 10, a.packets)
-            putBE64(p, 18, a.bytes)
-            putBE64(p, 26, a.recvAtMicros)
-            putBE32(p, 34, a.holdMicros)
-        }
-        return out
-    }
-
-    public static func buildFecCfg(redundancy: UInt16, lossQ16: UInt16, flags: UInt8, padTo: Int = 0) -> Data {
-        let totalLen = max(padTo, fecCfgFlagsLen)
-        var out = Data(count: totalLen)
-        out.withUnsafeMutableBytes { raw in
-            let p = raw.bindMemory(to: UInt8.self)
-            p[0] = FrameType.fecCfg.rawValue
-            putBE16(p, 1, redundancy)
-            putBE16(p, 3, lossQ16)
-            p[5] = flags
-        }
-        return out
-    }
-
     public static func buildNack(_ entries: [NackEntry], padTo: Int = 0) throws -> Data {
         guard entries.count <= 255 else { throw FrameError.outOfBounds }
         let need = nackHdr + nackEntryLen * entries.count
@@ -383,6 +441,8 @@ public enum FrameCodec {
         return out
     }
 
+    // MARK: - Parser
+
     public static func parse(_ plain: Data) throws -> ParsedFrame {
         let count = plain.count
         guard count >= 1 else { throw FrameError.truncated }
@@ -393,6 +453,9 @@ public enum FrameCodec {
         }
 
         switch ft {
+        case .none:
+            return ParsedFrame(type: .none)
+
         case .data:
             guard count >= dataHdr else { throw FrameError.truncated }
             let n = Int(readBE16(plain, base + 1))
@@ -425,12 +488,6 @@ public enum FrameCodec {
             if count >= 6 && plain[base + 1] == keepMoved {
                 f.keep = keepMoved
                 f.token = readBE32(plain, base + 2)
-            } else if count >= 4 && plain[base + 1] == keepInPlace {
-                let n = Int(readBE16(plain, base + 2))
-                if 4 + n <= count {
-                    f.keep = keepInPlace
-                    f.data = Data(plain[(base + 4)..<(base + 4 + n)])
-                }
             }
             return f
 
@@ -457,38 +514,12 @@ public enum FrameCodec {
             f.probeSize = readBE16(plain, base + 5)
             return f
 
-        case .shapeCfg:
-            guard count >= shapeCfgLen else { throw FrameError.truncated }
-            var f = ParsedFrame(type: .shapeCfg)
-            f.winLo = readBE16(plain, base + 1)
-            f.winHi = readBE16(plain, base + 3)
-            f.maxWire = readBE16(plain, base + 5)
-            return f
-
         case .fecData:
             guard count >= fecDataHdr else { throw FrameError.truncated }
             var f = ParsedFrame(type: .fecData)
             f.fecGen = readBE32(plain, base + 1)
             f.fecIdx = readBE16(plain, base + 5)
             f.data = Data(plain[(base + fecDataHdr)..<(base + count)])
-            return f
-
-        case .fecDataR:
-            guard count >= fecDataRHdr else { throw FrameError.truncated }
-            let innerLen = Int(readBE16(plain, base + 7))
-            let off = fecDataRHdr + innerLen
-            guard off + embRepairHdr <= count else { throw FrameError.outOfBounds }
-            let rE = Int(readBE16(plain, base + off + 6))
-            guard off + embRepairHdr + rE <= count else { throw FrameError.outOfBounds }
-            var f = ParsedFrame(type: .fecDataR)
-            f.fecGen = readBE32(plain, base + 1)
-            f.fecIdx = readBE16(plain, base + 5)
-            f.data = Data(plain[(base + fecDataRHdr)..<(base + off)])
-            f.fecRGen = readBE32(plain, base + off)
-            f.fecK = readBE16(plain, base + off + 4)
-            f.fecE = UInt16(rE)
-            f.fecSeed = readBE32(plain, base + off + 8)
-            f.repair = Data(plain[(base + off + embRepairHdr)..<(base + off + embRepairHdr + rE)])
             return f
 
         case .fecRepair:
@@ -501,16 +532,6 @@ public enum FrameCodec {
             f.fecE = UInt16(e)
             f.fecSeed = readBE32(plain, base + 9)
             f.data = Data(plain[(base + fecRepairHdr)..<(base + fecRepairHdr + e)])
-            return f
-
-        case .fecCfg:
-            guard count >= fecCfgLen else { throw FrameError.truncated }
-            var f = ParsedFrame(type: .fecCfg)
-            f.redundancy = readBE16(plain, base + 1)
-            f.fecLossQ16 = readBE16(plain, base + 3)
-            if count >= fecCfgFlagsLen {
-                f.fecFlags = plain[base + 5]
-            }
             return f
 
         case .nack:
@@ -531,35 +552,17 @@ public enum FrameCodec {
             f.nacks = nacks
             return f
 
-        case .ack:
-            guard count >= ackLen else { throw FrameError.truncated }
-            var f = ParsedFrame(type: .ack)
-            f.ack = AckPayload(
-                path: plain[base + 1],
-                ctr: readBE64(plain, base + 2),
-                packets: readBE64(plain, base + 10),
-                bytes: readBE64(plain, base + 18),
-                recvAtMicros: readBE64(plain, base + 26),
-                holdMicros: readBE32(plain, base + 34)
-            )
-            return f
-
-        case .status:
-            guard count >= statusLen else { throw FrameError.truncated }
-            var f = ParsedFrame(type: .status)
-            f.hop = plain[base + 1]
-            f.minRTTms = readBE16(plain, base + 2)
-            f.lossQ16 = readBE16(plain, base + 4)
-            f.btlBwKbps = readBE32(plain, base + 6)
-            f.winLo = readBE16(plain, base + 10)
-            f.winHi = readBE16(plain, base + 12)
-            return f
-
         case .kem:
             guard count >= kemHdr else { throw FrameError.truncated }
             let n = Int(plain[base + 8])
             guard kemHdr + n <= count else { throw FrameError.outOfBounds }
-            return ParsedFrame(type: .kem)
+            var f = ParsedFrame(type: .kem)
+            f.kemKind = plain[base + 1]
+            f.kemN = plain[base + 2]
+            f.kemIdx = plain[base + 3]
+            f.kemSeed = readBE32(plain, base + 4)
+            f.data = Data(plain[(base + kemHdr)..<(base + kemHdr + n)])
+            return f
 
         case .stream:
             guard count >= streamHdr else { throw FrameError.truncated }
@@ -569,27 +572,36 @@ public enum FrameCodec {
             f.token = readBE32(plain, base + 3)
             f.data = Data(plain[(base + streamHdr)..<(base + streamHdr + n)])
             return f
-
-        case .ports:
-            guard count >= 3 else { throw FrameError.truncated }
-            let n = Int(plain[base + 1])
-            var f = ParsedFrame(type: .ports)
-            if n == 0 {
-                f.carry = plain[base + 2]
-                return f
-            }
-            guard n <= maxPorts, 2 + 2 * n <= count else { throw FrameError.outOfBounds }
-            var list: [UInt16] = []
-            list.reserveCapacity(n)
-            for i in 0..<n {
-                list.append(readBE16(plain, base + 2 + 2 * i))
-            }
-            f.ports = list
-            return f
         }
     }
 
     // MARK: - Big-Endian Helpers
+
+    @inline(__always)
+    public static func appendBE16(_ b: inout [UInt8], _ v: UInt16) {
+        b.append(UInt8(truncatingIfNeeded: v >> 8))
+        b.append(UInt8(truncatingIfNeeded: v))
+    }
+
+    @inline(__always)
+    public static func appendBE32(_ b: inout [UInt8], _ v: UInt32) {
+        b.append(UInt8(truncatingIfNeeded: v >> 24))
+        b.append(UInt8(truncatingIfNeeded: v >> 16))
+        b.append(UInt8(truncatingIfNeeded: v >> 8))
+        b.append(UInt8(truncatingIfNeeded: v))
+    }
+
+    @inline(__always)
+    public static func appendBE64(_ b: inout [UInt8], _ v: UInt64) {
+        b.append(UInt8(truncatingIfNeeded: v >> 56))
+        b.append(UInt8(truncatingIfNeeded: v >> 48))
+        b.append(UInt8(truncatingIfNeeded: v >> 40))
+        b.append(UInt8(truncatingIfNeeded: v >> 32))
+        b.append(UInt8(truncatingIfNeeded: v >> 24))
+        b.append(UInt8(truncatingIfNeeded: v >> 16))
+        b.append(UInt8(truncatingIfNeeded: v >> 8))
+        b.append(UInt8(truncatingIfNeeded: v))
+    }
 
     @inline(__always)
     private static func putBE16(_ p: UnsafeMutableBufferPointer<UInt8>, _ off: Int, _ v: UInt16) {
@@ -606,29 +618,17 @@ public enum FrameCodec {
     }
 
     @inline(__always)
-    private static func putBE64(_ p: UnsafeMutableBufferPointer<UInt8>, _ off: Int, _ v: UInt64) {
-        p[off] = UInt8(truncatingIfNeeded: v >> 56)
-        p[off + 1] = UInt8(truncatingIfNeeded: v >> 48)
-        p[off + 2] = UInt8(truncatingIfNeeded: v >> 40)
-        p[off + 3] = UInt8(truncatingIfNeeded: v >> 32)
-        p[off + 4] = UInt8(truncatingIfNeeded: v >> 24)
-        p[off + 5] = UInt8(truncatingIfNeeded: v >> 16)
-        p[off + 6] = UInt8(truncatingIfNeeded: v >> 8)
-        p[off + 7] = UInt8(truncatingIfNeeded: v)
-    }
-
-    @inline(__always)
-    private static func readBE16(_ d: Data, _ idx: Data.Index) -> UInt16 {
+    public static func readBE16(_ d: Data, _ idx: Data.Index) -> UInt16 {
         (UInt16(d[idx]) << 8) | UInt16(d[idx + 1])
     }
 
     @inline(__always)
-    private static func readBE32(_ d: Data, _ idx: Data.Index) -> UInt32 {
+    public static func readBE32(_ d: Data, _ idx: Data.Index) -> UInt32 {
         (UInt32(d[idx]) << 24) | (UInt32(d[idx + 1]) << 16) | (UInt32(d[idx + 2]) << 8) | UInt32(d[idx + 3])
     }
 
     @inline(__always)
-    private static func readBE64(_ d: Data, _ idx: Data.Index) -> UInt64 {
+    public static func readBE64(_ d: Data, _ idx: Data.Index) -> UInt64 {
         var v: UInt64 = 0
         for i in 0..<8 {
             v = (v << 8) | UInt64(d[idx + i])

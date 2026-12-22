@@ -7,8 +7,11 @@ import (
 	"fmt"
 	"math/rand"
 	"os"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
+	"unsafe"
 )
 
 // product is the field's product by logarithms: what the table and the
@@ -293,7 +296,13 @@ func BenchmarkAddMul(b *testing.B) {
 }
 
 // BenchmarkSeal is a generation's repairs: k sources of 1200 bytes, r repairs.
-func BenchmarkSeal(b *testing.B) {
+func BenchmarkSeal(b *testing.B) { benchSeal(b, false) }
+
+// BenchmarkSealReuse is BenchmarkSeal reusing one Encoder across generations
+// (steady-state non-HARQ path).
+func BenchmarkSealReuse(b *testing.B) { benchSeal(b, true) }
+
+func benchSeal(b *testing.B, reuse bool) {
 	old := best
 	defer func() { best = old }()
 	choices := []*kernel{nil}
@@ -316,16 +325,352 @@ func BenchmarkSeal(b *testing.B) {
 					srcs[i] = make([]byte, 1200)
 					rng.Read(srcs[i])
 				}
+				var enc *Encoder
+				if reuse {
+					enc = NewEncoder()
+				}
 				b.SetBytes(int64(kr[0] * 1200))
 				b.ResetTimer()
 				for i := 0; i < b.N; i++ {
-					enc := NewEncoder()
-					for _, s := range srcs {
-						enc.AddSource(s)
+					e := enc
+					if e == nil {
+						e = NewEncoder()
 					}
-					enc.Seal(kr[1])
+					for _, s := range srcs {
+						e.AddSource(s)
+					}
+					e.Seal(kr[1])
 				}
 			})
+		}
+	}
+}
+
+// Every source added into every destination at once gives what the field
+// does, with each kernel: for every count of destinations the kernels group
+// them by (as many as the kernel takes, two, one), for lengths on and around every step of theirs (a
+// run of 64 bytes; the runs of a pass), coefficients of 0 among them. What
+// the room after the sources holds changes nothing, and nothing is written
+// past the room after the destinations.
+func TestSumsAddAsTheFieldDoes(t *testing.T) {
+	rng := rand.New(rand.NewSource(12))
+	const guard = 64
+	// room is n bytes with room after them and guard bytes past that, the
+	// first at a multiple of 64.
+	room := func(n int) (b, all []byte) {
+		all = everyByte(rng, guard+wide(n)+guard+63)
+		off := guard + int(-uintptr(unsafe.Pointer(&all[guard]))&63)
+		return all[off : off+n : off+wide(n)], all
+	}
+	var lengths []int
+	for _, step := range []int{64, 128, 384, 768, 1024, 2048} {
+		lengths = append(lengths, step-1, step, step+1)
+	}
+	lengths = append(lengths, 1, 33, 602, 1454)
+	with(t, func(name string) {
+		for _, n := range lengths {
+			for _, ndst := range []int{1, 2, 3, 4, 5, 7} {
+				nsrc := []int{1, 2, 3, 17}[rng.Intn(4)]
+				srcs := make([][]byte, nsrc)
+				for i := range srcs {
+					srcs[i], _ = room(n)
+				}
+				dsts, alls, coeffs := make([][]byte, ndst), make([][]byte, ndst), make([][]byte, ndst)
+				befores := make([][]byte, ndst)
+				for j := range dsts {
+					dsts[j], alls[j] = room(n)
+					befores[j] = bytes.Clone(alls[j])
+					coeffs[j] = make([]byte, nsrc)
+					rng.Read(coeffs[j])
+				}
+				addSum(dsts, srcs, coeffs)
+				for j := range dsts {
+					start := int(uintptr(unsafe.Pointer(&dsts[j][0])) - uintptr(unsafe.Pointer(&alls[j][0])))
+					for i, got := range alls[j] {
+						want := befores[j][i]
+						switch {
+						case i >= start && i < start+n:
+							for s := range srcs {
+								want ^= product(coeffs[j][s], srcs[s][i-start])
+							}
+						case i >= start+n && i < start+wide(n):
+							continue // room the kernel may use
+						}
+						if got != want {
+							t.Fatalf("%s, %d destinations of %d bytes from %d sources: destination %d, byte %d is %#02x, want %#02x", name, ndst, n, nsrc, j, i-start, got, want)
+						}
+					}
+				}
+			}
+		}
+	})
+}
+
+// The kernel that has sum adds the sources of one length where they are as
+// it adds them laid out: for lengths around the steps of its runs and passes,
+// with sources missing, empty and of other lengths among them, each starting
+// anywhere, between bytes that are not theirs (which change nothing), and
+// nothing written past the runs of their symbols.
+func TestSumsWhereTheSourcesAre(t *testing.T) {
+	if best == nil || best.group == 0 {
+		t.Skipf("%s has no kernel that adds many sources", Kernel())
+	}
+	rng := rand.New(rand.NewSource(14))
+	const e = 1500
+	for _, l := range []int{1, 2, 61, 62, 63, 64, 65, 125, 126, 127, 190, 382, 383, 384, 446, 600, 1022, 1023, 1086, e - symLenHdr} {
+		for _, ndst := range []int{1, 2, 4, 7} {
+			have := make([][]byte, 3+rng.Intn(40))
+			for i := range have {
+				switch rng.Intn(6) {
+				case 0: // missing
+				case 1:
+					have[i] = []byte{}
+				case 2:
+					n := 1 + rng.Intn(e-symLenHdr)
+					have[i] = everyByte(rng, n)
+				default:
+					b := everyByte(rng, l+130)
+					off := rng.Intn(65)
+					have[i] = b[off : off+l : off+l]
+				}
+			}
+			n := wide(l + symLenHdr)
+			dsts, rows, want := make([][]byte, ndst), make([][]byte, ndst), make([][]byte, ndst)
+			for j := range dsts {
+				dsts[j] = wideBuf(e)
+				rng.Read(dsts[j][:cap(dsts[j])])
+				want[j] = bytes.Clone(dsts[j][:cap(dsts[j])])
+				rows[j] = make([]byte, len(have))
+				rng.Read(rows[j])
+				for i, src := range have {
+					if len(src) != l {
+						continue
+					}
+					sym := padded([][]byte{src}, l+symLenHdr)[0]
+					for x, v := range sym {
+						want[j][x] ^= product(rows[j][i], v)
+					}
+				}
+			}
+			sumBy(dsts, have, rows, n, l)
+			for j := range dsts {
+				if got := dsts[j][:cap(dsts[j])]; !bytes.Equal(got, want[j]) {
+					x := 0
+					for got[x] == want[j][x] {
+						x++
+					}
+					t.Fatalf("%s, sources of %d bytes, %d destinations: destination %d, byte %d is %#02x, want %#02x", Kernel(), l, ndst, j, x, got[x], want[j][x])
+				}
+			}
+		}
+	}
+}
+
+// The coefficients of a seed are what the plain loop makes of it, byte for
+// byte: both ends derive them, and a change here is a change of the wire.
+func TestMixedCoefficientsAreTheLoopsOwn(t *testing.T) {
+	loop := func(seed uint32, n int) []byte {
+		x := uint64(seed) * 0x9e3779b97f4a7c15
+		out := make([]byte, n)
+		for i := 0; i < n; i += 8 {
+			x += 0x9e3779b97f4a7c15
+			z := x
+			z = (z ^ z>>30) * 0xbf58476d1ce4e5b9
+			z = (z ^ z>>27) * 0x94d049bb133111eb
+			z ^= z >> 31
+			for j := 0; j < 8 && i+j < n; j++ {
+				c := byte(z >> (8 * j))
+				if c == 0 {
+					c = 1
+				}
+				out[i+j] = c
+			}
+		}
+		return out
+	}
+	zeros := 0
+	for seed := uint32(0); seed < 20000; seed++ {
+		n := int(seed%600) + 1
+		want, got := loop(seed, n), genCoeffsMixed(seed, n)
+		if !bytes.Equal(got, want) {
+			t.Fatalf("seed %d, %d coefficients: %x, want %x", seed, n, got, want)
+		}
+		buf := make([]byte, n)
+		fillCoeffsMixed(buf, seed)
+		if !bytes.Equal(buf, want) {
+			t.Fatalf("seed %d, fillCoeffsMixed %d coefficients: %x, want %x", seed, n, buf, want)
+		}
+		zeros += bytes.Count(want, []byte{1})
+	}
+	if zeros == 0 {
+		t.Fatal("no coefficient of 1 came up: the replacement of 0 went untried")
+	}
+}
+
+// Many sources at once, as a stripe has them, laid out and where they are,
+// among sources of other lengths: for every count of destinations, and
+// lengths around the steps of a block of 64 and the shortest a kernel reads
+// whole, the kernel that has sum gives what the field does.
+func TestManySourcesAddAsTheFieldDoes(t *testing.T) {
+	rng := rand.New(rand.NewSource(16))
+	const e = 1500
+	with(t, func(name string) {
+		if best == nil || best.group == 0 {
+			return
+		}
+		for _, k := range []int{15, 16, 17, 64, 255, 300} {
+			for _, l := range []int{1, 62, 63, 64, 65, 126, 127, 128, 190, 600, 601, e - symLenHdr} {
+				ndst := 1 + rng.Intn(5)
+				have := make([][]byte, k)
+				for i := range have {
+					n := l
+					if rng.Intn(8) == 0 {
+						n = rng.Intn(e - symLenHdr)
+					}
+					b := everyByte(rng, n+64)
+					off := rng.Intn(64)
+					have[i] = b[off : off+n : off+n]
+				}
+				n := wide(l + symLenHdr)
+				dsts, rows, want := make([][]byte, ndst), make([][]byte, ndst), make([][]byte, ndst)
+				for j := range dsts {
+					dsts[j] = wideBuf(e)
+					rng.Read(dsts[j][:cap(dsts[j])])
+					want[j] = bytes.Clone(dsts[j][:cap(dsts[j])])
+					rows[j] = make([]byte, k)
+					rng.Read(rows[j])
+					for i, src := range have {
+						if len(src) != l {
+							continue
+						}
+						for x, v := range padded([][]byte{src}, l+symLenHdr)[0] {
+							want[j][x] ^= product(rows[j][i], v)
+						}
+					}
+				}
+				laid := make([][]byte, ndst)
+				for j := range laid {
+					laid[j] = bytes.Clone(dsts[j][:cap(dsts[j])])[:n]
+				}
+				var same [][]byte
+				var cs [][]byte = make([][]byte, ndst)
+				for i, src := range have {
+					if len(src) == l {
+						same = append(same, src)
+						for j := range cs {
+							cs[j] = append(cs[j], rows[j][i])
+						}
+					}
+				}
+				sumBy(dsts, have, rows, n, l)
+				addSum(laid, padded(same, n), cs)
+				for j := range dsts {
+					for what, got := range map[string][]byte{"where they are": dsts[j][:cap(dsts[j])], "laid out": laid[j][:n]} {
+						w := want[j][:len(got)]
+						if !bytes.Equal(got, w) {
+							x := 0
+							for got[x] == w[x] {
+								x++
+							}
+							t.Fatalf("%s, %d sources of %d bytes %s, %d destinations: destination %d, byte %d is %#02x, want %#02x", name, len(same), l, what, ndst, j, x, got[x], w[x])
+						}
+					}
+				}
+			}
+		}
+	})
+}
+
+// The kernel that has sum gives the same sums on many goroutines at once
+// while the collector runs and the scheduler preempts them: a kernel that
+// keeps state of its own on the processor (AMX) keeps it across all that.
+func TestSumsHoldOnManyGoroutines(t *testing.T) {
+	if best == nil || best.group == 0 {
+		t.Skipf("%s has no kernel that adds many sources", Kernel())
+	}
+	rng := rand.New(rand.NewSource(17))
+	src := make([][]byte, 200)
+	for i := range src {
+		src[i] = everyByte(rng, 600)
+	}
+	rows := make([][]byte, best.group)
+	for j := range rows {
+		rows[j] = make([]byte, len(src))
+		rng.Read(rows[j])
+	}
+	sum := func() [][]byte {
+		d := make([][]byte, len(rows))
+		for j := range d {
+			d[j] = wideBuf(wide(600 + symLenHdr))
+		}
+		sumBy(d, src, rows, wide(600+symLenHdr), 600)
+		return d
+	}
+	want := sum()
+	stop := time.Now().Add(time.Second)
+	errs := make(chan error, 8)
+	for g := 0; g < cap(errs); g++ {
+		go func() {
+			for time.Now().Before(stop) {
+				for j, d := range sum() {
+					if !bytes.Equal(d, want[j]) {
+						errs <- fmt.Errorf("destination %d differs", j)
+						return
+					}
+				}
+			}
+			errs <- nil
+		}()
+	}
+	for time.Now().Before(stop) {
+		runtime.GC()
+	}
+	for g := 0; g < cap(errs); g++ {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// BenchmarkBlockRepairs is a stripe's repairs as many at once as the kernel
+// makes them, and one, with each kernel: the halves of 256 packets of 1200
+// bytes, and 64 and 256 sources of 1398.
+func BenchmarkBlockRepairs(b *testing.B) {
+	old := best
+	defer func() { best = old }()
+	for i := range kernels {
+		k := &kernels[i]
+		if !k.usable {
+			continue
+		}
+		for _, shape := range []struct {
+			name   string
+			n, l   int
+			halves bool
+		}{{"256x1200-halves", 256, 1200, true}, {"256x1398", 256, 1398, false}, {"64x1398", 64, 1398, false}} {
+			best = k
+			for _, r := range []int{Together(), 1} {
+				b.Run(fmt.Sprintf("%s/%s/R%d", k.name, shape.name, r), func(b *testing.B) {
+					best = k
+					rng := rand.New(rand.NewSource(1))
+					var src [][]byte
+					for p := 0; p < shape.n; p++ {
+						pkt := make([]byte, shape.l)
+						rng.Read(pkt)
+						if shape.halves {
+							h := (len(pkt) + 1) / 2
+							src = append(src, pkt[:h], pkt[h:])
+						} else {
+							src = append(src, pkt)
+						}
+					}
+					blk := NewBlock(src)
+					b.ResetTimer()
+					for i := 0; i < b.N; i++ {
+						blk.Repairs(0, r)
+					}
+				})
+			}
 		}
 	}
 }

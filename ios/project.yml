@@ -15,7 +15,7 @@ packages:
 settings:
   base:
     MARKETING_VERSION: "2.0.0"
-    CURRENT_PROJECT_VERSION: "31"
+    CURRENT_PROJECT_VERSION: "32"
     APP_BUNDLE_ID: com.theslugger.yamabiko
     EXT_BUNDLE_ID: com.theslugger.yamabiko.tunnel
     SWIFT_VERSION: "5.10"

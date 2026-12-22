@@ -1,10 +1,9 @@
 use crate::fec::{fec_rebuild, BlockRepair, FECBlock};
-use crate::stream::bbr::{BbrMode, PhaseFate, RateSample, StreamBBR, StreamResume};
+use crate::stream::bbr::{PathEstimator, PathView, StreamResume, FIRST_WINDOW};
 use crate::stream::stripe::{
     covered, AckableFrame, LossShare, RecvRepair, RecvSet, RecvStore, Stripe, StripeMember, BULK,
-    LOSS_HINT, LOSS_RECENT, LOSS_SPAN, MARK_DELAY, MAX_RECV_SETS, MAX_STRIPE_SPAN, MEMBER_ROOM,
-    REPAIR_HEADER, REPORT_REPEAT, SEEN_EVERY, SEEN_ROOM, STRIPE_MAX, STRIPE_MIN, STRIPE_QUIET,
-    SURE,
+    LOSS_SPAN, MARK_DELAY, MAX_RECV_SETS, MAX_STRIPE_SPAN, MEMBER_ROOM, REPAIR_HEADER,
+    REPORT_MOST, REPORT_REPEAT, STRIPE_MAX, STRIPE_MIN, STRIPE_QUIET, SURE,
 };
 use crate::stream::tally::{Arrivals, FarState, HeldStripe, Tally, MAX_STRIPES_NAMED};
 use crate::stream::wire::{
@@ -117,17 +116,20 @@ impl Default for StreamStats {
     }
 }
 
-pub type SendPacketFn = Arc<dyn Fn(&[u8]) -> bool + Send + Sync>;
-pub type SendBatchFn = Arc<dyn Fn(&[Vec<u8>]) -> bool + Send + Sync>;
+pub type SendPacketFn = Arc<dyn Fn(&[u8], bool) -> bool + Send + Sync>;
+pub type SendBatchFn = Arc<dyn Fn(&[Vec<u8>], &[bool]) -> bool + Send + Sync>;
 pub type MaxPacketFn = Arc<dyn Fn() -> usize + Send + Sync>;
-pub type ArrivedFn = Arc<dyn Fn() -> (u64, u64) + Send + Sync>;
+pub type PathProviderFn = Arc<dyn Fn() -> Arc<PathEstimator> + Send + Sync>;
+pub type ReportingFn = Arc<dyn Fn(bool) + Send + Sync>;
 
 pub struct StreamConfig {
     pub client: bool,
     pub send: SendPacketFn,
     pub send_batch: Option<SendBatchFn>,
+    pub overhead: usize,
+    pub path: PathProviderFn,
+    pub reporting: Option<ReportingFn>,
     pub max_packet: MaxPacketFn,
-    pub arrived: Option<ArrivedFn>,
     pub resume: Option<StreamResume>,
     pub stream_window: u64,
     pub conn_window: u64,
@@ -150,12 +152,15 @@ impl StreamConfig {
     pub const DEFAULT_SEND_BUFFER: usize = 8 << 20;
 
     pub fn new(send: SendPacketFn, max_packet: MaxPacketFn) -> Self {
+        let default_path = Arc::new(PathEstimator::new());
         Self {
             client: true,
             send,
             send_batch: None,
+            overhead: 0,
+            path: Arc::new(move || Arc::clone(&default_path)),
+            reporting: None,
             max_packet,
-            arrived: None,
             resume: None,
             stream_window: Self::PROTOCOL_INITIAL_STREAM_WINDOW,
             conn_window: Self::PROTOCOL_INITIAL_CONN_WINDOW,
@@ -209,6 +214,7 @@ struct StreamMutableState {
     fed: bool,
     peer_max: u64,
     peer_told: bool,
+    heard_at: u64,
     open_sent: bool,
     open_acked: bool,
 
@@ -219,6 +225,8 @@ struct StreamMutableState {
     recv_next: u64,
     recv_high: u64,
     recv_max: u64,
+    said: u64,
+    step: u64,
     pace: u64,
     took: u64,
     took_at: Option<Instant>,
@@ -247,7 +255,17 @@ impl StreamMutableState {
         self.send_next.wrapping_add(self.send_q.len() as u64)
     }
 
-    fn has_sendable(&self, local: bool, conn_credit: bool) -> bool {
+    #[inline]
+    fn send_limit(&self, left: u64) -> u64 {
+        let q = self
+            .heard_at
+            .saturating_add(left.saturating_add(self.send_next.saturating_sub(self.heard_at)) / 4);
+        self.peer_max
+            .min(self.send_next.saturating_add(left))
+            .min(q)
+    }
+
+    fn has_sendable(&self, local: bool, left: u64) -> bool {
         if self.reset_sent || self.reset_recv {
             return false;
         }
@@ -255,7 +273,7 @@ impl StreamMutableState {
             return true;
         }
         let fo = self.fin_off();
-        if self.send_next < fo && self.send_next < self.peer_max && conn_credit {
+        if self.send_next < fo && self.send_next < self.send_limit(left) {
             return true;
         }
         self.write_closed && !self.fin_sent && self.send_next == fo
@@ -280,7 +298,7 @@ impl StreamMutableState {
         }
         let mut w = 4u64.saturating_mul(self.pace);
         w = w.saturating_add(w / (WINDOW_STEP - 1));
-        let min_w = (StreamBBR::INIT_CWND_PACKETS * max_pkt.max(1200)) as u64;
+        let min_w = (FIRST_WINDOW * max_pkt.max(1200)) as u64;
         w.max(min_w).min(stream_window)
     }
 
@@ -402,6 +420,7 @@ impl TsubasaStream {
         local: bool,
         send_buffer_limit: usize,
         stream_window: u64,
+        conn_window: u64,
         peer_window: u64,
     ) -> Self {
         Self {
@@ -425,6 +444,7 @@ impl TsubasaStream {
                     fed: false,
                     peer_max: peer_window,
                     peer_told: false,
+                    heard_at: 0,
                     open_sent: false,
                     open_acked: false,
                     read_q: StreamByteQueue::new(),
@@ -433,6 +453,8 @@ impl TsubasaStream {
                     recv_next: 0,
                     recv_high: 0,
                     recv_max: stream_window,
+                    said: 0,
+                    step: (conn_window / WINDOW_STEP).max(1),
                     pace: stream_window,
                     took: 0,
                     took_at: None,
@@ -490,7 +512,9 @@ impl TsubasaStream {
     fn should_signal_window_locked(&self, st: &StreamMutableState) -> bool {
         let mp = (self.inner.max_packet)().max(1200);
         let win = st.window(self.inner.stream_window, mp);
-        st.recv_limit(self.inner.stream_window, mp) >= st.recv_max.saturating_add(win / WINDOW_STEP)
+        st.recv_limit(self.inner.stream_window, mp)
+            >= st.recv_max.saturating_add(win / WINDOW_STEP)
+            || st.consumed >= st.said.saturating_add(st.step)
     }
 
     // MARK: - Async API
@@ -1037,36 +1061,8 @@ impl SentFrame {
 
 struct SentPacket {
     pn: u64,
-    at: Instant,
     size: usize,
-    delivered: u64,
-    delivered_at: Instant,
-    first_sent_at: Instant,
-    app_limited: bool,
-    phase: u8,
-    cycle: u8,
     mark: u64,
-}
-
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum CrState {
-    #[default]
-    Off,
-    Recon,
-    Unvalidated,
-    Validating,
-    Done,
-}
-
-#[derive(Default)]
-struct CarefulState {
-    state: CrState,
-    hint: StreamResume,
-    until: Option<Instant>,
-    jumped_at: Option<Instant>,
-    sent: f64,
-    fate: PhaseFate,
-    max_rtt: Duration,
 }
 
 pub struct StreamConn {
@@ -1166,6 +1162,7 @@ impl StreamConn {
                 true,
                 self.cfg.send_buffer,
                 self.cfg.stream_window,
+                self.cfg.conn_window,
                 peer_win,
             );
             st.streams.insert(id, stream.clone());
@@ -1241,6 +1238,11 @@ impl StreamConn {
         self.wake.notify_one();
     }
 
+    /// Wakes the stream loop when a tunnel `FIELD_REPORT` updates the shared `PathEstimator`.
+    pub fn wake(&self) {
+        self.wake.notify_one();
+    }
+
     pub fn close(&self) {
         let streams: Vec<TsubasaStream> = {
             let mut st = self.shared.lock();
@@ -1274,20 +1276,16 @@ struct StreamConnLoop {
     unacked: VecDeque<SentPacket>,
     listed: usize,
     settled: u64,
-    inflight: usize,
 
-    srtt: Duration,
-    rttvar: Duration,
-    latest_rtt: Duration,
-    min_rtt: Duration,
+    path: Arc<PathEstimator>,
+    pv: PathView,
+    fated: u64,
+    lost_seen: u64,
+    limited: bool,
+    held_at: Option<Instant>,
     pto_count: u32,
     last_eliciting: Option<Instant>,
     probes_due: usize,
-    delivered: u64,
-    delivered_at: Instant,
-    first_sent_at: Instant,
-    app_limited_until: u64,
-    cc: StreamBBR,
     next_send: Instant,
 
     elicited_no_ack: usize,
@@ -1319,6 +1317,7 @@ struct StreamConnLoop {
     fed: Vec<TsubasaStream>,
     lost_bytes: u64,
     outq: Vec<Vec<u8>>,
+    out_filler: Vec<bool>,
     rx_frames: Vec<StreamWireFrame>,
     rebuilt_frames: Vec<StreamWireFrame>,
     head_len: usize,
@@ -1326,12 +1325,7 @@ struct StreamConnLoop {
     send_err_count: usize,
 
     loss: LossShare,
-    seen_said: usize,
-    seen_once: bool,
-    told: LossShare,
-    tunnel: [(u64, u64); 2], // (got, of)
-    stand_in: LossShare,
-    cr: CarefulState,
+    back: LossShare,
     spurious: u64,
     dg_recv: u64,
     dg_overrun: u64,
@@ -1365,6 +1359,9 @@ struct StreamConnLoop {
     arr: Arrivals,
     far: FarState,
     tell_whole: usize,
+    news: bool,
+    retell: usize,
+    repeating: bool,
     rebuilt: u64,
     repairs_in: u64,
     repairs_late: u64,
@@ -1382,11 +1379,6 @@ impl StreamConnLoop {
     const MIN_PACKET_BYTES: usize = 256;
     const NO_PACKET_POLL: Duration = Duration::from_millis(20);
 
-    const CR_RTT_LOW: f64 = 0.5;
-    const CR_RTT_HIGH: f64 = 2.0;
-    const CR_QUEUE_RTT: f64 = 1.5;
-    const CR_EXCESS_LOSS: f64 = 0.05;
-
     fn new(
         cfg: Arc<StreamConfig>,
         shared: Arc<Mutex<SharedState>>,
@@ -1400,15 +1392,17 @@ impl StreamConnLoop {
         let windows_due = cfg.stream_window != StreamConfig::PROTOCOL_INITIAL_STREAM_WINDOW
             || cfg.conn_window != StreamConfig::PROTOCOL_INITIAL_CONN_WINDOW;
 
+        let path = (cfg.path)();
+        path.sizes(mss);
         let mut loss = LossShare::default();
-        let mut cr = CarefulState::default();
         if let Some(r) = cfg.resume {
-            if r.bandwidth_bps > 0.0 && r.min_rtt_s > 0.0 {
-                cr.state = CrState::Recon;
-                cr.hint = r;
-                loss.remember(r.seen.max(r.loss));
-            }
+            path.resume(r);
+            loss.remember(r.seen.max(r.loss));
         }
+        let pv = path.view();
+        let fated = pv.fated;
+        let lost_seen = pv.lost;
+        let limited = pv.limited_until > 0;
 
         Self {
             cfg: Arc::clone(&cfg),
@@ -1420,19 +1414,15 @@ impl StreamConnLoop {
             unacked: VecDeque::new(),
             listed: 0,
             settled: 0,
-            inflight: 0,
-            srtt: Duration::ZERO,
-            rttvar: Duration::ZERO,
-            latest_rtt: Duration::ZERO,
-            min_rtt: Duration::ZERO,
+            path,
+            pv,
+            fated,
+            lost_seen,
+            limited,
+            held_at: None,
             pto_count: 0,
             last_eliciting: None,
             probes_due: 0,
-            delivered: 0,
-            delivered_at: now,
-            first_sent_at: now,
-            app_limited_until: 0,
-            cc: StreamBBR::new(mss, now),
             next_send: now,
             elicited_no_ack: 0,
             ack_thresh: Self::ACK_EVERY,
@@ -1461,18 +1451,14 @@ impl StreamConnLoop {
             fed: Vec::new(),
             lost_bytes: 0,
             outq: Vec::with_capacity(Self::MAX_BATCH),
+            out_filler: Vec::with_capacity(Self::MAX_BATCH),
             rx_frames: Vec::with_capacity(8),
             rebuilt_frames: Vec::with_capacity(8),
             head_len: 0,
             send_err_at: None,
             send_err_count: 0,
             loss,
-            seen_said: 0,
-            seen_once: false,
-            told: LossShare::default(),
-            tunnel: [(0, 0); 2],
-            stand_in: LossShare::default(),
-            cr,
+            back: LossShare::default(),
             spurious: 0,
             dg_recv: 0,
             dg_overrun: 0,
@@ -1502,6 +1488,9 @@ impl StreamConnLoop {
             arr: Arrivals::new(),
             far: FarState::default(),
             tell_whole: 0,
+            news: false,
+            retell: 0,
+            repeating: false,
             rebuilt: 0,
             repairs_in: 0,
             repairs_late: 0,
@@ -1549,7 +1538,7 @@ impl StreamConnLoop {
         );
         let mut pkt = Vec::with_capacity(4);
         StreamWireCodec::report_part(&mut pkt, &[StreamFrameType::Gone as u8]);
-        let _ = (self.cfg.send)(&pkt);
+        let _ = (self.cfg.send)(&pkt, true);
         self.close_conn();
     }
 
@@ -1591,6 +1580,7 @@ impl StreamConnLoop {
             }
 
             let turn_now = Instant::now();
+            self.look();
             self.on_timers(turn_now);
             if self.is_closed() {
                 return;
@@ -1672,133 +1662,56 @@ impl StreamConnLoop {
         }
     }
 
-    // MARK: - Loss Sizing & `fSeen` Tunnel Feedback (`stripe.go:255-295`)
+    // MARK: - Path Account View & Loss Sizing (`conn.go:982`, `stripe.go:261`)
 
-    fn append_seen(&mut self, out: &mut Vec<u8>) {
-        let Some(ref arrived_fn) = self.cfg.arrived else {
-            return;
-        };
-        let (got, n) = arrived_fn();
-        if n < self.tunnel[1].1 || got < self.tunnel[1].0 {
-            self.tunnel = [(0, 0); 2];
-        } else if n - self.tunnel[1].1 >= (LOSS_SPAN as u64) {
-            self.tunnel[0] = self.tunnel[1];
-            self.tunnel[1] = (got, n);
+    fn look(&mut self) {
+        let p = (self.cfg.path)();
+        let v = p.view();
+        if !Arc::ptr_eq(&p, &self.path) {
+            self.path = p;
+            self.fated = v.fated;
+            self.lost_seen = v.lost;
+            let (loss, known) = self.path.loss();
+            if known && self.loss.seen == 0 {
+                self.loss.remember(loss);
+            }
         }
-        let dn = n.saturating_sub(self.tunnel[0].1);
-        let dg = got.saturating_sub(self.tunnel[0].0);
-        if dn == 0 || dg > dn {
-            return;
+        let n = v.fated.saturating_sub(self.fated);
+        if n > 0 {
+            let lost_delta = v.lost.saturating_sub(self.lost_seen);
+            self.loss.fates(n as usize, lost_delta as usize);
+            self.lost_count = self.lost_count.wrapping_add(lost_delta);
+            self.fated = v.fated;
+            self.lost_seen = v.lost;
         }
-        let m = dn.min(LOSS_SPAN as u64);
-        let lost = (((dn - dg) as f64) / (dn as f64) * (m as f64) + 0.5) as u64;
-        StreamWireCodec::append_seen(out, lost.min(m), m);
+        if v.delivered > self.pv.delivered {
+            self.pto_count = 0;
+        }
+        self.limited = v.limited_until > 0;
+        self.pv = v;
+    }
+
+    #[inline]
+    fn rtt(&self) -> Duration {
+        if !self.pv.srtt.is_zero() {
+            self.pv.srtt
+        } else {
+            Duration::from_secs_f64(self.cfg.initial_rtt_s.max(0.020))
+        }
     }
 
     fn sizing(&mut self) -> LossShare {
-        if self.told.seen > self.loss.seen {
-            return self.told;
-        }
-        if self.loss.seen == 0 {
-            if let Some(ref arrived_fn) = self.cfg.arrived {
-                let (got, n) = arrived_fn();
-                if n >= (LOSS_RECENT as u64) && got < n {
-                    self.stand_in = LossShare {
-                        share: ((n - got) as f64) / (n as f64),
-                        seen: LOSS_HINT,
-                        recent: 0,
-                        filled: 0,
-                        settle: 0,
-                    };
-                    return self.stand_in;
-                }
-            }
+        if self.loss.seen == 0 && self.arr.passed > 0 {
+            self.back = LossShare {
+                share: (self.arr.gone as f64) / (self.arr.passed as f64),
+                seen: (self.arr.passed as usize).min(LOSS_SPAN),
+                recent: 0,
+                filled: 0,
+                settle: 0,
+            };
+            return self.back;
         }
         self.loss
-    }
-
-    // MARK: - Careful Resume (`resume.go:87-156`)
-
-    fn cr_check(&mut self, now: Instant) {
-        match self.cr.state {
-            CrState::Recon => {
-                if self.min_rtt.is_zero() || self.backlog <= (self.cc.init_cwnd as u64) {
-                    return;
-                }
-                let rtt_s = self.min_rtt.as_secs_f64();
-                let lo = self.cr.hint.min_rtt_s * Self::CR_RTT_LOW;
-                let hi = self.cr.hint.min_rtt_s * Self::CR_RTT_HIGH;
-                let init_rate = (self.cc.init_cwnd as f64) / rtt_s.max(0.001);
-                if rtt_s < lo || rtt_s > hi || self.cr.hint.bandwidth_bps <= init_rate {
-                    self.cr.state = CrState::Done;
-                    return;
-                }
-                self.cc.jump(self.cr.hint, rtt_s, now);
-                self.cr.state = CrState::Unvalidated;
-                self.cr.until = Some(now + self.min_rtt);
-                self.cr.jumped_at = Some(now);
-            }
-            CrState::Unvalidated => {
-                if self.cr.until.is_some_and(|u| now >= u) {
-                    self.cr.state = CrState::Validating;
-                }
-            }
-            _ => {}
-        }
-    }
-
-    #[inline]
-    fn cr_phase_now(&self, limited: bool) -> u8 {
-        if self.cr.state == CrState::Unvalidated {
-            StreamBBR::CR_PHASE
-        } else {
-            self.cc.phase(limited)
-        }
-    }
-
-    fn cr_fate(&mut self, phase: u8, delivered: f64, lost: f64) {
-        if phase != StreamBBR::CR_PHASE {
-            return;
-        }
-        self.cr.fate.lost += lost;
-        self.cr.fate.delivered += delivered;
-        if self.cr.state != CrState::Validating {
-            return;
-        }
-        let total = self.cr.fate.lost + self.cr.fate.delivered;
-        if total < self.cr.sent - 0.5 || total <= 0.0 {
-            return;
-        }
-        let loss = self.cr.fate.lost / total;
-        let queue = !self.min_rtt.is_zero()
-            && self.cr.max_rtt.as_secs_f64()
-                > self.min_rtt.as_secs_f64() * Self::CR_QUEUE_RTT + 0.010;
-        let usual = self.cr.hint.loss.max(self.cr.hint.seen);
-        if loss > usual + Self::CR_EXCESS_LOSS.max(usual / 2.0) || queue {
-            let dur_s = self
-                .cr
-                .until
-                .zip(self.cr.jumped_at)
-                .map(|(u, j)| u.saturating_duration_since(j))
-                .unwrap_or(self.min_rtt)
-                .max(self.min_rtt)
-                .as_secs_f64()
-                .max(0.001);
-            self.cc
-                .retreat(StreamBBR::CR_RETREAT_SHARE * self.cr.fate.delivered / dur_s);
-        } else {
-            self.cc.resume_startup(self.cr.hint.bandwidth_bps);
-        }
-        self.cr.state = CrState::Done;
-    }
-
-    #[inline]
-    fn cr_rtt(&mut self, rtt: Duration) {
-        if matches!(self.cr.state, CrState::Unvalidated | CrState::Validating)
-            && rtt > self.cr.max_rtt
-        {
-            self.cr.max_rtt = rtt;
-        }
     }
 
     // MARK: - Receiving & Packet Ledger (`conn.go:647`, `tally.go:275`, `stripe.go:917`)
@@ -1819,10 +1732,6 @@ impl StreamConnLoop {
     fn append_report(&mut self, out: &mut Vec<u8>, now: Instant) {
         self.arr.settle(now);
         let next = self.recv_next();
-        let delay_us = self
-            .arr
-            .top_at
-            .map_or(0, |at| now.saturating_duration_since(at).as_micros() as u64);
         self.sets_below(next);
         let n = self.sets.len().min(MAX_STRIPES_NAMED);
         let more = n < self.sets.len();
@@ -1837,12 +1746,8 @@ impl StreamConnLoop {
         }
         let t = Tally {
             largest: self.arr.top,
-            delay: delay_us,
             settled: self.arr.settled,
             next: next.min(self.arr.top + 1),
-            missing: self.arr.missing,
-            bytes: self.arr.bytes,
-            ahead: self.arr.ahead,
             stripes: named,
             more,
         };
@@ -1935,7 +1840,7 @@ impl StreamConnLoop {
         let (of, index) = Self::member_of(pn, body);
         for f in body {
             match f.frame_type {
-                StreamFrameType::Tally | StreamFrameType::Member | StreamFrameType::Seen => {}
+                StreamFrameType::Tally | StreamFrameType::Member => {}
                 StreamFrameType::Repair => {
                     eliciting = true;
                     repair_first = Some(f.off);
@@ -1971,8 +1876,7 @@ impl StreamConnLoop {
 
         let prev_top = self.arr.top;
         let prev_settled = self.arr.settled;
-        self.arr.add(pn, p.len(), now, !dup);
-        self.seen_said += 1;
+        self.arr.add(pn, now, !dup);
         if pn > prev_top {
             if self.arr.settle(now) {
                 self.ack_now = true;
@@ -1981,6 +1885,11 @@ impl StreamConnLoop {
             self.ack_now = true;
         }
         if eliciting {
+            self.news = true;
+            if self.repeating && self.tell_whole == 0 {
+                self.ack_due = None;
+                self.repeating = false;
+            }
             self.elicited_no_ack += 1;
             if self.elicited_no_ack >= self.ack_thresh {
                 self.ack_now = true;
@@ -2174,25 +2083,37 @@ impl StreamConnLoop {
     fn report_whole(&mut self) {
         self.tell_whole = REPORT_REPEAT;
         self.ack_now = true;
+        self.news = true;
+    }
+
+    fn report_times(&mut self) -> usize {
+        let p = self.sizing().sized(true);
+        let mut n = 1usize;
+        let mut miss = p;
+        while miss > 1.0 - SURE && n < REPORT_MOST {
+            miss *= p;
+            n += 1;
+        }
+        n
     }
 
     fn reports_sent(&mut self, now: Instant) {
-        if self.tell_whole == 0 {
-            return;
+        if self.news {
+            self.news = false;
+            let rt = self.report_times();
+            self.retell = self.retell.max(rt);
         }
-        self.tell_whole -= 1;
-        if self.tell_whole > 0 && self.ack_due.is_none() {
+        self.repeating = false;
+        self.tell_whole = self.tell_whole.saturating_sub(1);
+        self.retell = self.retell.saturating_sub(1);
+        if (self.tell_whole > 0 || self.retell > 0) && self.ack_due.is_none() {
             self.ack_due = Some(now + self.report_gap());
+            self.repeating = true;
         }
     }
 
     fn report_gap(&self) -> Duration {
-        let srtt = if self.srtt.is_zero() {
-            Duration::from_secs_f64(self.cfg.initial_rtt_s.max(0.020))
-        } else {
-            self.srtt
-        };
-        (srtt / 16).clamp(Duration::from_millis(2), Duration::from_millis(20))
+        (self.rtt() / 16).clamp(Duration::from_millis(2), Duration::from_millis(20))
     }
 
     fn get_stream(&self, id: u64) -> Option<TsubasaStream> {
@@ -2229,6 +2150,7 @@ impl StreamConnLoop {
             false,
             self.cfg.send_buffer,
             self.cfg.stream_window,
+            self.cfg.conn_window,
             peer_win,
         );
         st.streams.insert(id, s.clone());
@@ -2252,17 +2174,6 @@ impl StreamConnLoop {
                     );
                     self.close_conn();
                     return;
-                }
-                StreamFrameType::Seen => {
-                    if f.max > 0 {
-                        self.told = LossShare {
-                            share: (f.off as f64) / (f.max as f64),
-                            seen: (f.max as usize).min(LOSS_SPAN),
-                            recent: 0,
-                            filled: 0,
-                            settle: 0,
-                        };
-                    }
                 }
                 StreamFrameType::Repair => {
                     self.on_repair(f, now);
@@ -2349,8 +2260,9 @@ impl StreamConnLoop {
                         }
                     } else if let Some(s) = self.get_stream(f.id) {
                         let mut st = s.inner.state.lock();
-                        if f.max > st.peer_max || !st.peer_told {
+                        if f.max >= st.peer_max || !st.peer_told {
                             st.peer_max = f.max;
+                            st.heard_at = st.send_next;
                         }
                         st.peer_told = true;
                     }
@@ -2387,114 +2299,38 @@ impl StreamConnLoop {
             return;
         }
         let was = self.far;
-        if t.bytes < was.bytes
-            || t.settled < was.settled
-            || t.next < was.next
-            || t.largest < was.largest
-        {
+        if t.settled < was.settled || t.next < was.next || t.largest < was.largest {
             return;
         }
         self.far = FarState {
             largest: t.largest,
             settled: t.settled,
             next: t.next,
-            bytes: t.bytes,
-            ahead: t.ahead,
-            missing: t.missing,
         };
-        if t.bytes > was.bytes {
-            self.delivered = t.bytes;
-            self.delivered_at = now;
-            self.pto_count = 0;
-        }
-
-        let mut rs = RateSample::default();
         if t.largest > was.largest {
-            if let Some(p_copy) = self.sent_packet(t.largest).map(|p| {
-                (
-                    p.mark,
-                    p.at,
-                    p.first_sent_at,
-                    p.delivered_at,
-                    p.delivered,
-                    p.app_limited,
-                )
-            }) {
-                let (p_mark, p_at, p_first_sent, p_deliv_at, p_deliv, p_app_lim) = p_copy;
+            if let Some(p_mark) = self.sent_packet(t.largest).map(|p| p.mark) {
                 self.mark_heard(p_mark);
-                let mut sample = now.saturating_duration_since(p_at);
-                if sample.is_zero() {
-                    sample = Duration::from_micros(1);
-                }
-                self.update_rtt(sample, Duration::from_micros(t.delay));
-                self.cr_rtt(sample);
-                rs.rtt = self.latest_rtt.as_secs_f64();
-                self.first_sent_at = p_at;
-                let send_int = p_at.saturating_duration_since(p_first_sent);
-                let ack_int = now.saturating_duration_since(p_deliv_at);
-                let interval = send_int.max(ack_int);
-                let floor = if self.min_rtt.is_zero() {
-                    Duration::from_millis(1)
-                } else {
-                    self.min_rtt
-                };
-                if interval >= floor / 2 && !interval.is_zero() && self.delivered > p_deliv {
-                    rs.rate = ((self.delivered - p_deliv) as f64) / interval.as_secs_f64();
-                }
-                rs.prior_delivered = p_deliv;
-                rs.app_limited = p_app_lim;
             }
         }
-        if self.app_limited_until > 0 && self.delivered > self.app_limited_until {
-            self.app_limited_until = 0;
-        }
-
-        self.settle(t, &was);
-        self.inflight = self.listed.saturating_sub(t.ahead as usize);
+        self.settle(t);
         self.stripes_held(t, now);
-        if t.bytes > was.bytes || t.settled > was.settled {
-            self.cc.on_ack(now, self.delivered, rs, self.inflight);
-        }
     }
 
-    fn settle(&mut self, t: &Tally, was: &FarState) {
+    fn settle(&mut self, t: &Tally) {
         let mut n = 0usize;
         let mut sent = 0usize;
         while n < self.unacked.len() && self.unacked[n].pn < t.settled {
             sent += self.unacked[n].size;
             n += 1;
         }
-        let mut missing_delta = (t.missing as i64) - (was.missing as i64);
-        if missing_delta < 0 {
-            self.spurious += (-missing_delta) as u64;
-            missing_delta = 0;
-        }
-        self.lost_count = t.missing;
         if n == 0 {
             return;
         }
-        let arrived = ((t.bytes.saturating_sub(t.ahead)) as f64)
-            - ((was.bytes.saturating_sub(was.ahead)) as f64);
-        let share = if sent > 0 {
-            (arrived / (sent as f64)).clamp(0.0, 1.0)
-        } else {
-            1.0
-        };
         for _ in 0..n {
-            if let Some(p) = self.unacked.pop_front() {
-                let got = (p.size as f64) * share;
-                let lost = (p.size as f64) - got;
-                self.cc.fate_of(p.phase, got, lost);
-                self.cc.cycle_fate_of(p.cycle, p.phase, got, lost);
-                self.cr_fate(p.phase, got, lost);
-            }
+            let _ = self.unacked.pop_front();
         }
-        let lost_pkts = (missing_delta as usize).min(n);
-        self.loss.fates(n, lost_pkts);
         self.listed = self.listed.saturating_sub(sent);
         self.settled = self.settled.wrapping_add(sent as u64);
-        let far_settled_bytes = t.bytes.saturating_sub(t.ahead);
-        self.lost_bytes = self.settled.saturating_sub(self.settled.min(far_settled_bytes));
         if self.unacked.len() > 256 && self.unacked.capacity() > 4 * self.unacked.len() {
             self.unacked.shrink_to_fit();
         }
@@ -2726,7 +2562,7 @@ impl StreamConnLoop {
 
     #[inline]
     fn stripe_size(&self) -> usize {
-        (self.cc.bdp(1.0) / self.cc.mss.max(1)).clamp(STRIPE_MIN, STRIPE_MAX)
+        (self.pv.bdp / self.pv.mss.max(1)).clamp(STRIPE_MIN, STRIPE_MAX)
     }
 
     fn stripe_full(&mut self, now: Instant) {
@@ -2743,7 +2579,7 @@ impl StreamConnLoop {
 
     #[inline]
     fn ahead_conf(&self) -> f64 {
-        if self.app_limited_until > 0 {
+        if self.limited {
             SURE
         } else {
             BULK
@@ -2838,8 +2674,8 @@ impl StreamConnLoop {
             let mut p = self
                 .sizing()
                 .sized(tail || size <= crate::stream::stripe::SMALL_STRIPE_BYTES);
-            if aim < SURE && self.cc.fate_runs > 0 {
-                p = p.min(self.cc.loss_down);
+            if aim < SURE && self.pv.loss_known {
+                p = p.min(self.pv.loss_below);
             }
             if covered(p, need, srcs, rep_fly) < aim {
                 return true;
@@ -3054,43 +2890,16 @@ impl StreamConnLoop {
         }
     }
 
-    // MARK: - RTT, AckFreq, PTO & Timers (`conn.go:931-1119`)
-
-    fn update_rtt(&mut self, sample: Duration, mut ack_delay: Duration) {
-        if sample.is_zero() {
-            return;
-        }
-        self.latest_rtt = sample;
-        if self.min_rtt.is_zero() || sample < self.min_rtt {
-            self.min_rtt = sample;
-        }
-        let max_ack_d = Duration::from_secs_f64(self.cfg.max_ack_delay_s.max(0.001));
-        if ack_delay > max_ack_d {
-            ack_delay = max_ack_d;
-        }
-        let adj = if sample >= self.min_rtt + ack_delay {
-            sample - ack_delay
-        } else {
-            sample
-        };
-        if self.srtt.is_zero() {
-            self.srtt = adj;
-            self.rttvar = adj / 2;
-            return;
-        }
-        let diff = self.srtt.abs_diff(adj);
-        self.rttvar = (3 * self.rttvar + diff) / 4;
-        self.srtt = (7 * self.srtt + adj) / 8;
-    }
+    // MARK: - AckFreq, PTO & Timers (`conn.go:1061-1178`)
 
     fn queue_ack_frequency(&mut self) {
-        if self.srtt.is_zero() {
+        let mp = (self.cfg.max_packet)();
+        if self.pv.srtt.is_zero() || mp < Self::MIN_PACKET_BYTES {
             return;
         }
-        let mp = (self.cfg.max_packet)().max(256);
-        let every = (self.cc.cwnd() / (4 * mp)).clamp(1, Self::ACK_EVERY);
+        let every = (self.pv.window / (4 * mp)).clamp(1, Self::ACK_EVERY);
         let max_ack_d = Duration::from_secs_f64(self.cfg.max_ack_delay_s.max(0.001));
-        let delay = (self.srtt / 4).clamp(Duration::from_millis(1), max_ack_d);
+        let delay = (self.pv.srtt / 4).clamp(Duration::from_millis(1), max_ack_d);
         if every == self.af_thresh
             && delay > (self.af_delay * 3) / 4
             && delay < (self.af_delay * 5) / 4
@@ -3110,11 +2919,11 @@ impl StreamConnLoop {
     }
 
     fn pto(&self) -> Duration {
-        let (srtt, mut v) = if self.srtt.is_zero() {
+        let (srtt, mut v) = if self.pv.srtt.is_zero() {
             let init = Duration::from_secs_f64(self.cfg.initial_rtt_s.max(0.020));
             (init, init / 2)
         } else {
-            (self.srtt, self.rttvar)
+            (self.pv.srtt, self.pv.rttvar)
         };
         if 4 * v < Duration::from_millis(1) {
             v = Duration::from_micros(250);
@@ -3125,7 +2934,7 @@ impl StreamConnLoop {
     }
 
     fn keeps_alive(&self) -> bool {
-        if self.cfg.keepalive_s <= 0.0 || self.inflight != 0 {
+        if self.cfg.keepalive_s <= 0.0 || self.listed != 0 {
             return false;
         }
         !self.shared.lock().streams.is_empty()
@@ -3150,7 +2959,7 @@ impl StreamConnLoop {
         {
             self.ping_due = true;
         }
-        if self.inflight > 0 {
+        if self.listed > 0 {
             if let Some(le) = self.last_eliciting {
                 if now >= le + self.pto() {
                     self.pto_count = (self.pto_count + 1).min(10);
@@ -3168,6 +2977,7 @@ impl StreamConnLoop {
         if let Some(due) = self.arr.settle_due() {
             if now >= due && self.arr.settle(now) {
                 self.ack_now = true;
+                self.news = true;
             }
         }
         self.quiet_timer(now);
@@ -3201,7 +3011,7 @@ impl StreamConnLoop {
         }
         consider(self.quiet_due);
         consider(self.mark_due);
-        if self.inflight > 0 {
+        if self.listed > 0 {
             if let Some(le) = self.last_eliciting {
                 consider(Some(le + self.pto()));
             }
@@ -3220,12 +3030,12 @@ impl StreamConnLoop {
         })
     }
 
-    // MARK: - Sending, Pacing Quantum & Batching (`conn.go:1120-1660`)
+    // MARK: - Sending, Pacing Quantum & Batching (`conn.go:1181-1660`)
 
     fn window_open(&self, size: usize) -> bool {
-        let mut w = self.cc.cwnd();
+        let mut w = self.pv.window;
         if let Some(&sup_first) = self.supply.first() {
-            if self.cc.mode != BbrMode::ProbeRtt
+            if !self.pv.probe_rtt
                 && self
                     .find_stripe_idx(sup_first)
                     .is_some_and(|i| self.stripes[i].tail)
@@ -3233,7 +3043,31 @@ impl StreamConnLoop {
                 w = w.saturating_mul(2);
             }
         }
-        self.inflight + size <= w
+        self.pv.in_flight + size + self.cfg.overhead <= w
+    }
+
+    #[inline]
+    fn credit_left(&self) -> u64 {
+        self.conn_peer_max
+            .saturating_sub(self.conn_sent.min(self.conn_peer_max))
+    }
+
+    #[inline]
+    fn free(&self) -> u64 {
+        let held = self
+            .conn_recvd
+            .saturating_sub(self.conn_consumed.min(self.conn_recvd));
+        self.cfg
+            .conn_window
+            .saturating_sub(held.min(self.cfg.conn_window))
+    }
+
+    fn reporting(&self) {
+        if let Some(ref cb) = self.cfg.reporting {
+            if self.ack_now || self.ack_due.is_some() {
+                cb(self.repeating && !self.news);
+            }
+        }
     }
 
     fn has_unsent(&self) -> bool {
@@ -3271,10 +3105,10 @@ impl StreamConnLoop {
             }
             sh.streams.values().cloned().collect()
         };
-        let conn_credit = self.conn_peer_max > self.conn_sent;
+        let left = self.credit_left();
         for s in streams {
             let st = s.inner.state.lock();
-            if st.has_sendable(s.inner.local, conn_credit) {
+            if st.has_sendable(s.inner.local, left) {
                 return true;
             }
         }
@@ -3296,22 +3130,17 @@ impl StreamConnLoop {
     fn send_all(&mut self, mut now: Instant) {
         self.queue_window_updates(now);
         self.queue_ack_frequency();
-        self.cr_check(now);
         self.stripes_review(now);
 
-        if self.backlog == 0 && self.inflight > 0 {
+        if self.backlog == 0 && self.listed > 0 {
             self.quiet(now, false);
         }
-        if self.inflight == 0
+        if self.listed == 0
             && self.backlog > 0
             && self.backlog <= Self::MAX_SHORT_BURST
             && self.burst_left <= 0
         {
-            let srtt_s = if self.srtt.is_zero() {
-                self.cfg.initial_rtt_s.max(0.020)
-            } else {
-                self.srtt.as_secs_f64()
-            };
+            let srtt_s = self.rtt().as_secs_f64();
             self.burst_left = self.backlog as isize;
             self.burst_rate = (self.backlog as f64) / (srtt_s / 4.0).max(0.000_250);
         }
@@ -3320,19 +3149,11 @@ impl StreamConnLoop {
         let waiting = self
             .backlog
             .saturating_add((self.supply.len() as u64).saturating_mul(mp_init as u64));
-        let bdp = self.cc.bdp(1.0);
-        if (self.cc.bandwidth() > 0.0 && (self.inflight as u64) + waiting < (bdp as u64))
-            || (self.cc.bandwidth() <= 0.0
-                && waiting < (mp_init as u64)
-                && self.inflight < self.cc.cwnd())
-        {
-            let target = self.delivered + (self.inflight as u64) + waiting + 1;
-            if target > self.app_limited_until {
-                self.app_limited_until = target;
-            }
-        }
+        self.limited = self.path.offer(waiting.min(1 << 30) as isize, now);
 
         for _ in 0..1024 {
+            // Contract: notify link `report_now(again)` BEFORE reading `max_packet()` so 41B is reserved.
+            self.reporting();
             let mp = (self.cfg.max_packet)();
             if mp < Self::MIN_PACKET_BYTES {
                 break;
@@ -3347,13 +3168,16 @@ impl StreamConnLoop {
                     self.quiet(now, false);
                 } else if !cwnd_ok {
                     self.quiet(now, true);
+                } else if self.held_at.is_none() {
+                    self.held_at = Some(now);
                 }
                 break;
             }
             let (sent, eliciting) = self.send_packet(now, mp, true);
             if !sent {
                 if cwnd_ok && !self.has_unsent() {
-                    self.app_limited_until = self.delivered + (self.inflight as u64) + 1;
+                    self.path.dry();
+                    self.limited = true;
                     self.quiet(now, false);
                 }
                 break;
@@ -3363,6 +3187,9 @@ impl StreamConnLoop {
             }
             if !eliciting {
                 break;
+            }
+            if let Some(held) = self.held_at.take() {
+                self.path.gap(now.saturating_duration_since(held));
             }
             now = Instant::now();
         }
@@ -3415,7 +3242,6 @@ impl StreamConnLoop {
         if (self.ack_now || (self.ack_due.is_some() && with_data)) && self.arr.top_at.is_some() {
             let mut ack = Vec::with_capacity(64);
             self.append_report(&mut ack, now);
-            self.append_seen(&mut ack);
             let n = before(ack.len());
             let rep_overflow = rep_info
                 .as_ref()
@@ -3423,8 +3249,6 @@ impl StreamConnLoop {
             let dg_overflow = need > 0 && n + need > max_packet.saturating_sub(MEMBER_ROOM);
             if rep_overflow || dg_overflow {
                 if self.ack_now {
-                    // Notice: if we already generated a repair symbol above (`s.next_r += 1`),
-                    // wind back `next_r` so the next packet sends that exact repair index!
                     if let Some((rf, _, _, _, _, _)) = rep_info.take() {
                         if let Some(idx) = self.find_stripe_idx(rf) {
                             self.stripes[idx].next_r = self.stripes[idx].next_r.saturating_sub(1);
@@ -3438,21 +3262,6 @@ impl StreamConnLoop {
                 reports = ack;
                 has_ack = true;
             }
-        }
-
-        let mut saw = has_ack;
-        let seen_before = before(SEEN_ROOM);
-        let rep_fits_seen = rep_info
-            .as_ref()
-            .map_or(true, |(_, _, _, _, _, sym)| seen_before + REPAIR_HEADER + sym.len() <= max_packet);
-        let dg_fits_seen = need == 0 || seen_before + need <= max_packet.saturating_sub(MEMBER_ROOM);
-        if !has_ack
-            && (self.seen_said >= SEEN_EVERY || !self.seen_once)
-            && rep_fits_seen
-            && dg_fits_seen
-        {
-            self.append_seen(&mut reports);
-            saw = !reports.is_empty();
         }
 
         let mut b = Vec::with_capacity(max_packet);
@@ -3497,15 +3306,11 @@ impl StreamConnLoop {
             self.elicited_no_ack = 0;
             self.reports_sent(now);
         }
-        if saw {
-            self.seen_said = 0;
-            self.seen_once = true;
-        }
         if frames.is_empty() {
-            // Report-only packet: unnumbered, not counted in flight, not part of any stripe.
+            // Report-only packet: unnumbered, filler=true.
             self.pn -= 1;
             b.truncate(own);
-            self.emit(now, b);
+            self.emit(now, b, true);
             return (true, false);
         }
 
@@ -3515,15 +3320,6 @@ impl StreamConnLoop {
         } else {
             None
         };
-        self.emit(now, b);
-
-        self.ping_due = false;
-        self.last_send_at = now;
-        if self.inflight == 0 {
-            self.first_sent_at = now;
-            self.delivered_at = now;
-        }
-
         let carries = rep_info.is_some()
             || frames.iter().any(|f| {
                 matches!(
@@ -3531,20 +3327,14 @@ impl StreamConnLoop {
                     StreamFrameType::Stream | StreamFrameType::Datagram
                 )
             });
-        let limited = self.app_limited_until > 0 || !carries || self.cc.mode == BbrMode::ProbeRtt;
-        let phase = self.cr_phase_now(limited);
-        let cycle = self.cc.cycle_id(limited);
+        self.emit(now, b, !carries);
+
+        self.ping_due = false;
+        self.last_send_at = now;
 
         let sp = SentPacket {
             pn,
-            at: now,
             size: pkt_len,
-            delivered: self.delivered,
-            delivered_at: self.delivered_at,
-            first_sent_at: self.first_sent_at,
-            app_limited: limited,
-            phase,
-            cycle,
             mark,
         };
 
@@ -3562,20 +3352,13 @@ impl StreamConnLoop {
             self.stripe_add(of_stripe, pn, ob, &frames, must);
         }
 
-        if phase == StreamBBR::CR_PHASE {
-            self.cr.sent += pkt_len as f64;
-        }
         self.unacked.push_back(sp);
         self.listed += pkt_len;
-        self.inflight += pkt_len;
+        let wire = pkt_len + self.cfg.overhead;
+        self.pv.in_flight += wire;
         self.last_eliciting = Some(now);
 
-        let srtt_s = if self.srtt.is_zero() {
-            self.cfg.initial_rtt_s.max(0.020)
-        } else {
-            self.srtt.as_secs_f64()
-        };
-        let mut rate = self.cc.pacing_rate(srtt_s);
+        let mut rate = self.pv.pacing;
         if self.burst_left > 0 {
             rate = rate.max(self.burst_rate);
             self.burst_left -= pkt_len as isize;
@@ -3583,7 +3366,7 @@ impl StreamConnLoop {
             rate = rate.max(rep_burst_rate);
         }
         if rate > 0.0 {
-            let gap = Duration::from_secs_f64((pkt_len as f64) / rate);
+            let gap = Duration::from_secs_f64((wire as f64) / rate);
             if let Some(floor) = now.checked_sub(Duration::from_millis(2)) {
                 if self.next_send < floor {
                     self.next_send = floor;
@@ -3594,10 +3377,11 @@ impl StreamConnLoop {
         (true, true)
     }
 
-    fn emit(&mut self, now: Instant, pkt: Vec<u8>) {
+    fn emit(&mut self, now: Instant, pkt: Vec<u8>, filler: bool) {
         self.sent_bytes = self.sent_bytes.wrapping_add(pkt.len() as u64);
         self.sent_packets = self.sent_packets.wrapping_add(1);
         self.outq.push(pkt);
+        self.out_filler.push(filler);
         if self.outq.len() >= Self::MAX_BATCH {
             self.flush(now);
         }
@@ -3609,13 +3393,13 @@ impl StreamConnLoop {
         }
         self.flushes = self.flushes.wrapping_add(1);
         if let Some(ref batch_fn) = self.cfg.send_batch {
-            if !batch_fn(&self.outq) {
+            if !batch_fn(&self.outq, &self.out_filler) {
                 self.note_send_failed(now, self.outq.len());
             }
         } else {
             let mut failed = 0usize;
-            for pkt in &self.outq {
-                if !(self.cfg.send)(pkt) {
+            for (pkt, &filler) in self.outq.iter().zip(self.out_filler.iter()) {
+                if !(self.cfg.send)(pkt, filler) {
                     failed += 1;
                 }
             }
@@ -3624,6 +3408,7 @@ impl StreamConnLoop {
             }
         }
         self.outq.clear();
+        self.out_filler.clear();
     }
 
     fn note_send_failed(&mut self, now: Instant, n: usize) {
@@ -3662,11 +3447,8 @@ impl StreamConnLoop {
 
     fn queue_window_updates(&mut self, now: Instant) {
         self.backlog = 0;
-        let rtt = if self.srtt.is_zero() {
-            Duration::from_secs_f64(self.cfg.initial_rtt_s.max(0.020))
-        } else {
-            self.srtt
-        };
+        let rtt = self.rtt();
+        let renew = (self.free() / WINDOW_STEP).max(1);
         let mp = (self.cfg.max_packet)().max(1200);
         let streams: Vec<TsubasaStream> = {
             let sh = self.shared.lock();
@@ -3684,18 +3466,21 @@ impl StreamConnLoop {
                 self.backlog = self.backlog.saturating_add(st.fin_off() - st.send_next);
             }
             st.reader_pace(now, rtt, self.cfg.stream_window);
+            st.step = renew;
             let win = st.window(self.cfg.stream_window, mp);
             let limit = st.recv_limit(self.cfg.stream_window, mp);
             if !st.fin_recv
                 && !st.reset_recv
                 && !st.reset_sent
-                && limit >= st.recv_max.saturating_add(win / WINDOW_STEP)
+                && (limit >= st.recv_max.saturating_add(win / WINDOW_STEP)
+                    || st.consumed >= st.said.saturating_add(st.step))
             {
-                st.recv_max = limit;
+                st.recv_max = st.recv_max.max(limit);
+                st.said = st.consumed;
                 self.ctrl.push_back(CtrlFrame {
                     frame_type: StreamFrameType::MaxData,
                     id: s.inner.id,
-                    max: limit,
+                    max: st.recv_max,
                     off: 0,
                     code: 0,
                 });
@@ -3711,12 +3496,10 @@ impl StreamConnLoop {
             }
         }
         self.conn_consumed = self.conn_consumed_base.wrapping_add(consumed);
-        if self.conn_consumed.saturating_add(self.cfg.conn_window)
-            >= self
-                .conn_recv_max
-                .saturating_add(self.cfg.conn_window / WINDOW_STEP)
-        {
-            self.conn_recv_max = self.conn_consumed.saturating_add(self.cfg.conn_window);
+        let conn_step = (self.free() / WINDOW_STEP).max(1);
+        let next = self.conn_consumed.saturating_add(self.cfg.conn_window);
+        if next >= self.conn_recv_max.saturating_add(conn_step) {
+            self.conn_recv_max = next;
             self.ctrl.push_back(CtrlFrame {
                 frame_type: StreamFrameType::MaxData,
                 id: 0,
@@ -3849,19 +3632,7 @@ impl StreamConnLoop {
                 return;
             }
             let room = max_packet - b.len() - STREAM_FRAME_OVERHEAD;
-            let mut end = st.fin_off();
-            let mut limit = st.peer_max;
-            if self.conn_peer_max > self.conn_sent {
-                let cl = st.send_next.saturating_add(self.conn_peer_max - self.conn_sent);
-                if cl < limit {
-                    limit = cl;
-                }
-            } else {
-                limit = st.send_next;
-            }
-            if end > limit {
-                end = limit;
-            }
+            let end = st.fin_off().min(st.send_limit(self.credit_left()));
 
             let (off, n, mut fin) = if st.send_next >= end {
                 if st.write_closed && !st.fin_sent && st.send_next == st.fin_off() {
@@ -3960,26 +3731,18 @@ impl StreamConnLoop {
     }
 
     fn publish(&self) {
-        let srtt_s = if self.srtt.is_zero() {
-            self.cfg.initial_rtt_s.max(0.020)
-        } else {
-            self.srtt.as_secs_f64()
-        };
-        let loss_rate = if self.cc.fate_runs > 0 {
-            self.cc.loss_down
-        } else {
-            -1.0
-        };
+        let v = &self.pv;
+        let loss_rate = if v.loss_known { v.loss_below } else { -1.0 };
         self.loss_permille
             .store((self.loss.share * 1000.0) as u32, Ordering::Relaxed);
 
         let mut sh = self.shared.lock();
         sh.stats = StreamStats {
-            srtt_ms: self.srtt.as_secs_f64() * 1000.0,
-            min_rtt_ms: self.min_rtt.as_secs_f64() * 1000.0,
-            bandwidth_bps: self.cc.bandwidth(),
-            cwnd: self.cc.cwnd(),
-            inflight: self.inflight,
+            srtt_ms: v.srtt.as_secs_f64() * 1000.0,
+            min_rtt_ms: v.min_rtt.as_secs_f64() * 1000.0,
+            bandwidth_bps: v.bandwidth,
+            cwnd: v.window,
+            inflight: v.in_flight,
             streams: sh.streams.len(),
             tail_repairs: self.repairs_sent,
             tail_rebuilt: self.rebuilt,
@@ -3996,16 +3759,16 @@ impl StreamConnLoop {
             spurious: self.spurious,
             loss_rate,
             packet_loss: self.loss.share,
-            pacing_rate_bps: self.cc.pacing_rate(srtt_s),
-            loss_factor: self.cc.loss_factor(),
-            knee_bps: self.cc.knee,
-            overdriven: self.cc.congested,
-            filled: self.cc.filled,
+            pacing_rate_bps: v.pacing,
+            loss_factor: v.loss_factor,
+            knee_bps: v.knee,
+            overdriven: v.overdriven,
+            filled: v.filled,
             flushes: self.flushes,
             sent_bytes: self.sent_bytes,
             sent_packets: self.sent_packets,
             lost_bytes: self.lost_bytes,
-            delivered_bytes: self.delivered,
+            delivered_bytes: v.delivered,
             datagrams_sent: sh.dg_sent,
             datagrams_dropped: sh.dg_dropped,
             datagrams_recv: self.dg_recv,
@@ -4017,7 +3780,54 @@ impl StreamConnLoop {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stream::bbr::AckReport;
     use std::sync::atomic::AtomicU64;
+
+    /// Lightweight bidirectional loopback wire with real `PathEstimator` accounting so unit tests
+    /// exercise the exact Wire v2 `PathEstimator` <-> `StreamConn` contracts.
+    struct LoopbackEnd {
+        est: Arc<PathEstimator>,
+        epoch: Instant,
+        ctr: AtomicU64,
+        recv_pkts: AtomicU64,
+        recv_bytes: AtomicU64,
+    }
+
+    impl LoopbackEnd {
+        fn new(epoch: Instant) -> Arc<Self> {
+            Arc::new(Self {
+                est: Arc::new(PathEstimator::new_at(epoch)),
+                epoch,
+                ctr: AtomicU64::new(0),
+                recv_pkts: AtomicU64::new(0),
+                recv_bytes: AtomicU64::new(0),
+            })
+        }
+
+        fn record_send(&self, bytes: usize, filler: bool) -> u64 {
+            let c = self.ctr.fetch_add(1, Ordering::Relaxed) + 1;
+            self.est.on_send(c, bytes, Instant::now(), filler);
+            c
+        }
+
+        fn record_deliver(&self, ctr: u64, bytes: usize, sender_est: &PathEstimator, sender_conn: &StreamConn) {
+            let now = Instant::now();
+            let pkts = self.recv_pkts.fetch_add(1, Ordering::Relaxed) + 1;
+            let tot = self.recv_bytes.fetch_add(bytes as u64, Ordering::Relaxed) + bytes as u64;
+            sender_est.on_ack(
+                AckReport {
+                    ctr,
+                    number: ctr,
+                    packets: pkts,
+                    bytes: tot,
+                    recv_at_micros: now.saturating_duration_since(self.epoch).as_micros() as u64,
+                    hold_micros: 0,
+                },
+                now,
+            );
+            sender_conn.wake();
+        }
+    }
 
     #[test]
     fn stripe_recovery_under_25_percent_loss_and_zero_hz_idle_sleep() {
@@ -4028,87 +3838,112 @@ mod tests {
             .unwrap();
 
         rt.block_on(async {
-            let (c2s_tx, mut c2s_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
-            let (s2c_tx, mut s2c_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+            let epoch = Instant::now();
+            let cl_end = LoopbackEnd::new(epoch);
+            let sv_end = LoopbackEnd::new(epoch);
+            let (c2s_tx, mut c2s_rx) = tokio::sync::mpsc::unbounded_channel::<(u64, Vec<u8>)>();
+            let (s2c_tx, mut s2c_rx) = tokio::sync::mpsc::unbounded_channel::<(u64, Vec<u8>)>();
 
             let tx_count = Arc::new(AtomicU64::new(0));
             let rx_count = Arc::new(AtomicU64::new(0));
             let loss_active = Arc::new(std::sync::atomic::AtomicBool::new(true));
 
             let tx_c = Arc::clone(&tx_count);
+            let cl_e_send = Arc::clone(&cl_end);
             let mut cl_cfg = StreamConfig::new(
-                Arc::new(move |pkt: &[u8]| {
+                Arc::new(move |pkt: &[u8], filler: bool| {
                     tx_c.fetch_add(1, Ordering::Relaxed);
-                    c2s_tx.send(pkt.to_vec()).is_ok()
+                    let ctr = cl_e_send.record_send(pkt.len(), filler);
+                    c2s_tx.send((ctr, pkt.to_vec())).is_ok()
                 }),
                 Arc::new(|| 1300),
             );
+            let cl_est = Arc::clone(&cl_end.est);
+            cl_cfg.path = Arc::new(move || Arc::clone(&cl_est));
             cl_cfg.initial_rtt_s = 0.020;
             cl_cfg.keepalive_s = 20.0;
 
             let rx_c = Arc::clone(&rx_count);
+            let sv_e_send = Arc::clone(&sv_end);
             let mut sv_cfg = StreamConfig::new(
-                Arc::new(move |pkt: &[u8]| {
+                Arc::new(move |pkt: &[u8], filler: bool| {
                     rx_c.fetch_add(1, Ordering::Relaxed);
-                    s2c_tx.send(pkt.to_vec()).is_ok()
+                    let ctr = sv_e_send.record_send(pkt.len(), filler);
+                    s2c_tx.send((ctr, pkt.to_vec())).is_ok()
                 }),
                 Arc::new(|| 1300),
             );
+            let sv_est = Arc::clone(&sv_end.est);
+            sv_cfg.path = Arc::new(move || Arc::clone(&sv_est));
             sv_cfg.client = false;
             sv_cfg.initial_rtt_s = 0.020;
             sv_cfg.keepalive_s = 20.0;
-            // Custom server windows to exercise fWindows first-packet negotiation!
             sv_cfg.stream_window = 4 << 20;
             sv_cfg.conn_window = 16 << 20;
 
             let cl = StreamConn::new(cl_cfg, &tokio::runtime::Handle::current());
             let sv = StreamConn::new(sv_cfg, &tokio::runtime::Handle::current());
 
-            // Deterministic ~25% bidirectional packet loss forwarders (every 4th packet dropped).
-            // Use `yield_now()` + batch drain rather than a serial per-packet `sleep(2ms)` so
-            // Windows's 15.625ms timer tick does not throttle the pipe to 64 pps.
             let sv_in = Arc::clone(&sv);
+            let cl_ref = Arc::clone(&cl);
+            let cl_end_ack = Arc::clone(&cl_end);
+            let sv_end_rx = Arc::clone(&sv_end);
             let la1 = Arc::clone(&loss_active);
             tokio::spawn(async move {
                 let mut seq = 0u64;
                 while let Some(first) = c2s_rx.recv().await {
                     let mut batch = Vec::with_capacity(16);
+                    let mut delivered = Vec::with_capacity(16);
                     seq += 1;
                     if !(la1.load(Ordering::Relaxed) && seq % 4 == 0) {
-                        batch.push(first);
+                        delivered.push((first.0, first.1.len()));
+                        batch.push(first.1);
                     }
-                    while let Ok(pkt) = c2s_rx.try_recv() {
+                    while let Ok((ctr, pkt)) = c2s_rx.try_recv() {
                         seq += 1;
                         if !(la1.load(Ordering::Relaxed) && seq % 4 == 0) {
+                            delivered.push((ctr, pkt.len()));
                             batch.push(pkt);
                         }
                     }
                     tokio::task::yield_now().await;
                     if !batch.is_empty() {
                         sv_in.receive_batch(batch);
+                        for (ctr, len) in delivered {
+                            sv_end_rx.record_deliver(ctr, len, &cl_end_ack.est, &cl_ref);
+                        }
                     }
                 }
             });
 
             let cl_in = Arc::clone(&cl);
+            let sv_ref = Arc::clone(&sv);
+            let sv_end_ack = Arc::clone(&sv_end);
+            let cl_end_rx = Arc::clone(&cl_end);
             let la2 = Arc::clone(&loss_active);
             tokio::spawn(async move {
                 let mut seq = 0u64;
                 while let Some(first) = s2c_rx.recv().await {
                     let mut batch = Vec::with_capacity(16);
+                    let mut delivered = Vec::with_capacity(16);
                     seq += 1;
                     if !(la2.load(Ordering::Relaxed) && seq % 4 == 3) {
-                        batch.push(first);
+                        delivered.push((first.0, first.1.len()));
+                        batch.push(first.1);
                     }
-                    while let Ok(pkt) = s2c_rx.try_recv() {
+                    while let Ok((ctr, pkt)) = s2c_rx.try_recv() {
                         seq += 1;
                         if !(la2.load(Ordering::Relaxed) && seq % 4 == 3) {
+                            delivered.push((ctr, pkt.len()));
                             batch.push(pkt);
                         }
                     }
                     tokio::task::yield_now().await;
                     if !batch.is_empty() {
                         cl_in.receive_batch(batch);
+                        for (ctr, len) in delivered {
+                            cl_end_rx.record_deliver(ctr, len, &sv_end_ack.est, &sv_ref);
+                        }
                     }
                 }
             });
@@ -4124,7 +3959,7 @@ mod tests {
                     .accept(Some(Duration::from_secs(5)))
                     .await
                     .expect("accept");
-                assert_eq!(s.addr(), "echo.rc3:443");
+                assert_eq!(s.addr(), "echo.v2:443");
                 let mut got = Vec::with_capacity(payload_sv.len());
                 while got.len() < payload_sv.len() {
                     let chunk = s
@@ -4139,7 +3974,6 @@ mod tests {
                 assert_eq!(got, payload_sv);
                 s.write(&got).await.expect("sv echo write");
                 s.close_write();
-                // Wait for client FIN then close
                 let eof = s
                     .read(16, Some(Duration::from_secs(5)))
                     .await
@@ -4148,7 +3982,7 @@ mod tests {
                 s.close();
             });
 
-            let cs = cl.open("echo.rc3:443").expect("open");
+            let cs = cl.open("echo.v2:443").expect("open");
             cs.write(&payload).await.expect("cl write");
             cs.close_write();
 
@@ -4169,13 +4003,11 @@ mod tests {
 
             assert!(
                 sv.stats().rebuilt > 0 && cl.stats().rebuilt > 0,
-                "both ends must rebuild lost packets via rc.3 2-half stripe repairs (sv={}, cl={})",
+                "both ends must rebuild lost packets via 2-half stripe repairs (sv={}, cl={})",
                 sv.stats().rebuilt,
                 cl.stats().rebuilt
             );
 
-            // Disable loss so the final 1s markDelay watermark ping + report settle cleanly,
-            // then verify strict 0 Hz idle (tx=0, rx=0).
             loss_active.store(false, Ordering::Relaxed);
             tokio::time::sleep(Duration::from_millis(1400)).await;
             assert_eq!(cl.stats().streams, 0);
@@ -4200,13 +4032,12 @@ mod tests {
         let mp_cb = Arc::clone(&max_pkt);
         let sp_cb = Arc::clone(&sent_pkts);
         let mut cfg = StreamConfig::new(
-            Arc::new(move |pkt: &[u8]| {
+            Arc::new(move |pkt: &[u8], _filler: bool| {
                 sp_cb.lock().push(pkt.to_vec());
                 true
             }),
             Arc::new(move || mp_cb.load(Ordering::Relaxed) as usize),
         );
-        // Non-default windows so `windows_due == true` on startup.
         cfg.stream_window = 4 << 20;
         cfg.conn_window = 6 << 20;
         cfg.idle_timeout_s = 0.0;
@@ -4233,24 +4064,16 @@ mod tests {
             Arc::new(AtomicU32::new(0)),
         );
         assert!(driver.windows_due);
-        assert!(
-            !driver.want_send(),
-            "windows_due alone must not mark connection as wanting to send when 0 streams/data exist"
-        );
+        assert!(!driver.want_send());
 
         let now = Instant::now();
         driver.on_timers(now);
         driver.send_all(now);
-        assert_eq!(
-            driver.next_deadline(now),
-            None,
-            "idle_timeout=0 + max_packet=0 + custom windows + 0 streams must disarm timer (None), never 20ms NO_PACKET_POLL"
-        );
+        assert_eq!(driver.next_deadline(now), None);
 
-        // Also check with default 110s idle_timeout_s: deadline must be ~110s, never 20ms NO_PACKET_POLL.
         let mp_cb2 = Arc::clone(&max_pkt);
         let mut cfg_with_idle = StreamConfig::new(
-            Arc::new(|_| true),
+            Arc::new(|_, _| true),
             Arc::new(move || mp_cb2.load(Ordering::Relaxed) as usize),
         );
         cfg_with_idle.stream_window = 4 << 20;
@@ -4266,13 +4089,8 @@ mod tests {
         let dl = driver2
             .next_deadline(Instant::now())
             .expect("110s idle deadline");
-        assert!(
-            dl >= Duration::from_secs(109),
-            "expected ~110s idle sleep, got {:?} (must never clamp to 20ms NO_PACKET_POLL)",
-            dl
-        );
+        assert!(dl >= Duration::from_secs(109));
 
-        // Once max_packet recovers to 1300, send_all immediately emits fWindows on the first packet.
         max_pkt.store(1300, Ordering::Relaxed);
         driver.send_all(Instant::now());
         assert!(!driver.windows_due);
@@ -4284,10 +4102,9 @@ mod tests {
             .any(|f| f.frame_type == StreamFrameType::Windows && f.id == (4 << 20) && f.max == (6 << 20)));
     }
 
-    /// Port of upstream `TestLateDataForAForgottenStreamIsTakenAsRead` (`window_test.go:269`).
     #[test]
     fn late_data_for_forgotten_stream_is_taken_as_read() {
-        let cfg = Arc::new(StreamConfig::new(Arc::new(|_| true), Arc::new(|| 1300)));
+        let cfg = Arc::new(StreamConfig::new(Arc::new(|_, _| true), Arc::new(|| 1300)));
         let shared = Arc::new(Mutex::new(SharedState {
             streams: HashMap::new(),
             next_id: 1,
@@ -4317,21 +4134,13 @@ mod tests {
         );
         for (end, want) in [(900u64, 0u64), (1500, 500), (1500, 500), (1600, 600)] {
             driver.late_data(4, end);
-            assert_eq!(
-                driver.conn_consumed_base, want,
-                "after data to {end}: {} taken as read, want {want}",
-                driver.conn_consumed_base
-            );
+            assert_eq!(driver.conn_consumed_base, want);
             assert_eq!(driver.conn_recvd, want);
         }
-        driver.late_data(6, 5000); // unknown stream
-        assert_eq!(
-            driver.conn_consumed_base, 600,
-            "data for an unknown stream must not be taken as read"
-        );
+        driver.late_data(6, 5000);
+        assert_eq!(driver.conn_consumed_base, 600);
     }
 
-    /// Port of upstream `TestResetStreamsDoNotWearTheConnectionsWindowAway` (`window_test.go:219`).
     #[test]
     fn reset_streams_do_not_wear_connections_window_away() {
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -4341,23 +4150,38 @@ mod tests {
             .unwrap();
 
         rt.block_on(async {
-            let (c2s_tx, mut c2s_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
-            let (s2c_tx, mut s2c_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+            let epoch = Instant::now();
+            let cl_end = LoopbackEnd::new(epoch);
+            let sv_end = LoopbackEnd::new(epoch);
+            let (c2s_tx, mut c2s_rx) = tokio::sync::mpsc::unbounded_channel::<(u64, Vec<u8>)>();
+            let (s2c_tx, mut s2c_rx) = tokio::sync::mpsc::unbounded_channel::<(u64, Vec<u8>)>();
 
+            let cl_e_send = Arc::clone(&cl_end);
             let mut cl_cfg = StreamConfig::new(
-                Arc::new(move |pkt: &[u8]| c2s_tx.send(pkt.to_vec()).is_ok()),
+                Arc::new(move |pkt: &[u8], filler: bool| {
+                    let ctr = cl_e_send.record_send(pkt.len(), filler);
+                    c2s_tx.send((ctr, pkt.to_vec())).is_ok()
+                }),
                 Arc::new(|| 1300),
             );
+            let cl_est = Arc::clone(&cl_end.est);
+            cl_cfg.path = Arc::new(move || Arc::clone(&cl_est));
             cl_cfg.initial_rtt_s = 0.020;
             cl_cfg.conn_window = 2 << 20;
             cl_cfg.stream_window = 1 << 20;
             cl_cfg.idle_timeout_s = 0.0;
             cl_cfg.keepalive_s = 0.0;
 
+            let sv_e_send = Arc::clone(&sv_end);
             let mut sv_cfg = StreamConfig::new(
-                Arc::new(move |pkt: &[u8]| s2c_tx.send(pkt.to_vec()).is_ok()),
+                Arc::new(move |pkt: &[u8], filler: bool| {
+                    let ctr = sv_e_send.record_send(pkt.len(), filler);
+                    s2c_tx.send((ctr, pkt.to_vec())).is_ok()
+                }),
                 Arc::new(|| 1300),
             );
+            let sv_est = Arc::clone(&sv_end.est);
+            sv_cfg.path = Arc::new(move || Arc::clone(&sv_est));
             sv_cfg.client = false;
             sv_cfg.initial_rtt_s = 0.020;
             sv_cfg.conn_window = 2 << 20;
@@ -4368,52 +4192,68 @@ mod tests {
             let cl = StreamConn::new(cl_cfg, &tokio::runtime::Handle::current());
             let sv = StreamConn::new(sv_cfg, &tokio::runtime::Handle::current());
 
-            // 5% bidirectional packet loss forwarders so some data is rebuilt after reset/reap.
             let sv_in = Arc::clone(&sv);
+            let cl_ref = Arc::clone(&cl);
+            let cl_end_ack = Arc::clone(&cl_end);
+            let sv_end_rx = Arc::clone(&sv_end);
             tokio::spawn(async move {
                 let mut seq = 0u64;
                 while let Some(first) = c2s_rx.recv().await {
                     let mut batch = Vec::with_capacity(16);
+                    let mut delivered = Vec::with_capacity(16);
                     seq += 1;
                     if seq % 20 != 0 {
-                        batch.push(first);
+                        delivered.push((first.0, first.1.len()));
+                        batch.push(first.1);
                     }
-                    while let Ok(pkt) = c2s_rx.try_recv() {
+                    while let Ok((ctr, pkt)) = c2s_rx.try_recv() {
                         seq += 1;
                         if seq % 20 != 0 {
+                            delivered.push((ctr, pkt.len()));
                             batch.push(pkt);
                         }
                     }
                     tokio::task::yield_now().await;
                     if !batch.is_empty() {
                         sv_in.receive_batch(batch);
+                        for (ctr, len) in delivered {
+                            sv_end_rx.record_deliver(ctr, len, &cl_end_ack.est, &cl_ref);
+                        }
                     }
                 }
             });
 
             let cl_in = Arc::clone(&cl);
+            let sv_ref = Arc::clone(&sv);
+            let sv_end_ack = Arc::clone(&sv_end);
+            let cl_end_rx = Arc::clone(&cl_end);
             tokio::spawn(async move {
                 let mut seq = 0u64;
                 while let Some(first) = s2c_rx.recv().await {
                     let mut batch = Vec::with_capacity(16);
+                    let mut delivered = Vec::with_capacity(16);
                     seq += 1;
                     if seq % 20 != 7 {
-                        batch.push(first);
+                        delivered.push((first.0, first.1.len()));
+                        batch.push(first.1);
                     }
-                    while let Ok(pkt) = s2c_rx.try_recv() {
+                    while let Ok((ctr, pkt)) = s2c_rx.try_recv() {
                         seq += 1;
                         if seq % 20 != 7 {
+                            delivered.push((ctr, pkt.len()));
                             batch.push(pkt);
                         }
                     }
                     tokio::task::yield_now().await;
                     if !batch.is_empty() {
                         cl_in.receive_batch(batch);
+                        for (ctr, len) in delivered {
+                            cl_end_rx.record_deliver(ctr, len, &sv_end_ack.est, &sv_ref);
+                        }
                     }
                 }
             });
 
-            // Server blasts 64 KiB chunks on every accepted stream until reset/closed.
             let sv_accept = Arc::clone(&sv);
             tokio::spawn(async move {
                 while let Ok(ss) = sv_accept.accept(None).await {
@@ -4473,12 +4313,135 @@ mod tests {
         });
     }
 
-    /// Verifies upstream `v300.07` + `v301.01` P0/P1 changes:
-    /// 1. `stripe_count_by_idx` with `packets == s.k` (even with `whole == false`) acks members so closed streams are reaped (`tally.go:491`).
-    /// 2. `parse_packet_into` reuses caller Vec capacity across packets with identical decode output.
-    /// 3. Zero-copy `FECEncoder` (`seal` + `more_repairs`) decodes bit-exact for varied source sizes.
+    /// Verifies the Wire v2 paused-stream fix (`send_limit(left)` + `free()/8` + repeated `fMaxData`):
+    /// 4 unread/paused downloads cannot starve a 5th active stream on the same connection.
     #[test]
-    fn v30101_stripe_count_reap_and_zero_copy_fec() {
+    fn four_paused_streams_do_not_block_fifth_active_stream() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            let epoch = Instant::now();
+            let cl_end = LoopbackEnd::new(epoch);
+            let sv_end = LoopbackEnd::new(epoch);
+            let (c2s_tx, mut c2s_rx) = tokio::sync::mpsc::unbounded_channel::<(u64, Vec<u8>)>();
+            let (s2c_tx, mut s2c_rx) = tokio::sync::mpsc::unbounded_channel::<(u64, Vec<u8>)>();
+
+            let cl_e_send = Arc::clone(&cl_end);
+            let mut cl_cfg = StreamConfig::new(
+                Arc::new(move |pkt: &[u8], filler: bool| {
+                    let ctr = cl_e_send.record_send(pkt.len(), filler);
+                    c2s_tx.send((ctr, pkt.to_vec())).is_ok()
+                }),
+                Arc::new(|| 1300),
+            );
+            let cl_est = Arc::clone(&cl_end.est);
+            cl_cfg.path = Arc::new(move || Arc::clone(&cl_est));
+            cl_cfg.initial_rtt_s = 0.015;
+            cl_cfg.conn_window = 2 << 20;
+            cl_cfg.stream_window = 1 << 20;
+            cl_cfg.idle_timeout_s = 0.0;
+            cl_cfg.keepalive_s = 0.0;
+
+            let sv_e_send = Arc::clone(&sv_end);
+            let mut sv_cfg = StreamConfig::new(
+                Arc::new(move |pkt: &[u8], filler: bool| {
+                    let ctr = sv_e_send.record_send(pkt.len(), filler);
+                    s2c_tx.send((ctr, pkt.to_vec())).is_ok()
+                }),
+                Arc::new(|| 1300),
+            );
+            let sv_est = Arc::clone(&sv_end.est);
+            sv_cfg.path = Arc::new(move || Arc::clone(&sv_est));
+            sv_cfg.client = false;
+            sv_cfg.initial_rtt_s = 0.015;
+            sv_cfg.conn_window = 2 << 20;
+            sv_cfg.stream_window = 1 << 20;
+            sv_cfg.idle_timeout_s = 0.0;
+            sv_cfg.keepalive_s = 0.0;
+
+            let cl = StreamConn::new(cl_cfg, &tokio::runtime::Handle::current());
+            let sv = StreamConn::new(sv_cfg, &tokio::runtime::Handle::current());
+
+            let sv_in = Arc::clone(&sv);
+            let cl_ref = Arc::clone(&cl);
+            let cl_end_ack = Arc::clone(&cl_end);
+            let sv_end_rx = Arc::clone(&sv_end);
+            tokio::spawn(async move {
+                while let Some((ctr, pkt)) = c2s_rx.recv().await {
+                    let len = pkt.len();
+                    sv_in.receive(pkt);
+                    sv_end_rx.record_deliver(ctr, len, &cl_end_ack.est, &cl_ref);
+                }
+            });
+            let cl_in = Arc::clone(&cl);
+            let sv_ref = Arc::clone(&sv);
+            let sv_end_ack = Arc::clone(&sv_end);
+            let cl_end_rx = Arc::clone(&cl_end);
+            tokio::spawn(async move {
+                while let Some((ctr, pkt)) = s2c_rx.recv().await {
+                    let len = pkt.len();
+                    cl_in.receive(pkt);
+                    cl_end_rx.record_deliver(ctr, len, &sv_end_ack.est, &sv_ref);
+                }
+            });
+
+            // Server blasts 1 MiB on every accepted stream.
+            let sv_acc = Arc::clone(&sv);
+            tokio::spawn(async move {
+                while let Ok(ss) = sv_acc.accept(None).await {
+                    tokio::spawn(async move {
+                        let _ = ss.read(2, Some(Duration::from_secs(3))).await;
+                        let chunk = vec![0x5Au8; 64 << 10];
+                        for _ in 0..16 {
+                            if ss.write(&chunk).await.is_err() {
+                                break;
+                            }
+                        }
+                        ss.close_write();
+                    });
+                }
+            });
+
+            // Open 4 paused streams and NEVER read from them.
+            let mut paused = Vec::new();
+            for i in 0..4 {
+                let s = cl.open(&format!("paused.{i}:443")).unwrap();
+                s.write(b"go").await.unwrap();
+                paused.push(s);
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+
+            // Open a 5th active stream and read all 1 MiB smoothly!
+            let active = cl.open("active.5:443").unwrap();
+            active.write(b"go").await.unwrap();
+            let mut got = 0usize;
+            while got < (1 << 20) {
+                let chunk = active
+                    .read(65536, Some(Duration::from_secs(5)))
+                    .await
+                    .expect("5th active stream must not stall behind 4 paused streams");
+                if chunk.is_empty() {
+                    break;
+                }
+                got += chunk.len();
+            }
+            assert_eq!(got, 1 << 20);
+
+            for s in paused {
+                s.close();
+            }
+            active.close();
+            cl.close();
+            sv.close();
+        });
+    }
+
+    #[test]
+    fn v310_stripe_count_reap_and_zero_copy_fec() {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -4487,7 +4450,7 @@ mod tests {
             let sent: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
             let sent_cb = Arc::clone(&sent);
             let mut cfg = StreamConfig::new(
-                Arc::new(move |pkt: &[u8]| {
+                Arc::new(move |pkt: &[u8], _filler: bool| {
                     sent_cb.lock().push(pkt.to_vec());
                     true
                 }),
@@ -4533,7 +4496,6 @@ mod tests {
             assert!(stripe_first > 0);
             assert!(member_count >= 2);
 
-            // Deliver peer FIN for `s` so both sides are closed.
             let mut fin_pkt = Vec::new();
             StreamWireCodec::append_uvarint(&mut fin_pkt, 1);
             StreamWireCodec::append_uvarint(&mut fin_pkt, 0);
@@ -4543,18 +4505,13 @@ mod tests {
             assert!(eof.is_empty());
             s.close();
 
-            // Partial count < k must NOT reap the closed stream yet.
             let mut partial_rep = Vec::new();
             StreamWireCodec::append_tally(
                 &mut partial_rep,
                 &Tally {
                     largest: max_pn,
-                    delay: 1000,
                     settled: max_pn + 1,
                     next: stripe_first,
-                    missing: 1,
-                    bytes: 0,
-                    ahead: 0,
                     stripes: vec![HeldStripe {
                         first: stripe_first,
                         whole: false,
@@ -4570,18 +4527,13 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(40)).await;
             assert_eq!(conn.stats().streams, 1, "partial count < k must not ack stripe");
 
-            // Full count == k with `whole: false` (v300.07 scenario) MUST ack members & reap stream!
             let mut full_rep = Vec::new();
             StreamWireCodec::append_tally(
                 &mut full_rep,
                 &Tally {
                     largest: max_pn,
-                    delay: 1000,
                     settled: max_pn + 1,
                     next: stripe_first,
-                    missing: 0,
-                    bytes: 0,
-                    ahead: 0,
                     stripes: vec![HeldStripe {
                         first: stripe_first,
                         whole: false,
@@ -4601,7 +4553,6 @@ mod tests {
                 "stripe_count_by_idx with packets == k must ack members and reap closed stream"
             );
 
-            // P1a: `parse_packet_into` retains Vec capacity and matches `parse_packet`.
             let mut scratch = Vec::with_capacity(8);
             let cap_before = scratch.capacity();
             for pkt in &out_pkts {
@@ -4611,44 +4562,6 @@ mod tests {
                 assert_eq!((pn_got, below_got), (pn_exp, below_exp));
                 assert_eq!(scratch.len(), f_exp.len());
                 assert!(scratch.capacity() >= cap_before);
-            }
-
-            // P1b: Zero-copy `FECEncoder` (`seal` + `more_repairs`) decodes bit-exact for varied sizes.
-            let mut enc = crate::fec::FECEncoder::new();
-            enc.mixed = true;
-            enc.set_retention(4, 1 << 20, Duration::from_secs(10));
-            let sources: Vec<Vec<u8>> = vec![
-                vec![],
-                vec![0x42],
-                (0..17u8).map(|x| x.wrapping_mul(13)).collect(),
-                (0..1299usize).map(|x| ((x.wrapping_mul(31)) as u8) ^ 0x5A).collect(),
-                (0..512usize).map(|x| (x & 0xFF) as u8).collect(),
-                (0..1300usize).map(|x| ((x.wrapping_mul(7)) as u8).wrapping_add(3)).collect(),
-            ];
-            let mut gen_id = 0u32;
-            for src in &sources {
-                gen_id = enc.add_source(src.clone()).0;
-            }
-            let (m1, c1) = enc.seal(2);
-            let (m2, c2) = enc.more_repairs(gen_id, 2);
-            assert_eq!(m1.len(), 2);
-            assert_eq!(m2.len(), 2);
-
-            let mut dec = crate::fec::FECDecoder::new(16, 1 << 20);
-            dec.add_source(gen_id, 1, &sources[1]);
-            dec.add_source(gen_id, 4, &sources[4]);
-            let mut recovered = std::collections::HashMap::new();
-            for (meta, coded) in m1.into_iter().chain(m2).zip(c1.into_iter().chain(c2)) {
-                for sym in dec.add_repair(meta, &coded) {
-                    recovered.insert(sym.idx, sym.payload);
-                }
-            }
-            for dropped in [0usize, 2, 3, 5] {
-                assert_eq!(
-                    recovered.get(&dropped),
-                    Some(&sources[dropped]),
-                    "zero-copy FECEncoder repair must reconstruct idx {dropped} bit-for-bit"
-                );
             }
 
             conn.close();

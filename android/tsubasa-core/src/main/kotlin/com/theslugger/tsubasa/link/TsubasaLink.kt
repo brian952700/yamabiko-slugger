@@ -7,6 +7,8 @@ import com.theslugger.tsubasa.fec.FECConstants
 import com.theslugger.tsubasa.fec.FECDecoder
 import com.theslugger.tsubasa.fec.FECEncoder
 import com.theslugger.tsubasa.fec.RepairMeta
+import com.theslugger.tsubasa.stream.CCResume
+import com.theslugger.tsubasa.wire.AckPayload
 import com.theslugger.tsubasa.wire.DropWindow
 import com.theslugger.tsubasa.wire.FrameCodec
 import com.theslugger.tsubasa.wire.FrameException
@@ -17,6 +19,9 @@ import com.theslugger.tsubasa.wire.ProbeSpec
 import com.theslugger.tsubasa.wire.Reassembler
 import com.theslugger.tsubasa.wire.SizingParams
 import com.theslugger.tsubasa.wire.SizingPolicy
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
@@ -28,10 +33,13 @@ sealed class LinkEvent {
     class ShapeCfg(val win: DropWindow, val maxWire: Int) : LinkEvent()
     class FecCfg(val redundancy: Int, val lossPPM: Int) : LinkEvent()
     class Nack(val entries: List<NackEntry>) : LinkEvent()
-    class Ack(val path: Int) : LinkEvent()
-    class PortsAsk(val carry: Int) : LinkEvent()
+    class Carry(val carry: Int) : LinkEvent()
     class Ports(val ports: IntArray) : LinkEvent()
-    object Keepalive : LinkEvent()
+    class Answer(val path: Int) : LinkEvent()
+    class Reported(val path: Int) : LinkEvent()
+    class Hops(val hops: List<HopStatus>) : LinkEvent()
+    class Place(val inPlaceOf: ByteArray) : LinkEvent()
+    class Keepalive(val token: Long = 0L) : LinkEvent()
 }
 
 data class HARQConfig(
@@ -44,8 +52,9 @@ data class HARQConfig(
 )
 
 /**
- * Thread-safe protocol link binding sizing, framing, GF(256) FEC + HARQ,
- * multi-path RTT/loss tracking, and AES-256-GCM AEAD session.
+ * Thread-safe Wire Protocol v2 link binding sizing, framing, piggybacked TLV [LinkFields],
+ * GF(256) FEC + HARQ (always emitting `0x08` repairs, never v1 `0x0C`), unified per-path
+ * [PathEstimator], statistical `10^-6` failover, and AES-256-GCM AEAD session.
  */
 class TsubasaLink(
     val session: TsubasaSession,
@@ -55,7 +64,6 @@ class TsubasaLink(
 ) {
     companion object {
         private const val FEC_MTU_RESERVE = (FrameCodec.FEC_REPAIR_HDR - FrameCodec.FEC_DATA_HDR) + FECConstants.SYM_OVERHEAD // 8
-        private const val EMBED_LOSS_THRESHOLD_PPM = 3000
         private const val HARQ_KEEP_GENS = 512
         private const val HARQ_BURST = 256.0
         private const val HARQ_SPARE_PPM = 30000
@@ -66,6 +74,8 @@ class TsubasaLink(
         private const val WIDE_GEN = 128
         private const val BUSY_AT = 16.0
         private const val BUSY_FOR_NANOS = 2_000_000_000L
+        const val REPORT_EVERY_NANOS = PathSet.REPORT_EVERY_NANOS // 250ms
+        private const val REPORT_RESERVE_BYTES = 2 + FrameCodec.ACK_LEN + 2 // 41B
 
         private fun lossPPMToQ16(ppm: Int): Int {
             if (ppm <= 0) return 0
@@ -93,11 +103,13 @@ class TsubasaLink(
 
     private class PathRecv {
         var high = 0L
-        var highAtNanos = System.nanoTime()
+        var highAtNanos = 0L
         var pkts = 0L
         var bytes = 0L
+        var toldAtNanos = 0L
+        var toldPkts = 0L
         var dataAtNanos = 0L
-        var owed = false
+        val inTally = InboundTally()
     }
 
     private data class ParamsSnapshot(
@@ -108,8 +120,13 @@ class TsubasaLink(
     )
 
     private val epochNanos = System.nanoTime()
-    private val estimators = Array(TsubasaCrypto.MAX_PATHS) { PathEstimator(minLossPackets = 20.0) }
-    private val pathSet = PathSet()
+    internal val estimators = Array(TsubasaCrypto.MAX_PATHS) { PathEstimator(epochNanosInit = epochNanos) }
+    internal val pathSet = PathSet()
+    internal val ctl = LinkFields()
+
+    private val timed = AtomicBoolean(false)
+    private val hsRttNanos = AtomicLong(0L)
+    private val onReportCallbacks = CopyOnWriteArrayList<() -> Unit>()
 
     private val paramsLock = ReentrantLock()
     private var params: SizingParams
@@ -123,8 +140,6 @@ class TsubasaLink(
     private var enc: FECEncoder? = null
     private var maxGen = 16
     private var redundancy = 1
-    private val pendingRepairs = ArrayDeque<RepairItem>()
-    private var embedFEC = false
     private var egressPPM = 0
     private var harqOn = false
     private var harq = HARQConfig()
@@ -146,15 +161,17 @@ class TsubasaLink(
 
     private val recvLock = ReentrantLock()
     private val recvPaths = Array(TsubasaCrypto.MAX_PATHS) { PathRecv() }
+    private var retoldMask = 0
     private var useGot = 0L
     private var useOf = 0L
 
     private val counterLock = ReentrantLock()
-    private var acksOn = false
     private var peerHARQ = false
     private var nDelivered = 0L
     private var nRecovered = 0L
+    private var nRebuilt = 0L
     private var nNacks = 0L
+    private var symbolsIn = 0L
 
     init {
         val p = SizingParams(
@@ -167,22 +184,101 @@ class TsubasaLink(
         )
         p.validate()
         this.params = p
+        for (est in estimators) {
+            est.sizes(maxWire)
+        }
     }
 
     val id: Long get() = session.id
     val isMultipath: Boolean get() = pathSet.isMultipath
     val isResting: Boolean get() = rest
     val isWide: Boolean get() = wide
+    val isDue: Boolean get() = ctl.isDue
+    val isAsking: Boolean get() = pathSet.isAsking(timed.get())
+    val reportsEveryNanos: Long get() = ctl.reportsEveryNanos
 
     fun hasCapability(cap: Long): Boolean = session.hasCapability(cap)
-
     fun peerAnnounced(cap: Long): Boolean = session.peerAnnounced(cap)
 
     fun arrived(): Pair<Long, Long> {
-        if (pathSet.isMultipath) {
+        if (pathSet.isWatched) {
             return recvLock.withLock { useGot to useOf }
         }
         return session.arrived()
+    }
+
+    fun setHandshakeRTT(rttNanos: Long) {
+        if (rttNanos <= 0L) return
+        hsRttNanos.set(rttNanos)
+        estimators[0].seed(rttNanos)
+    }
+
+    fun handshakeRTTNanos(): Long = hsRttNanos.get()
+
+    fun setLossless(waitMostNanos: Long) {
+        pathSet.setLossless(waitMostNanos)
+    }
+
+    fun lateness(): Pair<Long, Long> = pathSet.lateness()
+
+    fun seedLateness(late: Long, answers: Long) = pathSet.seedLateness(late, answers)
+
+    /** Declares `FieldEvery` and enables sender-side timing & estimator accounting. */
+    fun wantReports(everyNanos: Long = REPORT_EVERY_NANOS) {
+        val changed = ctl.wantReports(everyNanos)
+        if (changed != null) {
+            pathSet.everyNanos.set(changed)
+        }
+        timed.set(true)
+    }
+
+    /** Registers a callback invoked when a non-STREAM-piggybacked `FieldReport` is processed. */
+    fun onReport(callback: () -> Unit) {
+        onReportCallbacks.add(callback)
+    }
+
+    /**
+     * Marks paths with new arrivals since their last report (or repeats `retoldMask` when `again == true`)
+     * so the next datagram carries `FieldReport` alongside the stream ACK.
+     */
+    fun reportNow(again: Boolean) {
+        if (ctl.reportsEveryNanos == 0L) return
+        val news = recvLock.withLock {
+            var mask = 0
+            for (i in recvPaths.indices) {
+                val rp = recvPaths[i]
+                if (rp.pkts != rp.toldPkts) {
+                    mask = mask or (1 shl i)
+                }
+            }
+            if (again) {
+                mask = mask or retoldMask
+            } else {
+                retoldMask = mask
+            }
+            mask
+        }
+        if (news != 0) {
+            ctl.markOwed(news)
+        }
+    }
+
+    /** Returns the [PathEstimator] for the steady path dedicated to `StreamConn`. */
+    fun steadyEstimator(): PathEstimator = estimators[pathSet.pickSteady()]
+
+    fun estimator(path: Int): PathEstimator = estimators[path]
+
+    fun inheritRate(old: TsubasaLink) {
+        var best: CCResume? = null
+        for (est in old.estimators) {
+            val r = est.retained()
+            if (r != null && (best == null || r.bandwidth > best.bandwidth)) {
+                best = r
+            }
+        }
+        if (best != null) {
+            steadyEstimator().resume(best)
+        }
     }
 
     fun streamOverhead(): Int {
@@ -198,31 +294,52 @@ class TsubasaLink(
         )
     }
 
+    /**
+     * Largest stream-layer packet fitting one datagram, reserving 41 bytes (`2 + 37 + 2`)
+     * whenever a `FieldReport` is owed so the report rides behind the STREAM frame.
+     */
     fun maxStreamPayload(): Int {
         val p = streamParams()
         var top = p.maxWire
         if (p.win.isActive && p.win.hi >= top) {
             top = p.win.lo - 1
         }
+        if (ctl.hasOwed) {
+            top -= REPORT_RESERVE_BYTES
+        }
         return maxOf(0, top - p.overhead - FrameCodec.STREAM_HDR)
     }
 
     /**
-     * Seals a stream-layer packet onto the steady single path (`pickSteady`), bypassing
-     * FEC/reordering while respecting the calibrated forbidden drop-window.
+     * Seals a stream-layer packet onto the steady single path (`pickSteady`), respecting
+     * the drop window and piggybacking any owed `FieldReport` / declarations.
      */
-    fun encodeStream(token: Long, packet: ByteArray): ByteArray {
+    fun encodeStream(token: Long, packet: ByteArray, filler: Boolean = false): ByteArray {
         val p = streamParams()
         val chunks = p.plan(packet.size)
         if (chunks.size != 1 || chunks[0].isFrag) {
-            throw FrameException("frame: out of bounds")
+            throw FrameException("frame: stream packet of ${packet.size} B does not fit one datagram")
         }
         val plain = FrameCodec.buildStream(token, packet, chunks[0].padTo)
-        pathSet.noteDataActivity()
-        return sealOn(pathSet.pickSteady(), plain)
+        if (pathSet.isWatched) {
+            pathSet.noteDataActivity()
+        }
+        return sealAs(pathSet.pickSteady(), plain, flags = 0, traffic = true, filler = filler)
     }
 
-    fun allPathsDead(): Boolean = pathSet.allPathsDead()
+    fun isSilent(nowNanos: Long = System.nanoTime()): Boolean = pathSet.isSilent(nowNanos)
+    fun allPathsDead(nowNanos: Long = System.nanoTime()): Boolean = pathSet.allPathsDead(nowNanos)
+
+    fun ask(): List<ByteArray> = pathSet.openIDs().map { keepaliveOn(it) }
+
+    fun answerTimeNanos(): Long {
+        var w = 0L
+        for (i in pathSet.openIDs()) {
+            val (_, wi) = questionTerms(i)
+            if (wi > w) w = wi
+        }
+        return w
+    }
 
     fun currentParams(): SizingParams = paramsLock.withLock { params.copy() }
 
@@ -273,11 +390,34 @@ class TsubasaLink(
     }
 
     fun openPaths(n: Int) {
-        pathSet.openPaths(n)
-        if (n > 1) enableAcks()
+        if (pathSet.openPaths(n)) {
+            wantReports(REPORT_EVERY_NANOS)
+        }
     }
 
-    fun enableAcks() = counterLock.withLock { acksOn = true }
+    fun openPath(): Int? {
+        val p = pathSet.openOnePath { idx -> resetEstimatorAndRecv(idx) } ?: return null
+        wantReports(REPORT_EVERY_NANOS)
+        return p
+    }
+
+    fun pathMoved(path: Int) {
+        pathSet.resetPath(path) { idx -> resetEstimatorAndRecv(idx) }
+    }
+
+    private fun resetEstimatorAndRecv(path: Int) {
+        estimators[path].reset()
+        for (j in estimators.indices) {
+            if (j != path) estimators[j].mark(path)
+        }
+        recvLock.withLock {
+            val rp = recvPaths[path]
+            rp.inTally.reset()
+            rp.dataAtNanos = 0L
+        }
+    }
+
+    fun setCarry(n: Int) = pathSet.setCarry(n)
 
     fun setWindow(win: DropWindow, maxWireNew: Int) {
         paramsLock.withLock {
@@ -286,6 +426,7 @@ class TsubasaLink(
             np.validate()
             baseMaxWire = base
             params = np
+            for (est in estimators) est.sizes(base)
         }
     }
 
@@ -297,7 +438,6 @@ class TsubasaLink(
 
     fun setEgressLoss(ppm: Int) {
         sendLock.withLock {
-            embedFEC = ppm > EMBED_LOSS_THRESHOLD_PPM
             egressPPM = ppm
         }
     }
@@ -310,39 +450,149 @@ class TsubasaLink(
         wide = old.wide
     }
 
+    private fun roomBehind(plainLen: Int): Int {
+        val ps = paramsSnap()
+        val ov = TsubasaCrypto.OVERHEAD + ps.obfsOverhead
+        var room = ps.baseMaxWire - ov - plainLen - 2
+        val win = ps.params.win
+        if (win.isActive && ov + plainLen < win.lo) {
+            room = minOf(room, win.lo - 1 - ov - plainLen - 2)
+        }
+        return room
+    }
+
+    private fun claimReportForPath(path: Int): AckPayload? = recvLock.withLock {
+        val rp = recvPaths[path]
+        if (rp.pkts <= 0L || !ctl.takeOwedBit(path)) return@withLock null
+        val now = System.nanoTime()
+        rp.toldAtNanos = now
+        rp.toldPkts = rp.pkts
+        val recvAt = maxOf(0L, (rp.highAtNanos - epochNanos) / 1000L)
+        val hold = ((now - rp.highAtNanos) / 1000L).coerceIn(0L, 0xFFFF_FFFFL)
+        AckPayload(
+            path = path,
+            ctr = rp.high,
+            packets = rp.pkts,
+            bytes = rp.bytes,
+            recvAtMicros = recvAt,
+            holdMicros = hold
+        )
+    }
+
     private fun seal(payload: ByteArray): ByteArray = sealOn(pathSet.pick(), payload)
 
-    private fun sealOn(path: Int, payload: ByteArray): ByteArray {
-        val wire = session.seal(path, payload)
-        val now = System.nanoTime()
+    private fun sealOn(path: Int, payload: ByteArray): ByteArray =
+        sealWith(path, payload, flags = 0, traffic = true)
+
+    internal fun sealWith(path: Int, payload: ByteArray, flags: Int, traffic: Boolean): ByteArray {
+        val ft = if (payload.isNotEmpty()) FrameType.fromCode((payload[0].toInt() and FrameCodec.TYPE_BITS).toByte()) else null
+        val carries = when (ft) {
+            FrameType.DATA,
+            FrameType.FRAG,
+            FrameType.FEC_DATA,
+            FrameType.FEC_REPAIR,
+            FrameType.STREAM -> true
+            else -> false
+        }
+        return sealAs(path, payload, flags, traffic, filler = !carries)
+    }
+
+    internal fun sealAs(path: Int, payload: ByteArray, flags: Int, traffic: Boolean, filler: Boolean): ByteArray {
+        val isTimed = timed.get()
+        var now = if (isTimed) System.nanoTime() else 0L
+        var pl = payload
+        if (traffic) {
+            val bit = 1 shl path
+            if ((ctl.owed.get() and bit) != 0 || ctl.due.get() != 0) {
+                val at = if (isTimed) now else System.nanoTime()
+                val room = roomBehind(pl.size)
+                if (room > 0) {
+                    val fields = ctl.gather(path, at, room, alone = false, hsRttNanos = hsRttNanos.get()) { p ->
+                        claimReportForPath(p)
+                    }
+                    if (fields.isNotEmpty()) {
+                        pl = FrameCodec.joinFields(pl, fields)
+                    }
+                }
+            }
+        }
+        val wire = if (flags != 0) {
+            val copy = pl.copyOf()
+            copy[0] = ((copy[0].toInt() and 0xFF) or flags).toByte()
+            session.seal(path, copy)
+        } else {
+            session.seal(path, pl)
+        }
+        if (!isTimed) {
+            if ((flags and FrameCodec.FLAG_WANT) != 0) {
+                asked(path, System.nanoTime())
+            }
+            return wire
+        }
         var ctr = 0L
         for (i in 0 until 8) {
             ctr = (ctr shl 8) or (wire[4 + i].toLong() and 0xFFL)
         }
-        estimators[path].onSend(ctr, wire.size, now)
-        if (payload.isNotEmpty() && payload[0] != FrameType.ACK.code) {
+        estimators[path].onSend(ctr, wire.size, now, filler = filler)
+        if (traffic) {
             pathSet.noteSend(path, now)
+        }
+        if ((flags and FrameCodec.FLAG_WANT) != 0) {
+            asked(path, now)
         }
         return wire
     }
 
-    fun hasReceived(): Boolean = recvLock.withLock { recvPaths.any { it.pkts > 0L } }
-
-    fun hasOwedAcks(): Boolean {
-        if (!counterLock.withLock { acksOn }) return false
-        return recvLock.withLock { recvPaths.any { it.owed } }
+    /**
+     * Emits a standalone `FrameType.NONE` datagram carrying fields due on `path`, or `null` if none.
+     */
+    fun tellOn(path: Int): ByteArray? {
+        val ps = paramsSnap()
+        val ov = TsubasaCrypto.OVERHEAD + ps.obfsOverhead
+        val room = ps.baseMaxWire - ov - 1 - 2
+        val fields = ctl.gather(path, System.nanoTime(), room, alone = true, hsRttNanos = hsRttNanos.get()) { p ->
+            claimReportForPath(p)
+        }
+        if (fields.isEmpty()) return null
+        val win = ps.params.win
+        val n = ov + 1 + fields.size + 2
+        val body = if (win.isActive && n >= win.lo && n <= win.hi) {
+            FrameCodec.buildNone(1 + win.hi + 1 - n)
+        } else {
+            FrameCodec.buildNone(1)
+        }
+        return sealWith(path, FrameCodec.joinFields(body, fields), flags = 0, traffic = false)
     }
 
-    fun hasPendingFastWork(): Boolean {
-        val hasSend = sendLock.withLock {
-            (enc?.pending ?: 0) > 0 || pendingRepairs.isNotEmpty()
+    /** Emits standalone `FrameType.NONE` datagrams for all owed reports or due declarations. */
+    fun tell(): List<ByteArray> {
+        val out = ArrayList<ByteArray>()
+        var owedBits = ctl.owed.get()
+        var path = 0
+        while (owedBits != 0 && path < TsubasaCrypto.MAX_PATHS) {
+            if ((owedBits and 1) != 0) {
+                tellOn(path)?.let { out.add(it) }
+            }
+            owedBits = owedBits ushr 1
+            path += 1
         }
+        if (out.isNotEmpty()) return out
+        if (ctl.hasDueNonReport(System.nanoTime())) {
+            tellOn(pathSet.pick())?.let { out.add(it) }
+        }
+        return out
+    }
+
+    fun hasReceived(): Boolean = recvLock.withLock { recvPaths.any { it.pkts > 0L } }
+
+    fun hasPendingFastWork(): Boolean {
+        val hasSend = sendLock.withLock { (enc?.pending ?: 0) > 0 }
         if (hasSend) return true
         val hasDecode = decodeLock.withLock {
             nacks.isNotEmpty() || (dec?.shortfalls(1)?.isNotEmpty() == true)
         }
         if (hasDecode) return true
-        return hasOwedAcks()
+        return isDue || isAsking
     }
 
     fun minRTTSeconds(): Double {
@@ -378,6 +628,9 @@ class TsubasaLink(
     fun inboundLossSample(): Pair<Double, Int> = decodeLock.withLock { dec?.lossSample() ?: (0.0 to 0) }
     fun peerGenerationSize(): Double = decodeLock.withLock { dec?.sourceK() ?: 0.0 }
     fun deliveryStats(): Pair<Long, Long> = counterLock.withLock { nDelivered to nRecovered }
+    fun rebuiltCount(): Long = counterLock.withLock { nRebuilt }
+    fun symbolsArrived(): Long = counterLock.withLock { symbolsIn }
+    fun sentAtNanos(): Long = pathSet.sentAtNanos()
 
     data class RepairStats(val gens: Long, val sources: Long, val repairs: Long, val redundancy: Int, val answered: Long)
     fun repairStats(): RepairStats = sendLock.withLock {
@@ -393,7 +646,7 @@ class TsubasaLink(
 
     fun encode(app: ByteArray): List<ByteArray> {
         if (app.size > 0xFFFF) throw FrameException("frame: out of bounds")
-        pathSet.noteDataActivity()
+        if (pathSet.isWatched) pathSet.noteDataActivity()
         val ps = paramsSnap()
         val chunks = ps.params.plan(app.size)
 
@@ -444,15 +697,10 @@ class TsubasaLink(
             val out = ArrayList<ByteArray>(inners.size + 1)
             for (f in inners) {
                 val (g, idx) = e.addSource(f)
-                val embedded = tryEmbedPlainLocked(g, idx, f, ps)
-                if (embedded != null) {
-                    out.add(embedded)
-                } else {
-                    out.add(FrameCodec.buildFecData(g, idx, f))
-                }
+                out.add(FrameCodec.buildFecData(g, idx, f))
                 if (e.pending >= genLimit) {
                     val items = closeGenLocked(e)
-                    out.addAll(dispatchRepairPlainsLocked(items, ps))
+                    for (it in items) out.add(buildRepairPlain(it, ps))
                 }
             }
             out
@@ -471,79 +719,100 @@ class TsubasaLink(
             val out = ArrayList<ByteArray>()
             if (e.pending > 0) {
                 val items = closeGenLocked(e)
-                out.addAll(dispatchRepairPlainsLocked(items, ps))
-            }
-            while (pendingRepairs.isNotEmpty()) {
-                out.add(buildRepairPlain(pendingRepairs.removeFirst(), ps))
+                for (it in items) out.add(buildRepairPlain(it, ps))
             }
             out
         }
         return plains.map { seal(it) }
     }
 
-    fun keepalive(): ByteArray = seal(FrameCodec.buildKeepalive(1))
+    /** Keepalive asking for an immediate `FieldReport` (`0x43 = KEEPALIVE | FLAG_WANT`). */
+    fun keepalive(): ByteArray = keepaliveOn(pathSet.pick())
 
-    fun encodeAcks(): List<ByteArray> {
-        if (!counterLock.withLock { acksOn }) return emptyList()
-        val now = System.nanoTime()
-        val acks = recvLock.withLock {
-            val list = ArrayList<com.theslugger.tsubasa.wire.AckPayload>()
-            for (i in recvPaths.indices) {
-                val rp = recvPaths[i]
-                if (!rp.owed) continue
-                rp.owed = false
-                val recvAt = maxOf(0L, (rp.highAtNanos - epochNanos) / 1000L)
-                val hold = maxOf(0L, minOf(0xFFFF_FFFFL, (now - rp.highAtNanos) / 1000L))
-                list.add(
-                    com.theslugger.tsubasa.wire.AckPayload(
-                        path = i,
-                        ctr = rp.high,
-                        packets = rp.pkts,
-                        bytes = rp.bytes,
-                        recvAtMicros = recvAt,
-                        holdMicros = hold
-                    )
-                )
-            }
-            list
+    fun keepaliveOn(path: Int): ByteArray =
+        sealWith(path, FrameCodec.buildKeepalive(1), flags = FrameCodec.FLAG_WANT, traffic = true)
+
+    fun keepaliveInPlaceOf(old: TsubasaLink): ByteArray {
+        sayInPlaceOf(old)
+        return keepalive()
+    }
+
+    fun pathProbes(nowNanos: Long = System.nanoTime()): List<ByteArray> {
+        val (askPaths, probePaths) = pathSet.dueProbes(
+            timed = timed.get(),
+            estimators = estimators,
+            questionWaitFor = { p -> questionTerms(p).second },
+            nowNanos = nowNanos
+        )
+        if (askPaths.isEmpty() && probePaths.isEmpty()) return emptyList()
+        val out = ArrayList<ByteArray>(askPaths.size + probePaths.size)
+        for (p in askPaths) {
+            out.add(keepaliveOn(p))
         }
-        return acks.map { sealOn(it.path, FrameCodec.buildAck(it)) }
+        if (probePaths.isNotEmpty()) {
+            val ka = FrameCodec.buildKeepalive(1)
+            for (p in probePaths) {
+                out.add(sealOn(p, ka))
+            }
+        }
+        return out
     }
 
-    fun pathProbes(): List<ByteArray> {
-        val due = pathSet.dueProbes(estimators)
-        if (due.isEmpty()) return emptyList()
-        val ka = FrameCodec.buildKeepalive(1)
-        return due.map { sealOn(it, ka) }
-    }
+    // --- Declarations (Wire Protocol v2) ---
 
-    fun encodeFecCfg(red: Int, lossPPM: Int): ByteArray {
-        val harqFlag = if (sendLock.withLock { harqOn }) FrameCodec.FEC_CFG_HARQ else 0
-        val clamped = maxOf(0, minOf(0xFFFF, red))
-        return seal(FrameCodec.buildFecCfg(clamped, lossPPMToQ16(lossPPM), harqFlag))
-    }
-
-    fun encodeFecWide(red: Int, lossPPM: Int): ByteArray {
-        var flags = FrameCodec.FEC_CFG_WIDE
+    fun askFEC(red: Int, lossPPM: Int, flagsRaw: Int): Boolean {
+        var flags = flagsRaw
         if (sendLock.withLock { harqOn }) flags = flags or FrameCodec.FEC_CFG_HARQ
-        val clamped = maxOf(0, minOf(0xFFFF, red))
-        return seal(FrameCodec.buildFecCfg(clamped, lossPPMToQ16(lossPPM), flags))
+        val v = ByteArray(5)
+        FrameCodec.putBE16(v, 0, red.coerceIn(0, 0xFFFF))
+        FrameCodec.putBE16(v, 2, lossPPMToQ16(lossPPM))
+        v[4] = (flags and 0xFF).toByte()
+        return ctl.declare(FrameCodec.FIELD_FEC, v)
     }
 
-    fun encodeFecRest(red: Int): ByteArray {
-        var flags = FrameCodec.FEC_CFG_REST
-        if (sendLock.withLock { harqOn }) flags = flags or FrameCodec.FEC_CFG_HARQ
-        val clamped = maxOf(0, minOf(0xFFFF, red))
-        return seal(FrameCodec.buildFecCfg(clamped, 0, flags))
+    fun askShape(win: DropWindow, maxWire: Int): Boolean {
+        val v = ByteArray(6)
+        FrameCodec.putBE16(v, 0, win.lo.coerceIn(0, 0xFFFF))
+        FrameCodec.putBE16(v, 2, win.hi.coerceIn(0, 0xFFFF))
+        FrameCodec.putBE16(v, 4, maxWire.coerceIn(0, 0xFFFF))
+        return ctl.declare(FrameCodec.FIELD_SHAPE, v)
     }
 
-    fun encodeFecKeep(least: Int, wideFlag: Boolean): ByteArray {
+    fun sayCarry(carry: Int): Boolean =
+        ctl.declare(FrameCodec.FIELD_CARRY, byteArrayOf(carry.coerceIn(0, 255).toByte()))
+
+    fun sayPorts(ports: IntArray): Boolean {
+        val n = minOf(ports.size, FrameCodec.MAX_PORTS)
+        val v = ByteArray(2 * n)
+        for (i in 0 until n) FrameCodec.putBE16(v, 2 * i, ports[i] and 0xFFFF)
+        return ctl.declare(FrameCodec.FIELD_PORTS, v)
+    }
+
+    fun sayInPlaceOf(old: TsubasaLink): Boolean {
+        val moved = old.sealWith(old.pathSet.pick(), FrameCodec.buildKeepMoved(id), flags = 0, traffic = false)
+        return ctl.declare(FrameCodec.FIELD_PLACE, moved)
+    }
+
+    fun encodeFecCfg(red: Int, lossPPM: Int): ByteArray? =
+        if (askFEC(red, lossPPM, 0)) tellOn(pathSet.pick()) else null
+
+    fun encodeFecWide(red: Int, lossPPM: Int): ByteArray? =
+        if (askFEC(red, lossPPM, FrameCodec.FEC_CFG_WIDE)) tellOn(pathSet.pick()) else null
+
+    fun encodeFecRest(red: Int): ByteArray? =
+        if (askFEC(red, 0, FrameCodec.FEC_CFG_REST)) tellOn(pathSet.pick()) else null
+
+    fun encodeFecKeep(least: Int, wideFlag: Boolean): ByteArray? {
         var flags = FrameCodec.FEC_CFG_KEEP
         if (wideFlag) flags = flags or FrameCodec.FEC_CFG_WIDE
-        if (sendLock.withLock { harqOn }) flags = flags or FrameCodec.FEC_CFG_HARQ
-        val clamped = maxOf(0, minOf(0xFFFF, least))
-        return seal(FrameCodec.buildFecCfg(clamped, 0, flags))
+        return if (askFEC(least, 0, flags)) tellOn(pathSet.pick()) else null
     }
+
+    fun encodeShapeCfg(win: DropWindow, maxWire: Int): ByteArray? =
+        if (askShape(win, maxWire)) tellOn(pathSet.pick()) else null
+
+    fun encodePortsAsk(carry: Int): ByteArray? =
+        if (sayCarry(carry)) tellOn(pathSet.pick()) else null
 
     fun encodeProbeReq(gen: Long, specs: List<ProbeSpec>): ByteArray =
         seal(FrameCodec.buildProbeReq(gen, specs))
@@ -553,17 +822,11 @@ class TsubasaLink(
         val ps = paramsSnap()
         val plain = tw - TsubasaCrypto.OVERHEAD - ps.obfsOverhead
         if (plain < 0) return null
-        return seal(FrameCodec.buildProbe(gen, tw, plain))
+        return sealWith(pathSet.pick(), FrameCodec.buildProbe(gen, tw, plain), flags = 0, traffic = false)
     }
 
-    fun encodeShapeCfg(win: DropWindow, maxWire: Int): ByteArray =
-        seal(
-            FrameCodec.buildShapeCfg(
-                maxOf(0, minOf(0xFFFF, win.lo)),
-                maxOf(0, minOf(0xFFFF, win.hi)),
-                maxOf(0, minOf(0xFFFF, maxWire))
-            )
-        )
+    fun askHops(nowNanos: Long = System.nanoTime()): Boolean = ctl.askHops(nowNanos, hsRttNanos.get())
+    fun setHopsFrom(fn: (() -> List<HopStatus>)?) = ctl.setHopsFrom(fn)
 
     fun answerNack(entries: List<NackEntry>): List<ByteArray> {
         val ps = paramsSnap()
@@ -633,7 +896,7 @@ class TsubasaLink(
                     st.sent = 0
                 }
                 if (st.tryNum >= tries) continue
-                list.add(NackEntry(s.gen, maxOf(0, minOf(0xFFFF, s.have)), st.tryNum))
+                list.add(NackEntry(s.gen, s.have.coerceIn(0, 0xFFFF), st.tryNum))
                 st.sent += 1
                 st.lastNanos = now
             }
@@ -658,33 +921,38 @@ class TsubasaLink(
         return out
     }
 
-    fun decode(wire: ByteArray): List<LinkEvent> {
+    data class DecodedPacket(val events: List<LinkEvent>, val path: Int, val newest: Boolean)
+
+    fun decode(wire: ByteArray): List<LinkEvent> = decodeOn(wire).events
+
+    fun decodeOn(wire: ByteArray): DecodedPacket = decodeLock.withLock {
         val opened = session.openPacket(wire)
+        val split = FrameCodec.splitFields(opened.plaintext)
         val parsed = try {
-            FrameCodec.parse(opened.plaintext)
-        } catch (_: Exception) {
+            FrameCodec.parse(split.body)
+        } catch (e: FrameException) {
             null
         }
+        val path = opened.header.path
+        var newest = false
+        val now = System.nanoTime()
 
         if (wire.size >= 12) {
             var ctr = 0L
             for (i in 0 until 8) {
                 ctr = (ctr shl 8) or (wire[4 + i].toLong() and 0xFFL)
             }
-            val now = System.nanoTime()
-            val isAck = parsed?.type == FrameType.ACK
             val isTraffic = when (parsed?.type) {
                 FrameType.DATA,
                 FrameType.FRAG,
                 FrameType.FEC_DATA,
-                FrameType.FEC_DATA_R,
                 FrameType.FEC_REPAIR,
                 FrameType.STREAM -> true
                 else -> false
             }
-            val multi = pathSet.isMultipath
+            val multi = pathSet.isWatched
             recvLock.withLock {
-                val rp = recvPaths[opened.header.path]
+                val rp = recvPaths[path]
                 var ahead = 0L
                 if (rp.pkts == 0L || java.lang.Long.compareUnsigned(ctr, rp.high) > 0) {
                     ahead = if (rp.pkts > 0L) {
@@ -696,10 +964,18 @@ class TsubasaLink(
                     }
                     rp.high = ctr
                     rp.highAtNanos = now
+                    newest = true
                 }
                 rp.pkts += 1L
                 rp.bytes += wire.size.toLong()
-                if (!isAck) rp.owed = true
+                val every = ctl.reportsEveryNanos
+                // TypeNone NEVER sets owed on periodic interval (prevents idle ping-pong!).
+                if (split.want || (every > 0L && parsed != null && parsed.type != FrameType.NONE &&
+                        (rp.toldAtNanos == 0L || (now - rp.toldAtNanos) >= every))
+                ) {
+                    ctl.markOwed(1 shl path)
+                }
+                rp.inTally.add(TsubasaPacketHeader.parse(rp.high).number, rp.pkts, now)
                 if (multi) {
                     if (isTraffic) rp.dataAtNanos = now
                     if (rp.dataAtNanos != 0L && (now - rp.dataAtNanos) < BUSY_FOR_NANOS) {
@@ -708,116 +984,193 @@ class TsubasaLink(
                     }
                 }
             }
-            if (pathSet.pathHeard(opened.header.path)) enableAcks()
-            if (isTraffic) {
+            if (pathSet.pathHeard(path)) {
+                wantReports(REPORT_EVERY_NANOS)
+            }
+            if (isTraffic && multi) {
                 pathSet.noteDataActivity(now)
             }
         }
-        val frame = parsed ?: throw FrameException("frame: truncated")
-        return route(frame)
+
+        val frame = parsed ?: throw FrameException("frame: unknown or truncated")
+        val evs = ArrayList<LinkEvent>(routeLocked(frame))
+        if (split.fields.isNotEmpty() || split.want) {
+            val toldRes = ctl.told(
+                fields = split.fields,
+                path = path,
+                nowNanos = System.nanoTime(),
+                wake = frame.type != FrameType.STREAM,
+                onReport = { ack, ts, wake -> reported(ack, ts, wake) },
+                onDeclared = { tag, body -> handleDeclared(tag, body) }
+            )
+            evs.addAll(toldRes.events)
+            if (split.want || toldRes.fresh || (toldRes.repeat && frame.type == FrameType.NONE)) {
+                evs.add(LinkEvent.Answer(path))
+            }
+        }
+        DecodedPacket(evs, path, newest)
     }
 
-    private fun route(f: ParsedFrame): List<LinkEvent> = when (f.type) {
-        FrameType.DATA, FrameType.FRAG -> decodeLock.withLock {
-            val evs = routeData(f)
+    private fun handleDeclared(tag: Int, v: ByteArray): List<LinkEvent> = when (tag) {
+        FrameCodec.FIELD_FEC -> {
+            if (v.size < 5) emptyList()
+            else {
+                val red = FrameCodec.readBE16(v, 0)
+                val lossQ16 = FrameCodec.readBE16(v, 2)
+                val flags = v[4].toInt() and 0xFF
+                counterLock.withLock { peerHARQ = (flags and FrameCodec.FEC_CFG_HARQ) != 0 }
+                rest = (flags and FrameCodec.FEC_CFG_REST) != 0
+                wide = (flags and (FrameCodec.FEC_CFG_REST or FrameCodec.FEC_CFG_WIDE)) != 0
+                if ((flags and FrameCodec.FEC_CFG_KEEP) != 0) {
+                    sendLock.withLock {
+                        if (redundancy < red) redundancy = minOf(red, maxGen)
+                    }
+                    emptyList()
+                } else {
+                    listOf(LinkEvent.FecCfg(red, lossQ16ToPPM(lossQ16)))
+                }
+            }
+        }
+        FrameCodec.FIELD_SHAPE -> {
+            if (v.size < 6) emptyList()
+            else listOf(
+                LinkEvent.ShapeCfg(
+                    win = DropWindow(FrameCodec.readBE16(v, 0), FrameCodec.readBE16(v, 2)),
+                    maxWire = FrameCodec.readBE16(v, 4)
+                )
+            )
+        }
+        FrameCodec.FIELD_CARRY -> {
+            if (v.isEmpty()) emptyList() else listOf(LinkEvent.Carry(v[0].toInt() and 0xFF))
+        }
+        FrameCodec.FIELD_PORTS -> {
+            val n = minOf(v.size / 2, FrameCodec.MAX_PORTS)
+            val ports = IntArray(n) { i -> FrameCodec.readBE16(v, 2 * i) }
+            listOf(LinkEvent.Ports(ports))
+        }
+        FrameCodec.FIELD_PLACE -> listOf(LinkEvent.Place(v.copyOf()))
+        else -> emptyList()
+    }
+
+    private fun reported(a: AckPayload, nowNanos: Long, wake: Boolean) {
+        if (a.path !in 0 until TsubasaCrypto.MAX_PATHS) return
+        if (!timed.get()) {
+            pathSet.clearAskedOnUntimedReport(a.path)
+            return
+        }
+        val est = estimators[a.path]
+        if (pathSet.wasDead(a.path, nowNanos)) {
+            est.skipOutage()
+        }
+        val by = PathSet.answerTimeNanos(est.view())
+        val sampled = est.rttSamples()
+        val num = TsubasaPacketHeader.parse(a.ctr).number
+        est.onAck(
+            PathEstimator.AckReport(a.ctr, num, a.packets, a.bytes, a.recvAtMicros, a.holdMicros),
+            nowNanos
+        )
+        if (pathSet.lossless && est.rttSamples() > sampled) {
+            pathSet.noteLosslessAnswer(a.path, sampled > 0L && est.lastRTTNanos() > by)
+        }
+        pathSet.pathAcked(a.path, estimators, nowNanos)
+        if (wake && onReportCallbacks.isNotEmpty()) {
+            for (cb in onReportCallbacks) cb()
+        }
+    }
+
+    private fun asked(path: Int, nowNanos: Long) {
+        val (need, waitNanos) = questionTerms(path)
+        pathSet.recordAsked(path, need, waitNanos, nowNanos)
+    }
+
+    internal fun questionTerms(i: Int): Pair<Int, Long> {
+        val open = BooleanArray(TsubasaCrypto.MAX_PATHS)
+        pathSet.lock.withLock {
+            for (j in open.indices) open[j] = pathSet.send[j].open
+        }
+        val outWay = PathSet.Way()
+        for (j in estimators.indices) {
+            val (loss, _) = estimators[j].loss()
+            val n = estimators[j].lossSamples()
+            outWay.add(j == i, open[j], loss * n, n)
+        }
+        val backWay = PathSet.Way()
+        recvLock.withLock {
+            for (j in recvPaths.indices) {
+                val res = recvPaths[j].inTally.loss()
+                backWay.add(j == i, open[j], res.loss * res.n, res.n)
+            }
+        }
+        val need = when {
+            pathSet.lossless -> {
+                val (late, answers) = pathSet.lock.withLock {
+                    pathSet.send[i].late to pathSet.send[i].answers
+                }
+                PathSet.lateToDeath(late, answers)
+            }
+            !timed.get() -> PathSet.questionsToDeath(backWay, backWay)
+            else -> PathSet.questionsToDeath(outWay, backWay)
+        }
+        val v = estimators[i].view()
+        val waitNanos = if (v.srttNanos > 0L) {
+            PathSet.answerTimeNanos(v)
+        } else {
+            maxOf(ctl.retellNanos(1, hsRttNanos.get()), 20_000_000L)
+        }
+        return need to waitNanos
+    }
+
+    private fun routeLocked(f: ParsedFrame): List<LinkEvent> = when (f.type) {
+        FrameType.NONE -> emptyList()
+        FrameType.DATA, FrameType.FRAG -> {
+            val evs = routeDataLocked(f)
             tally(evs, false)
             evs
         }
         FrameType.PROBE_REQ -> listOf(LinkEvent.ProbeReq(f.gen, f.specs))
         FrameType.PROBE -> listOf(LinkEvent.Probe(f.gen, f.probeSize))
-        FrameType.SHAPE_CFG -> listOf(LinkEvent.ShapeCfg(DropWindow(f.winLo, f.winHi), f.maxWire))
-        FrameType.FEC_CFG -> {
-            counterLock.withLock { peerHARQ = (f.fecFlags and FrameCodec.FEC_CFG_HARQ) != 0 }
-            rest = (f.fecFlags and FrameCodec.FEC_CFG_REST) != 0
-            wide = (f.fecFlags and (FrameCodec.FEC_CFG_REST or FrameCodec.FEC_CFG_WIDE)) != 0
-            if ((f.fecFlags and FrameCodec.FEC_CFG_KEEP) != 0) {
-                sendLock.withLock {
-                    if (redundancy < f.redundancy) {
-                        redundancy = minOf(f.redundancy, maxGen)
-                    }
-                }
-                emptyList()
-            } else {
-                listOf(LinkEvent.FecCfg(f.redundancy, lossQ16ToPPM(f.fecLossQ16)))
-            }
-        }
         FrameType.NACK -> listOf(LinkEvent.Nack(f.nacks))
-        FrameType.KEEPALIVE -> listOf(LinkEvent.Keepalive)
-        FrameType.ACK -> {
-            val ack = f.ack
-            if (ack == null || ack.path >= TsubasaCrypto.MAX_PATHS) {
+        FrameType.KEEPALIVE -> listOf(LinkEvent.Keepalive(if (f.keep == FrameCodec.KEEP_MOVED) f.token else 0L))
+        FrameType.FEC_DATA -> {
+            val d = dec
+            if (d == null) {
+                val evs = routeInnerLocked(f.data)
+                tally(evs, false)
+                evs
+            } else if (f.fecIdx >= FECConstants.MAX_GEN_K) {
                 emptyList()
             } else {
-                val now = System.nanoTime()
-                if (pathSet.wasDead(ack.path, now)) estimators[ack.path].skipOutage()
-                val num = TsubasaPacketHeader.parse(ack.ctr).number
-                estimators[ack.path].onAck(
-                    PathEstimator.AckReport(ack.ctr, num, ack.packets, ack.bytes, ack.recvAtMicros, ack.holdMicros),
-                    now
-                )
-                pathSet.pathAcked(ack.path, estimators, now)
-                listOf(LinkEvent.Ack(ack.path))
+                counterLock.withLock { symbolsIn += 1L }
+                val out = ArrayList<LinkEvent>()
+                for (r in d.addSource(f.fecGen, f.fecIdx, f.data)) {
+                    val evs = routeInnerLocked(r.payload)
+                    tally(evs, r.reconstructed)
+                    out.addAll(evs)
+                }
+                out
             }
         }
-        FrameType.FEC_DATA -> decodeLock.withLock {
+        FrameType.FEC_REPAIR -> {
             val d = dec
-            if (d == null) {
-                val evs = routeInner(f.data)
-                tally(evs, false)
-                return@withLock evs
+            if (d == null || f.fecK > FECConstants.MAX_GEN_K) {
+                emptyList()
+            } else {
+                counterLock.withLock { symbolsIn += 1L }
+                val meta = RepairMeta(f.fecGen, f.fecK, f.fecE, f.fecSeed)
+                val out = ArrayList<LinkEvent>()
+                for (r in d.addRepair(meta, f.data)) {
+                    val evs = routeInnerLocked(r.payload)
+                    tally(evs, r.reconstructed)
+                    out.addAll(evs)
+                }
+                out
             }
-            if (f.fecIdx >= FECConstants.MAX_GEN_K) return@withLock emptyList()
-            val out = ArrayList<LinkEvent>()
-            for (r in d.addSource(f.fecGen, f.fecIdx, f.data)) {
-                val evs = routeInner(r.payload)
-                tally(evs, r.reconstructed)
-                out.addAll(evs)
-            }
-            out
         }
-        FrameType.FEC_REPAIR -> decodeLock.withLock {
-            val d = dec ?: return@withLock emptyList()
-            if (f.fecK > FECConstants.MAX_GEN_K) return@withLock emptyList()
-            val meta = RepairMeta(f.fecGen, f.fecK, f.fecE, f.fecSeed)
-            val out = ArrayList<LinkEvent>()
-            for (r in d.addRepair(meta, f.data)) {
-                val evs = routeInner(r.payload)
-                tally(evs, r.reconstructed)
-                out.addAll(evs)
-            }
-            out
-        }
-        FrameType.FEC_DATA_R -> decodeLock.withLock {
-            val d = dec
-            if (d == null) {
-                val evs = routeInner(f.data)
-                tally(evs, false)
-                return@withLock evs
-            }
-            if (f.fecIdx >= FECConstants.MAX_GEN_K || f.fecK > FECConstants.MAX_GEN_K) return@withLock emptyList()
-            val out = ArrayList<LinkEvent>()
-            for (r in d.addSource(f.fecGen, f.fecIdx, f.data)) {
-                val evs = routeInner(r.payload)
-                tally(evs, r.reconstructed)
-                out.addAll(evs)
-            }
-            val meta = RepairMeta(f.fecRGen, f.fecK, f.fecE, f.fecSeed)
-            for (r in d.addRepair(meta, f.repair)) {
-                val evs = routeInner(r.payload)
-                tally(evs, r.reconstructed)
-                out.addAll(evs)
-            }
-            out
-        }
-        FrameType.STATUS, FrameType.KEM -> emptyList()
         FrameType.STREAM -> listOf(LinkEvent.Stream(f.token, f.data))
-        FrameType.PORTS -> {
-            val ps = f.ports
-            if (ps == null) listOf(LinkEvent.PortsAsk(f.carry)) else listOf(LinkEvent.Ports(ps))
-        }
+        FrameType.KEM -> emptyList()
     }
 
-    private fun routeData(f: ParsedFrame): List<LinkEvent> = when (f.type) {
+    private fun routeDataLocked(f: ParsedFrame): List<LinkEvent> = when (f.type) {
         FrameType.DATA -> listOf(LinkEvent.Data(f.data, f.seq, true))
         FrameType.FRAG -> {
             val msg = reassembler.push(f)
@@ -826,46 +1179,26 @@ class TsubasaLink(
         else -> emptyList()
     }
 
-    private fun routeInner(inner: ByteArray): List<LinkEvent> {
+    private fun routeInnerLocked(inner: ByteArray): List<LinkEvent> {
         val f = try {
             FrameCodec.parse(inner)
         } catch (_: Exception) {
             return emptyList()
         }
-        return routeData(f)
+        return routeDataLocked(f)
     }
 
     private fun tally(evs: List<LinkEvent>, reconstructed: Boolean) {
-        var del = 0L
+        var count = 0L
         for (ev in evs) {
-            if (ev is LinkEvent.Data) del += 1L
+            if (ev is LinkEvent.Data) count += 1L
         }
-        if (del <= 0L) return
-        counterLock.withLock {
-            nDelivered += del
-            if (reconstructed) nRecovered += del
-        }
-    }
-
-    private fun tryEmbedPlainLocked(gen: Long, idx: Int, inner: ByteArray, ps: ParamsSnapshot): ByteArray? {
-        if (!embedFEC || pendingRepairs.isEmpty()) return null
-        val ovh = TsubasaCrypto.OVERHEAD + ps.obfsOverhead
-        val it = pendingRepairs.first()
-        val plain = FrameCodec.FEC_DATA_R_HDR + inner.size + FrameCodec.EMB_REPAIR_HDR + it.coded.size
-        val wire = ovh + plain
-        if (wire > ps.baseMaxWire) return null
-        var padPlain = plain
-        if (ps.params.win.isActive && wire >= ps.params.win.lo && wire <= ps.params.win.hi) {
-            val padWire = ps.params.win.hi + 1
-            if (padWire > ps.baseMaxWire) return null
-            padPlain = padWire - ovh
-        }
-        return try {
-            val frame = FrameCodec.buildFecDataR(gen, idx, inner, it.gen, it.k, it.e, it.seed, it.coded, padPlain)
-            pendingRepairs.removeFirst()
-            frame
-        } catch (_: Exception) {
-            null
+        if (count > 0L || reconstructed) {
+            counterLock.withLock {
+                if (reconstructed) nRebuilt += 1L
+                nDelivered += count
+                if (reconstructed) nRecovered += count
+            }
         }
     }
 
@@ -885,18 +1218,7 @@ class TsubasaLink(
         }
     }
 
-    private fun dispatchRepairPlainsLocked(items: List<RepairItem>, ps: ParamsSnapshot): List<ByteArray> {
-        if (items.isEmpty()) return emptyList()
-        if (!embedFEC) return items.map { buildRepairPlain(it, ps) }
-        for (it in items) pendingRepairs.addLast(it)
-        val out = ArrayList<ByteArray>()
-        while (pendingRepairs.size > 64) {
-            out.add(buildRepairPlain(pendingRepairs.removeFirst(), ps))
-        }
-        return out
-    }
-
-    private fun buildRepairPlain(it: RepairItem, ps: ParamsSnapshot): ByteArray {
+    private fun buildRepairPlain(item: RepairItem, ps: ParamsSnapshot): ByteArray {
         val rp = SizingParams(
             overhead = TsubasaCrypto.OVERHEAD + ps.obfsOverhead,
             dataHdr = FrameCodec.FEC_REPAIR_HDR,
@@ -905,16 +1227,17 @@ class TsubasaLink(
             win = ps.params.win,
             policy = SizingPolicy.PAD_UP
         )
-        var padTo = FrameCodec.FEC_REPAIR_HDR + it.e
+        var padTo = FrameCodec.FEC_REPAIR_HDR + item.e
         try {
-            val plan = rp.plan(it.e)
+            val plan = rp.plan(item.e)
             if (plan.size == 1) padTo = plan[0].padTo
-        } catch (_: Exception) {}
-        return FrameCodec.buildFecRepair(it.gen, it.k, it.e, it.seed, it.coded, padTo)
+        } catch (_: Exception) {
+        }
+        return FrameCodec.buildFecRepair(item.gen, item.k, item.e, item.seed, item.coded, padTo)
     }
 
     private fun sealNack(entries: List<NackEntry>, ps: ParamsSnapshot): ByteArray? {
-        val payloadLen = FrameCodec.NACK_ENTRY_LEN * entries.size
+        val payload = FrameCodec.NACK_ENTRY_LEN * entries.size
         val rp = SizingParams(
             overhead = TsubasaCrypto.OVERHEAD + ps.obfsOverhead,
             dataHdr = FrameCodec.NACK_HDR,
@@ -923,15 +1246,17 @@ class TsubasaLink(
             win = ps.params.win,
             policy = SizingPolicy.PAD_UP
         )
-        var padTo = FrameCodec.NACK_HDR + payloadLen
+        var padTo = FrameCodec.NACK_HDR + payload
         try {
-            val plan = rp.plan(payloadLen)
+            val plan = rp.plan(payload)
             if (plan.size == 1) padTo = plan[0].padTo
-        } catch (_: Exception) {}
-        return try {
-            seal(FrameCodec.buildNack(entries, padTo))
         } catch (_: Exception) {
-            null
         }
+        val pl = try {
+            FrameCodec.buildNack(entries, padTo)
+        } catch (_: Exception) {
+            return null
+        }
+        return seal(pl)
     }
 }

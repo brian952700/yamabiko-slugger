@@ -9,7 +9,9 @@ import os
 /// FEC, obfuscation, and drop-window padding are OFF on stream transport.
 final class TCPTLSStream: @unchecked Sendable {
     private static let streamBeatSeconds: Double = 5.0
-    private static let streamDeadSeconds: Double = 20.0
+    private static let streamJitterSpread: Double = 0.30
+    private static let pathTickSeconds: Double = 0.025
+    private static let pathAckIntervalSeconds: Double = 0.250
     private static let handshakeTimeoutSeconds: Double = 10.0
     private static let recvMaxChunkBytes = 131_072
     private static let recvCompactThreshold = 65_536
@@ -23,6 +25,8 @@ final class TCPTLSStream: @unchecked Sendable {
     private static let maxInFlightBytes = 4 * 1024 * 1024
     #endif
 
+    let connectedAt: ContinuousClock.Instant = .now
+
     private let conn: NWConnection
     private let queue: DispatchQueue
     private let onMessages: @Sendable ([Data]) -> Void
@@ -34,10 +38,19 @@ final class TCPTLSStream: @unchecked Sendable {
         var recvOffset: Int = 0
         var inFlightBytes: Int = 0
         var lastRX: ContinuousClock.Instant = .now
-        var peerArmed: Bool = false
+        var pulseQueue: DispatchQueue?
+        var pulseLink: TsubasaLink?
         var pulseTimer: DispatchSourceTimer?
+        var pulseBegan: ContinuousClock.Instant = .now
+        var pulseBeatSeconds: Double = 5.0
+        var pulseKeepSeconds: Double = 5.0
+        var pulsePending: Bool = false
     }
     private let stateLock = OSAllocatedUnfairLock(initialState: State())
+
+    var sessionAgeSeconds: Double {
+        durationSeconds(.now - connectedAt)
+    }
 
     /// Connects TCP (wrapped in TLS by default, with strict CA verification when SNI is configured,
     /// or certificate-agnostic TLS when SNI is empty — inner tsubasa X25519+PSK already authenticates
@@ -84,6 +97,20 @@ final class TCPTLSStream: @unchecked Sendable {
             throw TsubasaEngineError.cancelled
         } catch TsubasaEngineError.handshakeTimeout {
             throw TsubasaEngineError.handshakeTimeout
+        } catch let cryptoErr as TsubasaCryptoError {
+            if case .unsupportedVersion = cryptoErr {
+                throw cryptoErr
+            }
+            return try dialOnce(
+                endpoint: endpoint,
+                psk: psk,
+                useTLS: false,
+                sni: "",
+                insecure: false,
+                queue: queue,
+                onMessages: onMessages,
+                onDisconnect: onDisconnect
+            )
         } catch {
             return try dialOnce(
                 endpoint: endpoint,
@@ -340,45 +367,122 @@ final class TCPTLSStream: @unchecked Sendable {
         scheduleReceive()
     }
 
-    /// Runs the 5s keepalive / 20s silence watchdog on `pulseQueue` (separate from `ioQueue`
-    /// so heavy receive bursts cannot starve heartbeat scheduling).
-    func startPulse(queue pulseQueue: DispatchQueue, sendKeepalive: @escaping @Sendable () -> Data) {
+    /// Runs Wire v2 `streamPulse` on `pulseQueue` (matching `third_party/tsubasa/relay/stream.go:93`):
+    /// - Drains `link.tell()` and `link.pathProbes()`
+    /// - Sends jittered `5s ± 30%` `link.ask()` keepalive questions when `!link.isAsking`
+    /// - Checks `link.isSilent` to tear down truly dead streams without blocking `ioQueue`
+    /// - Responds asynchronously to `.answer` events via `tell()` (NEVER writes inside `readLoop`!).
+    func startPulse(queue pulseQueue: DispatchQueue, link: TsubasaLink, beatSeconds: Double = streamBeatSeconds) {
+        let beat = beatSeconds > 0 ? beatSeconds : Self.streamBeatSeconds
+        let firstKeep = Self.jittered(beat)
+        let now: ContinuousClock.Instant = .now
+
         let timer = DispatchSource.makeTimerSource(queue: pulseQueue)
-        timer.schedule(deadline: .now() + Self.streamBeatSeconds, repeating: Self.streamBeatSeconds)
+        timer.schedule(deadline: .now() + .milliseconds(Int(Self.pathTickSeconds * 1000)), leeway: .milliseconds(5))
         timer.setEventHandler { [weak self] in
-            guard let self else { return }
-            let silentDead: Bool = self.stateLock.withLock { st in
-                guard !st.closed else { return false }
-                return st.peerArmed && durationSeconds(.now - st.lastRX) > Self.streamDeadSeconds
-            }
-            if silentDead {
-                self.triggerDisconnect("stream silent > \(Int(Self.streamDeadSeconds))s")
-                return
-            }
-            let ka = sendKeepalive()
-            if !ka.isEmpty {
-                self.send(ka, priority: true)
-            }
+            self?.runPulseStep()
         }
+
         let ok = stateLock.withLock { st -> Bool in
             guard !st.closed else { return false }
+            st.pulseTimer?.cancel()
+            st.pulseQueue = pulseQueue
+            st.pulseLink = link
             st.pulseTimer = timer
+            st.pulseBegan = now
+            st.pulseBeatSeconds = beat
+            st.pulseKeepSeconds = firstKeep
+            st.pulsePending = false
             return true
         }
         if ok {
             timer.resume()
+            // Flush initial declarations (e.g. FieldEvery) immediately without waiting for first tick.
+            tell()
         } else {
             timer.cancel()
         }
     }
 
-    func noteAuthenticated(sawKeepalive: Bool) {
-        stateLock.withLock { st in
-            st.lastRX = .now
-            if sawKeepalive {
-                st.peerArmed = true
+    /// Notes an authenticated inbound datagram and asynchronously wakes `streamPulse`
+    /// whenever the peer asked for an answer (`.answer`). NEVER writes synchronously on `ioQueue`!
+    func heard(events: [LinkEvent]) {
+        var needTell = false
+        for ev in events {
+            if case .answer = ev {
+                needTell = true
+                break
             }
         }
+        stateLock.withLock { st in
+            st.lastRX = .now
+        }
+        if needTell {
+            tell()
+        }
+    }
+
+    /// Asynchronously wakes `streamPulse` on `pulseQueue` to drain pending `FieldReport`/`FieldSeen`/declarations.
+    func tell() {
+        let q: DispatchQueue? = stateLock.withLock { st in
+            guard !st.closed, let pq = st.pulseQueue, !st.pulsePending else { return nil }
+            st.pulsePending = true
+            return pq
+        }
+        q?.async { [weak self] in
+            self?.runPulseStep()
+        }
+    }
+
+    private func runPulseStep() {
+        let snap: (link: TsubasaLink, began: ContinuousClock.Instant, beat: Double, keep: Double)? = stateLock.withLock { st in
+            st.pulsePending = false
+            guard !st.closed, let l = st.pulseLink else { return nil }
+            return (l, st.pulseBegan, st.pulseBeatSeconds, st.pulseKeepSeconds)
+        }
+        guard let snap else { return }
+        let link = snap.link
+        let now: ContinuousClock.Instant = .now
+        let sent = link.sentAt() ?? snap.began
+        var keep = snap.keep
+
+        var ws = link.tell()
+        ws.append(contentsOf: link.pathProbes())
+        if !link.isAsking {
+            if durationSeconds(now - sent) >= keep {
+                keep = Self.jittered(snap.beat)
+                let newKeep = keep
+                stateLock.withLock { $0.pulseKeepSeconds = newKeep }
+                ws.append(contentsOf: link.ask())
+            }
+        }
+        for w in ws {
+            send(w, priority: true)
+        }
+        if link.isSilent {
+            let (late, answers) = link.lateness()
+            let asked = link.pathsSnapshot().first?.asked ?? 0
+            triggerDisconnect("stream silent: \(asked) question(s) unanswered (\(late)/\(answers) late)")
+            return
+        }
+
+        let nextSec: Double
+        if link.isAsking || link.isDue {
+            nextSec = Self.pathTickSeconds
+        } else {
+            let rem = keep - durationSeconds(now - sent)
+            nextSec = min(Self.pathAckIntervalSeconds, max(rem, Self.pathTickSeconds))
+        }
+        let nextMs = max(10, Int((nextSec * 1000.0).rounded()))
+        stateLock.withLock { st in
+            guard !st.closed else { return }
+            st.pulseTimer?.schedule(deadline: .now() + .milliseconds(nextMs), leeway: .milliseconds(5))
+        }
+    }
+
+    private static func jittered(_ base: Double) -> Double {
+        let factor = Double.random(in: (1.0 - streamJitterSpread)...(1.0 + streamJitterSpread))
+        return max(0.5, base * factor)
     }
 
     func send(_ msg: Data, priority: Bool = false) {
@@ -462,6 +566,9 @@ final class TCPTLSStream: @unchecked Sendable {
             st.closed = true
             st.recvBuf = []
             st.recvOffset = 0
+            st.pulseLink = nil
+            st.pulseQueue = nil
+            st.pulsePending = false
             let t = st.pulseTimer
             st.pulseTimer = nil
             return t
@@ -547,6 +654,9 @@ final class TCPTLSStream: @unchecked Sendable {
             st.closed = true
             st.recvBuf = []
             st.recvOffset = 0
+            st.pulseLink = nil
+            st.pulseQueue = nil
+            st.pulsePending = false
             st.pulseTimer?.cancel()
             st.pulseTimer = nil
             return true

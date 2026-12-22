@@ -1,5 +1,6 @@
 use crate::crypto::{
-    TsubasaInitiator, TsubasaPacketHeader, TsubasaSession, CAP_DATAGRAM, CAP_STREAM,
+    TsubasaCryptoError, TsubasaInitiator, TsubasaPacketHeader, TsubasaSession, CAP_DATAGRAM,
+    CAP_STREAM,
 };
 use crate::obfs::Obfuscator;
 use crate::transport::{RingLogger, ServerEndpoint, TsubasaEngineError};
@@ -15,6 +16,7 @@ struct Slot {
     sock: Arc<UdpSocket>,
     port: u16,
     closed: Arc<AtomicBool>,
+    stop: Arc<tokio::sync::Notify>,
 }
 
 struct MultiPathState {
@@ -78,61 +80,90 @@ impl UDPMultiPath {
         rt: &tokio::runtime::Handle,
         logger: Arc<RingLogger>,
         on_datagram_batch: Arc<dyn Fn(Vec<Vec<u8>>) + Send + Sync>,
-    ) -> Result<(TsubasaSession, Arc<Self>, u64), TsubasaEngineError> {
+    ) -> Result<(TsubasaSession, Arc<Self>, Duration), TsubasaEngineError> {
         let resolved = Self::resolve_endpoint(endpoint).await?;
         let base_ip = resolved.ip();
         let base_port = resolved.port();
-
-        let initiator = TsubasaInitiator::new(psk, CAP_STREAM | CAP_DATAGRAM)
-            .map_err(|e| TsubasaEngineError::HandshakeFailed(e.to_string()))?;
-        let hello = initiator
-            .make_hello()
-            .map_err(|e| TsubasaEngineError::HandshakeFailed(e.to_string()))?;
 
         let first_port = Self::pick_initial_port(base_port, hop_range);
         let first_sock = Self::bind_connected(SocketAddr::new(base_ip, first_port)).await?;
 
         let deadline = Instant::now() + Duration::from_secs_f64(timeout_s.max(1.0));
-        let start = Instant::now();
         let mut buf = vec![0u8; 4096];
-        let mut session: Option<TsubasaSession> = None;
+        let mut attempts: Vec<(TsubasaInitiator, Instant)> = Vec::new();
+        let mut completed: Option<(TsubasaSession, Duration)> = None;
 
         while Instant::now() < deadline {
             if cancel_check() {
                 return Err(TsubasaEngineError::Cancelled);
             }
+            let initiator = TsubasaInitiator::new(psk, CAP_STREAM | CAP_DATAGRAM)
+                .map_err(|e| TsubasaEngineError::HandshakeFailed(e.to_string()))?;
+            let hello = initiator
+                .make_hello()
+                .map_err(|e| TsubasaEngineError::HandshakeFailed(e.to_string()))?;
             let wire = match &obfuscator {
                 Some(obf) => obf.wrap(&hello),
-                None => hello.clone(),
+                None => hello,
             };
+            // Measure RTT from THIS attempt's transmit time so retries never inflate RTT by +500ms.
+            let attempt_start = Instant::now();
+            attempts.push((initiator, attempt_start));
             let _ = first_sock.send(&wire).await;
 
-            let wait = Duration::from_millis(500).min(deadline.saturating_duration_since(Instant::now()));
-            if wait.is_zero() {
-                break;
-            }
-            match tokio::time::timeout(wait, first_sock.recv(&mut buf)).await {
-                Ok(Ok(n)) if n > 0 => {
-                    let inner = match &obfuscator {
-                        Some(obf) => match obf.unwrap(&buf[..n]) {
-                            Ok(u) => u,
-                            Err(_) => continue,
-                        },
-                        None => buf[..n].to_vec(),
-                    };
-                    if let Ok(sess) = initiator.finish(&inner) {
-                        session = Some(sess);
-                        break;
-                    }
+            let attempt_end =
+                (attempt_start + Duration::from_millis(500)).min(deadline);
+            while Instant::now() < attempt_end {
+                let wait = attempt_end.saturating_duration_since(Instant::now());
+                if wait.is_zero() {
+                    break;
                 }
-                _ => {}
+                match tokio::time::timeout(wait, first_sock.recv(&mut buf)).await {
+                    Ok(Ok(n)) if n > 0 => {
+                        let inner = match &obfuscator {
+                            Some(obf) => match obf.unwrap(&buf[..n]) {
+                                Ok(u) => u,
+                                Err(_) => continue,
+                            },
+                            None => buf[..n].to_vec(),
+                        };
+                        let recv_now = Instant::now();
+                        for (init, sent_at) in attempts.iter().rev() {
+                            match init.finish(&inner) {
+                                Ok(sess) => {
+                                    completed = Some((
+                                        sess,
+                                        recv_now.saturating_duration_since(*sent_at),
+                                    ));
+                                    break;
+                                }
+                                Err(TsubasaCryptoError::UnsupportedVersion {
+                                    peer_min,
+                                    peer_max,
+                                }) => {
+                                    return Err(TsubasaEngineError::UnsupportedVersion {
+                                        peer_min,
+                                        peer_max,
+                                    });
+                                }
+                                Err(_) => {}
+                            }
+                        }
+                        if completed.is_some() {
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            if completed.is_some() {
+                break;
             }
         }
 
-        let Some(sess) = session else {
+        let Some((sess, hs_rtt)) = completed else {
             return Err(TsubasaEngineError::HandshakeTimeout);
         };
-        let rtt_ms = start.elapsed().as_millis() as u64;
 
         let n_paths = paths.clamp(1, 8);
         let mut slots = Vec::with_capacity(n_paths);
@@ -140,6 +171,7 @@ impl UDPMultiPath {
             sock: first_sock,
             port: first_port,
             closed: Arc::new(AtomicBool::new(false)),
+            stop: Arc::new(tokio::sync::Notify::new()),
         }));
         for _ in 1..n_paths {
             let p = Self::pick_port(base_port, hop_range, None);
@@ -148,6 +180,7 @@ impl UDPMultiPath {
                     sock,
                     port: p,
                     closed: Arc::new(AtomicBool::new(false)),
+                    stop: Arc::new(tokio::sync::Notify::new()),
                 }));
             }
         }
@@ -186,7 +219,7 @@ impl UDPMultiPath {
             });
         }
 
-        Ok((sess, mp, rtt_ms))
+        Ok((sess, mp, hs_rtt))
     }
 
     pub fn path_count(&self) -> usize {
@@ -234,9 +267,11 @@ impl UDPMultiPath {
         st.closed = true;
         for s in st.slots.drain(..) {
             s.closed.store(true, Ordering::Release);
+            s.stop.notify_waiters();
         }
         for s in st.draining.drain(..) {
             s.closed.store(true, Ordering::Release);
+            s.stop.notify_waiters();
         }
         self.stop_notify.notify_waiters();
     }
@@ -250,17 +285,22 @@ impl UDPMultiPath {
         rt.spawn(async move {
             let mut buf = vec![0u8; 4096];
             while !slot.closed.load(Ordering::Acquire) {
-                let n = match tokio::time::timeout(Duration::from_millis(250), slot.sock.recv(&mut buf)).await {
-                    Ok(Ok(n)) if n > 0 => n,
-                    Ok(Ok(_)) => continue,
-                    Ok(Err(_)) => {
-                        if slot.closed.load(Ordering::Acquire) {
-                            break;
+                let n = tokio::select! {
+                    biased;
+                    _ = slot.stop.notified() => break,
+                    res = slot.sock.recv(&mut buf) => match res {
+                        Ok(n) if n > 0 => n,
+                        Ok(_) => continue,
+                        Err(_) => {
+                            if slot.closed.load(Ordering::Acquire) {
+                                break;
+                            }
+                            tokio::select! {
+                                _ = slot.stop.notified() => break,
+                                _ = tokio::time::sleep(Duration::from_millis(5)) => continue,
+                            }
                         }
-                        tokio::time::sleep(Duration::from_millis(5)).await;
-                        continue;
                     }
-                    Err(_) => continue,
                 };
                 let mut batch = Vec::with_capacity(16);
                 if let Some(pkt) = Self::unwrap_pkt(&buf[..n], obfuscator.as_deref()) {
@@ -324,6 +364,7 @@ impl UDPMultiPath {
                 sock: new_sock,
                 port: next_port,
                 closed: Arc::new(AtomicBool::new(false)),
+                stop: Arc::new(tokio::sync::Notify::new()),
             });
             Self::spawn_reader(&rt, Arc::clone(&new_slot), self.obfuscator.clone(), Arc::clone(&on_rx));
 
@@ -331,6 +372,7 @@ impl UDPMultiPath {
                 let mut st = self.state.lock();
                 if st.closed || idx >= st.slots.len() {
                     new_slot.closed.store(true, Ordering::Release);
+                    new_slot.stop.notify_waiters();
                     return;
                 }
                 let prev = std::mem::replace(&mut st.slots[idx], new_slot);
@@ -343,6 +385,7 @@ impl UDPMultiPath {
             rt.spawn(async move {
                 tokio::time::sleep(Duration::from_secs(3)).await;
                 swapped_old.closed.store(true, Ordering::Release);
+                swapped_old.stop.notify_waiters();
                 state_ref
                     .lock()
                     .draining
