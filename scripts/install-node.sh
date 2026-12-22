@@ -27,6 +27,7 @@
 # ==============================================================================
 
 set -euo pipefail
+export PYTHONUTF8=1
 
 # ---------- 默认参数 ----------
 TSUBASA_REPO="https://github.com/AFK-in-RL/tsubasa.git"
