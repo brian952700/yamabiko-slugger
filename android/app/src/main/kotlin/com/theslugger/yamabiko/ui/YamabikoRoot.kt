@@ -205,8 +205,8 @@ private fun DeepLinkImportConfirmDialog(
     onDismiss: () -> Unit
 ) {
     val endpoint = remember(node.server) { ServerEndpoint.parse(node.server) }
-    val sni = node.tcpSNI.trim()
-    val sniUnverified = sni.isEmpty() || node.tcpInsecure
+    val sni = node.effectiveCoverDomain
+    val sniUnverified = !node.isMimicMode && (sni.isEmpty() || node.tcpInsecure)
     var selectAsActive by remember(node.id, defaultSelectAsActive) { mutableStateOf(defaultSelectAsActive) }
 
     AlertDialog(
@@ -232,8 +232,31 @@ private fun DeepLinkImportConfirmDialog(
                         ImportDetailRow("节点名称", node.name.ifEmpty { node.server })
                         ImportDetailRow("服务器主机", endpoint?.host ?: node.server, monospace = true)
                         ImportDetailRow("端口", endpoint?.port?.toString() ?: "未知", monospace = true)
-                        ImportDetailRow("TLS SNI", sni.ifEmpty { "未设置" }, monospace = sni.isNotEmpty())
+                        ImportDetailRow(
+                            if (node.isMimicMode) "伪装域名" else "TLS SNI",
+                            sni.ifEmpty { "未设置" },
+                            monospace = sni.isNotEmpty()
+                        )
                         ImportDetailRow("传输 / 伪装", "${node.transport} · ${node.obfsShortName}")
+                        ImportDetailRow(
+                            "后量子加密",
+                            if (node.pqEnabled || node.isMimicMode) "ML-KEM-768" else "关闭"
+                        )
+                    }
+                }
+
+                if (node.usesFakeTCPFallbackOnAndroid) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "提示：链接包含 Fake-TCP 配置。非 Root Android VpnService 不支持原始套接字 Fake-TCP，连接时将自动回落至 TCP/TLS 拟态或标准 TLS。",
+                            modifier = Modifier.padding(10.dp),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer
+                        )
                     }
                 }
 

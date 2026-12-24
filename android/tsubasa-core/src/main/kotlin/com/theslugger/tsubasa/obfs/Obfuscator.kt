@@ -2,6 +2,7 @@
 
 package com.theslugger.tsubasa.obfs
 
+import com.theslugger.tsubasa.mimic.WireShaper
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.concurrent.atomic.AtomicReference
@@ -30,7 +31,7 @@ enum class ObfsMode(val wireName: String) {
  * Outer datagram obfuscation matching `tsubasa/internal/obfs` and Swift `Obfuscator` bit-for-bit.
  * Layout (constant 17-byte overhead): `[prefix: 5][nonce: 12][body XOR AES-256-CTR(key, nonce || 0x00000000)]`.
  */
-class Obfuscator(psk: ByteArray, initialMode: ObfsMode = ObfsMode.QUIC) {
+class Obfuscator(psk: ByteArray, initialMode: ObfsMode = ObfsMode.QUIC) : WireShaper {
     companion object {
         const val PREFIX_LEN = 5
         const val NONCE_LEN = 12
@@ -39,6 +40,8 @@ class Obfuscator(psk: ByteArray, initialMode: ObfsMode = ObfsMode.QUIC) {
         private val rng = SecureRandom()
         private val ctrCipherTL = ThreadLocal.withInitial { Cipher.getInstance("AES/CTR/NoPadding") }
     }
+
+    override val overhead: Int get() = OVERHEAD
 
     private val keySpec: SecretKeySpec
     private val cidMask = ByteArray(4)
@@ -61,7 +64,7 @@ class Obfuscator(psk: ByteArray, initialMode: ObfsMode = ObfsMode.QUIC) {
         get() = modeRef.get()
         set(value) = modeRef.set(value)
 
-    fun wrap(pkt: ByteArray): ByteArray {
+    override fun wrap(pkt: ByteArray): ByteArray {
         val cur = modeRef.get()
         val out = ByteArray(OVERHEAD + pkt.size)
         val nonce = ByteArray(NONCE_LEN)
@@ -114,7 +117,7 @@ class Obfuscator(psk: ByteArray, initialMode: ObfsMode = ObfsMode.QUIC) {
     }
 
     /** Mode-agnostic unwrap: strips 5-byte prefix and 12-byte nonce and XORs body. */
-    fun unwrap(pkt: ByteArray, offset: Int = 0, length: Int = pkt.size - offset): ByteArray? {
+    override fun unwrap(pkt: ByteArray, offset: Int, length: Int): ByteArray? {
         if (length < OVERHEAD) return null
         val bodyLen = length - OVERHEAD
         val out = ByteArray(bodyLen)

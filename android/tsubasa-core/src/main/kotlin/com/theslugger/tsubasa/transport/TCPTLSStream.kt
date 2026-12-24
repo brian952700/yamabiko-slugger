@@ -2,11 +2,13 @@
 
 package com.theslugger.tsubasa.transport
 
+import com.theslugger.tsubasa.crypto.TsubasaCrypto
 import com.theslugger.tsubasa.crypto.TsubasaCryptoException
 import com.theslugger.tsubasa.crypto.TsubasaInitiator
 import com.theslugger.tsubasa.crypto.TsubasaSession
 import com.theslugger.tsubasa.link.LinkEvent
 import com.theslugger.tsubasa.link.TsubasaLink
+import com.theslugger.tsubasa.mimic.MimicTLSClient
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.DataInputStream
@@ -33,8 +35,9 @@ import kotlin.concurrent.withLock
 import kotlin.random.Random
 
 /**
- * Length-delimited TCP / TLS stream transport matching Go `tsubasa/relay/stream.go` (v310.29):
- * - Wire framing `[uint16_be len][message bytes]`
+ * Length-delimited TCP / TLS stream transport matching Go `tsubasa/relay/stream.go` (v310.34):
+ * - Supports Chrome 158 TLS 1.3 mimicry (`-look quic`/`-look tls`, raw TCP + AES-256-CTR records)
+ * - Supports lossless two-step `CapPQ` upgrade (`14 + 13 + confirm`) over standard TLS/TCP
  * - Async `streamPulse` writer + timer threads (NEVER writes synchronously inside `readLoop()`)
  * - Uses `link.setLossless(5s)` + `link.tell()` + `link.pathProbes()` + `link.ask()` + `link.isSilent()`
  * - Tracks `connectedAtNanos` so sessions lasting >= 200ms reconnect immediately.
@@ -58,6 +61,7 @@ internal class TCPTLSStream private constructor(
 
         data class DialResult(
             val session: TsubasaSession,
+            val link: TsubasaLink,
             val stream: TCPTLSStream,
             val rttNanos: Long
         )
@@ -81,7 +85,11 @@ internal class TCPTLSStream private constructor(
             psk: ByteArray,
             sni: String,
             insecure: Boolean,
+            look: String = "",
+            lookName: String = "",
+            pqEnabled: Boolean = true,
             protector: ((Socket) -> Boolean)?,
+            makeLink: (TsubasaSession, Long) -> TsubasaLink,
             onMessage: (ByteArray) -> Unit,
             onDisconnect: (String) -> Unit
         ): DialResult {
@@ -92,15 +100,89 @@ internal class TCPTLSStream private constructor(
             }
             val addr = all.firstOrNull { it is Inet4Address } ?: all.first()
 
+            if (look.isNotBlank()) {
+                val effectiveName = lookName.trim().ifEmpty { sni.trim() }
+                if (effectiveName.isEmpty()) {
+                    throw TsubasaEngineException("启用 TLS 浏览器拟态需要配置伪装域名 (SNI / look_name)")
+                }
+                return dialMimicTLS(
+                    addr = addr,
+                    port = endpoint.port,
+                    psk = psk,
+                    serverName = effectiveName,
+                    protector = protector,
+                    makeLink = makeLink,
+                    onMessage = onMessage,
+                    onDisconnect = onDisconnect
+                )
+            }
+
             val trimmedSNI = sni.trim()
             if (trimmedSNI.isNotEmpty()) {
-                return dialOnce(addr, endpoint.port, psk, useTLS = true, sni = trimmedSNI, insecure = insecure, protector = protector, onMessage = onMessage, onDisconnect = onDisconnect)
+                return dialOnce(
+                    addr, endpoint.port, psk, useTLS = true, sni = trimmedSNI, insecure = insecure,
+                    pqEnabled = pqEnabled, protector = protector, makeLink = makeLink,
+                    onMessage = onMessage, onDisconnect = onDisconnect
+                )
             }
             return try {
-                dialOnce(addr, endpoint.port, psk, useTLS = true, sni = "", insecure = true, protector = protector, onMessage = onMessage, onDisconnect = onDisconnect)
+                dialOnce(
+                    addr, endpoint.port, psk, useTLS = true, sni = "", insecure = true,
+                    pqEnabled = pqEnabled, protector = protector, makeLink = makeLink,
+                    onMessage = onMessage, onDisconnect = onDisconnect
+                )
             } catch (e: Exception) {
                 if (containsUnsupportedVersion(e) != null) throw e
-                dialOnce(addr, endpoint.port, psk, useTLS = false, sni = "", insecure = false, protector = protector, onMessage = onMessage, onDisconnect = onDisconnect)
+                dialOnce(
+                    addr, endpoint.port, psk, useTLS = false, sni = "", insecure = false,
+                    pqEnabled = pqEnabled, protector = protector, makeLink = makeLink,
+                    onMessage = onMessage, onDisconnect = onDisconnect
+                )
+            }
+        }
+
+        private fun dialMimicTLS(
+            addr: InetAddress,
+            port: Int,
+            psk: ByteArray,
+            serverName: String,
+            protector: ((Socket) -> Boolean)?,
+            makeLink: (TsubasaSession, Long) -> TsubasaLink,
+            onMessage: (ByteArray) -> Unit,
+            onDisconnect: (String) -> Unit
+        ): DialResult {
+            val raw = Socket()
+            try {
+                protector?.invoke(raw)
+                raw.tcpNoDelay = true
+                raw.keepAlive = true
+                try { raw.receiveBufferSize = 1 shl 20 } catch (_: Throwable) {}
+                try { raw.sendBufferSize = 1 shl 20 } catch (_: Throwable) {}
+                raw.connect(InetSocketAddress(addr, port), HANDSHAKE_TIMEOUT_MS)
+                raw.soTimeout = HANDSHAKE_TIMEOUT_MS
+
+                val hsStart = System.nanoTime()
+                val res = try {
+                    MimicTLSClient.handshake(raw, psk, serverName)
+                } catch (u: TsubasaCryptoException.UnsupportedVersion) {
+                    throw TsubasaEngineException(
+                        "协议版本不兼容：服务端支持 v${u.peerMin}..v${u.peerMax}，客户端需要 Wire v2（请同步更新服务端或客户端）",
+                        u
+                    )
+                }
+                val now = System.nanoTime()
+                val rttNanos = maxOf(1_000L, now - hsStart)
+                val link = makeLink(res.session, rttNanos)
+
+                val out = BufferedOutputStream(res.outputStream, 65536)
+                val inp = DataInputStream(BufferedInputStream(res.inputStream, 131072))
+                raw.soTimeout = 0
+                val stream = TCPTLSStream(raw, out, inp, now, onMessage, onDisconnect)
+                return DialResult(res.session, link, stream, rttNanos)
+            } catch (e: Exception) {
+                try { raw.close() } catch (_: Exception) {}
+                if (e is TsubasaEngineException) throw e
+                throw TsubasaEngineException("TLS 拟态连接失败: ${e.message}", e)
             }
         }
 
@@ -111,7 +193,9 @@ internal class TCPTLSStream private constructor(
             useTLS: Boolean,
             sni: String,
             insecure: Boolean,
+            pqEnabled: Boolean,
             protector: ((Socket) -> Boolean)?,
+            makeLink: (TsubasaSession, Long) -> TsubasaLink,
             onMessage: (ByteArray) -> Unit,
             onDisconnect: (String) -> Unit
         ): DialResult {
@@ -153,7 +237,8 @@ internal class TCPTLSStream private constructor(
                 val out = BufferedOutputStream(activeSock.getOutputStream(), 65536)
                 val inp = DataInputStream(BufferedInputStream(activeSock.getInputStream(), 131072))
 
-                val initiator = TsubasaInitiator(psk, caps = 0L)
+                val caps = if (pqEnabled) TsubasaCrypto.CAP_PQ else 0L
+                val initiator = TsubasaInitiator(psk, caps = caps)
                 val hello = initiator.makeHello()
                 val hsSent = System.nanoTime()
                 writeFramed(out, hello)
@@ -169,14 +254,43 @@ internal class TCPTLSStream private constructor(
                 }
                 val now = System.nanoTime()
                 val rttNanos = maxOf(1_000L, now - hsSent)
+                val link = makeLink(session, rttNanos)
+
+                // Synchronous lossless two-step CapPQ exchange (14 key sources -> 13 ct sources -> 1 confirm)
+                // bounded by activeSock.soTimeout = HANDSHAKE_TIMEOUT_MS, BEFORE starting readerThread!
+                if (link.pqPending) {
+                    upgradeLinkStream(inp, out, link)
+                }
 
                 activeSock.soTimeout = 0
-                val stream = TCPTLSStream(activeSock, out, inp, now, onMessage, onDisconnect)
-                return DialResult(session, stream, rttNanos)
+                val stream = TCPTLSStream(activeSock, out, inp, System.nanoTime(), onMessage, onDisconnect)
+                return DialResult(session, link, stream, rttNanos)
             } catch (e: Exception) {
                 try { raw.close() } catch (_: Exception) {}
                 if (e is TsubasaEngineException) throw e
                 throw TsubasaEngineException("TCP/TLS 连接失败: ${e.message}", e)
+            }
+        }
+
+        private fun upgradeLinkStream(inp: DataInputStream, out: OutputStream, link: TsubasaLink) {
+            val first = link.pqInitiate()
+            if (!link.pqPending) return
+            for (w in first) writeFramed(out, w)
+            while (link.pqPending) {
+                link.pqErr()?.let { err ->
+                    throw TsubasaEngineException("流式后量子交换失败: ${err.message}", err)
+                }
+                val msg = readFramed(inp)
+                val evs = try {
+                    link.decode(msg)
+                } catch (_: Exception) {
+                    continue
+                }
+                for (ev in evs) {
+                    if (ev is LinkEvent.Reply) {
+                        for (w in ev.wires) writeFramed(out, w)
+                    }
+                }
             }
         }
 

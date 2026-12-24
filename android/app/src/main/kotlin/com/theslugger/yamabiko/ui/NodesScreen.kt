@@ -4,6 +4,8 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -36,6 +38,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -233,9 +236,14 @@ private fun NodeCard(
 
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 MiniTag(node.obfsShortName)
+                if (node.pqEnabled || node.isMimicMode) MiniTag("PQ")
                 MiniTag("${node.paths}路")
                 if (node.portHop.isNotBlank()) MiniTag("跳港 ${node.portHop}")
-                if (node.tcpSNI.isNotBlank()) MiniTag("TLS")
+                if (node.isMimicMode && node.effectiveCoverDomain.isNotBlank()) {
+                    MiniTag(node.effectiveCoverDomain)
+                } else if (node.tcpSNI.isNotBlank()) {
+                    MiniTag("TLS")
+                }
             }
         }
     }
@@ -310,6 +318,7 @@ private fun ImportUriDialog(
     )
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun NodeEditorDialog(
     initial: NodeConfig,
@@ -321,11 +330,15 @@ private fun NodeEditorDialog(
     var password by remember { mutableStateOf(initial.password) }
     var showPassword by remember { mutableStateOf(false) }
     var transport by remember { mutableStateOf(initial.transport.ifEmpty { "auto" }) }
+    var look by remember { mutableStateOf(initial.look.trim().lowercase()) }
     var obfs by remember { mutableStateOf(initial.obfsPrefix.ifEmpty { "quic" }) }
+    var pqEnabled by remember { mutableStateOf(initial.pqEnabled) }
     var portHop by remember { mutableStateOf(initial.portHop) }
     var paths by remember { mutableStateOf(initial.paths.toString()) }
-    var sni by remember { mutableStateOf(initial.tcpSNI) }
+    var coverOrSni by remember { mutableStateOf(initial.effectiveCoverDomain) }
     var err by remember { mutableStateOf<String?>(null) }
+
+    val isMimic = look == "quic" || look == "tls"
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -377,15 +390,71 @@ private fun NodeEditorDialog(
                     }
                 }
 
-                Text("外层伪装", style = MaterialTheme.typography.labelMedium)
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (initial.usesFakeTCPFallbackOnAndroid || transport.startsWith("faketcp", ignoreCase = true)) {
+                    Text(
+                        text = "提示：非 Root Android VpnService 不支持原始套接字 Fake-TCP，连接时将自动回落至 TCP/TLS 拟态或标准 TLS。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
+                Text("外层伪装 / 浏览器拟态", style = MaterialTheme.typography.labelMedium)
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    FilterChip(
+                        selected = look == "quic",
+                        onClick = { look = "quic"; pqEnabled = true; err = null },
+                        label = { Text("QUIC 浏览器拟态 (Chrome)") }
+                    )
+                    FilterChip(
+                        selected = look == "tls",
+                        onClick = { look = "tls"; pqEnabled = true; err = null },
+                        label = { Text("TLS 浏览器拟态 (Chrome)") }
+                    )
                     for (o in listOf("quic", "dtls", "tls", "none")) {
+                        val label = if (o == "none") "随机流" else "${o.uppercase()} 伪装"
                         FilterChip(
-                            selected = obfs == o,
-                            onClick = { obfs = o },
-                            label = { Text(o.uppercase()) }
+                            selected = !isMimic && obfs == o,
+                            onClick = { look = ""; obfs = o; err = null },
+                            label = { Text(label) }
                         )
                     }
+                }
+
+                OutlinedTextField(
+                    value = coverOrSni,
+                    onValueChange = { coverOrSni = it; err = null },
+                    label = {
+                        Text(
+                            if (isMimic) "伪装域名 / Cover Domain (SNI，必填)"
+                            else "TCP/TLS 回落 SNI（可选）"
+                        )
+                    },
+                    placeholder = { Text("www.cloudflare.com") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("后量子加密 (ML-KEM-768)", style = MaterialTheme.typography.labelMedium)
+                        Text(
+                            text = if (isMimic) "Chrome 158 1-RTT 拟态默认开启混合后量子握手" else "握手后升级至抗量子会话密钥",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = if (isMimic) true else pqEnabled,
+                        onCheckedChange = { if (!isMimic) pqEnabled = it },
+                        enabled = !isMimic
+                    )
                 }
 
                 OutlinedTextField(
@@ -402,13 +471,6 @@ private fun NodeEditorDialog(
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
-                OutlinedTextField(
-                    value = sni,
-                    onValueChange = { sni = it },
-                    label = { Text("TCP/TLS 回落 SNI（可选）") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
                 if (err != null) {
                     Text(err!!, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
                 }
@@ -421,6 +483,11 @@ private fun NodeEditorDialog(
                     err = "服务器格式必须为 主机:端口"
                     return@Button
                 }
+                val trimmedCover = coverOrSni.trim()
+                if (isMimic && trimmedCover.isEmpty()) {
+                    err = "启用浏览器拟态必须填写伪装域名（如 www.cloudflare.com）"
+                    return@Button
+                }
                 val p = (paths.toIntOrNull() ?: 4).coerceIn(1, 8)
                 onSave(
                     initial.copy(
@@ -428,11 +495,14 @@ private fun NodeEditorDialog(
                         server = trimmedServer,
                         password = password,
                         transport = transport,
-                        obfsEnabled = obfs != "none",
+                        obfsEnabled = !isMimic && obfs != "none",
                         obfsPrefix = obfs,
+                        look = look,
+                        lookName = if (isMimic) trimmedCover else "",
+                        pqEnabled = if (isMimic) true else pqEnabled,
                         portHop = portHop.trim(),
                         paths = p,
-                        tcpSNI = sni.trim()
+                        tcpSNI = trimmedCover
                     )
                 )
             }) {

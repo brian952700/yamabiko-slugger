@@ -127,6 +127,13 @@ object FrameCodec {
     const val KEEP_MOVED = 1
     const val MAX_PORTS = 64
 
+    // KEM frame kinds (`frame.go`: CapPQ ML-KEM-768 two-step exchange)
+    const val KEM_KEY_SOURCE = 1
+    const val KEM_KEY_REPAIR = 2
+    const val KEM_CIPHER_SOURCE = 3
+    const val KEM_CIPHER_REPAIR = 4
+    const val KEM_HAVE = 5
+
     fun splitFields(plain: ByteArray): SplitFieldsResult {
         if (plain.isEmpty()) throw FrameException("frame: truncated")
         val first = plain[0].toInt() and 0xFF
@@ -329,6 +336,27 @@ object FrameCodec {
         putBE16(out, 1, data.size)
         putBE32(out, 3, token)
         if (data.isNotEmpty()) System.arraycopy(data, 0, out, STREAM_HDR, data.size)
+        return out
+    }
+
+    fun buildKEM(
+        kind: Int,
+        n: Int,
+        idx: Int,
+        seed: Long,
+        data: ByteArray = ByteArray(0),
+        padTo: Int = 0
+    ): ByteArray {
+        if (data.size > 255) throw FrameException("frame: out of bounds")
+        val need = KEM_HDR + data.size
+        val out = ByteArray(maxOf(padTo, need))
+        out[0] = FrameType.KEM.code
+        out[1] = (kind and 0xFF).toByte()
+        out[2] = (n and 0xFF).toByte()
+        out[3] = (idx and 0xFF).toByte()
+        putBE32(out, 4, seed)
+        out[8] = (data.size and 0xFF).toByte()
+        if (data.isNotEmpty()) System.arraycopy(data, 0, out, KEM_HDR, data.size)
         return out
     }
 

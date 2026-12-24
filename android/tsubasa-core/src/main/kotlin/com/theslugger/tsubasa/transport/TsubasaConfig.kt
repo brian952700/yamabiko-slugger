@@ -26,6 +26,9 @@ data class TunnelConfig(
     val paths: Int = 4,
     @SerialName("obfs_enabled") val obfsEnabled: Boolean = true,
     @SerialName("obfs_prefix") val obfsPrefix: String = "quic",
+    val look: String = "",
+    @SerialName("look_name") val lookName: String = "",
+    @SerialName("pq_enabled") val pqEnabled: Boolean = true,
     @SerialName("fec_enabled") val fecEnabled: Boolean = true,
     @SerialName("fec_gen") val fecGen: Int = 16,
     @SerialName("fec_min") val fecMin: Int = 1,
@@ -44,7 +47,8 @@ data class TunnelConfig(
         "TunnelConfig(name=$name, server=$server, pskHex=***, tunAddr=$tunAddr, " +
             "tunMTU=$tunMTU, transport=$transport, tcpSNI=$tcpSNI, tcpInsecure=$tcpInsecure, " +
             "portHop=$portHop, portHopInterval=$portHopInterval, paths=$paths, " +
-            "obfsEnabled=$obfsEnabled, obfsPrefix=$obfsPrefix, fecEnabled=$fecEnabled, " +
+            "obfsEnabled=$obfsEnabled, obfsPrefix=$obfsPrefix, look=$look, lookName=$lookName, " +
+            "pqEnabled=$pqEnabled, fecEnabled=$fecEnabled, " +
             "fecGen=$fecGen, fecMin=$fecMin, fecMax=$fecMax, fecTarget=$fecTarget, " +
             "fecHARQ=$fecHARQ, reorder=$reorder, keepalive=$keepalive, dns=$dns, " +
             "maxWire=$maxWire, routingPolicy=$routingPolicy)"
@@ -130,6 +134,7 @@ data class TelemetrySnapshot(
     val running: Boolean = false,
     val active: String = "",
     val transport: String = "",
+    @SerialName("pq_secured") val pqSecured: Boolean = false,
     @SerialName("uptime_s") val uptimeSeconds: Int = 0,
     @SerialName("version") val engineVersion: String = TsubasaEngine.ENGINE_VERSION,
     val stats: TunnelStatsSnapshot = TunnelStatsSnapshot(),

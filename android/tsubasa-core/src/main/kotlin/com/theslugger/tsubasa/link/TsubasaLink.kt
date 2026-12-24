@@ -2,6 +2,7 @@
 
 package com.theslugger.tsubasa.link
 
+import com.theslugger.tsubasa.crypto.MLKEM768
 import com.theslugger.tsubasa.crypto.TsubasaCrypto
 import com.theslugger.tsubasa.crypto.TsubasaPacketHeader
 import com.theslugger.tsubasa.crypto.TsubasaSession
@@ -21,11 +22,22 @@ import com.theslugger.tsubasa.wire.ProbeSpec
 import com.theslugger.tsubasa.wire.Reassembler
 import com.theslugger.tsubasa.wire.SizingParams
 import com.theslugger.tsubasa.wire.SizingPolicy
+import java.io.ByteArrayOutputStream
+import java.net.Inet4Address
+import java.net.Inet6Address
+import java.net.InetAddress
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
+import kotlin.random.Random
+
+/** Application data offered before the post-quantum exchange finishes (`link.ErrNotReady`). */
+class LinkNotReadyException : Exception("link: the post-quantum exchange has not finished")
+
+/** Frame arrived under the wrong key phase on a CapPQ session (`link.ErrFirstKeys`). */
+class LinkFirstKeysException : Exception("link: frame under the wrong keys for a post-quantum session")
 
 sealed class LinkEvent {
     class Data(val payload: ByteArray, val seq: Long, val ordered: Boolean) : LinkEvent()
@@ -35,8 +47,10 @@ sealed class LinkEvent {
     class ShapeCfg(val win: DropWindow, val maxWire: Int) : LinkEvent()
     class FecCfg(val redundancy: Int, val lossPPM: Int) : LinkEvent()
     class Nack(val entries: List<NackEntry>) : LinkEvent()
+    class Reply(val wires: List<ByteArray>) : LinkEvent()
     class Carry(val carry: Int) : LinkEvent()
     class Ports(val ports: IntArray) : LinkEvent()
+    class Addrs(val addrs: List<String>, val six: Boolean) : LinkEvent()
     class Answer(val path: Int) : LinkEvent()
     class Reported(val path: Int) : LinkEvent()
     class Hops(val hops: List<HopStatus>) : LinkEvent()
@@ -78,6 +92,20 @@ class TsubasaLink(
         private const val BUSY_FOR_NANOS = 2_000_000_000L
         const val REPORT_EVERY_NANOS = PathSet.REPORT_EVERY_NANOS // 250ms
         private const val REPORT_RESERVE_BYTES = 2 + FrameCodec.ACK_LEN + 2 // 41B
+
+        // Two-step post-quantum KEM exchange constants (`link/pq.go`)
+        private const val PQ_FRAME = TsubasaCrypto.HS_PAD_MIN - TsubasaCrypto.OVERHEAD // 100
+        private const val PQ_FRAME_MAX = TsubasaCrypto.HS_PAD_MAX - TsubasaCrypto.OVERHEAD // 252
+        private const val PQ_SYMBOL = PQ_FRAME - FrameCodec.KEM_HDR - 2 // 89
+        private const val PQ_EXTRA = 8
+
+        private fun pqPad(): Int = PQ_FRAME + Random.nextInt(PQ_FRAME_MAX - PQ_FRAME + 1)
+
+        /** Matches Go `relay.pqWait(rtt)`: `clamp(rtt + rtt/4 + 20ms, 60ms, 1000ms)`. */
+        fun pqWaitNanos(rttNanos: Long): Long {
+            val raw = rttNanos + rttNanos / 4L + 20_000_000L
+            return raw.coerceIn(60_000_000L, 1_000_000_000L)
+        }
 
         private fun lossPPMToQ16(ppm: Int): Int {
             if (ppm <= 0) return 0
@@ -167,6 +195,118 @@ class TsubasaLink(
     private var useGot = 0L
     private var useOf = 0L
 
+    private class PQSender(blob: ByteArray, sourceKind: Int, repairKind: Int) {
+        val n: Int = (blob.size + PQ_SYMBOL - 1) / PQ_SYMBOL
+        private val frames: List<ByteArray>
+        private var next = 0
+
+        init {
+            val padded = ByteArray(n * PQ_SYMBOL)
+            System.arraycopy(blob, 0, padded, 0, blob.size)
+            val enc = FECEncoder() // mixed = false, gen = 0
+            val built = ArrayList<ByteArray>(2 * n + PQ_EXTRA)
+            for (i in 0 until n) {
+                val src = padded.copyOfRange(i * PQ_SYMBOL, (i + 1) * PQ_SYMBOL)
+                enc.addSource(src)
+                built.add(FrameCodec.buildKEM(sourceKind, n, i, 0L, src, pqPad()))
+            }
+            val sealed = enc.seal(n + PQ_EXTRA)
+            for (i in sealed.metas.indices) {
+                val m = sealed.metas[i]
+                built.add(FrameCodec.buildKEM(repairKind, n, 0, m.seed, sealed.coded[i], pqPad()))
+            }
+            frames = built
+        }
+
+        fun take(count: Int): List<ByteArray> {
+            val out = ArrayList<ByteArray>(count)
+            for (k in 0 until count) {
+                out.add(frames[next % frames.size])
+                next += 1
+            }
+            return out
+        }
+    }
+
+    private class PQReceiver(
+        private val size: Int,
+        private val sourceKind: Int,
+        private val repairKind: Int
+    ) {
+        val n: Int = (size + PQ_SYMBOL - 1) / PQ_SYMBOL
+        private val dec = FECDecoder(maxGensInit = 1)
+        private val got = HashMap<Int, ByteArray>()
+        private val seen = HashSet<Long>()
+
+        fun add(f: ParsedFrame): Boolean {
+            if (f.kemN != n || got.size == n) return got.size == n
+            val recovered = when (f.kemKind) {
+                sourceKind -> {
+                    if (f.data.size != PQ_SYMBOL || f.kemIdx >= n || got.containsKey(f.kemIdx)) {
+                        return false
+                    }
+                    dec.addSource(0L, f.kemIdx, f.data)
+                }
+                repairKind -> {
+                    if (f.data.size != PQ_SYMBOL + 2) return false
+                    seen.add(f.kemSeed)
+                    dec.addRepair(RepairMeta(0L, n, f.data.size, f.kemSeed, mixed = false), f.data)
+                }
+                else -> emptyList()
+            }
+            for (rec in recovered) {
+                if (rec.idx < n && rec.payload.size == PQ_SYMBOL) {
+                    got[rec.idx] = rec.payload
+                }
+            }
+            return got.size == n
+        }
+
+        fun held(): Int = if (got.size == n) n else minOf(got.size + seen.size, n - 1)
+
+        fun blob(): ByteArray {
+            val b = ByteArray(n * PQ_SYMBOL)
+            for (i in 0 until n) {
+                val sym = got[i] ?: continue
+                System.arraycopy(sym, 0, b, i * PQ_SYMBOL, PQ_SYMBOL)
+            }
+            return b.copyOf(size)
+        }
+    }
+
+    private class PQState {
+        val lock = ReentrantLock()
+        var initiator = false
+        var dk: MLKEM768.DecapsulationKey? = null
+        var key: ByteArray? = null
+        var tryNum = 0
+        var outSender: PQSender? = null
+        var inRecv: PQReceiver? = null
+        val done = AtomicBoolean(false)
+        val confirmed = AtomicBoolean(false)
+        var answered: HashSet<Int>? = null
+        var failed: Throwable? = null
+        @Volatile var lossless = false
+
+        fun flight(): Int {
+            val s = outSender ?: return 0
+            return if (lossless) s.n else 2 * s.n + Random.nextInt(PQ_EXTRA / 2 + 1)
+        }
+
+        fun confirm() {
+            if (confirmed.get()) return
+            lock.withLock {
+                if (done.get()) {
+                    outSender = null
+                    answered = null
+                    confirmed.set(true)
+                }
+            }
+        }
+    }
+
+    private val pq: PQState? = if (session.hasCapability(TsubasaCrypto.CAP_PQ) && !session.isUpgraded) PQState() else null
+
     private val counterLock = ReentrantLock()
     private var peerHARQ = false
     private var nDelivered = 0L
@@ -198,6 +338,137 @@ class TsubasaLink(
     val isDue: Boolean get() = ctl.isDue
     val isAsking: Boolean get() = pathSet.isAsking(timed.get())
     val reportsEveryNanos: Long get() = ctl.reportsEveryNanos
+    val secured: Boolean get() = session.isUpgraded
+    val pqPending: Boolean get() = pq != null && !pq.done.get()
+
+    fun pqErr(): Throwable? {
+        val p = pq ?: return null
+        return p.lock.withLock { p.failed }
+    }
+
+    /** Begins the two-step post-quantum exchange as initiator (`link.PQInitiate`). */
+    fun pqInitiate(): List<ByteArray> {
+        val p = pq ?: return emptyList()
+        val frames = p.lock.withLock {
+            if (p.initiator) {
+                throw IllegalStateException("link: the post-quantum exchange was begun already")
+            }
+            val dk = MLKEM768.generateKey()
+            val ek = dk.encapsulationKey().bytes()
+            p.initiator = true
+            p.dk = dk
+            p.key = ek
+            val sender = PQSender(ek, FrameCodec.KEM_KEY_SOURCE, FrameCodec.KEM_KEY_REPAIR)
+            p.outSender = sender
+            p.inRecv = PQReceiver(MLKEM768.CIPHERTEXT_SIZE, FrameCodec.KEM_CIPHER_SOURCE, FrameCodec.KEM_CIPHER_REPAIR)
+            sender.take(p.flight())
+        }
+        return sealInitialFrames(frames)
+    }
+
+    /** Initiator retry timer tick (`link.PQTick`). */
+    fun pqTick(): List<ByteArray> {
+        val p = pq ?: return emptyList()
+        val frames = p.lock.withLock {
+            if (!p.initiator || p.done.get()) return emptyList()
+            val list = ArrayList<ByteArray>()
+            val held = p.inRecv?.held() ?: 0
+            if (held == 0) {
+                val out = p.outSender
+                if (out != null) {
+                    list.addAll(out.take((out.n + 1) / 2))
+                }
+            }
+            p.tryNum = (p.tryNum + 1) and 0xFF
+            list.add(FrameCodec.buildKEM(FrameCodec.KEM_HAVE, held, p.tryNum, 0L, ByteArray(0), pqPad()))
+            list
+        }
+        return sealInitialFrames(frames)
+    }
+
+    private fun sealInitialFrames(frames: List<ByteArray>): List<ByteArray> =
+        frames.map { session.sealInitial(it) }
+
+    private fun pqHandle(f: ParsedFrame): List<ByteArray> {
+        val p = pq ?: return emptyList()
+        return p.lock.withLock {
+            if (p.failed != null) return emptyList()
+            when (f.kemKind) {
+                FrameCodec.KEM_KEY_SOURCE, FrameCodec.KEM_KEY_REPAIR -> {
+                    if (p.initiator || p.done.get()) return emptyList()
+                    val recv = p.inRecv ?: PQReceiver(
+                        MLKEM768.ENCAPSULATION_KEY_SIZE,
+                        FrameCodec.KEM_KEY_SOURCE,
+                        FrameCodec.KEM_KEY_REPAIR
+                    ).also { p.inRecv = it }
+                    if (!recv.add(f)) return emptyList()
+                    val keyBytes = recv.blob()
+                    val ek = try {
+                        MLKEM768.EncapsulationKey.parse(keyBytes)
+                    } catch (e: Throwable) {
+                        p.failed = e
+                        return emptyList()
+                    }
+                    val (shared, ct) = ek.encapsulate()
+                    try {
+                        session.upgrade(shared, keyBytes + ct)
+                    } catch (e: Throwable) {
+                        p.failed = e
+                        return emptyList()
+                    } finally {
+                        shared.fill(0)
+                    }
+                    val sender = PQSender(ct, FrameCodec.KEM_CIPHER_SOURCE, FrameCodec.KEM_CIPHER_REPAIR)
+                    p.outSender = sender
+                    p.inRecv = null
+                    p.answered = HashSet()
+                    p.done.set(true)
+                    sealInitialFrames(sender.take(p.flight()))
+                }
+                FrameCodec.KEM_HAVE -> {
+                    val sender = p.outSender
+                    val ans = p.answered
+                    if (p.initiator || !p.done.get() || sender == null || ans == null || !ans.add(f.kemIdx)) {
+                        return emptyList()
+                    }
+                    val missing = sender.n - f.kemN
+                    if (missing <= 0) return emptyList()
+                    sealInitialFrames(sender.take(missing + 2))
+                }
+                FrameCodec.KEM_CIPHER_SOURCE, FrameCodec.KEM_CIPHER_REPAIR -> {
+                    val recv = p.inRecv
+                    val dk = p.dk
+                    val keyBytes = p.key
+                    if (!p.initiator || p.done.get() || recv == null || dk == null || keyBytes == null) {
+                        return emptyList()
+                    }
+                    if (!recv.add(f)) return emptyList()
+                    val ct = recv.blob()
+                    val shared = try {
+                        dk.decapsulate(ct)
+                    } catch (e: Throwable) {
+                        p.failed = e
+                        return emptyList()
+                    }
+                    try {
+                        session.upgrade(shared, keyBytes + ct)
+                    } catch (e: Throwable) {
+                        p.failed = e
+                        return emptyList()
+                    } finally {
+                        shared.fill(0)
+                    }
+                    dk.destroy()
+                    p.dk = null
+                    p.outSender = null
+                    p.inRecv = null
+                    p.done.set(true)
+                    listOf(sealWith(pathSet.pick(), FrameCodec.buildNone(1), flags = 0, traffic = false))
+                }
+                else -> emptyList()
+            }
+        }
+    }
 
     fun hasCapability(cap: Long): Boolean = session.hasCapability(cap)
     fun peerAnnounced(cap: Long): Boolean = session.peerAnnounced(cap)
@@ -218,6 +489,7 @@ class TsubasaLink(
     fun handshakeRTTNanos(): Long = hsRttNanos.get()
 
     fun setLossless(waitMostNanos: Long) {
+        pq?.lossless = true
         pathSet.setLossless(waitMostNanos)
     }
 
@@ -317,6 +589,7 @@ class TsubasaLink(
      * the drop window and piggybacking any owed `FieldReport` / declarations.
      */
     fun encodeStream(token: Long, packet: ByteArray, filler: Boolean = false): ByteArray {
+        if (pqPending) throw LinkNotReadyException()
         val p = streamParams()
         val chunks = p.plan(packet.size)
         if (chunks.size != 1 || chunks[0].isFrag) {
@@ -505,7 +778,7 @@ class TsubasaLink(
         var pl = payload
         if (traffic) {
             val bit = 1 shl path
-            if ((ctl.owed.get() and bit) != 0 || ctl.due.get() != 0) {
+            if (((ctl.owed.get() and bit) != 0 || ctl.due.get() != 0) && !pqPending) {
                 val at = if (isTimed) now else System.nanoTime()
                 val room = roomBehind(pl.size)
                 if (room > 0) {
@@ -549,6 +822,7 @@ class TsubasaLink(
      * Emits a standalone `FrameType.NONE` datagram carrying fields due on `path`, or `null` if none.
      */
     fun tellOn(path: Int): ByteArray? {
+        if (pqPending) return null
         val ps = paramsSnap()
         val ov = TsubasaCrypto.OVERHEAD + ps.obfsOverhead
         val room = ps.baseMaxWire - ov - 1 - 2
@@ -648,6 +922,7 @@ class TsubasaLink(
 
     fun encode(app: ByteArray): List<ByteArray> {
         if (app.size > 0xFFFF) throw FrameException("frame: out of bounds")
+        if (pqPending) throw LinkNotReadyException()
         if (pathSet.isWatched) pathSet.noteDataActivity()
         val ps = paramsSnap()
         val chunks = ps.params.plan(app.size)
@@ -788,6 +1063,65 @@ class TsubasaLink(
         val v = ByteArray(2 * n)
         for (i in 0 until n) FrameCodec.putBE16(v, 2 * i, ports[i] and 0xFFFF)
         return ctl.declare(FrameCodec.FIELD_PORTS, v)
+    }
+
+    fun sayAddrs(cidrs: List<String>): Boolean {
+        val v4 = ByteArrayOutputStream()
+        val v6 = ByteArrayOutputStream()
+        for (raw in cidrs) {
+            val s = raw.trim()
+            if (s.isEmpty()) continue
+            val slash = s.indexOf('/')
+            val ipStr = if (slash >= 0) s.substring(0, slash).trim() else s
+            val bitsOpt = if (slash >= 0) s.substring(slash + 1).trim().toIntOrNull() else null
+            val ipBytes = parseNumericIP(ipStr) ?: continue
+            if (ipBytes.size == 4) {
+                val bits = (bitsOpt ?: 32).coerceIn(0, 32)
+                if (v4.size() + 5 <= 250) {
+                    v4.write(ipBytes)
+                    v4.write(bits)
+                }
+            } else if (ipBytes.size == 16) {
+                val bits = (bitsOpt ?: 128).coerceIn(0, 128)
+                if (v6.size() + 17 <= 238) {
+                    v6.write(ipBytes)
+                    v6.write(bits)
+                }
+            }
+        }
+        val c4 = ctl.declare(FrameCodec.FIELD_ADDRS4, v4.toByteArray())
+        val c6 = ctl.declare(FrameCodec.FIELD_ADDRS6, v6.toByteArray())
+        return c4 || c6
+    }
+
+    private fun parseNumericIP(ip: String): ByteArray? {
+        if (ip.isEmpty()) return null
+        if (!ip.contains(':')) {
+            val parts = ip.split('.')
+            if (parts.size != 4) return null
+            val out = ByteArray(4)
+            for (i in 0 until 4) {
+                val n = parts[i].toIntOrNull() ?: return null
+                if (n !in 0..255) return null
+                out[i] = n.toByte()
+            }
+            return out
+        }
+        // Validate strict IPv6 literal characters so InetAddress.getByName never performs DNS.
+        for (ch in ip) {
+            val ok = ch in '0'..'9' || ch in 'a'..'f' || ch in 'A'..'F' || ch == ':' || ch == '.'
+            if (!ok) return null
+        }
+        return try {
+            val addr = InetAddress.getByName(ip)
+            when (addr) {
+                is Inet4Address -> addr.address
+                is Inet6Address -> addr.address
+                else -> null
+            }
+        } catch (_: Exception) {
+            null
+        }
     }
 
     fun sayInPlaceOf(old: TsubasaLink): Boolean {
@@ -936,6 +1270,21 @@ class TsubasaLink(
             null
         }
         val path = opened.header.path
+        if (pq != null) {
+            val isKEM = parsed != null && parsed.type == FrameType.KEM
+            if (isKEM != !opened.header.upgraded) {
+                throw LinkFirstKeysException()
+            }
+            if (isKEM) {
+                val reply = pqHandle(parsed!!)
+                return DecodedPacket(
+                    if (reply.isNotEmpty()) listOf(LinkEvent.Reply(reply)) else emptyList(),
+                    path = path,
+                    newest = false
+                )
+            }
+            pq.confirm()
+        }
         var newest = false
         val now = System.nanoTime()
 
@@ -1049,6 +1398,22 @@ class TsubasaLink(
             val n = minOf(v.size / 2, FrameCodec.MAX_PORTS)
             val ports = IntArray(n) { i -> FrameCodec.readBE16(v, 2 * i) }
             listOf(LinkEvent.Ports(ports))
+        }
+        FrameCodec.FIELD_ADDRS4, FrameCodec.FIELD_ADDRS6 -> {
+            val isSix = tag == FrameCodec.FIELD_ADDRS6
+            val size = if (isSix) 16 else 4
+            val addrs = ArrayList<String>()
+            var off = 0
+            while (off + size + 1 <= v.size) {
+                val raw = v.copyOfRange(off, off + size)
+                val bits = v[off + size].toInt() and 0xFF
+                try {
+                    val host = InetAddress.getByAddress(raw).hostAddress
+                    if (host != null) addrs.add("$host/$bits")
+                } catch (_: Exception) {}
+                off += size + 1
+            }
+            listOf(LinkEvent.Addrs(addrs, isSix))
         }
         FrameCodec.FIELD_PLACE -> listOf(LinkEvent.Place(v.copyOf()))
         else -> emptyList()

@@ -2,6 +2,7 @@
 
 package com.theslugger.tsubasa.crypto
 
+import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.concurrent.locks.ReentrantLock
 import javax.crypto.AEADBadTagException
@@ -21,12 +22,14 @@ sealed class TsubasaCryptoException(message: String) : Exception(message) {
     class WrongSession : TsubasaCryptoException("crypto: wrong session id")
     class MalformedHandshake : TsubasaCryptoException("crypto: malformed handshake")
     class InvalidPSKLength : TsubasaCryptoException("crypto: PSK must be 32 bytes")
+    class NoUpgrade : TsubasaCryptoException("crypto: the session takes no upgrade")
     class UnsupportedVersion(
         val peerMin: Int,
         val peerMax: Int,
         val localMin: Int = TsubasaCrypto.MIN_PROTOCOL_VERSION.toInt() and 0xFF,
         val localMax: Int = TsubasaCrypto.PROTOCOL_VERSION.toInt() and 0xFF,
-        val refusalResponse: ByteArray? = null
+        val refusalResponse: ByteArray? = null,
+        val hybridRefusal: HybridReply? = null
     ) : TsubasaCryptoException(
         "crypto: protocol version mismatch (peer speaks v$peerMin..v$peerMax, local requires v$localMin..v$localMax)"
     )
@@ -48,10 +51,19 @@ object TsubasaCrypto {
     const val CAP_CARRY: Long = 1L shl 5
     const val CAP_HOPS: Long = 1L shl 6
 
+    const val CAPABILITIES: Long = CAP_PQ or CAP_STREAM or CAP_DATAGRAM
+
     internal const val PUB_SIZE = 32
     internal const val NONCE_SIZE = 12
     internal const val TAG_SIZE = 16
     internal const val MAX_SKEW_SECONDS = 120L
+
+    // 1-RTT Hybrid handshake constants (`crypto/hybrid.go`)
+    const val HYBRID_KEM_KEY_SIZE = MLKEM768.ENCAPSULATION_KEY_SIZE   // 1184
+    const val HYBRID_KEM_CIPHER_SIZE = MLKEM768.CIPHERTEXT_SIZE       // 1088
+    const val HYBRID_INIT_MIN = 8 + 16 + TAG_SIZE                     // 40
+    const val HYBRID_REPLY_MIN = 8 + 4 + 16 + TAG_SIZE                // 44
+    const val HYBRID_LABEL = "tsubasa-hybrid-v1|"
 
     internal const val HS_INIT_HEAD = 4 + PUB_SIZE + NONCE_SIZE // 48
     internal const val HS_RESP_HEAD = PUB_SIZE + NONCE_SIZE     // 44
@@ -65,6 +77,7 @@ object TsubasaCrypto {
     private const val FIELD_END: Byte = 0
     private const val FIELD_VERSIONS: Byte = 1
     private const val FIELD_CAPS: Byte = 2
+    internal const val FIELD_PATH: Byte = 3
 
     private val rng = SecureRandom()
     internal val gcmCipherTL = ThreadLocal.withInitial { Cipher.getInstance("AES/GCM/NoPadding") }
@@ -107,6 +120,23 @@ object TsubasaCrypto {
         System.arraycopy(prefix, 0, info, 0, prefix.size)
         System.arraycopy(bind, 0, info, prefix.size, bind.size)
         return SecretKeySpec(hkdfExpandSHA256(psk, info, 32), "AES")
+    }
+
+    fun hybridInitKey(psk: ByteArray, ephC: ByteArray): SecretKeySpec {
+        val prefix = (HYBRID_LABEL + "init|").toByteArray(Charsets.UTF_8)
+        return handshakeKey(psk, concat(prefix, ephC))
+    }
+
+    fun hybridReplyKey(psk: ByteArray, ephC: ByteArray, ephS: ByteArray): SecretKeySpec {
+        val prefix = (HYBRID_LABEL + "reply|").toByteArray(Charsets.UTF_8)
+        return handshakeKey(psk, concat(prefix, concat(ephC, ephS)))
+    }
+
+    internal fun concat(a: ByteArray, b: ByteArray): ByteArray {
+        val out = ByteArray(a.size + b.size)
+        System.arraycopy(a, 0, out, 0, a.size)
+        System.arraycopy(b, 0, out, a.size, b.size)
+        return out
     }
 
     fun randomBytes(count: Int): ByteArray = ByteArray(count).also { rng.nextBytes(it) }
@@ -153,16 +183,22 @@ object TsubasaCrypto {
         }
     }
 
-    internal data class ParsedFields(val versions: ByteArray, val caps: Long, val ok: Boolean)
+    internal data class ParsedFields(
+        val versions: ByteArray,
+        val caps: Long,
+        val pathJoin: PathJoin?,
+        val ok: Boolean
+    )
 
     internal fun parseFields(buf: ByteArray, start: Int, end: Int): ParsedFields {
         var versions = ByteArray(0)
         var caps = 0L
+        var pathJoin: PathJoin? = null
         var idx = start
         while (end - idx >= 2 && buf[idx] != FIELD_END) {
             val t = buf[idx]
             val l = buf[idx + 1].toInt() and 0xFF
-            if (idx + 2 + l > end) return ParsedFields(ByteArray(0), 0L, false)
+            if (idx + 2 + l > end) return ParsedFields(ByteArray(0), 0L, null, false)
             val vStart = idx + 2
             when (t) {
                 FIELD_VERSIONS -> {
@@ -176,16 +212,42 @@ object TsubasaCrypto {
                     }
                     caps = val64
                 }
+                FIELD_PATH -> {
+                    if (l == 5) {
+                        val sid = ((buf[vStart].toLong() and 0xFFL) shl 24) or
+                            ((buf[vStart + 1].toLong() and 0xFFL) shl 16) or
+                            ((buf[vStart + 2].toLong() and 0xFFL) shl 8) or
+                            (buf[vStart + 3].toLong() and 0xFFL)
+                        val p = buf[vStart + 4].toInt() and 0xFF
+                        pathJoin = PathJoin(sid, p)
+                    }
+                }
             }
             idx = vStart + l
         }
-        return ParsedFields(versions, caps, true)
+        return ParsedFields(versions, caps, pathJoin, true)
     }
 
     fun isInit(pkt: ByteArray): Boolean =
         pkt.size >= 4 && pkt[0] == 0.toByte() && pkt[1] == 0.toByte() &&
             pkt[2] == 0.toByte() && pkt[3] == 0.toByte()
 }
+
+data class PathJoin(val sid: Long, val path: Int)
+
+class HybridInit(
+    val x25519: ByteArray, // 32 bytes
+    val kemKey: ByteArray, // 1184 bytes
+    val nonce: ByteArray,  // 12 bytes
+    val sealed: ByteArray
+)
+
+class HybridReply(
+    val x25519: ByteArray,    // 32 bytes
+    val kemCipher: ByteArray, // 1088 bytes
+    val nonce: ByteArray,     // 12 bytes
+    val sealed: ByteArray
+)
 
 data class TsubasaPacketHeader(
     val path: Int,
@@ -273,12 +335,14 @@ class TsubasaSession internal constructor(
     val caps: Long,
     val peerCaps: Long = caps
 ) {
-    private val sendKey: SecretKeySpec
-    private val recvKey: SecretKeySpec
+    private class PhaseKeys(val sendKey: SecretKeySpec, val recvKey: SecretKeySpec)
 
     private val lock = ReentrantLock()
-    private val sendNum = LongArray(TsubasaCrypto.MAX_PATHS)
-    private val windows = arrayOfNulls<ReplayWindow>(TsubasaCrypto.MAX_PATHS)
+    private val phase = arrayOfNulls<PhaseKeys>(2)
+    private val sendNum = Array(2) { LongArray(TsubasaCrypto.MAX_PATHS) }
+    private val windows = Array(2) { arrayOfNulls<ReplayWindow>(TsubasaCrypto.MAX_PATHS) }
+    private var chain: ByteArray? = null
+    private var upgraded: Boolean = false
 
     init {
         val prk = TsubasaCrypto.hkdfExtractSHA256(dh, psk)
@@ -287,47 +351,131 @@ class TsubasaSession internal constructor(
         System.arraycopy(ephS, 0, transcript, ephC.size, ephS.size)
         transcript[ephC.size + ephS.size] = version.toByte()
 
-        val c2sPrefix = "tsubasa key c2s v0|".toByteArray(Charsets.UTF_8)
-        val s2cPrefix = "tsubasa key s2c v0|".toByteArray(Charsets.UTF_8)
-        val c2sInfo = c2sPrefix + transcript
-        val s2cInfo = s2cPrefix + transcript
-
-        val kC2S = SecretKeySpec(TsubasaCrypto.hkdfExpandSHA256(prk, c2sInfo, 32), "AES")
-        val kS2C = SecretKeySpec(TsubasaCrypto.hkdfExpandSHA256(prk, s2cInfo, 32), "AES")
-
-        sendKey = if (isInitiator) kC2S else kS2C
-        recvKey = if (isInitiator) kS2C else kC2S
+        phase[0] = deriveDirectionalKeys(prk, "v0|".toByteArray(Charsets.UTF_8) + transcript, isInitiator)
+        if ((caps and TsubasaCrypto.CAP_PQ) != 0L) {
+            val capsLE = ByteArray(8)
+            for (i in 0 until 8) {
+                capsLE[i] = ((caps ushr (i * 8)) and 0xFFL).toByte()
+            }
+            val chainInfo = "tsubasa chain v1|".toByteArray(Charsets.UTF_8) + transcript + capsLE
+            chain = TsubasaCrypto.hkdfExpandSHA256(prk, chainInfo, 32)
+        }
+        prk.fill(0)
     }
+
+    companion object {
+        private fun deriveDirectionalKeys(prk: ByteArray, context: ByteArray, initiator: Boolean): PhaseKeys {
+            val c2sInfo = "tsubasa key c2s ".toByteArray(Charsets.UTF_8) + context
+            val s2cInfo = "tsubasa key s2c ".toByteArray(Charsets.UTF_8) + context
+            val kC2S = SecretKeySpec(TsubasaCrypto.hkdfExpandSHA256(prk, c2sInfo, 32), "AES")
+            val kS2C = SecretKeySpec(TsubasaCrypto.hkdfExpandSHA256(prk, s2cInfo, 32), "AES")
+            return if (initiator) PhaseKeys(kC2S, kS2C) else PhaseKeys(kS2C, kC2S)
+        }
+
+        internal fun hybridSession(
+            psk: ByteArray,
+            dh: ByteArray,
+            ephC: ByteArray,
+            ephS: ByteArray,
+            sid: Long,
+            initiator: Boolean,
+            version: Int,
+            mine: Long,
+            peer: Long,
+            shared: ByteArray,
+            kemKey: ByteArray,
+            kemCipher: ByteArray
+        ): TsubasaSession {
+            val effMine = mine or TsubasaCrypto.CAP_PQ
+            val effPeer = peer or TsubasaCrypto.CAP_PQ
+            val s = TsubasaSession(
+                psk = psk,
+                dh = dh,
+                ephC = ephC,
+                ephS = ephS,
+                id = sid,
+                isInitiator = initiator,
+                version = version,
+                caps = effMine and effPeer,
+                peerCaps = effPeer
+            )
+            val transcript = TsubasaCrypto.concat(
+                TsubasaCrypto.HYBRID_LABEL.toByteArray(Charsets.UTF_8),
+                TsubasaCrypto.concat(kemKey, kemCipher)
+            )
+            s.upgrade(shared, transcript)
+            s.dropInitialKeys()
+            return s
+        }
+    }
+
+    val isUpgraded: Boolean get() = lock.withLock { upgraded }
 
     fun hasCapability(cap: Long): Boolean = (caps and cap) == cap
 
     fun peerAnnounced(cap: Long): Boolean = (peerCaps and cap) != 0L
 
     /**
-     * Counts the peer's packets admitted across all paths, and how many numbers the peer
-     * had used up to the highest admitted packet on each path (`crypto.Session.Arrived`).
+     * Counts the peer's packets admitted across all paths and both key phases,
+     * and how many numbers the peer had used up to the highest admitted packet on each.
      */
     fun arrived(): Pair<Long, Long> = lock.withLock {
         var got = 0L
         var of = 0L
-        for (w in windows) {
-            if (w != null && w.isInit) {
-                got += w.got
-                of += (w.lastCounter + 1L)
+        for (ph in 0 until 2) {
+            for (w in windows[ph]) {
+                if (w != null && w.isInit) {
+                    got += w.got
+                    of += (w.lastCounter + 1L)
+                }
             }
         }
         got to of
     }
 
-    fun seal(path: Int = 0, plaintext: ByteArray): ByteArray {
+    /**
+     * Upgrades the session to phase-1 post-quantum keys derived from the chain key and `shared`,
+     * bound to `SHA-256(transcript)`. Succeeds at most once; throws [TsubasaCryptoException.NoUpgrade] otherwise.
+     */
+    fun upgrade(shared: ByteArray, transcript: ByteArray) {
+        lock.withLock {
+            val ch = chain ?: throw TsubasaCryptoException.NoUpgrade()
+            val prk2 = TsubasaCrypto.hkdfExtractSHA256(shared, ch)
+            val h = MessageDigest.getInstance("SHA-256").digest(transcript)
+            val k = deriveDirectionalKeys(prk2, "pq v1|".toByteArray(Charsets.UTF_8) + h, isInitiator)
+            prk2.fill(0)
+            ch.fill(0)
+            phase[1] = k
+            upgraded = true
+            chain = null
+        }
+    }
+
+    internal fun dropInitialKeys() {
+        lock.withLock {
+            phase[0] = null
+        }
+    }
+
+    fun seal(path: Int = 0, plaintext: ByteArray): ByteArray = sealInternal(path, initial = false, plaintext)
+
+    /** Seals under phase-0 (handshake) keys on path 0, even after upgrade (for two-step KEM exchange). */
+    fun sealInitial(plaintext: ByteArray): ByteArray = sealInternal(path = 0, initial = true, plaintext)
+
+    private fun sealInternal(path: Int, initial: Boolean, plaintext: ByteArray): ByteArray {
         require(path in 0 until TsubasaCrypto.MAX_PATHS) { "crypto: path out of range" }
-        val num = lock.withLock {
-            val n = sendNum[path]
-            sendNum[path] = n + 1L
-            n
+        val ph: Int
+        val k: PhaseKeys
+        val num: Long
+        lock.withLock {
+            ph = if (upgraded && !initial) 1 else 0
+            k = phase[ph] ?: throw IllegalStateException("crypto: the session has no keys of that phase")
+            num = sendNum[ph][path]
+            sendNum[ph][path] = num + 1L
         }
         require(num <= TsubasaCrypto.NUMBER_MASK) { "crypto: packet numbers exhausted" }
-        val ctr = (path.toLong() shl TsubasaCrypto.PATH_SHIFT) or num
+        val ctr = (if (ph == 1) TsubasaCrypto.PHASE_BIT else 0L) or
+            (path.toLong() shl TsubasaCrypto.PATH_SHIFT) or num
 
         val header = ByteArray(12)
         header[0] = (id ushr 24).toByte()
@@ -342,7 +490,7 @@ class TsubasaSession internal constructor(
         System.arraycopy(header, 4, nonce, 4, 8)
 
         val cipher = TsubasaCrypto.gcmCipherTL.get()
-        cipher.init(Cipher.ENCRYPT_MODE, sendKey, GCMParameterSpec(128, nonce))
+        cipher.init(Cipher.ENCRYPT_MODE, k.sendKey, GCMParameterSpec(128, nonce))
         cipher.updateAAD(header)
         val ctAndTag = cipher.doFinal(plaintext)
 
@@ -370,7 +518,9 @@ class TsubasaSession internal constructor(
             ctr = (ctr shl 8) or (wire[offset + 4 + i].toLong() and 0xFFL)
         }
         val pk = TsubasaPacketHeader.parse(ctr)
-        if (pk.upgraded || pk.path >= TsubasaCrypto.MAX_PATHS) {
+        val ph = if (pk.upgraded) 1 else 0
+        val k = lock.withLock { phase[ph] }
+        if (k == null || pk.path >= TsubasaCrypto.MAX_PATHS) {
             throw TsubasaCryptoException.AuthFailed()
         }
 
@@ -379,7 +529,7 @@ class TsubasaSession internal constructor(
 
         val pt = try {
             val cipher = TsubasaCrypto.gcmCipherTL.get()
-            cipher.init(Cipher.DECRYPT_MODE, recvKey, GCMParameterSpec(128, nonce))
+            cipher.init(Cipher.DECRYPT_MODE, k.recvKey, GCMParameterSpec(128, nonce))
             cipher.updateAAD(wire, offset, 12)
             cipher.doFinal(wire, offset + 12, length - 12)
         } catch (_: AEADBadTagException) {
@@ -389,7 +539,7 @@ class TsubasaSession internal constructor(
         }
 
         val verdict = lock.withLock {
-            val w = windows[pk.path] ?: ReplayWindow().also { windows[pk.path] = it }
+            val w = windows[ph][pk.path] ?: ReplayWindow().also { windows[ph][pk.path] = it }
             w.admit(pk.number)
         }
         return when (verdict) {
@@ -403,7 +553,7 @@ class TsubasaSession internal constructor(
 /** 1-RTT X25519 + PSK Handshake Initiator (Client). */
 class TsubasaInitiator(
     private val psk: ByteArray,
-    private val caps: Long = TsubasaCrypto.CAP_STREAM or TsubasaCrypto.CAP_DATAGRAM,
+    private val caps: Long = TsubasaCrypto.CAPABILITIES,
     private val minVer: Byte = TsubasaCrypto.MIN_PROTOCOL_VERSION,
     private val maxVer: Byte = TsubasaCrypto.PROTOCOL_VERSION
 ) {
@@ -450,9 +600,7 @@ class TsubasaInitiator(
         val ephS = resp.copyOfRange(0, TsubasaCrypto.PUB_SIZE)
         val nonce = resp.copyOfRange(TsubasaCrypto.PUB_SIZE, TsubasaCrypto.HS_RESP_HEAD)
 
-        val bind = ByteArray(pubKey.size + ephS.size)
-        System.arraycopy(pubKey, 0, bind, 0, pubKey.size)
-        System.arraycopy(ephS, 0, bind, pubKey.size, ephS.size)
+        val bind = TsubasaCrypto.concat(pubKey, ephS)
         val key = TsubasaCrypto.handshakeKey(psk, bind)
 
         val pt = try {
@@ -511,10 +659,149 @@ class TsubasaInitiator(
     }
 }
 
-/** 1-RTT X25519 + PSK Handshake Responder (Server / Test Peer, matching Go `crypto.Responder`). */
+/** 1-RTT Hybrid (X25519 + ML-KEM-768 + PSK) Initiator matching Go `crypto.HybridInitiator`. */
+class HybridInitiator(
+    private val psk: ByteArray,
+    private val caps: Long = TsubasaCrypto.CAPABILITIES,
+    private val minVer: Byte = TsubasaCrypto.MIN_PROTOCOL_VERSION,
+    private val maxVer: Byte = TsubasaCrypto.PROTOCOL_VERSION,
+    private val pathJoin: PathJoin? = null
+) {
+    private val privKey: ByteArray
+    val pubKey: ByteArray
+    private val dk: MLKEM768.DecapsulationKey
+    val ekBytes: ByteArray
+
+    init {
+        if (psk.size != TsubasaCrypto.PSK_SIZE) {
+            throw TsubasaCryptoException.InvalidPSKLength()
+        }
+        privKey = X25519.generatePrivateKey()
+        pubKey = X25519.publicFromPrivate(privKey)
+        dk = MLKEM768.generateKey()
+        ekBytes = dk.encapsulationKey().bytes()
+    }
+
+    fun init(sealedLen: Int, nowUnix: Long = System.currentTimeMillis() / 1000L): HybridInit {
+        if (sealedLen < TsubasaCrypto.HYBRID_INIT_MIN) {
+            throw TsubasaCryptoException.MalformedHandshake()
+        }
+        val key = TsubasaCrypto.hybridInitKey(psk, pubKey)
+        val nonce = TsubasaCrypto.randomBytes(TsubasaCrypto.NONCE_SIZE)
+        val pt = ByteArray(sealedLen - TsubasaCrypto.TAG_SIZE)
+        for (i in 0 until 8) {
+            pt[i] = (nowUnix ushr ((7 - i) * 8)).toByte()
+        }
+        TsubasaCrypto.putFields(pt, 8, byteArrayOf(minVer, maxVer), caps)
+        if (pathJoin != null) {
+            val at = 8 + 4 + 10 // 22
+            if (pt.size < at + 7) throw TsubasaCryptoException.MalformedHandshake()
+            pt[at] = TsubasaCrypto.FIELD_PATH
+            pt[at + 1] = 5
+            pt[at + 2] = (pathJoin.sid ushr 24).toByte()
+            pt[at + 3] = (pathJoin.sid ushr 16).toByte()
+            pt[at + 4] = (pathJoin.sid ushr 8).toByte()
+            pt[at + 5] = pathJoin.sid.toByte()
+            pt[at + 6] = (pathJoin.path and 0xFF).toByte()
+        }
+        val aad = TsubasaCrypto.concat(pubKey, ekBytes)
+        val cipher = TsubasaCrypto.gcmCipherTL.get()
+        cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(128, nonce))
+        cipher.updateAAD(aad)
+        val sealed = cipher.doFinal(pt)
+        return HybridInit(
+            x25519 = pubKey.copyOf(),
+            kemKey = ekBytes.copyOf(),
+            nonce = nonce,
+            sealed = sealed
+        )
+    }
+
+    fun finish(reply: HybridReply, nowUnix: Long = System.currentTimeMillis() / 1000L): TsubasaSession {
+        if (reply.x25519.size != TsubasaCrypto.PUB_SIZE ||
+            reply.kemCipher.size != TsubasaCrypto.HYBRID_KEM_CIPHER_SIZE ||
+            reply.nonce.size != TsubasaCrypto.NONCE_SIZE ||
+            reply.sealed.size < TsubasaCrypto.HYBRID_REPLY_MIN
+        ) {
+            throw TsubasaCryptoException.ShortPacket()
+        }
+        val key = TsubasaCrypto.hybridReplyKey(psk, pubKey, reply.x25519)
+        val aad = TsubasaCrypto.concat(reply.x25519, reply.kemCipher)
+        val pt = try {
+            val cipher = TsubasaCrypto.gcmCipherTL.get()
+            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, reply.nonce))
+            cipher.updateAAD(aad)
+            cipher.doFinal(reply.sealed)
+        } catch (_: Exception) {
+            throw TsubasaCryptoException.AuthFailed()
+        }
+        if (pt.size < 12) throw TsubasaCryptoException.MalformedHandshake()
+        var ts = 0L
+        for (i in 0 until 8) {
+            ts = (ts shl 8) or (pt[i].toLong() and 0xFFL)
+        }
+        if (ts < 0 || ts < nowUnix - TsubasaCrypto.MAX_SKEW_SECONDS || ts > nowUnix + TsubasaCrypto.MAX_SKEW_SECONDS) {
+            throw TsubasaCryptoException.StaleTimestamp()
+        }
+        val sid = ((pt[8].toLong() and 0xFFL) shl 24) or
+            ((pt[9].toLong() and 0xFFL) shl 16) or
+            ((pt[10].toLong() and 0xFFL) shl 8) or
+            (pt[11].toLong() and 0xFFL)
+        val parsed = TsubasaCrypto.parseFields(pt, 12, pt.size)
+        if (!parsed.ok) throw TsubasaCryptoException.MalformedHandshake()
+        if (sid == 0L) {
+            if (parsed.versions.size == 2) {
+                throw TsubasaCryptoException.UnsupportedVersion(
+                    peerMin = parsed.versions[0].toInt() and 0xFF,
+                    peerMax = parsed.versions[1].toInt() and 0xFF,
+                    localMin = minVer.toInt() and 0xFF,
+                    localMax = maxVer.toInt() and 0xFF
+                )
+            }
+            throw TsubasaCryptoException.MalformedHandshake()
+        }
+        if (parsed.versions.size != 1) throw TsubasaCryptoException.MalformedHandshake()
+        val negotiated = parsed.versions[0].toInt() and 0xFF
+        if (negotiated < (minVer.toInt() and 0xFF) || negotiated > (maxVer.toInt() and 0xFF)) {
+            throw TsubasaCryptoException.MalformedHandshake()
+        }
+        val dh = X25519.sharedSecret(privKey, reply.x25519)
+        val shared = try {
+            dk.decapsulate(reply.kemCipher)
+        } catch (_: Exception) {
+            throw TsubasaCryptoException.AuthFailed()
+        }
+        return try {
+            TsubasaSession.hybridSession(
+                psk = psk,
+                dh = dh,
+                ephC = pubKey,
+                ephS = reply.x25519,
+                sid = sid,
+                initiator = true,
+                version = negotiated,
+                mine = caps,
+                peer = parsed.caps,
+                shared = shared,
+                kemKey = ekBytes,
+                kemCipher = reply.kemCipher
+            )
+        } finally {
+            dh.fill(0)
+            shared.fill(0)
+        }
+    }
+
+    fun destroy() {
+        privKey.fill(0)
+        dk.destroy()
+    }
+}
+
+/** 1-RTT X25519 + PSK (+ Hybrid ML-KEM-768) Handshake Responder (Server / Test Peer). */
 class TsubasaResponder(
     private val psk: ByteArray,
-    private val caps: Long = TsubasaCrypto.CAP_STREAM or TsubasaCrypto.CAP_DATAGRAM,
+    private val caps: Long = TsubasaCrypto.CAPABILITIES,
     private val minVer: Int = TsubasaCrypto.MIN_PROTOCOL_VERSION.toInt() and 0xFF,
     private val maxVer: Int = TsubasaCrypto.PROTOCOL_VERSION.toInt() and 0xFF
 ) {
@@ -528,6 +815,7 @@ class TsubasaResponder(
     }
 
     data class AcceptResult(val response: ByteArray, val session: TsubasaSession)
+    data class AcceptHybridResult(val reply: HybridReply, val session: TsubasaSession, val pathJoin: PathJoin?)
 
     fun accept(pkt: ByteArray, nowUnix: Long = System.currentTimeMillis() / 1000L): AcceptResult {
         if (pkt.size < TsubasaCrypto.HS_INIT_MIN) throw TsubasaCryptoException.ShortPacket()
@@ -546,29 +834,9 @@ class TsubasaResponder(
             throw TsubasaCryptoException.AuthFailed()
         }
 
-        if (pt.size < 8) throw TsubasaCryptoException.MalformedHandshake()
-        var ts = 0L
-        for (i in 0 until 8) {
-            ts = (ts shl 8) or (pt[i].toLong() and 0xFFL)
-        }
-        if (ts < 0 || ts < nowUnix - TsubasaCrypto.MAX_SKEW_SECONDS || ts > nowUnix + TsubasaCrypto.MAX_SKEW_SECONDS) {
-            throw TsubasaCryptoException.StaleTimestamp()
-        }
-        val parsed = TsubasaCrypto.parseFields(pt, 8, pt.size)
-        if (!parsed.ok || parsed.versions.size != 2) throw TsubasaCryptoException.MalformedHandshake()
+        val parsed = vetInit(ephC, pt, nowUnix)
         val peerMin = parsed.versions[0].toInt() and 0xFF
         val peerMax = parsed.versions[1].toInt() and 0xFF
-        if (peerMin > peerMax) throw TsubasaCryptoException.MalformedHandshake()
-
-        val ephHex = ephC.joinToString("") { "%02x".format(it.toInt() and 0xFF) }
-        lock.withLock {
-            val it = seen.entries.iterator()
-            while (it.hasNext()) {
-                if (nowUnix - it.next().value > 2 * TsubasaCrypto.MAX_SKEW_SECONDS) it.remove()
-            }
-            if (seen.containsKey(ephHex)) throw TsubasaCryptoException.ReplayDuplicate()
-            seen[ephHex] = nowUnix
-        }
 
         val version = minOf(peerMax, maxVer)
         if (version < peerMin || version < minVer) {
@@ -604,6 +872,109 @@ class TsubasaResponder(
         return AcceptResult(resp, session)
     }
 
+    fun acceptHybrid(
+        init: HybridInit,
+        replyLen: Int,
+        nowUnix: Long = System.currentTimeMillis() / 1000L
+    ): AcceptHybridResult {
+        if (init.x25519.size != TsubasaCrypto.PUB_SIZE ||
+            init.kemKey.size != TsubasaCrypto.HYBRID_KEM_KEY_SIZE ||
+            init.nonce.size != TsubasaCrypto.NONCE_SIZE ||
+            init.sealed.size < TsubasaCrypto.HYBRID_INIT_MIN
+        ) {
+            throw TsubasaCryptoException.ShortPacket()
+        }
+        if (replyLen < TsubasaCrypto.HYBRID_REPLY_MIN) {
+            throw TsubasaCryptoException.MalformedHandshake()
+        }
+        val key = TsubasaCrypto.hybridInitKey(psk, init.x25519)
+        val aad = TsubasaCrypto.concat(init.x25519, init.kemKey)
+        val pt = try {
+            val cipher = TsubasaCrypto.gcmCipherTL.get()
+            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, init.nonce))
+            cipher.updateAAD(aad)
+            cipher.doFinal(init.sealed)
+        } catch (_: Exception) {
+            throw TsubasaCryptoException.AuthFailed()
+        }
+
+        val parsed = vetInit(init.x25519, pt, nowUnix)
+        val peerMin = parsed.versions[0].toInt() and 0xFF
+        val peerMax = parsed.versions[1].toInt() and 0xFF
+        val version = minOf(peerMax, maxVer)
+        if (version < peerMin || version < minVer) {
+            val noneEph = TsubasaCrypto.randomBytes(TsubasaCrypto.PUB_SIZE)
+            val noneCT = TsubasaCrypto.randomBytes(TsubasaCrypto.HYBRID_KEM_CIPHER_SIZE)
+            val refusal = buildHybridReply(
+                init.x25519, noneEph, noneCT, nowUnix, 0L,
+                byteArrayOf(minVer.toByte(), maxVer.toByte()), replyLen
+            )
+            throw TsubasaCryptoException.UnsupportedVersion(
+                peerMin = peerMin,
+                peerMax = peerMax,
+                localMin = minVer,
+                localMax = maxVer,
+                hybridRefusal = refusal
+            )
+        }
+
+        val ek = try {
+            MLKEM768.EncapsulationKey.parse(init.kemKey)
+        } catch (_: Exception) {
+            throw TsubasaCryptoException.MalformedHandshake()
+        }
+        val privS = X25519.generatePrivateKey()
+        val ephS = X25519.publicFromPrivate(privS)
+        val dh = X25519.sharedSecret(privS, init.x25519)
+        val (shared, ct) = ek.encapsulate()
+        val sid = TsubasaCrypto.randSessionID()
+        val sess = TsubasaSession.hybridSession(
+            psk = psk,
+            dh = dh,
+            ephC = init.x25519,
+            ephS = ephS,
+            sid = sid,
+            initiator = false,
+            version = version,
+            mine = caps,
+            peer = parsed.caps,
+            shared = shared,
+            kemKey = init.kemKey,
+            kemCipher = ct
+        )
+        dh.fill(0)
+        shared.fill(0)
+        val reply = buildHybridReply(init.x25519, ephS, ct, nowUnix, sid, byteArrayOf(version.toByte()), replyLen)
+        return AcceptHybridResult(reply, sess, parsed.pathJoin)
+    }
+
+    private fun vetInit(ephC: ByteArray, pt: ByteArray, nowUnix: Long): TsubasaCrypto.ParsedFields {
+        if (pt.size < 8) throw TsubasaCryptoException.MalformedHandshake()
+        var ts = 0L
+        for (i in 0 until 8) {
+            ts = (ts shl 8) or (pt[i].toLong() and 0xFFL)
+        }
+        if (ts < 0 || ts < nowUnix - TsubasaCrypto.MAX_SKEW_SECONDS || ts > nowUnix + TsubasaCrypto.MAX_SKEW_SECONDS) {
+            throw TsubasaCryptoException.StaleTimestamp()
+        }
+        val parsed = TsubasaCrypto.parseFields(pt, 8, pt.size)
+        if (!parsed.ok || parsed.versions.size != 2) throw TsubasaCryptoException.MalformedHandshake()
+        val peerMin = parsed.versions[0].toInt() and 0xFF
+        val peerMax = parsed.versions[1].toInt() and 0xFF
+        if (peerMin > peerMax) throw TsubasaCryptoException.MalformedHandshake()
+
+        val ephHex = ephC.joinToString("") { "%02x".format(it.toInt() and 0xFF) }
+        lock.withLock {
+            val it = seen.entries.iterator()
+            while (it.hasNext()) {
+                if (nowUnix - it.next().value > 2 * TsubasaCrypto.MAX_SKEW_SECONDS) it.remove()
+            }
+            if (seen.containsKey(ephHex)) throw TsubasaCryptoException.ReplayDuplicate()
+            seen[ephHex] = nowUnix
+        }
+        return parsed
+    }
+
     private fun buildResponse(
         ephC: ByteArray,
         ephS: ByteArray,
@@ -623,9 +994,7 @@ class TsubasaResponder(
         respPt[11] = sid.toByte()
         TsubasaCrypto.putFields(respPt, 12, versions, caps)
 
-        val bind = ByteArray(ephC.size + ephS.size)
-        System.arraycopy(ephC, 0, bind, 0, ephC.size)
-        System.arraycopy(ephS, 0, bind, ephC.size, ephS.size)
+        val bind = TsubasaCrypto.concat(ephC, ephS)
         val respKey = TsubasaCrypto.handshakeKey(psk, bind)
 
         val cipher = TsubasaCrypto.gcmCipherTL.get()
@@ -638,5 +1007,34 @@ class TsubasaResponder(
         System.arraycopy(respNonce, 0, resp, TsubasaCrypto.PUB_SIZE, TsubasaCrypto.NONCE_SIZE)
         System.arraycopy(ctAndTag, 0, resp, TsubasaCrypto.HS_RESP_HEAD, ctAndTag.size)
         return resp
+    }
+
+    private fun buildHybridReply(
+        ephC: ByteArray,
+        ephS: ByteArray,
+        ct: ByteArray,
+        nowUnix: Long,
+        sid: Long,
+        versions: ByteArray,
+        replyLen: Int
+    ): HybridReply {
+        val nonce = TsubasaCrypto.randomBytes(TsubasaCrypto.NONCE_SIZE)
+        val pt = ByteArray(replyLen - TsubasaCrypto.TAG_SIZE)
+        for (i in 0 until 8) {
+            pt[i] = (nowUnix ushr ((7 - i) * 8)).toByte()
+        }
+        pt[8] = (sid ushr 24).toByte()
+        pt[9] = (sid ushr 16).toByte()
+        pt[10] = (sid ushr 8).toByte()
+        pt[11] = sid.toByte()
+        TsubasaCrypto.putFields(pt, 12, versions, caps)
+
+        val key = TsubasaCrypto.hybridReplyKey(psk, ephC, ephS)
+        val aad = TsubasaCrypto.concat(ephS, ct)
+        val cipher = TsubasaCrypto.gcmCipherTL.get()
+        cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(128, nonce))
+        cipher.updateAAD(aad)
+        val sealed = cipher.doFinal(pt)
+        return HybridReply(ephS, ct, nonce, sealed)
     }
 }

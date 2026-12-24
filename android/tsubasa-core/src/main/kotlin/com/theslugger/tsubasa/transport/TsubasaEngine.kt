@@ -12,6 +12,8 @@ import com.theslugger.tsubasa.link.PathEstimator
 import com.theslugger.tsubasa.link.ReorderBuffer
 import com.theslugger.tsubasa.link.SizeWindowCalibrator
 import com.theslugger.tsubasa.link.TsubasaLink
+import com.theslugger.tsubasa.mimic.MimicDataShaper
+import com.theslugger.tsubasa.mimic.WireShaper
 import com.theslugger.tsubasa.obfs.ObfsMode
 import com.theslugger.tsubasa.obfs.Obfuscator
 import com.theslugger.tsubasa.routing.SplitRules
@@ -54,7 +56,7 @@ class TsubasaEngine(
     private val tcpProtector: ((Socket) -> Boolean)? = null
 ) {
     companion object {
-        const val ENGINE_VERSION = "3.1.0-kotlin"
+        const val ENGINE_VERSION = "3.2.0-kotlin"
         private const val IDLE_QUIET_SECONDS = 5.5
         private const val STREAM_IDLE_SECONDS = 120.0
         private const val STREAM_KEEPALIVE_SECONDS = 20.0
@@ -95,7 +97,7 @@ class TsubasaEngine(
     private var config: TunnelConfig? = null
     private var endpoint: ServerEndpoint? = null
     private var psk: ByteArray? = null
-    private var obfuscator: Obfuscator? = null
+    private var shaper: WireShaper? = null
     private var hopRange: IntRange? = null
     private var hopIntervalSec = 120.0
     private var keepaliveSec = 15.0
@@ -163,7 +165,20 @@ class TsubasaEngine(
         val hi = ConfigParsers.parseDurationSeconds(cfg.portHopInterval, 120.0)
         val rawKa = ConfigParsers.parseDurationSeconds(cfg.keepalive, 15.0)
         val ka = if (rawKa > 0.0) maxOf(25.0, rawKa) else 0.0
-        val obf = if (cfg.obfsEnabled) Obfuscator(key, ObfsMode.fromWireName(cfg.obfsPrefix)) else null
+        val lookMode = cfg.look.trim().lowercase()
+        val effectiveLookName = cfg.lookName.trim().ifEmpty { cfg.tcpSNI.trim() }
+        if (lookMode.isNotEmpty() && lookMode != "quic" && lookMode != "tls") {
+            throw TsubasaEngineException("不支持的拟态模式: $lookMode")
+        }
+        if (lookMode.isNotEmpty() && effectiveLookName.isEmpty()) {
+            throw TsubasaEngineException("启用浏览器拟态 (-look $lookMode) 需要配置伪装域名 (SNI / look_name)")
+        }
+        val wireShaper: WireShaper? = when {
+            lookMode == "quic" -> MimicDataShaper(key, client = true)
+            lookMode == "tls" -> null
+            cfg.obfsEnabled -> Obfuscator(key, ObfsMode.fromWireName(cfg.obfsPrefix))
+            else -> null
+        }
 
         val sched = Executors.newScheduledThreadPool(2) { r ->
             Thread(r, "yamabiko-timer").apply { isDaemon = true }
@@ -175,7 +190,7 @@ class TsubasaEngine(
             config = cfg
             endpoint = ep
             psk = key
-            obfuscator = obf
+            shaper = wireShaper
             hopRange = hr
             hopIntervalSec = hi
             keepaliveSec = ka
@@ -206,16 +221,31 @@ class TsubasaEngine(
             streamAnswers = 0L
         }
 
-        val mode = cfg.transport.lowercase()
-        logger.log("--- connecting ${cfg.server} (transport=$mode obfs=${cfg.obfsPrefix} hop=${cfg.portHop} paths=${cfg.paths} mtu=${cfg.tunMTU} engine=$ENGINE_VERSION wire=v2) ---")
+        val rawMode = cfg.transport.lowercase()
+        val mode = when (rawMode) {
+            "faketcp" -> {
+                logger.log("notice: non-root Android VpnService lacks CAP_NET_RAW for Fake-TCP -> falling back to TCP/TLS${if (lookMode.isNotEmpty()) " (-look tls)" else ""}")
+                "tcp"
+            }
+            "faketcp-auto" -> {
+                logger.log("notice: non-root Android VpnService lacks CAP_NET_RAW for Fake-TCP -> falling back to auto (UDP + TCP/TLS)")
+                "auto"
+            }
+            else -> rawMode
+        }
+        if (lookMode == "tls" && mode == "udp") {
+            throw TsubasaEngineException("look=tls 仅适用于 TCP 流传输；UDP 请使用 look=quic")
+        }
+        val disguiseDesc = if (lookMode.isNotEmpty()) "look=$lookMode($effectiveLookName)" else "obfs=${if (cfg.obfsEnabled) cfg.obfsPrefix else "off"}"
+        logger.log("--- connecting ${cfg.server} (transport=$mode $disguiseDesc pq=${cfg.pqEnabled} hop=${cfg.portHop} paths=${cfg.paths} mtu=${cfg.tunMTU} engine=$ENGINE_VERSION wire=v2) ---")
 
         try {
-            when (mode) {
-                "tcp" -> establishStream(ep, key, cfg, sched)
-                "udp" -> establishUDP(ep, key, cfg, obf, hr, hi, 6.0, sched)
+            when {
+                mode == "tcp" || lookMode == "tls" -> establishStream(ep, key, cfg, sched)
+                mode == "udp" -> establishUDP(ep, key, cfg, wireShaper, hr, hi, 6.0, sched)
                 else -> {
                     try {
-                        establishUDP(ep, key, cfg, obf, hr, hi, 6.0, sched)
+                        establishUDP(ep, key, cfg, wireShaper, hr, hi, 6.0, sched)
                     } catch (e: Exception) {
                         if (isStopped()) throw e
                         findUnsupportedVersion(e)?.let { u ->
@@ -285,6 +315,13 @@ class TsubasaEngine(
             if (!running || stopping || transport !is ActiveTransport.Udp) return@withLock false
             val lk = link ?: return@withLock false
             lk.hasCapability(TsubasaCrypto.CAP_STREAM)
+        }
+
+    /** Reports whether the active session is encrypted under post-quantum ML-KEM-768 phase-1 keys. */
+    val pqSecured: Boolean
+        get() = stateLock.withLock {
+            if (!running || stopping) return@withLock false
+            link?.secured == true
         }
 
     internal fun hasActiveStreamConn(): Boolean {
@@ -640,6 +677,7 @@ class TsubasaEngine(
             running = true,
             active = snap.active,
             transport = snap.transport,
+            pqSecured = lk.secured,
             uptimeSeconds = snap.uptimeSeconds,
             engineVersion = ENGINE_VERSION,
             stats = stats,
@@ -657,7 +695,7 @@ class TsubasaEngine(
         ep: ServerEndpoint,
         key: ByteArray,
         cfg: TunnelConfig,
-        obf: Obfuscator?,
+        wireShaper: WireShaper?,
         hr: IntRange?,
         hi: Double,
         timeoutSec: Double,
@@ -665,11 +703,21 @@ class TsubasaEngine(
         cancelCheck: (() -> Boolean)? = null
     ) {
         val effectiveCancel: () -> Boolean = cancelCheck ?: { isStopped() }
+        val (savedWin, savedMaxWire, prevLink) = stateLock.withLock {
+            val win = if (haveCalib) calibWin else DropWindow()
+            val mw = if (haveCalib) calibMaxWire else cfg.maxWire
+            Triple(win, mw, link)
+        }
+        val effectiveLookName = cfg.lookName.trim().ifEmpty { cfg.tcpSNI.trim() }
+
         val res = UDPMultiPath.dialAndHandshake(
             endpoint = ep,
             psk = key,
             paths = cfg.paths,
-            obfuscator = obf,
+            shaper = wireShaper,
+            look = cfg.look,
+            lookName = effectiveLookName,
+            pqEnabled = cfg.pqEnabled,
             hopRange = hr,
             hopIntervalSeconds = hi,
             timeoutSeconds = timeoutSec,
@@ -677,28 +725,33 @@ class TsubasaEngine(
             protector = udpProtector,
             scheduler = sched,
             logger = logger,
+            makeLink = { sess, rttNanos ->
+                TsubasaLink(sess, savedWin, savedMaxWire, SizingPolicy.AUTO).apply {
+                    setHandshakeRTT(rttNanos)
+                    if (wireShaper != null) enableObfs(wireShaper.overhead)
+                }
+            },
             onDatagram = { wire -> handleInboundDatagram(wire, isStream = false) }
         )
 
-        val (savedWin, savedMaxWire, prevLink) = stateLock.withLock {
-            val win = if (haveCalib) calibWin else DropWindow()
-            val mw = if (haveCalib) calibMaxWire else cfg.maxWire
-            Triple(win, mw, link)
-        }
-        val lk = TsubasaLink(res.session, savedWin, savedMaxWire, SizingPolicy.AUTO)
-        lk.setHandshakeRTT(res.rttNanos)
+        val lk = res.link
         if (cfg.fecEnabled) {
             lk.enableFEC(cfg.fecGen, cfg.fecMin)
             if (cfg.fecHARQ) lk.enableHARQ(HARQConfig())
             if (prevLink != null) lk.inheritFEC(prevLink)
         }
-        if (obf != null) lk.enableObfs(Obfuscator.OVERHEAD)
         if (res.wire.pathCount > 1) lk.openPaths(res.wire.pathCount)
         // Contract #1 & #3: declare FieldEvery(250ms) and wire non-STREAM FieldReport wakeup.
         lk.wantReports(TsubasaLink.REPORT_EVERY_NANOS)
         lk.onReport { wakeStreamConn() }
         if (prevLink != null) {
             lk.inheritRate(prevLink)
+        }
+        if (cfg.tunAddr.isNotBlank()) {
+            lk.sayAddrs(listOf(cfg.tunAddr))
+        }
+        if (prevLink != null) {
+            lk.sayInPlaceOf(prevLink)
         }
 
         val needReorder = cfg.reorder || res.wire.pathCount > 1
@@ -781,7 +834,9 @@ class TsubasaEngine(
         retireOldTransport(oldTr, sched)
 
         val streamDesc = if (hasStreams) "on(v2)" else "off(ip-over-udp)"
-        logger.log("UDP connected v${res.session.version} session=${lk.id} rtt=${res.rttMs}ms paths=${res.wire.pathCount} obfs=${cfg.obfsPrefix} maxWire=$savedMaxWire streams=$streamDesc")
+        val pqDesc = if (lk.secured) "mlkem768" else "off"
+        val disguiseLabel = if (cfg.look.isNotBlank()) "look=${cfg.look}(ov=${wireShaper?.overhead ?: 0}B)" else "obfs=${if (wireShaper != null) cfg.obfsPrefix else "off"}"
+        logger.log("UDP connected v${res.session.version} session=${lk.id} rtt=${res.rttMs}ms paths=${res.wire.pathCount} $disguiseLabel pq=$pqDesc maxWire=$savedMaxWire streams=$streamDesc")
         lk.encodeShapeCfg(savedWin, savedMaxWire)?.let { res.wire.send(it) }
         if (cfg.fecEnabled && cfg.fecHARQ) {
             val initFecCfg = if (prevLink != null) {
@@ -792,7 +847,10 @@ class TsubasaEngine(
             initFecCfg?.let { res.wire.send(it) }
             stateLock.withLock { announcedHARQLinkID = lk.id }
         }
-        // Flush any pending declarations (e.g. FieldEvery) right away.
+        if (prevLink != null) {
+            res.wire.send(lk.keepalive())
+        }
+        // Flush any pending declarations (e.g. FieldEvery, FieldAddrs4, FieldPlace) right away.
         for (w in lk.tell()) res.wire.send(w)
         streamToPing?.ping()
         cal.start()
@@ -806,12 +864,25 @@ class TsubasaEngine(
     ) {
         val streamHolder = AtomicReference<TCPTLSStream?>(null)
         val linkHolder = AtomicReference<TsubasaLink?>(null)
+        val (savedLate, savedAnswers) = stateLock.withLock { streamLate to streamAnswers }
+        val effectiveLookName = cfg.lookName.trim().ifEmpty { cfg.tcpSNI.trim() }
         val res = TCPTLSStream.dialAndHandshake(
             endpoint = ep,
             psk = key,
             sni = cfg.tcpSNI,
             insecure = cfg.tcpInsecure,
+            look = cfg.look,
+            lookName = effectiveLookName,
+            pqEnabled = cfg.pqEnabled,
             protector = tcpProtector,
+            makeLink = { sess, rttNanos ->
+                TsubasaLink(sess, DropWindow(), SizingParams.MAX_UDP_PAYLOAD, SizingPolicy.AUTO).apply {
+                    setHandshakeRTT(rttNanos)
+                    setLossless(TCPTLSStream.STREAM_BEAT_NANOS)
+                    wantReports(TsubasaLink.REPORT_EVERY_NANOS)
+                    seedLateness(savedLate, savedAnswers)
+                }
+            },
             onMessage = { msg -> handleInboundDatagram(msg, isStream = true) },
             onDisconnect = { reason ->
                 val curStream = streamHolder.get()
@@ -831,12 +902,9 @@ class TsubasaEngine(
         )
         streamHolder.set(res.stream)
 
-        val lk = TsubasaLink(res.session, DropWindow(), SizingParams.MAX_UDP_PAYLOAD, SizingPolicy.AUTO)
-        lk.setHandshakeRTT(res.rttNanos)
-        lk.setLossless(TCPTLSStream.STREAM_BEAT_NANOS)
-        lk.wantReports(TsubasaLink.REPORT_EVERY_NANOS)
-        stateLock.withLock {
-            lk.seedLateness(streamLate, streamAnswers)
+        val lk = res.link
+        if (cfg.tunAddr.isNotBlank()) {
+            lk.sayAddrs(listOf(cfg.tunAddr))
         }
         linkHolder.set(lk)
 
@@ -870,7 +938,10 @@ class TsubasaEngine(
         retireOldTransport(oldTr, sched)
 
         res.stream.startPulse(lk, TCPTLSStream.STREAM_BEAT_MS)
-        logger.log("TCP/TLS connected v${res.session.version} session=${lk.id} sni=${cfg.tcpSNI.ifEmpty { "none" }}")
+        res.stream.signalPulse()
+        val pqDesc = if (lk.secured) "mlkem768" else "off"
+        val modeLabel = if (cfg.look.isNotBlank()) "look=${cfg.look}($effectiveLookName)" else "sni=${cfg.tcpSNI.ifEmpty { "none" }}"
+        logger.log("TCP/TLS connected v${res.session.version} session=${lk.id} $modeLabel pq=$pqDesc")
     }
 
     private fun retireOldTransport(old: ActiveTransport, sched: ScheduledExecutorService) {
@@ -999,7 +1070,10 @@ class TsubasaEngine(
                     sawProgress = true
                     cal?.onProbe(ev.gen, ev.size)
                 }
-                is LinkEvent.Ports, is LinkEvent.Carry, is LinkEvent.Hops, is LinkEvent.Place -> {
+                is LinkEvent.Reply -> {
+                    for (w in ev.wires) sendWire(w, tr)
+                }
+                is LinkEvent.Ports, is LinkEvent.Carry, is LinkEvent.Addrs, is LinkEvent.Hops, is LinkEvent.Place -> {
                     sawProgress = true
                 }
             }
@@ -1386,7 +1460,7 @@ class TsubasaEngine(
             val sched = scheduler ?: return@withLock null
             reconnecting = true
             pendingPathChange = false
-            ReconnectSnap(cfg, ep, key, obfuscator, hopRange, hopIntervalSec, sched, pathGeneration)
+            ReconnectSnap(cfg, ep, key, shaper, hopRange, hopIntervalSec, sched, pathGeneration)
         } ?: return
 
         reconnectExec.execute {
@@ -1396,7 +1470,13 @@ class TsubasaEngine(
                 }
                 var curGen = snap.initialGen
                 var backoffMs = 200L
-                val mode = snap.cfg.transport.lowercase()
+                val lookMode = snap.cfg.look.trim().lowercase()
+                val rawMode = snap.cfg.transport.lowercase()
+                val mode = when (rawMode) {
+                    "faketcp" -> "tcp"
+                    "faketcp-auto" -> "auto"
+                    else -> rawMode
+                }
                 var tryStreamFirst = preferStream && mode == "auto"
                 var udpFails = 0
 
@@ -1419,9 +1499,9 @@ class TsubasaEngine(
                     }
 
                     try {
-                        when (mode) {
-                            "tcp" -> establishStream(snap.ep, snap.key, snap.cfg, snap.sched)
-                            "udp" -> establishUDP(snap.ep, snap.key, snap.cfg, snap.obf, snap.hr, snap.hi, 3.5, snap.sched, cancelled)
+                        when {
+                            mode == "tcp" || lookMode == "tls" -> establishStream(snap.ep, snap.key, snap.cfg, snap.sched)
+                            mode == "udp" -> establishUDP(snap.ep, snap.key, snap.cfg, snap.shaper, snap.hr, snap.hi, 3.5, snap.sched, cancelled)
                             else -> {
                                 if (tryStreamFirst) {
                                     try {
@@ -1431,17 +1511,17 @@ class TsubasaEngine(
                                         if (findUnsupportedVersion(e) != null) throw e
                                         logger.log("reconnect: TCP/TLS escalation failed (${e.message}), retrying UDP")
                                         tryStreamFirst = false
-                                        establishUDP(snap.ep, snap.key, snap.cfg, snap.obf, snap.hr, snap.hi, 3.5, snap.sched, cancelled)
+                                        establishUDP(snap.ep, snap.key, snap.cfg, snap.shaper, snap.hr, snap.hi, 3.5, snap.sched, cancelled)
                                     }
                                 } else {
                                     try {
-                                        establishUDP(snap.ep, snap.key, snap.cfg, snap.obf, snap.hr, snap.hi, 3.5, snap.sched, cancelled)
+                                        establishUDP(snap.ep, snap.key, snap.cfg, snap.shaper, snap.hr, snap.hi, 3.5, snap.sched, cancelled)
                                     } catch (e: Exception) {
                                         if (isStopped()) return@execute
                                         if (findUnsupportedVersion(e) != null) throw e
                                         if (cancelled()) continue
                                         udpFails += 1
-                                        if (udpFails >= 2 && snap.cfg.tcpSNI.isNotBlank()) {
+                                        if (udpFails >= 2 && (snap.cfg.tcpSNI.isNotBlank() || snap.cfg.look.isNotBlank())) {
                                             logger.log("reconnect: UDP failed (${e.message}), trying TCP/TLS")
                                             establishStream(snap.ep, snap.key, snap.cfg, snap.sched)
                                         } else {
@@ -1498,6 +1578,8 @@ class TsubasaEngine(
         val fecMax = if (raw.fecMax in 1..fecGen) raw.fecMax else minOf(4, fecGen)
         val fecTarget = if (raw.fecTarget > 0.0) raw.fecTarget else 0.001
         val obfsPrefix = raw.obfsPrefix.ifEmpty { "quic" }
+        val look = raw.look.trim().lowercase()
+        val lookName = raw.lookName.trim()
         val transport = raw.transport.ifEmpty { "auto" }
         val maxWire = if (raw.maxWire > 0) raw.maxWire else 1360
         return raw.copy(
@@ -1508,7 +1590,10 @@ class TsubasaEngine(
             fecMin = fecMin,
             fecMax = fecMax,
             fecTarget = fecTarget,
+            obfsEnabled = if (look.isNotEmpty()) false else raw.obfsEnabled,
             obfsPrefix = obfsPrefix,
+            look = look,
+            lookName = lookName,
             transport = transport,
             maxWire = maxWire
         )
@@ -1544,7 +1629,7 @@ class TsubasaEngine(
         val cfg: TunnelConfig,
         val ep: ServerEndpoint,
         val key: ByteArray,
-        val obf: Obfuscator?,
+        val shaper: WireShaper?,
         val hr: IntRange?,
         val hi: Double,
         val sched: ScheduledExecutorService,

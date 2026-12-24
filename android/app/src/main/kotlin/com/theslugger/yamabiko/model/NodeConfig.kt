@@ -1,10 +1,10 @@
 package com.theslugger.yamabiko.model
 
-import android.net.Uri
 import com.theslugger.tsubasa.transport.ServerEndpoint
 import com.theslugger.tsubasa.transport.TunnelConfig
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import java.io.ByteArrayOutputStream
 import java.net.URLEncoder
 import java.util.Locale
 import kotlin.math.ceil
@@ -27,6 +27,10 @@ data class NodeConfig(
     val paths: Int = 4,
     @SerialName("obfs_enabled") val obfsEnabled: Boolean = true,
     @SerialName("obfs_prefix") val obfsPrefix: String = "quic",
+    val look: String = "",
+    @SerialName("look_name") val lookName: String = "",
+    @SerialName("pq_enabled") val pqEnabled: Boolean = true,
+    @SerialName("faketcp_port") val fakeTCPPort: String = "",
     @SerialName("fec_enabled") val fecEnabled: Boolean = true,
     @SerialName("fec_gen") val fecGen: Int = 16,
     @SerialName("fec_min") val fecMin: Int = 1,
@@ -36,33 +40,53 @@ data class NodeConfig(
     val keepalive: String = "15s",
     val dns: List<String> = listOf("1.1.1.1", "8.8.8.8")
 ) {
+    val isMimicMode: Boolean
+        get() = look.equals("quic", ignoreCase = true) || look.equals("tls", ignoreCase = true)
+
+    val effectiveCoverDomain: String
+        get() = lookName.trim().ifEmpty { tcpSNI.trim() }
+
+    val usesFakeTCPFallbackOnAndroid: Boolean
+        get() = transport.equals("faketcp", ignoreCase = true) ||
+            transport.equals("faketcp-auto", ignoreCase = true) ||
+            fakeTCPPort.isNotBlank()
+
     val obfsDisplayName: String
-        get() = when (obfsPrefix.lowercase()) {
-            "quic" -> "QUIC 伪装"
-            "dtls" -> "DTLS 伪装"
-            "tls" -> "TLS 伪装"
-            "none", "plain" -> "随机流"
-            else -> "QUIC 伪装"
+        get() = when (look.trim().lowercase()) {
+            "quic" -> "QUIC 浏览器拟态 (Chrome)"
+            "tls" -> "TLS 浏览器拟态 (Chrome)"
+            else -> when (obfsPrefix.lowercase()) {
+                "quic" -> "QUIC 伪装"
+                "dtls" -> "DTLS 伪装"
+                "tls" -> "TLS 伪装"
+                "none", "plain" -> "随机流"
+                else -> "QUIC 伪装"
+            }
         }
 
     val obfsShortName: String
-        get() = when (obfsPrefix.lowercase()) {
-            "quic" -> "QUIC"
-            "dtls" -> "DTLS"
-            "tls" -> "TLS"
-            "none", "plain" -> "随机流"
-            else -> "QUIC"
+        get() = when (look.trim().lowercase()) {
+            "quic" -> "Chrome QUIC"
+            "tls" -> "Chrome TLS"
+            else -> when (obfsPrefix.lowercase()) {
+                "quic" -> "QUIC"
+                "dtls" -> "DTLS"
+                "tls" -> "TLS"
+                "none", "plain" -> "随机流"
+                else -> "QUIC"
+            }
         }
 
     override fun toString(): String =
         "NodeConfig(id=$id, name=$name, server=$server, password=***, tunAddr=$tunAddr, " +
             "tunMTU=$tunMTU, transport=$transport, tcpSNI=$tcpSNI, tcpInsecure=$tcpInsecure, " +
             "portHop=$portHop, portHopInterval=$portHopInterval, paths=$paths, " +
-            "obfsEnabled=$obfsEnabled, obfsPrefix=$obfsPrefix, fecEnabled=$fecEnabled, " +
+            "obfsEnabled=$obfsEnabled, obfsPrefix=$obfsPrefix, look=$look, lookName=$lookName, " +
+            "pqEnabled=$pqEnabled, fakeTCPPort=$fakeTCPPort, fecEnabled=$fecEnabled, " +
             "fecGen=$fecGen, fecMin=$fecMin, fecTarget=$fecTarget, fecHARQ=$fecHARQ, " +
             "reorder=$reorder, keepalive=$keepalive, dns=$dns)"
 
-    /** Lossless `tsubasa://` share URI interoperable across iOS, macOS, and Android Yamabiko clients. */
+    /** Lossless `tsubasa://` share URI interoperable across iOS, macOS, Windows, and Android Yamabiko clients. */
     val shareURI: String
         get() {
             val ep = ServerEndpoint.parse(server)
@@ -71,17 +95,31 @@ data class NodeConfig(
             } else server
             val userPart = if (password.isNotEmpty()) "${URLEncoder.encode(password, "UTF-8").replace("+", "%20")}@" else ""
             val params = ArrayList<String>()
-            if (obfsEnabled) {
-                val p = obfsPrefix.ifEmpty { "quic" }.lowercase()
-                params.add("obfs=$p")
+            val effLook = look.trim().lowercase()
+            if (effLook == "quic" || effLook == "tls") {
+                params.add("look=$effLook")
+                val cover = effectiveCoverDomain
+                if (cover.isNotEmpty()) params.add("sni=${URLEncoder.encode(cover, "UTF-8")}")
+            } else {
+                if (obfsEnabled) {
+                    val p = obfsPrefix.ifEmpty { "quic" }.lowercase()
+                    params.add("obfs=$p")
+                }
+                val sni = tcpSNI.trim()
+                if (sni.isNotEmpty()) params.add("sni=${URLEncoder.encode(sni, "UTF-8")}")
             }
             val tr = transport.lowercase()
-            if (tr == "tcp" || tr == "udp") params.add("transport=$tr")
+            if (tr == "tcp" || tr == "udp" || tr == "faketcp" || tr == "faketcp-auto") {
+                params.add("transport=$tr")
+            }
             val hop = portHop.trim()
             if (hop.isNotEmpty()) params.add("hop=${URLEncoder.encode(hop, "UTF-8")}")
-            val sni = tcpSNI.trim()
-            if (sni.isNotEmpty()) params.add("sni=${URLEncoder.encode(sni, "UTF-8")}")
+            val ft = fakeTCPPort.trim()
+            if (ft.isNotEmpty()) params.add("faketcp=${URLEncoder.encode(ft, "UTF-8")}")
+            val tun = tunAddr.trim()
+            if (tun.isNotEmpty()) params.add("tun=${URLEncoder.encode(tun, "UTF-8")}")
             if (paths in 1..8 && paths != 4) params.add("paths=$paths")
+            if (!pqEnabled && effLook.isEmpty()) params.add("pq=0")
             val query = if (params.isEmpty()) "" else "?${params.joinToString("&")}"
             val frag = if (name.isNotEmpty()) "#${URLEncoder.encode(name, "UTF-8").replace("+", "%20")}" else ""
             return "tsubasa://$userPart$hostPart$query$frag"
@@ -93,20 +131,32 @@ data class NodeConfig(
         routingPolicy: RoutingPolicy = RoutingPolicy.RULE
     ): TunnelConfig {
         val effTun = tunAddr.trim().ifEmpty { deviceTunAddr.ifEmpty { "10.9.0.42/24" } }
+        val effLook = look.trim().lowercase()
+        val effLookName = effectiveCoverDomain
+        // Non-root Android VpnService lacks CAP_NET_RAW for Fake-TCP -> map gracefully to TCP/TLS or auto.
+        val rawTr = transport.trim().lowercase().ifEmpty { "auto" }
+        val effTransport = when (rawTr) {
+            "faketcp" -> "tcp"
+            "faketcp-auto" -> "auto"
+            else -> rawTr
+        }
         return TunnelConfig(
             name = name.ifEmpty { server },
             server = server,
             pskHex = pskHex,
             tunAddr = effTun,
             tunMTU = if (tunMTU in 1200..1500) tunMTU else 1280,
-            transport = transport.ifEmpty { "auto" },
-            tcpSNI = tcpSNI,
+            transport = effTransport,
+            tcpSNI = if (effLook.isNotEmpty()) effLookName else tcpSNI,
             tcpInsecure = tcpInsecure,
             portHop = portHop,
             portHopInterval = portHopInterval.ifEmpty { "120s" },
             paths = paths.coerceIn(1, 8),
-            obfsEnabled = obfsEnabled,
+            obfsEnabled = if (effLook.isNotEmpty()) false else obfsEnabled,
             obfsPrefix = obfsPrefix.ifEmpty { "quic" },
+            look = effLook,
+            lookName = effLookName,
+            pqEnabled = if (effLook.isNotEmpty()) true else pqEnabled,
             fecEnabled = fecEnabled,
             fecGen = if (fecGen > 0) fecGen else 16,
             fecMin = if (fecMin > 0) fecMin else 1,
@@ -124,48 +174,124 @@ data class NodeConfig(
     companion object {
         fun emptyTemplate(): NodeConfig = NodeConfig(id = "node-${System.currentTimeMillis()}-${Random.nextInt(1000, 9999)}")
 
+        private fun decodePercent(s: String, plusAsSpace: Boolean = false): String {
+            if (!s.contains('%') && (!plusAsSpace || !s.contains('+'))) return s
+            val out = ByteArrayOutputStream(s.length)
+            var i = 0
+            while (i < s.length) {
+                val c = s[i]
+                if (c == '%' && i + 2 < s.length) {
+                    val hi = Character.digit(s[i + 1], 16)
+                    val lo = Character.digit(s[i + 2], 16)
+                    if (hi >= 0 && lo >= 0) {
+                        out.write((hi shl 4) or lo)
+                        i += 3
+                        continue
+                    }
+                } else if (plusAsSpace && c == '+') {
+                    out.write(' '.code)
+                    i += 1
+                    continue
+                }
+                val bytes = c.toString().toByteArray(Charsets.UTF_8)
+                out.write(bytes)
+                i += 1
+            }
+            return String(out.toByteArray(), Charsets.UTF_8)
+        }
+
         fun parseImport(raw: String, customName: String = ""): NodeConfig {
             val s = raw.trim()
             if (s.isEmpty()) throw IllegalArgumentException("请输入 tsubasa:// 节点链接或 主机:端口")
-            var n = emptyTemplate()
+            val n = emptyTemplate()
 
             if (s.lowercase().startsWith("tsubasa://")) {
-                val uri = Uri.parse(s)
-                val host = uri.host?.takeIf { it.isNotEmpty() }
+                val afterScheme = s.substring("tsubasa://".length)
+                val hashIdx = afterScheme.indexOf('#')
+                val beforeFrag = if (hashIdx >= 0) afterScheme.substring(0, hashIdx) else afterScheme
+                val fragName = if (hashIdx >= 0) decodePercent(afterScheme.substring(hashIdx + 1)).trim() else ""
+
+                val qIdx = beforeFrag.indexOf('?')
+                val authorityAndPath = if (qIdx >= 0) beforeFrag.substring(0, qIdx) else beforeFrag
+                val queryStr = if (qIdx >= 0) beforeFrag.substring(qIdx + 1) else ""
+
+                val slashIdx = authorityAndPath.indexOf('/')
+                val authority = if (slashIdx >= 0) authorityAndPath.substring(0, slashIdx) else authorityAndPath
+                val atIdx = authority.lastIndexOf('@')
+                val pw = if (atIdx >= 0) decodePercent(authority.substring(0, atIdx)) else ""
+                val hostPort = if (atIdx >= 0) authority.substring(atIdx + 1) else authority
+
+                val ep = ServerEndpoint.parse(hostPort)
                     ?: throw IllegalArgumentException("无效的 tsubasa:// 链接，请检查主机与端口")
-                val port = uri.port
-                if (port <= 0) throw IllegalArgumentException("无效的 tsubasa:// 链接，请检查端口")
-                val serverStr = if (host.contains(":")) "[$host]:$port" else "$host:$port"
-                val pw = uri.userInfo ?: ""
+                val serverStr = if (ep.host.contains(":")) "[${ep.host}]:${ep.port}" else "${ep.host}:${ep.port}"
 
                 var obfsEnabled = true
                 var obfsPrefix = "quic"
+                var look = ""
+                var lookName = ""
+                var pqEnabled = true
                 var transport = "auto"
                 var sni = ""
-                var hop = "15000-15999"
+                var hop: String? = null
                 var tunAddr = ""
+                var sawIpParam = false
+                var fakeTCPPort = ""
                 var paths = 4
 
-                for (k in uri.queryParameterNames) {
-                    val v = uri.getQueryParameter(k)?.trim() ?: ""
-                    when (k.lowercase()) {
-                        "obfs" -> if (v.isNotEmpty()) {
-                            obfsEnabled = true
-                            obfsPrefix = v.lowercase()
+                if (queryStr.isNotEmpty()) {
+                    for (pair in queryStr.split('&')) {
+                        if (pair.isEmpty()) continue
+                        val eqIdx = pair.indexOf('=')
+                        val k = decodePercent(if (eqIdx >= 0) pair.substring(0, eqIdx) else pair, plusAsSpace = true)
+                            .trim().lowercase()
+                        val v = if (eqIdx >= 0) decodePercent(pair.substring(eqIdx + 1), plusAsSpace = true).trim() else ""
+                        when (k) {
+                            "obfs" -> if (v.isNotEmpty()) {
+                                obfsEnabled = true
+                                obfsPrefix = v.lowercase()
+                            }
+                            "look" -> when (val lv = v.lowercase()) {
+                                "quic", "tls" -> {
+                                    look = lv
+                                    obfsEnabled = false
+                                }
+                                "", "none", "off" -> look = ""
+                                else -> throw IllegalArgumentException("不支持的 look 模式: $v（仅支持 quic 或 tls）")
+                            }
+                            "look_name", "lookname" -> if (v.isNotEmpty()) lookName = v
+                            "pq" -> when (v.lowercase()) {
+                                "0", "false", "off", "no" -> pqEnabled = false
+                                "1", "true", "on", "yes" -> pqEnabled = true
+                            }
+                            "transport" -> if (v.isNotEmpty()) transport = v.lowercase()
+                            "sni" -> if (v.isNotEmpty()) sni = v
+                            "hop" -> hop = if (v.equals("none", true) || v.equals("off", true)) "" else v
+                            "tun" -> if (v.isNotEmpty()) tunAddr = v
+                            "ip" -> if (v.isNotEmpty()) {
+                                tunAddr = v
+                                sawIpParam = true
+                            }
+                            "faketcp", "faketcp_port" -> if (v.isNotEmpty()) fakeTCPPort = v
+                            "paths" -> v.toIntOrNull()?.let { if (it in 1..8) paths = it }
                         }
-                        "transport" -> if (v.isNotEmpty()) transport = v.lowercase()
-                        "sni" -> if (v.isNotEmpty()) sni = v
-                        "hop" -> hop = if (v.equals("none", true) || v.equals("off", true)) "" else v
-                        "tun" -> if (v.isNotEmpty()) tunAddr = v
-                        "paths" -> v.toIntOrNull()?.let { if (it in 1..8) paths = it }
                     }
                 }
+
+                val resolvedLookName = lookName.ifEmpty { sni }
+                if (look.isNotEmpty() && resolvedLookName.isEmpty()) {
+                    throw IllegalArgumentException("启用 look=$look 必须指定伪装域名 sni=")
+                }
+                if (look.isNotEmpty()) {
+                    obfsEnabled = false
+                    pqEnabled = true
+                }
+                val finalHop = hop ?: if (look.isNotEmpty() || sawIpParam) "" else "15000-15999"
+
                 val prefName = customName.trim()
-                val fragName = uri.fragment?.trim().orEmpty()
                 val finalName = when {
                     prefName.isNotEmpty() -> prefName
                     fragName.isNotEmpty() -> fragName
-                    else -> host
+                    else -> ep.host
                 }
                 return n.copy(
                     name = finalName,
@@ -173,12 +299,16 @@ data class NodeConfig(
                     password = pw,
                     tunAddr = tunAddr,
                     transport = transport,
-                    tcpSNI = sni,
+                    tcpSNI = sni.ifEmpty { if (look.isNotEmpty()) resolvedLookName else "" },
                     tcpInsecure = false,
-                    portHop = hop,
+                    portHop = finalHop,
                     paths = paths,
                     obfsEnabled = obfsEnabled,
-                    obfsPrefix = obfsPrefix
+                    obfsPrefix = obfsPrefix,
+                    look = look,
+                    lookName = if (look.isNotEmpty()) resolvedLookName else "",
+                    pqEnabled = pqEnabled,
+                    fakeTCPPort = fakeTCPPort
                 )
             }
 
