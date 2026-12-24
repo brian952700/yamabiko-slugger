@@ -151,6 +151,12 @@ public enum FrameCodec {
     public static let keepMoved: UInt8 = 1
     public static let maxPorts = 64
 
+    public static let kemKeySource: UInt8 = 1
+    public static let kemKeyRepair: UInt8 = 2
+    public static let kemCipherSource: UInt8 = 3
+    public static let kemCipherRepair: UInt8 = 4
+    public static let kemHave: UInt8 = 5
+
     // MARK: - Wire v2 Trailing TLV Fields
 
     /// Splits a Wire v2 plaintext into `(body, fields, want)` without losing zero padding.
@@ -421,6 +427,33 @@ public enum FrameCodec {
                 putBE16(p, o + 4, e.have)
                 p[o + 6] = e.tryNum
             }
+        }
+        return out
+    }
+
+    public static func buildKEM(
+        kind: UInt8,
+        n: UInt8,
+        idx: UInt8,
+        seed: UInt32,
+        data: Data,
+        padTo: Int = 0
+    ) throws -> Data {
+        guard data.count <= 255 else { throw FrameError.outOfBounds }
+        let need = kemHdr + data.count
+        let totalLen = max(padTo, need)
+        var out = Data(count: totalLen)
+        out.withUnsafeMutableBytes { raw in
+            let p = raw.bindMemory(to: UInt8.self)
+            p[0] = FrameType.kem.rawValue
+            p[1] = kind
+            p[2] = n
+            p[3] = idx
+            putBE32(p, 4, seed)
+            p[8] = UInt8(data.count)
+        }
+        if !data.isEmpty {
+            out.replaceSubrange(kemHdr..<(kemHdr + data.count), with: data)
         }
         return out
     }

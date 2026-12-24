@@ -129,6 +129,14 @@ struct NodesView: View {
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
                                 .background(Capsule().fill(accent.opacity(0.13)))
+                            if node.pqEnabled {
+                                Text("PQ")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 2)
+                                    .background(Capsule().fill(Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.06)))
+                            }
                         }
                         Text(node.server)
                             .font(.caption.monospaced())
@@ -201,7 +209,7 @@ private struct ImportNodeSheet: View {
                         .font(.caption.weight(.semibold))
                     }
                 } footer: {
-                    Text("支持 tsubasa://密钥@主机:端口?obfs=quic&hop=15000-15999&sni=域名#名称")
+                    Text("支持 tsubasa://密钥@主机:端口?look=quic&sni=域名 或 obfs=quic&hop=15000-15999#名称")
                 }
 
                 Section("备注名称（可选）") {
@@ -257,6 +265,51 @@ private struct NodeEditorSheet: View {
         _draft = State(initialValue: initialNode ?? NodeConfig.emptyTemplate())
     }
 
+    private var disguiseSelection: Binding<String> {
+        Binding(
+            get: {
+                let lk = draft.look.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if lk == "quic" { return "look:quic" }
+                if lk == "tls" { return "look:tls" }
+                return draft.obfsPrefix.isEmpty ? "quic" : draft.obfsPrefix.lowercased()
+            },
+            set: { val in
+                if val == "look:quic" {
+                    draft.look = "quic"
+                    draft.obfsEnabled = false
+                    if draft.lookName.isEmpty && !draft.tcpSNI.isEmpty {
+                        draft.lookName = draft.tcpSNI
+                    }
+                } else if val == "look:tls" {
+                    draft.look = "tls"
+                    draft.obfsEnabled = false
+                    if draft.lookName.isEmpty && !draft.tcpSNI.isEmpty {
+                        draft.lookName = draft.tcpSNI
+                    }
+                } else {
+                    draft.look = ""
+                    draft.obfsEnabled = true
+                    draft.obfsPrefix = val
+                }
+            }
+        )
+    }
+
+    private var isMimicSelected: Bool {
+        let lk = draft.look.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lk == "quic" || lk == "tls"
+    }
+
+    private var coverDomainBinding: Binding<String> {
+        Binding(
+            get: { draft.lookName.isEmpty ? draft.tcpSNI : draft.lookName },
+            set: { newVal in
+                draft.lookName = newVal
+                draft.tcpSNI = newVal
+            }
+        )
+    }
+
     var body: some View {
         NavigationStack {
             Form {
@@ -291,12 +344,28 @@ private struct NodeEditorSheet: View {
 
                 Section {
                     DisclosureGroup("高级网络选项", isExpanded: $showAdvanced) {
-                        Picker("伪装协议", selection: $draft.obfsPrefix) {
-                            Text("QUIC（推荐）").tag("quic")
+                        Picker("伪装协议", selection: disguiseSelection) {
+                            Text("QUIC 浏览器拟态 (Chrome)").tag("look:quic")
+                            Text("TLS 浏览器拟态 (Chrome)").tag("look:tls")
+                            Text("QUIC 伪装（兼容）").tag("quic")
                             Text("DTLS 1.2").tag("dtls")
                             Text("随机流").tag("none")
                             Text("TLS").tag("tls")
                         }
+
+                        if isMimicSelected {
+                            HStack {
+                                Text("伪装域名 (SNI)")
+                                Spacer()
+                                TextField("必填，如 www.cloudflare.com", text: coverDomainBinding)
+                                    .multilineTextAlignment(.trailing)
+                                    .keyboardType(.URL)
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled()
+                            }
+                        }
+
+                        Toggle("抗量子加密 (ML-KEM-768)", isOn: $draft.pqEnabled)
 
                         Picker("传输策略", selection: $draft.transport) {
                             Text("自动（UDP 优先）").tag("auto")
@@ -315,14 +384,16 @@ private struct NodeEditorSheet: View {
                                 .autocorrectionDisabled()
                         }
 
-                        HStack {
-                            Text("TLS 域名 (SNI)")
-                            Spacer()
-                            TextField("可选，TCP 回落校验", text: $draft.tcpSNI)
-                                .multilineTextAlignment(.trailing)
-                                .keyboardType(.URL)
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
+                        if !isMimicSelected {
+                            HStack {
+                                Text("TLS 域名 (SNI)")
+                                Spacer()
+                                TextField("可选，TCP 回落校验", text: $draft.tcpSNI)
+                                    .multilineTextAlignment(.trailing)
+                                    .keyboardType(.URL)
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled()
+                            }
                         }
 
                         HStack {

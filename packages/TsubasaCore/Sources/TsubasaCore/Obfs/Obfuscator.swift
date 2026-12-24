@@ -37,10 +37,12 @@ public enum ObfsError: Error, LocalizedError {
     }
 }
 
-public final class Obfuscator: @unchecked Sendable {
+public final class Obfuscator: WireShaper, @unchecked Sendable {
     public static let prefixLen = 5
     public static let nonceLen = 12
     public static let overhead = prefixLen + nonceLen // 17
+
+    public var overhead: Int { Self.overhead }
 
     private final class CryptorBox: @unchecked Sendable {
         let ref: CCCryptorRef

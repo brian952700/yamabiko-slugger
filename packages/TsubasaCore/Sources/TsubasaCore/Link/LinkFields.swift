@@ -224,6 +224,9 @@ extension TsubasaLink {
 
     /// Returns a standalone `TypeNone` datagram carrying due fields on `path`, or `nil` if none are due.
     public func tellOn(path: UInt8) -> Data? {
+        if isPQPending {
+            return nil
+        }
         let (win, most, ov) = paramsLock.withLock { ($0.params.win, $0.baseMaxWire, TsubasaCrypto.overhead + $0.obfsOverhead) }
         let fields = gather(path: path, now: .now, room: most - ov - 1 - 2, alone: true)
         guard !fields.isEmpty else { return nil }
@@ -458,6 +461,31 @@ extension TsubasaLink {
         case FrameCodec.fieldPlace:
             return [.place(Data(v))]
 
+        case FrameCodec.fieldAddrs4, FrameCodec.fieldAddrs6:
+            let isIPv6 = (tag == FrameCodec.fieldAddrs6)
+            let addrSize = isIPv6 ? 16 : 4
+            var prefixes: [String] = []
+            var pos = base
+            while pos + addrSize + 1 <= v.endIndex {
+                let bits = Int(v[pos + addrSize])
+                if isIPv6 {
+                    var addr = in6_addr()
+                    withUnsafeMutableBytes(of: &addr) { raw in
+                        for i in 0..<16 { raw[i] = v[pos + i] }
+                    }
+                    var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+                    if inet_ntop(AF_INET6, &addr, &buf, socklen_t(INET6_ADDRSTRLEN)) != nil && bits <= 128 {
+                        prefixes.append("\(String(cString: buf))/\(bits)")
+                    }
+                } else {
+                    if bits <= 32 {
+                        prefixes.append("\(v[pos]).\(v[pos + 1]).\(v[pos + 2]).\(v[pos + 3])/\(bits)")
+                    }
+                }
+                pos += addrSize + 1
+            }
+            return [.addrs(prefixes: prefixes, isIPv6: isIPv6)]
+
         case FrameCodec.fieldEvery:
             if v.count >= 4 {
                 let us = Int64(FrameCodec.readBE32(v, base))
@@ -548,6 +576,58 @@ extension TsubasaLink {
     public func sayInPlaceOf(_ old: TsubasaLink) -> Bool {
         let token = old.sealWith(path: old.pathSet.pick(), payload: FrameCodec.buildKeepMoved(sid: id), flags: 0, traffic: false)
         return ctl.declare(tag: FrameCodec.fieldPlace, val: Array(token))
+    }
+
+    /// Declares this client's inner tunnel CIDR prefixes (`FieldAddrs4` / `FieldAddrs6`),
+    /// matching Go `Link.SayAddrs` (`third_party/tsubasa/link/fields.go`).
+    @discardableResult
+    public func sayAddrs(_ cidrs: [String]) -> Bool {
+        var v4: [UInt8] = []
+        var v6: [UInt8] = []
+        for raw in cidrs {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let parts = trimmed.split(separator: "/", omittingEmptySubsequences: false)
+            let ipStr = String(parts[0])
+            var a4 = in_addr()
+            if ipStr.withCString({ inet_pton(AF_INET, $0, &a4) == 1 }) {
+                let bits = parts.count == 2 ? (Int(parts[1]) ?? 32) : 32
+                guard bits >= 0 && bits <= 32 else { continue }
+                if v4.count + 5 <= 250 {
+                    withUnsafeBytes(of: &a4) { rawBytes in
+                        for i in 0..<4 { v4.append(rawBytes[i]) }
+                    }
+                    v4.append(UInt8(bits))
+                }
+                continue
+            }
+            var a6 = in6_addr()
+            if ipStr.withCString({ inet_pton(AF_INET6, $0, &a6) == 1 }) {
+                let bits = parts.count == 2 ? (Int(parts[1]) ?? 128) : 128
+                guard bits >= 0 && bits <= 128 else { continue }
+                if v6.count + 17 <= 238 {
+                    withUnsafeBytes(of: &a6) { rawBytes in
+                        for i in 0..<16 { v6.append(rawBytes[i]) }
+                    }
+                    v6.append(UInt8(bits))
+                }
+            }
+        }
+        let c4 = ctl.declare(tag: FrameCodec.fieldAddrs4, val: v4)
+        let c6 = ctl.declare(tag: FrameCodec.fieldAddrs6, val: v6)
+        return c4 || c6
+    }
+
+    @discardableResult
+    public func encodeAddrs(_ cidrs: [String]) -> Data? {
+        guard sayAddrs(cidrs) else { return nil }
+        return tellOn(path: pathSet.pick())
+    }
+
+    @discardableResult
+    public func encodeInPlaceOf(_ old: TsubasaLink) -> Data? {
+        guard sayInPlaceOf(old) else { return nil }
+        return tellOn(path: pathSet.pick())
     }
 
     @discardableResult

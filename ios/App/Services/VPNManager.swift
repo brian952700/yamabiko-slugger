@@ -338,6 +338,8 @@ final class VPNManager {
         node.name = node.name.trimmingCharacters(in: .whitespacesAndNewlines)
         node.tunAddr = node.tunAddr.trimmingCharacters(in: .whitespacesAndNewlines)
         node.tcpSNI = node.tcpSNI.trimmingCharacters(in: .whitespacesAndNewlines)
+        node.look = node.look.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        node.lookName = node.lookName.trimmingCharacters(in: .whitespacesAndNewlines)
         node.portHop = node.portHop.trimmingCharacters(in: .whitespacesAndNewlines)
 
         guard ServerEndpoint.parse(node.server) != nil else {
@@ -345,6 +347,18 @@ final class VPNManager {
         }
         guard !node.password.isEmpty else {
             throw NSError(domain: "Yamabiko", code: 11, userInfo: [NSLocalizedDescriptionKey: "请填写连接密钥"])
+        }
+        if !node.look.isEmpty {
+            let cover = node.lookName.isEmpty ? node.tcpSNI : node.lookName
+            guard !cover.isEmpty else {
+                throw NSError(domain: "Yamabiko", code: 12, userInfo: [NSLocalizedDescriptionKey: "启用浏览器拟态必须填写伪装域名 (SNI)"])
+            }
+            node.lookName = cover
+            node.tcpSNI = cover
+            node.obfsEnabled = false
+        }
+        guard node.fakeTCPPort >= 0 && node.fakeTCPPort <= 65535 else {
+            throw NSError(domain: "Yamabiko", code: 13, userInfo: [NSLocalizedDescriptionKey: "Fake-TCP 端口必须为 0-65535"])
         }
         _ = try ConfigParsers.parsePortRange(node.portHop)
         if node.name.isEmpty {

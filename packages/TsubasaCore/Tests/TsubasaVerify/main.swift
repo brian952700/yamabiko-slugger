@@ -54,8 +54,8 @@ private func runGoldenVectorsAndNEON() throws {
     print("=== 1. Wire v2 Crypto, ARM64 NEON GF(256) 0...2048, LinkFields, ReorderBuffer & Refuser6 ===")
 
     check(
-        TsubasaEngine.engineVersion == "3.1.0-swift",
-        "TsubasaEngine.engineVersion == 3.1.0-swift (\(TsubasaEngine.engineVersion))"
+        TsubasaEngine.engineVersion == "3.2.0-swift",
+        "TsubasaEngine.engineVersion == 3.2.0-swift (\(TsubasaEngine.engineVersion))"
     )
     check(
         TsubasaCrypto.protocolVersion == 2 && TsubasaCrypto.minProtocolVersion == 2 && TsubasaCrypto.capHops == (1 << 6),
@@ -363,7 +363,7 @@ private func runGoldenVectorsAndNEON() throws {
                 && cliV2.hasCapability(TsubasaCrypto.capStream)
                 && cliV2.hasCapability(TsubasaCrypto.capDatagram)
                 && !cliV2.hasCapability(TsubasaCrypto.capPQ),
-            "1-RTT Handshake negotiates Wire v2 + CapStream | CapDatagram with zero CapPQ burst"
+            "1-RTT Handshake negotiates Wire v2 + CapStream | CapDatagram"
         )
 
         // Wire v2 initiator vs v1-only responder must produce sid=0 VersionError(peerMin:1, peerMax:1)
@@ -544,6 +544,148 @@ private func runGoldenVectorsAndNEON() throws {
             && hex(coded[1]) == "00ca85e85e095d3604573da1af654abefbfeafb5d0f3d59370be361f10b5d01fb037",
         "GF(256) SplitMix64 FEC repairs #0/#1 match Go bit-for-bit"
     )
+
+    // 1G. v3.2.0 FIPS 202/203 ML-KEM-768 Go CAST, RFC 9001 Vectors, DataShaper, SayAddrs/SayInPlaceOf, Fake-TCP
+    do {
+        let sha3Empty = hex(KeccakHash.sha3_256(Data()))
+        let shake256Empty = hex(KeccakHash.shake256(Data(), outputLength: 32))
+        let seed = Data((1...64).map { UInt8($0) })
+        let m = Data((0x41...0x60).map { UInt8($0) })
+        let dk = try MLKEM768.DecapsulationKey(seed: seed)
+        let (kEnc, ct) = try dk.encapsulationKey.encapsulate(randomness: m)
+        let kDec = try dk.decapsulate(ciphertext: ct)
+        let kRej = try dk.decapsulate(ciphertext: Data(count: 1088))
+        var badEK = Array(dk.encapsulationKey.bytes)
+        badEK[0] = 0x01; badEK[1] = (badEK[1] & 0xF0) | 0x0D
+        var badEKRejected = false
+        do { _ = try MLKEM768.EncapsulationKey(bytes: Data(badEK)) } catch MLKEMError.invalidEncapsulationKey { badEKRejected = true }
+        check(
+            sha3Empty == "a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a"
+                && shake256Empty == "46b9dd2b0ba88d13233b3feb743eeb243fcd52ea62b81b82b50c27646ed5762f"
+                && hex(kEnc) == "5501fc523b745f41762a188de44a59b920f430146204ee4e793732396df7aa48"
+                && kDec == kEnc
+                && hex(kRej) == "01a1033a2e6833807fd39180be3b4f0a1f6f505167569d0e5e5e1fdb52a910ec"
+                && badEKRejected,
+            "FIPS 202 SHA3/SHAKE + FIPS 203 ML-KEM-768 Go 1.27.4 CAST (K, Kr, ByteDecode_12 modulus check) bit-exact"
+        )
+
+        let dcid = ConfigParsers.decodeHex("8394c8f03e515708")!
+        let secs = QUICInitialSecrets.derive(dcid: dcid)
+        let srvHdr = ConfigParsers.decodeHex("c1000000010008f067a5502a4262b50040750001")!
+        let srvPay = ConfigParsers.decodeHex(
+            "02000000000600405a020000560303eefce7f7b37ba1d1632e96677825ddf739"
+                + "88cfc79825df566dc5430b9a045a1200130100002e00330024001d00209d3c94"
+                + "0d89690b84d08a60993c144eca684d1081287c834d5311bcf32bb9da1a002b00"
+                + "020304"
+        )!
+        let expectedSrvPkt = ConfigParsers.decodeHex(
+            "cf000000010008f067a5502a4262b5004075c0d95a482cd0991cd25b0aac406a"
+                + "5816b6394100f37a1c69797554780bb38cc5a99f5ede4cf73c3ec2493a1839b3"
+                + "dbcba3f6ea46c5b7684df3548e7ddeb9c3bf9c73cc3f3bded74b562bfb19fb84"
+                + "022f8ef4cdd93795d77d06edbb7aaf2f58891850abbdca3d20398c276456cbc4"
+                + "2158407dd074ee"
+        )!
+        let sealedSrv = try secs.server.seal(header: srvHdr, pnLen: 2, pn: 1, payload: srvPay)
+        let cliShp = MimicDataShaper(psk: psk, isClient: true)
+        let srvShp = MimicDataShaper(psk: psk, isClient: false)
+        var probeInner = Data(count: 48); probeInner[0] = 0x12; probeInner[3] = 0x34; probeInner[4] = 0x81
+        let wrappedC2S = cliShp.wrap(probeInner)
+        let unwrappedC2S = try srvShp.unwrap(wrappedC2S)
+        check(
+            hex(secs.initialSecret) == "7db5df06e7a69e432496adedb00851923595221596ae2ae9fb8115c1e9ed0a44"
+                && sealedSrv == expectedSrvPkt
+                && wrappedC2S.count == probeInner.count + 9
+                && unwrappedC2S == probeInner,
+            "RFC 9001 Appendix A.1/A.3 + MimicDataShaper (9B C->S / 1B S->C) bit-exact"
+        )
+
+        // Fake-TCP state machine + RFC 5961 RST resistance + SynToken + RecordShaper
+        let cliIP: (UInt8, UInt8, UInt8, UInt8) = (10, 0, 0, 2)
+        let srvIP: (UInt8, UInt8, UInt8, UInt8) = (198, 51, 100, 1)
+        let cEP = FakeTCPEndpoint(localIP: cliIP, localPort: 45001, remoteIP: srvIP, remotePort: 443, isn: 0x1111_0001, isServer: false)
+        let sEP = FakeTCPEndpoint(localIP: srvIP, localPort: 443, remoteIP: cliIP, remotePort: 45001, isn: 0x2222_0001, isServer: true)
+        let syn = cEP.open()!
+        let (sa, _) = sEP.onPacket(syn)
+        let (ack, _) = cEP.onPacket(sa[0])
+        _ = sEP.onPacket(ack[0])
+        let rstInWin = FakeTCPWire.buildPacket(FakeTCPSegment(srcIP: srvIP, dstIP: cliIP, srcPort: 443, dstPort: 45001, seq: 0x2222_0020, ack: 0, flags: FakeTCPConstants.flagRST, window: 0, ttl: 64))!
+        let (chalAck, _) = cEP.onPacket(rstInWin)
+        let recShp = FakeTCPRecordShaper(psk: psk)
+        let recWrap = recShp.wrap(probeInner)
+        let recUnwrap = try recShp.unwrap(recWrap)
+        let synISN = FakeTCPSynToken.makeISN(psk: psk, lookEnabled: true, nowUnix: 1_770_000_000)
+        let wrongPSK = Data(repeating: 0x55, count: 32)
+        let aw = AutoWireStateMachine()
+        _ = aw.step(.init(bytes: 0, tookSeconds: 2.0, rttSeconds: 0.05))
+        _ = aw.step(.init(bytes: 600_000, tookSeconds: 2.0, rttSeconds: 0.05))
+        _ = aw.step(.init(bytes: 1_200_000, tookSeconds: 2.0, rttSeconds: 0.05))
+        _ = aw.step(.init(bytes: 1_800_000, tookSeconds: 2.0, rttSeconds: 0.05))
+        let awA1 = aw.step(.init(bytes: 2_400_000, tookSeconds: 2.0, rttSeconds: 0.05, lossy: true))
+        let awA2 = aw.step(.init(bytes: 3_000_000, tookSeconds: 2.0, rttSeconds: 0.05, lossy: true, probeUp: true))
+        check(
+            cEP.isEstablished && sEP.isEstablished && chalAck.count == 1
+                && recWrap.count == probeInner.count + 5 && recUnwrap == probeInner
+                && FakeTCPSynToken.verify(isn: synISN, psk: psk, nowUnix: 1_770_000_060)
+                && !FakeTCPSynToken.verify(isn: synISN, psk: psk, nowUnix: 1_770_000_000 + 600)
+                && !FakeTCPSynToken.verify(isn: synISN, psk: wrongPSK, nowUnix: 1_770_000_000)
+                && awA1 == .startProbe && awA2 == .toFakeTCP && aw.isFakeTCP,
+            "Fake-TCP endpoint + RFC 5961 challenge ACK + SynToken (±2m skew) + 5B RecordShaper + AutoWire"
+        )
+
+        // SayAddrs (FieldAddrs4/6) & SayInPlaceOf (FieldPlace) + CapPQ ErrNotReady / ErrFirstKeys
+        let capsPQ = TsubasaCrypto.capPQ | TsubasaCrypto.capStream | TsubasaCrypto.capDatagram
+        let pqInit = try TsubasaInitiator(psk: psk, caps: capsPQ)
+        let pqResp = try TsubasaResponder(psk: psk, caps: capsPQ)
+        let (pqRep, pqSrvS) = try pqResp.accept(hello: try pqInit.makeHello())
+        let pqCliS = try pqInit.finish(response: pqRep)
+        let pqCliL = try TsubasaLink(session: pqCliS, maxWire: 1360)
+        let pqSrvL = try TsubasaLink(session: pqSrvS, maxWire: 1360)
+        var gotNotReady = false
+        do { _ = try pqCliL.encode(Data("x".utf8)) } catch TsubasaLinkError.notReady { gotNotReady = true }
+        var c2s = try pqCliL.pqInitiate()
+        var s2c: [Data] = []
+        var dropIdx = 0
+        for r in 0..<24 where pqCliL.isPQPending || pqSrvL.isPQPending {
+            for p in c2s {
+                dropIdx += 1
+                if dropIdx % 3 == 0 { continue }
+                for ev in try pqSrvL.decode(p) {
+                    if case .reply(let fs) = ev { s2c.append(contentsOf: fs) }
+                }
+            }
+            c2s.removeAll()
+            for p in s2c {
+                dropIdx += 1
+                if dropIdx % 4 == 0 { continue }
+                for ev in try pqCliL.decode(p) {
+                    if case .reply(let fs) = ev { c2s.append(contentsOf: fs) }
+                }
+            }
+            s2c.removeAll()
+            if pqCliL.isPQPending && r > 0 { c2s.append(contentsOf: pqCliL.pqTick()) }
+        }
+        var gotAddrs: [String] = []
+        let saidAddrs = pqCliL.sayAddrs(["10.9.0.42/24", "fd00:10:9::2/64"])
+        if let w = pqCliL.tellOn(path: 0) {
+            for ev in try pqSrvL.decode(w) {
+                if case .addrs(let prefixes, _) = ev { gotAddrs.append(contentsOf: prefixes) }
+            }
+        }
+        var gotFirstKeys = false
+        let stale0 = pqCliS.sealInitial(plaintext: FrameCodec.buildKeepalive(padTo: 1))
+        do { _ = try pqSrvL.decode(stale0) } catch TsubasaLinkError.firstKeys { gotFirstKeys = true }
+        let pqInit2 = try TsubasaInitiator(psk: psk, caps: TsubasaCrypto.capStream | TsubasaCrypto.capDatagram)
+        let (pqRep2, pqSrvS2) = try pqResp.accept(hello: try pqInit2.makeHello())
+        let pqCliL2 = try TsubasaLink(session: try pqInit2.finish(response: pqRep2), maxWire: 1360)
+        let pqSrvL2 = try TsubasaLink(session: pqSrvS2, maxWire: 1360)
+        let saidPlace = pqCliL2.sayInPlaceOf(pqCliL)
+        if let w2 = pqCliL2.tellOn(path: 0) { _ = try pqSrvL2.decode(w2) }
+        check(
+            gotNotReady && pqCliL.isSecured && pqSrvL.isSecured && gotFirstKeys
+                && saidAddrs && gotAddrs == ["10.9.0.42/24", "fd00:10:9::2/64"] && saidPlace,
+            "CapPQ two-step lossy round-trip + ErrNotReady + ErrFirstKeys + SayAddrs(IPv4+IPv6) + SayInPlaceOf"
+        )
+    }
 }
 
 private func runSwiftStripeStreamsAndZeroHzChecks() throws {
@@ -778,6 +920,11 @@ private struct InteropPorts: Decodable {
     let no_stream_port: Int?
     let v1_reject_port: Int?
     let tls_port: Int
+    let no_pq_port: Int?
+    let look_quic_port: Int?
+    let look_quic_lossy_port: Int?
+    let look_quic_v1_reject_port: Int?
+    let look_tls_port: Int?
     let sni: String
     let tcp_echo_addr: String
     let tcp_bulk_addr: String
@@ -924,7 +1071,7 @@ private func uploadToSinkStream(from engine: TsubasaEngine, addr: String, payloa
 
 private func runLiveGoInterop() throws {
     #if os(macOS)
-    print("\n=== 3. Live End-to-End Swift 3.1.0-swift (Wire v2) <-> Real Go v310.29-yamabiko ===")
+    print("\n=== 3. Live End-to-End Swift 3.2.0-swift (Wire v2 + CapPQ + Chrome 158 Mimicry) <-> Real Go v310.34-yamabiko ===")
     let fileURL = URL(fileURLWithPath: #filePath)
     let repoRoot = fileURL
         .deletingLastPathComponent()
@@ -1059,8 +1206,8 @@ private func runLiveGoInterop() throws {
         let exact = ok && got.count == 80 && sent.allSatisfy { got[$0.key] == $0.value }
         let snap = engine.telemetrySnapshot()
         check(
-            exact && snap.transport == "udp+bbr" && snap.paths.count == 4 && engine.streamsAvailable,
-            "0% loss 4-path UDP + QUIC obfs + Wire v2 CapStream: echoed 80/80 byte-exact IPv4 packets"
+            exact && snap.transport == "udp+bbr" && snap.paths.count == 4 && engine.streamsAvailable && engine.isPQSecured && snap.pqSecured,
+            "0% loss 4-path UDP + QUIC obfs + CapPQ (ML-KEM-768) + Wire v2 CapStream: echoed 80/80 byte-exact IPv4 packets"
         )
 
         if !ports.tcp_bulk_addr.isEmpty {
@@ -1228,7 +1375,7 @@ private func runLiveGoInterop() throws {
             reorder: true
         )
         try engine.start(config: cfg) { _ in }
-        check(engine.streamsAvailable, "14% bidir loss 4-path: CapStream negotiated against Go v310.29-yamabiko")
+        check(engine.streamsAvailable && engine.isPQSecured, "14% bidir loss 4-path: CapStream + CapPQ (ML-KEM-768) negotiated against Go")
 
         let echoStream = try engine.openStream(addr: ports.tcp_echo_addr)
         let msg = Data("hello-tsubasa-v2-stripe-streams-over-14pct-bidir-loss!".utf8)
@@ -1386,8 +1533,8 @@ private func runLiveGoInterop() throws {
         let logs = engine.logsSnapshot().logs.joined(separator: "\n")
         let noDisconnect = !logs.contains("TCP/TLS disconnected")
         check(
-            exact && snap.transport == "tcp/tls" && noDisconnect,
-            "TCP/TLS v2 StreamServer >12s silence survival (13.0s quiet): 80/80 byte-exact with 0 disconnects (sni=\(ports.sni))"
+            exact && snap.transport == "tcp/tls" && noDisconnect && engine.isPQSecured,
+            "TCP/TLS v2 StreamServer + lossless CapPQ (14+13) + >12s silence survival (13.0s quiet): 80/80 byte-exact with 0 disconnects (sni=\(ports.sni))"
         )
     }
 
@@ -1556,6 +1703,295 @@ private func runLiveGoInterop() throws {
                 "LocalTCPBridge (TUN IPv4 TCP -> TsubasaStream -> Go v310.29): SYN-ACK + byte-exact echo (\(gotPayload.count) B)"
             )
         }
+    }
+
+    // 3I. Non-PQ fallback (`no_pq_port`, DisablePQ=true): graceful phase-0 session + 40/40 echo
+    if let noPQPort = ports.no_pq_port {
+        let engine = TsubasaEngine()
+        defer { engine.stop() }
+        let recLock = OSAllocatedUnfairLock<[UInt32: Data]>(initialState: [:])
+        let done = DispatchSemaphore(value: 0)
+        let cfg = TunnelConfig(
+            name: "Go-NoPQ-Fallback",
+            server: "127.0.0.1:\(noPQPort)",
+            pskHex: pskHex,
+            transport: "udp",
+            portHop: "",
+            paths: 2,
+            obfsEnabled: true,
+            obfsPrefix: "quic",
+            pqEnabled: true,
+            fecEnabled: true,
+            fecGen: 8,
+            fecMin: 1,
+            fecMax: 4,
+            fecHARQ: true,
+            reorder: true
+        )
+        try engine.start(config: cfg) { pkts in
+            let hit = recLock.withLock { map -> Bool in
+                let prev = map.count
+                for p in pkts {
+                    if let seq = extractSeq(from: p) { map[seq] = p }
+                }
+                return prev < 40 && map.count >= 40
+            }
+            if hit { done.signal() }
+        }
+        var sent: [UInt32: Data] = [:]
+        for i in UInt32(0)..<40 {
+            let p = makeFakeIPv4Packet(seq: i, payloadSize: 200)
+            sent[i] = p
+            engine.pushPackets([p])
+        }
+        let ok = done.wait(timeout: .now() + 5.0) == .success
+        let got = recLock.withLock { $0 }
+        let exact = ok && got.count == 40 && sent.allSatisfy { got[$0.key] == $0.value }
+        check(
+            exact && !engine.isPQSecured,
+            "Live no_pq_port graceful phase-0 fallback (DisablePQ=true): 40/40 byte-exact, isPQSecured=false"
+        )
+    }
+
+    // 3J. Live `-look quic` Chrome 158 1-RTT hybrid ML-KEM-768 + 4-path PathJoin + Streams bulk (`look_quic_port`)
+    if let lookQUICPort = ports.look_quic_port {
+        let engine = TsubasaEngine()
+        defer { engine.stop() }
+        let recLock = OSAllocatedUnfairLock<[UInt32: Data]>(initialState: [:])
+        let done = DispatchSemaphore(value: 0)
+        let cfg = TunnelConfig(
+            name: "Go-Look-QUIC-Chrome158",
+            server: "127.0.0.1:\(lookQUICPort)",
+            pskHex: pskHex,
+            transport: "udp",
+            portHop: "",
+            paths: 4,
+            obfsEnabled: false,
+            obfsPrefix: "",
+            look: "quic",
+            lookName: ports.sni,
+            pqEnabled: true,
+            fecEnabled: true,
+            fecGen: 8,
+            fecMin: 2,
+            fecMax: 4,
+            fecHARQ: true,
+            reorder: true
+        )
+        try engine.start(config: cfg) { pkts in
+            let hit = recLock.withLock { map -> Bool in
+                let prev = map.count
+                for p in pkts {
+                    if let seq = extractSeq(from: p) { map[seq] = p }
+                }
+                return prev < 80 && map.count >= 80
+            }
+            if hit { done.signal() }
+        }
+        var sent: [UInt32: Data] = [:]
+        for i in UInt32(0)..<80 {
+            let p = makeFakeIPv4Packet(seq: i, payloadSize: 220)
+            sent[i] = p
+            engine.pushPackets([p])
+        }
+        let ok = done.wait(timeout: .now() + 5.0) == .success
+        let got = recLock.withLock { $0 }
+        let exact = ok && got.count == 80 && sent.allSatisfy { got[$0.key] == $0.value }
+        let snap = engine.telemetrySnapshot()
+        check(
+            exact && engine.isPQSecured && snap.pqSecured && snap.paths.count == 4 && engine.streamsAvailable,
+            "Live look_quic_port (Chrome 158 1-RTT hybrid ML-KEM-768 + 4-path PathJoin): 80/80 echo byte-exact, isPQSecured=true"
+        )
+
+        if !ports.tcp_bulk_addr.isEmpty {
+            let perStream = 256 * 1024
+            let group = DispatchGroup()
+            let results = OSAllocatedUnfairLock<[Bool]>(initialState: [])
+            let t0 = ContinuousClock.now
+            for _ in 0..<4 {
+                group.enter()
+                DispatchQueue.global(qos: .userInitiated).async {
+                    defer { group.leave() }
+                    let d = (try? downloadBulkStream(from: engine, addr: ports.tcp_bulk_addr, bytes: perStream, timeout: 12.0)) ?? Data()
+                    let pass = verifyBulkPattern(d, expectedCount: perStream)
+                    results.withLock { $0.append(pass) }
+                }
+            }
+            _ = group.wait(timeout: .now() + 15.0)
+            let ms = max(1, elapsedMs(since: t0))
+            let passes = results.withLock { $0 }
+            check(
+                passes.count == 4 && passes.allSatisfy { $0 },
+                "Live look_quic_port 4-path Streams (4 x 256 KiB = 1 MiB) over MimicDataShaper(9B/1B): 4/4 byte-exact in \(ms)ms"
+            )
+        }
+    }
+
+    // 3K. Live `-look quic` under 25% bidir loss INCLUDING Initial flight (`look_quic_lossy_port`)
+    if let lookLossyPort = ports.look_quic_lossy_port {
+        let engine = TsubasaEngine()
+        defer { engine.stop() }
+        let recLock = OSAllocatedUnfairLock<[UInt32: Data]>(initialState: [:])
+        let done = DispatchSemaphore(value: 0)
+        let cfg = TunnelConfig(
+            name: "Go-Look-QUIC-Lossy25",
+            server: "127.0.0.1:\(lookLossyPort)",
+            pskHex: pskHex,
+            transport: "udp",
+            portHop: "",
+            paths: 2,
+            obfsEnabled: false,
+            obfsPrefix: "",
+            look: "quic",
+            lookName: ports.sni,
+            pqEnabled: true,
+            fecEnabled: true,
+            fecGen: 8,
+            fecMin: 2,
+            fecMax: 4,
+            fecHARQ: true,
+            reorder: true
+        )
+        try engine.start(config: cfg) { pkts in
+            let hit = recLock.withLock { map -> Bool in
+                let prev = map.count
+                for p in pkts {
+                    if let seq = extractSeq(from: p) { map[seq] = p }
+                }
+                return prev < 40 && map.count >= 40
+            }
+            if hit { done.signal() }
+        }
+        var sent: [UInt32: Data] = [:]
+        for i in UInt32(0)..<40 {
+            let p = makeFakeIPv4Packet(seq: i, payloadSize: 200)
+            sent[i] = p
+            engine.pushPackets([p])
+        }
+        let ok = done.wait(timeout: .now() + 10.0) == .success
+        let got = recLock.withLock { $0 }
+        let exact = ok && got.count == 40 && sent.allSatisfy { got[$0.key] == $0.value }
+        check(
+            exact && engine.isPQSecured,
+            "Live look_quic_lossy_port (25% drop incl. Initial flight -> Resend + OOO CRYPTO + FEC): 40/40 byte-exact, isPQSecured=true"
+        )
+    }
+
+    // 3L. Live `look_quic_v1_reject_port` -> authenticated sid=0 VersionError(1, 1) inside QUIC Handshake reply
+    if let lookV1Port = ports.look_quic_v1_reject_port {
+        let engine = TsubasaEngine()
+        defer { engine.stop() }
+        let cfg = TunnelConfig(
+            name: "Go-Look-QUIC-V1-Reject",
+            server: "127.0.0.1:\(lookV1Port)",
+            pskHex: pskHex,
+            transport: "auto",
+            portHop: "",
+            paths: 1,
+            obfsEnabled: false,
+            obfsPrefix: "",
+            look: "quic",
+            lookName: ports.sni,
+            pqEnabled: true
+        )
+        var matched = false
+        var errDesc = ""
+        do {
+            try engine.start(config: cfg) { _ in }
+        } catch TsubasaCryptoError.unsupportedVersion(let pMin, let pMax) {
+            matched = (pMin == 1 && pMax == 1)
+            errDesc = "peerMin=\(pMin), peerMax=\(pMax)"
+        } catch {
+            errDesc = error.localizedDescription
+        }
+        check(matched, "Live look_quic_v1_reject_port throws TsubasaCryptoError.unsupportedVersion(1, 1) immediately (\(errDesc))")
+    }
+
+    // 3M. Live `look_tls_port`: raw TCP Chrome 158 TLS 1.3 mimicry + AES-256-CTR record framing
+    if let lookTLSPort = ports.look_tls_port {
+        let engine = TsubasaEngine()
+        defer { engine.stop() }
+        let recLock = OSAllocatedUnfairLock<[UInt32: Data]>(initialState: [:])
+        let done = DispatchSemaphore(value: 0)
+        let cfg = TunnelConfig(
+            name: "Go-Look-TLS-Chrome158",
+            server: "127.0.0.1:\(lookTLSPort)",
+            pskHex: pskHex,
+            transport: "tcp",
+            tcpSNI: ports.sni,
+            portHop: "",
+            paths: 1,
+            obfsEnabled: false,
+            obfsPrefix: "",
+            look: "tls",
+            lookName: ports.sni,
+            pqEnabled: true,
+            fecEnabled: false
+        )
+        try engine.start(config: cfg) { pkts in
+            let hit = recLock.withLock { map -> Bool in
+                let prev = map.count
+                for p in pkts {
+                    if let seq = extractSeq(from: p) { map[seq] = p }
+                }
+                return prev < 40 && map.count >= 40
+            }
+            if hit { done.signal() }
+        }
+        var sent: [UInt32: Data] = [:]
+        for i in UInt32(0)..<40 {
+            let p = makeFakeIPv4Packet(seq: i, payloadSize: 300)
+            sent[i] = p
+            engine.pushPackets([p])
+        }
+        let ok = done.wait(timeout: .now() + 6.0) == .success
+        let got = recLock.withLock { $0 }
+        let exact = ok && got.count == 40 && sent.allSatisfy { got[$0.key] == $0.value }
+        let snap = engine.telemetrySnapshot()
+        check(
+            exact && snap.transport == "tcp/tls" && engine.isPQSecured && snap.pqSecured,
+            "Live look_tls_port (raw TCP Chrome 158 TLS 1.3 mimicry + AES-256-CTR): 40/40 byte-exact, isPQSecured=true"
+        )
+    }
+
+    // 3N. Graceful Fake-TCP non-root fallback -> TCP/TLS (`tls_port`) when no FakeTCPDialer is installed
+    do {
+        let engine = TsubasaEngine()
+        defer { engine.stop() }
+        let recLock = OSAllocatedUnfairLock<[UInt32: Data]>(initialState: [:])
+        let done = DispatchSemaphore(value: 0)
+        let cfg = TunnelConfig(
+            name: "Go-FakeTCP-NonRoot-Fallback",
+            server: "127.0.0.1:\(ports.tls_port)",
+            pskHex: pskHex,
+            transport: "faketcp",
+            tcpSNI: ports.sni,
+            tcpInsecure: true,
+            portHop: "",
+            paths: 1,
+            obfsEnabled: false,
+            pqEnabled: true,
+            fecEnabled: false
+        )
+        try engine.start(config: cfg) { pkts in
+            let hit = recLock.withLock { map -> Bool in
+                let prev = map.count
+                for p in pkts {
+                    if let seq = extractSeq(from: p) { map[seq] = p }
+                }
+                return prev < 20 && map.count >= 20
+            }
+            if hit { done.signal() }
+        }
+        for i in UInt32(0)..<20 {
+            engine.pushPackets([makeFakeIPv4Packet(seq: i, payloadSize: 200)])
+        }
+        let ok = done.wait(timeout: .now() + 5.0) == .success
+        let logs = engine.logsSnapshot().logs.joined(separator: "\n")
+        check(
+            ok && engine.isPQSecured && logs.contains("falling back to TCP/TLS"),
+            "Non-root Fake-TCP graceful fallback -> TCP/TLS: 20/20 echoed with clear fallback log"
+        )
     }
     #endif
 }

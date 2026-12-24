@@ -50,6 +50,7 @@ for sig in [SIGINT, SIGTERM] {
             _exit(0)
         }
         controller.disconnect()
+        FakeTCPTransport.cleanupAllActive()
         server.stop()
         exit(0)
     }

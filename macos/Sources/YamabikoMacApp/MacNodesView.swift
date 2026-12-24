@@ -106,6 +106,22 @@ struct MacNodesView: View {
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
                                 .background(Capsule().fill(accent.opacity(0.14)))
+                            if node.pqEnabled {
+                                Text("PQ")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 2)
+                                    .background(Capsule().fill(Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.05)))
+                            }
+                            if node.transport.lowercased().hasPrefix("faketcp") {
+                                Text("Fake-TCP")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Capsule().fill(Color.primary.opacity(colorScheme == .dark ? 0.06 : 0.045)))
+                            }
                             if !node.portHop.isEmpty {
                                 Text("端口跳跃")
                                     .font(.caption2)
@@ -223,6 +239,70 @@ private struct MacNodeEditorSheet: View {
         _draft = State(initialValue: initialNode ?? NodeConfig.emptyTemplate())
     }
 
+    private var disguiseSelection: Binding<String> {
+        Binding(
+            get: {
+                let lk = draft.look.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if lk == "quic" { return "look:quic" }
+                if lk == "tls" { return "look:tls" }
+                return draft.obfsPrefix.isEmpty ? "quic" : draft.obfsPrefix.lowercased()
+            },
+            set: { val in
+                if val == "look:quic" {
+                    draft.look = "quic"
+                    draft.obfsEnabled = false
+                    if draft.lookName.isEmpty && !draft.tcpSNI.isEmpty {
+                        draft.lookName = draft.tcpSNI
+                    }
+                } else if val == "look:tls" {
+                    draft.look = "tls"
+                    draft.obfsEnabled = false
+                    if draft.lookName.isEmpty && !draft.tcpSNI.isEmpty {
+                        draft.lookName = draft.tcpSNI
+                    }
+                } else {
+                    draft.look = ""
+                    draft.obfsEnabled = true
+                    draft.obfsPrefix = val
+                }
+            }
+        )
+    }
+
+    private var isMimicSelected: Bool {
+        let lk = draft.look.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lk == "quic" || lk == "tls"
+    }
+
+    private var isFakeTCPSelected: Bool {
+        let tr = draft.transport.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return tr == "faketcp" || tr == "faketcp-auto"
+    }
+
+    private var coverDomainBinding: Binding<String> {
+        Binding(
+            get: { draft.lookName.isEmpty ? draft.tcpSNI : draft.lookName },
+            set: { newVal in
+                draft.lookName = newVal
+                draft.tcpSNI = newVal
+            }
+        )
+    }
+
+    private var fakeTCPPortTextBinding: Binding<String> {
+        Binding(
+            get: { draft.fakeTCPPort > 0 ? String(draft.fakeTCPPort) : "" },
+            set: { raw in
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.isEmpty {
+                    draft.fakeTCPPort = 0
+                } else if let p = Int(trimmed), p >= 0, p <= 65535 {
+                    draft.fakeTCPPort = p
+                }
+            }
+        )
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text(initialNode == nil ? "添加节点" : "编辑节点").font(.title3.weight(.bold))
@@ -245,20 +325,36 @@ private struct MacNodeEditorSheet: View {
                 }
 
                 DisclosureGroup("高级网络选项", isExpanded: $showAdvanced) {
-                    Picker("伪装协议", selection: $draft.obfsPrefix) {
-                        Text("QUIC（推荐）").tag("quic")
+                    Picker("伪装协议", selection: disguiseSelection) {
+                        Text("QUIC 浏览器拟态 (Chrome)").tag("look:quic")
+                        Text("TLS 浏览器拟态 (Chrome)").tag("look:tls")
+                        Text("QUIC 伪装（兼容）").tag("quic")
                         Text("DTLS 1.2").tag("dtls")
                         Text("随机流").tag("none")
                         Text("TLS").tag("tls")
                     }
+                    if isMimicSelected {
+                        TextField("伪装域名 (SNI，必填，如 www.cloudflare.com)", text: coverDomainBinding)
+                    }
+                    Toggle("抗量子加密 (ML-KEM-768)", isOn: $draft.pqEnabled)
                     Picker("传输策略", selection: $draft.transport) {
                         Text("自动（UDP 优先）").tag("auto")
                         Text("仅 UDP").tag("udp")
                         Text("仅 TCP (TLS)").tag("tcp")
+                        Text("Fake-TCP（需 root TUN 服务）").tag("faketcp")
+                        Text("Fake-TCP 自动切换（UDP/Fake-TCP）").tag("faketcp-auto")
+                    }
+                    if isFakeTCPSelected {
+                        TextField("Fake-TCP 端口（留空复用服务器端口）", text: fakeTCPPortTextBinding)
+                        Text("Fake-TCP 仅在 macOS root 后台服务（TUN 特权助手）下使用原生 XNU 原始套接字 + BPF；非 root 环境将自动回落至 TCP/TLS。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
                     Stepper("多路径并发：\(draft.paths) 路", value: $draft.paths, in: 1...8)
                     TextField("端口跳跃范围（如 15000-15999）", text: $draft.portHop)
-                    TextField("TLS 域名 (SNI，可选)", text: $draft.tcpSNI)
+                    if !isMimicSelected {
+                        TextField("TLS 域名 (SNI，可选)", text: $draft.tcpSNI)
+                    }
                     TextField("自定义内网地址（留空自动分配）", text: $draft.tunAddr)
                 }
             }

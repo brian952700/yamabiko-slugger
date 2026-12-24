@@ -17,6 +17,10 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
     public var paths: Int
     public var obfsEnabled: Bool
     public var obfsPrefix: String
+    public var look: String
+    public var lookName: String
+    public var pqEnabled: Bool
+    public var fakeTCPPort: Int
     public var fecEnabled: Bool
     public var fecGen: Int
     public var fecMin: Int
@@ -38,6 +42,10 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
         case paths
         case obfsEnabled = "obfs_enabled"
         case obfsPrefix = "obfs_prefix"
+        case look
+        case lookName = "look_name"
+        case pqEnabled = "pq_enabled"
+        case fakeTCPPort = "faketcp_port"
         case fecEnabled = "fec_enabled"
         case fecGen = "fec_gen"
         case fecMin = "fec_min"
@@ -62,6 +70,10 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
             paths: 4,
             obfsEnabled: true,
             obfsPrefix: "quic",
+            look: "",
+            lookName: "",
+            pqEnabled: true,
+            fakeTCPPort: 0,
             fecEnabled: true,
             fecGen: 16,
             fecMin: 1,
@@ -88,6 +100,10 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
         paths: Int = 4,
         obfsEnabled: Bool = true,
         obfsPrefix: String = "quic",
+        look: String = "",
+        lookName: String = "",
+        pqEnabled: Bool = true,
+        fakeTCPPort: Int = 0,
         fecEnabled: Bool = true,
         fecGen: Int = 16,
         fecMin: Int = 1,
@@ -111,6 +127,10 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
         self.paths = paths
         self.obfsEnabled = obfsEnabled
         self.obfsPrefix = obfsPrefix
+        self.look = look
+        self.lookName = lookName
+        self.pqEnabled = pqEnabled
+        self.fakeTCPPort = fakeTCPPort
         self.fecEnabled = fecEnabled
         self.fecGen = fecGen
         self.fecMin = fecMin
@@ -139,6 +159,10 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
         paths = max(1, min(8, p))
         obfsEnabled = try c.decodeIfPresent(Bool.self, forKey: .obfsEnabled) ?? true
         obfsPrefix = try c.decodeIfPresent(String.self, forKey: .obfsPrefix) ?? "quic"
+        look = try c.decodeIfPresent(String.self, forKey: .look) ?? ""
+        lookName = try c.decodeIfPresent(String.self, forKey: .lookName) ?? ""
+        pqEnabled = try c.decodeIfPresent(Bool.self, forKey: .pqEnabled) ?? true
+        fakeTCPPort = try c.decodeIfPresent(Int.self, forKey: .fakeTCPPort) ?? 0
         fecEnabled = try c.decodeIfPresent(Bool.self, forKey: .fecEnabled) ?? true
         fecGen = try c.decodeIfPresent(Int.self, forKey: .fecGen) ?? 16
         fecMin = try c.decodeIfPresent(Int.self, forKey: .fecMin) ?? 1
@@ -150,6 +174,11 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
     }
 
     public var obfsDisplayName: String {
+        switch look.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "quic": return "QUIC 浏览器拟态 (Chrome)"
+        case "tls": return "TLS 浏览器拟态 (Chrome)"
+        default: break
+        }
         switch obfsPrefix.lowercased() {
         case "quic": return "QUIC 伪装"
         case "dtls": return "DTLS 伪装"
@@ -160,6 +189,11 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
     }
 
     public var obfsShortName: String {
+        switch look.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "quic": return "Chrome QUIC"
+        case "tls": return "Chrome TLS"
+        default: break
+        }
         switch obfsPrefix.lowercased() {
         case "quic": return "QUIC"
         case "dtls": return "DTLS"
@@ -183,20 +217,32 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
             comps.user = password
         }
         var items: [URLQueryItem] = []
-        if obfsEnabled {
+        let lookTrimmed = look.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let lookNameTrimmed = lookName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sniTrimmed = tcpSNI.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !lookTrimmed.isEmpty {
+            items.append(URLQueryItem(name: "look", value: lookTrimmed))
+        } else if obfsEnabled {
             let p = obfsPrefix.isEmpty ? "quic" : obfsPrefix.lowercased()
             items.append(URLQueryItem(name: "obfs", value: p))
         }
-        if transport.lowercased() == "tcp" || transport.lowercased() == "udp" {
-            items.append(URLQueryItem(name: "transport", value: transport.lowercased()))
+        let trLower = transport.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if trLower == "tcp" || trLower == "udp" || trLower == "faketcp" || trLower == "faketcp-auto" {
+            items.append(URLQueryItem(name: "transport", value: trLower))
+        }
+        if fakeTCPPort > 0 && fakeTCPPort <= 65535 {
+            items.append(URLQueryItem(name: "faketcp", value: String(fakeTCPPort)))
+        }
+        if !pqEnabled {
+            items.append(URLQueryItem(name: "pq", value: "0"))
         }
         let hopTrimmed = portHop.trimmingCharacters(in: .whitespacesAndNewlines)
         if !hopTrimmed.isEmpty {
             items.append(URLQueryItem(name: "hop", value: hopTrimmed))
         }
-        let sniTrimmed = tcpSNI.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !sniTrimmed.isEmpty {
-            items.append(URLQueryItem(name: "sni", value: sniTrimmed))
+        let effectiveSNI = !lookNameTrimmed.isEmpty ? lookNameTrimmed : sniTrimmed
+        if !effectiveSNI.isEmpty {
+            items.append(URLQueryItem(name: "sni", value: effectiveSNI))
         }
         if !items.isEmpty {
             comps.queryItems = items
@@ -208,6 +254,7 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
     }
 
     /// Parses `tsubasa://password@host:port?obfs=quic&hop=15000-15999&sni=example.com#Name`
+    /// (plus v3.2.0 `look=quic|tls`, `transport=faketcp|faketcp-auto`, `faketcp=port`, `ip=` alias, `pq=0`)
     /// or `Name=host:port` or `host:port`.
     public static func parseImport(_ raw: String, customName: String = "") throws -> NodeConfig {
         let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -230,21 +277,46 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
                     n.password = user
                 }
             }
+            var sawLook = false
             if let q = comps.queryItems {
                 for item in q {
                     let k = item.name.lowercased()
                     let v = (item.value ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                     switch k {
+                    case "look":
+                        let lv = v.lowercased()
+                        if lv == "quic" || lv == "tls" {
+                            n.look = lv
+                            n.obfsEnabled = false
+                            sawLook = true
+                        } else if !lv.isEmpty {
+                            throw NSError(domain: "Yamabiko", code: 4, userInfo: [NSLocalizedDescriptionKey: "不支持的拟态协议 look=\(v)（仅支持 quic 或 tls）"])
+                        }
                     case "obfs":
-                        if !v.isEmpty {
+                        if !v.isEmpty && !sawLook {
                             n.obfsEnabled = true
                             n.obfsPrefix = v.lowercased()
                         }
                     case "transport":
-                        if !v.isEmpty { n.transport = v.lowercased() }
-                    case "sni":
+                        let tv = v.lowercased()
+                        if tv == "auto" || tv == "udp" || tv == "tcp" || tv == "faketcp" || tv == "faketcp-auto" {
+                            n.transport = tv
+                        }
+                    case "faketcp":
+                        if let fp = Int(v), fp >= 1, fp <= 65535 {
+                            n.fakeTCPPort = fp
+                        }
+                    case "pq":
+                        let pv = v.lowercased()
+                        if pv == "0" || pv == "false" || pv == "off" || pv == "no" {
+                            n.pqEnabled = false
+                        } else if pv == "1" || pv == "true" || pv == "on" || pv == "yes" {
+                            n.pqEnabled = true
+                        }
+                    case "sni", "look_name":
                         if !v.isEmpty {
                             n.tcpSNI = v
+                            n.lookName = v
                             n.tcpInsecure = false
                         }
                     case "hop":
@@ -253,7 +325,7 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
                         } else {
                             n.portHop = v
                         }
-                    case "tun":
+                    case "tun", "ip":
                         if !v.isEmpty { n.tunAddr = v }
                     case "paths":
                         if let p = Int(v), p >= 1, p <= 8 { n.paths = p }
@@ -261,6 +333,15 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
                         break
                     }
                 }
+            }
+            if !n.look.isEmpty {
+                let cover = !n.lookName.isEmpty ? n.lookName : n.tcpSNI
+                guard !cover.isEmpty else {
+                    throw NSError(domain: "Yamabiko", code: 5, userInfo: [NSLocalizedDescriptionKey: "启用浏览器拟态（look=\(n.look)）必须提供伪装域名（sni=）"])
+                }
+                n.lookName = cover
+                n.tcpSNI = cover
+                n.obfsEnabled = false
             }
             let preferredName = customName.trimmingCharacters(in: .whitespacesAndNewlines)
             if !preferredName.isEmpty {
@@ -296,6 +377,9 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
         let effectiveTun = tunAddr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? deviceTunAddr
             : tunAddr.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveLookName = lookName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? tcpSNI.trimmingCharacters(in: .whitespacesAndNewlines)
+            : lookName.trimmingCharacters(in: .whitespacesAndNewlines)
         return TunnelConfig(
             name: name.isEmpty ? server : name,
             server: server,
@@ -310,6 +394,10 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
             paths: paths,
             obfsEnabled: obfsEnabled,
             obfsPrefix: obfsPrefix,
+            look: look,
+            lookName: effectiveLookName,
+            pqEnabled: pqEnabled,
+            fakeTCPPort: fakeTCPPort,
             fecEnabled: fecEnabled,
             fecGen: fecGen,
             fecMin: fecMin,
@@ -331,7 +419,8 @@ extension NodeConfig: CustomStringConvertible, CustomDebugStringConvertible {
 
     public var debugDescription: String {
         let pwState = password.isEmpty ? "<empty>" : "<redacted>"
-        return "NodeConfig(id: \(id), name: \(name), server: \(server), password: \(pwState), tunAddr: \(tunAddr), tunMTU: \(tunMTU), transport: \(transport), tcpSNI: \(tcpSNI), tcpInsecure: \(tcpInsecure), portHop: \(portHop), paths: \(paths), obfs: \(obfsEnabled ? obfsPrefix : "off"))"
+        let lookState = look.isEmpty ? (obfsEnabled ? obfsPrefix : "off") : "look:\(look)(\(lookName))"
+        return "NodeConfig(id: \(id), name: \(name), server: \(server), password: \(pwState), tunAddr: \(tunAddr), tunMTU: \(tunMTU), transport: \(transport), tcpSNI: \(tcpSNI), tcpInsecure: \(tcpInsecure), portHop: \(portHop), paths: \(paths), obfs: \(lookState), pq: \(pqEnabled), fakeTCPPort: \(fakeTCPPort))"
     }
 }
 

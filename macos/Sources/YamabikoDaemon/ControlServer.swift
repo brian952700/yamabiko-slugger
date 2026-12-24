@@ -39,7 +39,7 @@ struct DaemonStatusResponse: Codable {
 
 /// Coordinates `TsubasaEngine` + `UTUNDevice` + `LocalProxyServer` inside `YamabikoDaemon`.
 final class DaemonController: @unchecked Sendable {
-    private let engine = TsubasaEngine()
+    private let engine = TsubasaEngine(fakeTCPDialer: FakeTCPTransport.makeDialerIfRoot())
     private let proxy = LocalProxyServer()
     private let utunQueue = DispatchQueue(label: "com.yamabiko.daemon.utun", qos: .userInitiated)
     private let opQueue = DispatchQueue(label: "com.yamabiko.daemon.ops", qos: .userInitiated)
@@ -175,6 +175,7 @@ final class DaemonController: @unchecked Sendable {
         oldInt?.stop()
         proxy.stop()
         engine.stop()
+        FakeTCPTransport.cleanupAllActive()
         utun?.close()
     }
 
@@ -406,6 +407,30 @@ enum ControlInputValidator {
             guard isValidHost(req.tunnel.tcpSNI) else {
                 throw TsubasaEngineError.invalidConfig("TLS SNI 主机名格式无效")
             }
+        }
+        let lookLower = req.tunnel.look.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard lookLower.isEmpty || lookLower == "quic" || lookLower == "tls" else {
+            throw TsubasaEngineError.invalidConfig("不支持的拟态协议（仅支持 quic 或 tls）")
+        }
+        let lookName = req.tunnel.lookName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !lookName.isEmpty {
+            guard isValidHost(lookName) else {
+                throw TsubasaEngineError.invalidConfig("浏览器拟态伪装域名格式无效")
+            }
+        }
+        if !lookLower.isEmpty {
+            let effectiveCover = lookName.isEmpty ? req.tunnel.tcpSNI.trimmingCharacters(in: .whitespacesAndNewlines) : lookName
+            guard !effectiveCover.isEmpty, isValidHost(effectiveCover) else {
+                throw TsubasaEngineError.invalidConfig("启用浏览器拟态必须提供合法的伪装域名 (SNI)")
+            }
+        }
+        let trLower = req.tunnel.transport.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let allowedTransports: Set<String> = ["", "auto", "udp", "tcp", "faketcp", "faketcp-auto"]
+        guard allowedTransports.contains(trLower) else {
+            throw TsubasaEngineError.invalidConfig("不支持的传输策略（\(req.tunnel.transport)）")
+        }
+        guard req.tunnel.fakeTCPPort >= 0 && req.tunnel.fakeTCPPort <= 65535 else {
+            throw TsubasaEngineError.invalidConfig("Fake-TCP 端口必须为 0-65535")
         }
     }
 }

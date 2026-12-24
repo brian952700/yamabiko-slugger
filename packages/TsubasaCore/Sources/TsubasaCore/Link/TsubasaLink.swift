@@ -2,6 +2,20 @@
 import Foundation
 import os
 
+public enum TsubasaLinkError: Error, LocalizedError, Equatable {
+    case notReady
+    case firstKeys
+    case pqAlreadyInitiated
+
+    public var errorDescription: String? {
+        switch self {
+        case .notReady: return "link: the post-quantum exchange has not finished"
+        case .firstKeys: return "link: frame under the wrong keys for a post-quantum session"
+        case .pqAlreadyInitiated: return "link: the post-quantum exchange was begun already"
+        }
+    }
+}
+
 public enum LinkEvent: Sendable {
     case data(payload: Data, seq: UInt32, ordered: Bool)
     case stream(token: UInt32, data: Data)
@@ -12,8 +26,10 @@ public enum LinkEvent: Sendable {
     case nack(entries: [NackEntry])
     case ack(path: UInt8, number: UInt64)
     case keepalive(token: UInt32)
+    case reply([Data])
     case carry(Int)
     case ports([UInt16])
+    case addrs(prefixes: [String], isIPv6: Bool)
     case place(Data)
     case hops([HopStatus])
     case answer(path: UInt8)
@@ -53,6 +69,161 @@ public final class TsubasaLink: @unchecked Sendable {
     private static let nackPerFrame = 32
     private static let wideGen = 128
     private static let busyAt: Double = 16.0
+
+    // Two-step post-quantum KEM exchange constants (`third_party/tsubasa/link/pq.go`).
+    public static let pqFrame = TsubasaCrypto.hsPadMin - TsubasaCrypto.overhead     // 100
+    public static let pqFrameMax = TsubasaCrypto.hsPadMax - TsubasaCrypto.overhead  // 252
+    public static let pqSymbol = pqFrame - FrameCodec.kemHdr - 2                    // 89
+    public static let pqExtra = 8
+    public static let pqTimeoutSeconds: Double = 8.0
+
+    public static func pqWaitSeconds(rttSeconds: Double) -> Double {
+        min(max(rttSeconds + rttSeconds / 4.0 + 0.020, 0.060), 1.0)
+    }
+
+    private final class PQSender {
+        let frames: [Data]
+        let n: Int
+        var next: Int = 0
+
+        init(blob: Data, sourceKind: UInt8, repairKind: UInt8) {
+            let sym = TsubasaLink.pqSymbol
+            let count = (blob.count + sym - 1) / sym
+            var padded = Data(count: count * sym)
+            if !blob.isEmpty {
+                padded.replaceSubrange(0..<blob.count, with: blob)
+            }
+            self.n = count
+            let enc = FECEncoder()
+            enc.mixed = false
+            var built: [Data] = []
+            built.reserveCapacity(2 * count + TsubasaLink.pqExtra)
+            for i in 0..<count {
+                let start = i * sym
+                let src = Data(padded[start..<(start + sym)])
+                _ = enc.addSource(src)
+                let padTo = Int.random(in: TsubasaLink.pqFrame...TsubasaLink.pqFrameMax)
+                let f = try! FrameCodec.buildKEM(kind: sourceKind, n: UInt8(count), idx: UInt8(i), seed: 0, data: src, padTo: padTo)
+                built.append(f)
+            }
+            let (metas, coded) = enc.seal(repairs: count + TsubasaLink.pqExtra)
+            for (i, m) in metas.enumerated() {
+                let padTo = Int.random(in: TsubasaLink.pqFrame...TsubasaLink.pqFrameMax)
+                let f = try! FrameCodec.buildKEM(kind: repairKind, n: UInt8(count), idx: 0, seed: m.seed, data: coded[i], padTo: padTo)
+                built.append(f)
+            }
+            self.frames = built
+        }
+
+        func take(_ count: Int) -> [Data] {
+            var out: [Data] = []
+            out.reserveCapacity(count)
+            for _ in 0..<count {
+                out.append(frames[next % frames.count])
+                next += 1
+            }
+            return out
+        }
+    }
+
+    private final class PQReceiver {
+        let n: Int
+        let size: Int
+        let sourceKind: UInt8
+        let repairKind: UInt8
+        let dec = FECDecoder(maxGens: 1)
+        var got: [Int: Data] = [:]
+        var seen: Set<UInt32> = []
+
+        init(size: Int, sourceKind: UInt8, repairKind: UInt8) {
+            let sym = TsubasaLink.pqSymbol
+            self.n = (size + sym - 1) / sym
+            self.size = size
+            self.sourceKind = sourceKind
+            self.repairKind = repairKind
+        }
+
+        func add(_ f: ParsedFrame) -> Bool {
+            if Int(f.kemN) != n || got.count == n {
+                return got.count == n
+            }
+            let sym = TsubasaLink.pqSymbol
+            var recs: [RecoveredSymbol] = []
+            if f.kemKind == sourceKind {
+                guard f.data.count == sym, Int(f.kemIdx) < n else { return false }
+                if got[Int(f.kemIdx)] != nil { return false }
+                recs = dec.addSource(gen: 0, idx: Int(f.kemIdx), payload: f.data)
+            } else if f.kemKind == repairKind {
+                guard f.data.count == sym + 2 else { return false }
+                seen.insert(f.kemSeed)
+                let meta = RepairMeta(gen: 0, k: UInt16(n), e: UInt16(f.data.count), seed: f.kemSeed, mixed: false)
+                recs = dec.addRepair(meta, coded: f.data)
+            }
+            for rec in recs {
+                if rec.idx < n && rec.payload.count == sym {
+                    got[rec.idx] = rec.payload
+                }
+            }
+            return got.count == n
+        }
+
+        func held() -> Int {
+            if got.count == n { return n }
+            return min(got.count + seen.count, n - 1)
+        }
+
+        func blob() -> Data {
+            var b = Data(capacity: n * TsubasaLink.pqSymbol)
+            for i in 0..<n {
+                if let s = got[i] {
+                    b.append(s)
+                }
+            }
+            return Data(b.prefix(size))
+        }
+    }
+
+    private final class PQState: @unchecked Sendable {
+        struct Inner {
+            var initiator: Bool = false
+            var dk: MLKEM768.DecapsulationKey?
+            var key: Data = Data()
+            var tryNum: UInt8 = 0
+            var out: PQSender?
+            var inp: PQReceiver?
+            var done: Bool = false
+            var confirmed: Bool = false
+            var answered: Set<UInt8> = []
+            var failed: Error?
+            var lossless: Bool = false
+        }
+
+        let lock = OSAllocatedUnfairLock(initialState: Inner())
+
+        var isDone: Bool { lock.withLock { $0.done } }
+        var error: Error? { lock.withLock { $0.failed } }
+
+        func setLossless(_ v: Bool) {
+            lock.withLock { $0.lossless = v }
+        }
+
+        static func flightLocked(_ st: Inner) -> Int {
+            guard let out = st.out else { return 0 }
+            if st.lossless { return out.n }
+            return 2 * out.n + Int.random(in: 0...(TsubasaLink.pqExtra / 2))
+        }
+
+        func confirm() {
+            lock.withLock { st in
+                if st.confirmed { return }
+                if st.done {
+                    st.out = nil
+                    st.answered.removeAll()
+                    st.confirmed = true
+                }
+            }
+        }
+    }
 
     private struct RepairItem {
         let gen: UInt32
@@ -149,6 +320,7 @@ public final class TsubasaLink: @unchecked Sendable {
     let recvLock = OSAllocatedUnfairLock(initialState: RecvState())
     let counterLock = OSAllocatedUnfairLock(initialState: Counters())
     let onReportLock = OSAllocatedUnfairLock(initialState: ReportCallbackBox())
+    private let pq: PQState?
 
     public init(
         session: TsubasaSession,
@@ -173,11 +345,141 @@ public final class TsubasaLink: @unchecked Sendable {
             return est
         }
         self.paramsLock = OSAllocatedUnfairLock(initialState: ParamsState(params: p, baseMaxWire: maxWire))
+        if session.hasCapability(TsubasaCrypto.capPQ) && !session.isUpgraded {
+            self.pq = PQState()
+        } else {
+            self.pq = nil
+        }
     }
 
     public var id: UInt32 { session.id }
     public var isMultipath: Bool { pathSet.isMultipath }
     public var isTimed: Bool { counterLock.withLock { $0.timed } }
+    public var isSecured: Bool { session.isUpgraded }
+    public var isPQPending: Bool {
+        guard let pq else { return false }
+        return !pq.isDone
+    }
+    public func pqError() -> Error? { pq?.error }
+
+    public func pqInitiate() throws -> [Data] {
+        guard let pq else { return [] }
+        let frames: [Data] = try pq.lock.withLock { st in
+            if st.initiator {
+                throw TsubasaLinkError.pqAlreadyInitiated
+            }
+            let dk = try MLKEM768.generateKey()
+            st.initiator = true
+            st.dk = dk
+            st.key = dk.encapsulationKey.bytes
+            let sender = PQSender(blob: st.key, sourceKind: FrameCodec.kemKeySource, repairKind: FrameCodec.kemKeyRepair)
+            st.out = sender
+            st.inp = PQReceiver(size: MLKEM768.ciphertextSize, sourceKind: FrameCodec.kemCipherSource, repairKind: FrameCodec.kemCipherRepair)
+            return sender.take(PQState.flightLocked(st))
+        }
+        return sealInitialFrames(frames)
+    }
+
+    public func pqTick() -> [Data] {
+        guard let pq else { return [] }
+        let frames: [Data] = pq.lock.withLock { st in
+            guard st.initiator, !st.done, let inp = st.inp, let out = st.out else { return [] }
+            var list: [Data] = []
+            let held = inp.held()
+            if held == 0 {
+                list.append(contentsOf: out.take((out.n + 1) / 2))
+            }
+            st.tryNum &+= 1
+            let padTo = Int.random(in: Self.pqFrame...Self.pqFrameMax)
+            let have = try! FrameCodec.buildKEM(kind: FrameCodec.kemHave, n: UInt8(held), idx: st.tryNum, seed: 0, data: Data(), padTo: padTo)
+            list.append(have)
+            return list
+        }
+        return sealInitialFrames(frames)
+    }
+
+    private func sealInitialFrames(_ frames: [Data]) -> [Data] {
+        frames.map { session.sealInitial(plaintext: $0) }
+    }
+
+    private func pqHandle(_ f: ParsedFrame, pq: PQState) -> [Data] {
+        enum Action {
+            case none
+            case initial([Data])
+            case confirmPhase1
+        }
+        let action: Action = pq.lock.withLock { st in
+            if st.failed != nil { return .none }
+            switch f.kemKind {
+            case FrameCodec.kemKeySource, FrameCodec.kemKeyRepair:
+                if st.initiator || st.done { return .none }
+                if st.inp == nil {
+                    st.inp = PQReceiver(size: MLKEM768.encapsulationKeySize, sourceKind: FrameCodec.kemKeySource, repairKind: FrameCodec.kemKeyRepair)
+                }
+                guard let inp = st.inp, inp.add(f) else { return .none }
+                let key = inp.blob()
+                do {
+                    let ek = try MLKEM768.EncapsulationKey(bytes: key)
+                    let (shared, ct) = try ek.encapsulate()
+                    var transcript = Data(capacity: key.count + ct.count)
+                    transcript.append(key)
+                    transcript.append(ct)
+                    try session.upgrade(shared: shared, transcript: transcript)
+                    let sender = PQSender(blob: ct, sourceKind: FrameCodec.kemCipherSource, repairKind: FrameCodec.kemCipherRepair)
+                    st.out = sender
+                    st.inp = nil
+                    st.answered.removeAll()
+                    st.done = true
+                    return .initial(sender.take(PQState.flightLocked(st)))
+                } catch {
+                    st.failed = error
+                    return .none
+                }
+
+            case FrameCodec.kemHave:
+                if st.initiator || !st.done || st.out == nil || st.answered.contains(f.kemIdx) {
+                    return .none
+                }
+                st.answered.insert(f.kemIdx)
+                guard let out = st.out else { return .none }
+                let missing = out.n - Int(f.kemN)
+                if missing <= 0 { return .none }
+                return .initial(out.take(missing + 2))
+
+            case FrameCodec.kemCipherSource, FrameCodec.kemCipherRepair:
+                if !st.initiator || st.done { return .none }
+                guard let inp = st.inp, inp.add(f), let dk = st.dk else { return .none }
+                let ct = inp.blob()
+                do {
+                    let shared = try dk.decapsulate(ciphertext: ct)
+                    var transcript = Data(capacity: st.key.count + ct.count)
+                    transcript.append(st.key)
+                    transcript.append(ct)
+                    try session.upgrade(shared: shared, transcript: transcript)
+                    st.dk = nil
+                    st.out = nil
+                    st.inp = nil
+                    st.done = true
+                    return .confirmPhase1
+                } catch {
+                    st.failed = error
+                    return .none
+                }
+
+            default:
+                return .none
+            }
+        }
+
+        switch action {
+        case .none:
+            return []
+        case .initial(let frames):
+            return sealInitialFrames(frames)
+        case .confirmPhase1:
+            return [sealWith(path: pathSet.pick(), payload: FrameCodec.buildNone(padTo: 1), flags: 0, traffic: false)]
+        }
+    }
 
     func setTimed(_ v: Bool) {
         counterLock.withLock { $0.timed = v }
@@ -203,6 +505,7 @@ public final class TsubasaLink: @unchecked Sendable {
     /// Marks the underlying wire as a lossless stream (TCP/TLS) whose unanswered
     /// questions back off exponentially up to `waitMostSeconds` (e.g. `5.0`).
     public func setLossless(waitMostSeconds: Double = 5.0) {
+        pq?.setLossless(true)
         pathSet.setLossless(waitMostNanos: Int64(max(0.020, waitMostSeconds) * 1e9))
     }
 
@@ -262,6 +565,9 @@ public final class TsubasaLink: @unchecked Sendable {
     }
 
     public func encodeStream(token: UInt32, packet: Data, filler: Bool = false) throws -> Data {
+        if isPQPending {
+            throw TsubasaLinkError.notReady
+        }
         let p = streamParams()
         let chunks = try p.plan(appLength: packet.count)
         guard chunks.count == 1, !chunks[0].isFrag else {
@@ -273,7 +579,7 @@ public final class TsubasaLink: @unchecked Sendable {
     }
 
     public func encodeStreamBatch(token: UInt32, packets: [Data], fillers: [Bool]? = nil) -> [Data] {
-        guard !packets.isEmpty else { return [] }
+        guard !packets.isEmpty, !isPQPending else { return [] }
         let p = streamParams()
         let now: ContinuousClock.Instant = .now
         pathSet.noteDataActivity(now: now)
@@ -439,7 +745,7 @@ public final class TsubasaLink: @unchecked Sendable {
         let now: ContinuousClock.Instant = .now
         var pl = rawPayload
 
-        if traffic {
+        if traffic && !isPQPending {
             let bit = UInt32(1) << UInt32(path)
             if (ctl.owedMask & bit) != 0 || ctl.dueMask != 0 {
                 let room = roomBehind(pl.count)
@@ -587,6 +893,9 @@ public final class TsubasaLink: @unchecked Sendable {
 
     public func encode(_ app: Data) throws -> [Data] {
         guard app.count <= 0xFFFF else { throw FrameError.outOfBounds }
+        if isPQPending {
+            throw TsubasaLinkError.notReady
+        }
         pathSet.noteDataActivity()
         let ps = paramsLock.withLock { $0 }
         let chunks = try ps.params.plan(appLength: app.count)
@@ -868,6 +1177,20 @@ public final class TsubasaLink: @unchecked Sendable {
         let (plain, pk) = try session.openPacket(wire)
         let (body, fields, want) = try FrameCodec.splitFields(plain)
         let parsed = try? FrameCodec.parse(body)
+        if let pq {
+            let isKEM = (parsed?.type == .kem)
+            if isKEM != !pk.upgraded {
+                throw TsubasaLinkError.firstKeys
+            }
+            if isKEM, let frame = parsed {
+                let reply = pqHandle(frame, pq: pq)
+                if !reply.isEmpty {
+                    return [.reply(reply)]
+                }
+                return []
+            }
+            pq.confirm()
+        }
         let now: ContinuousClock.Instant = .now
 
         if wire.count >= 12 {

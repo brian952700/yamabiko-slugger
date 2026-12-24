@@ -80,6 +80,11 @@ struct DashboardView: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
                         capabilityChip(node.obfsDisplayName, highlighted: true)
+                        if vpn.telemetry?.pqSecured == true {
+                            capabilityChip("ML-KEM-768", highlighted: true)
+                        } else if node.pqEnabled {
+                            capabilityChip("PQ", highlighted: false)
+                        }
                         if node.paths > 1 {
                             capabilityChip("\(node.paths) 路并发", highlighted: false)
                         }

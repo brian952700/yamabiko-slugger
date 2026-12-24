@@ -55,6 +55,11 @@ struct MacDashboardView: View {
                 if let node = state.activeNode {
                     HStack(spacing: 6) {
                         chip(node.obfsDisplayName, highlighted: true)
+                        if state.telemetry?.pqSecured == true {
+                            chip("ML-KEM-768", highlighted: true)
+                        } else if node.pqEnabled {
+                            chip("PQ", highlighted: false)
+                        }
                         if node.paths > 1 { chip("\(node.paths) 路并发", highlighted: false) }
                         if !node.portHop.isEmpty { chip("端口跳跃", highlighted: false) }
                         if !node.tcpSNI.isEmpty { chip("TLS 回落", highlighted: false) }

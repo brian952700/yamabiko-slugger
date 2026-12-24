@@ -12,7 +12,7 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
     public var pskHex: String
     public var tunAddr: String
     public var tunMTU: Int
-    public var transport: String        // "auto" | "udp" | "tcp"
+    public var transport: String        // "auto" | "udp" | "tcp" | "faketcp" | "faketcp-auto"
     public var tcpSNI: String
     public var tcpInsecure: Bool
     public var portHop: String
@@ -20,6 +20,10 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
     public var paths: Int
     public var obfsEnabled: Bool
     public var obfsPrefix: String       // "quic" | "dtls" | "tls" | "none"
+    public var look: String             // "" | "quic" | "tls"
+    public var lookName: String         // cover domain for -look (e.g. "www.cloudflare.com")
+    public var pqEnabled: Bool          // post-quantum ML-KEM-768 (CapPQ), default true
+    public var fakeTCPPort: Int         // optional separate Fake-TCP server port (0 = reuse server port)
     public var fecEnabled: Bool
     public var fecGen: Int
     public var fecMin: Int
@@ -51,6 +55,10 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         case paths
         case obfsEnabled = "obfs_enabled"
         case obfsPrefix = "obfs_prefix"
+        case look
+        case lookName = "look_name"
+        case pqEnabled = "pq_enabled"
+        case fakeTCPPort = "faketcp_port"
         case fecEnabled = "fec_enabled"
         case fecGen = "fec_gen"
         case fecMin = "fec_min"
@@ -79,6 +87,10 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         paths: Int = 4,
         obfsEnabled: Bool = true,
         obfsPrefix: String = "quic",
+        look: String = "",
+        lookName: String = "",
+        pqEnabled: Bool = true,
+        fakeTCPPort: Int = 0,
         fecEnabled: Bool = true,
         fecGen: Int = 16,
         fecMin: Int = 1,
@@ -105,6 +117,10 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         self.paths = paths
         self.obfsEnabled = obfsEnabled
         self.obfsPrefix = obfsPrefix
+        self.look = look
+        self.lookName = lookName
+        self.pqEnabled = pqEnabled
+        self.fakeTCPPort = fakeTCPPort
         self.fecEnabled = fecEnabled
         self.fecGen = fecGen
         self.fecMin = fecMin
@@ -134,6 +150,10 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         paths = try c.decodeIfPresent(Int.self, forKey: .paths) ?? 4
         obfsEnabled = try c.decodeIfPresent(Bool.self, forKey: .obfsEnabled) ?? true
         obfsPrefix = try c.decodeIfPresent(String.self, forKey: .obfsPrefix) ?? "quic"
+        look = try c.decodeIfPresent(String.self, forKey: .look) ?? ""
+        lookName = try c.decodeIfPresent(String.self, forKey: .lookName) ?? ""
+        pqEnabled = try c.decodeIfPresent(Bool.self, forKey: .pqEnabled) ?? true
+        fakeTCPPort = try c.decodeIfPresent(Int.self, forKey: .fakeTCPPort) ?? 0
         fecEnabled = try c.decodeIfPresent(Bool.self, forKey: .fecEnabled) ?? true
         fecGen = try c.decodeIfPresent(Int.self, forKey: .fecGen) ?? 16
         fecMin = try c.decodeIfPresent(Int.self, forKey: .fecMin) ?? 1
@@ -154,7 +174,7 @@ extension TunnelConfig: CustomStringConvertible, CustomDebugStringConvertible {
 
     public var debugDescription: String {
         let pskState = pskHex.isEmpty ? "<empty>" : "<redacted>"
-        return "TunnelConfig(name: \(name), server: \(server), pskHex: \(pskState), tunAddr: \(tunAddr), tunMTU: \(tunMTU), transport: \(transport), tcpSNI: \(tcpSNI), tcpInsecure: \(tcpInsecure), portHop: \(portHop), paths: \(paths), obfs: \(obfsEnabled ? obfsPrefix : "off"), fec: \(fecEnabled), routingPolicy: \(routingPolicy), strictPrivacyDNS: \(strictPrivacyDNS))"
+        return "TunnelConfig(name: \(name), server: \(server), pskHex: \(pskState), tunAddr: \(tunAddr), tunMTU: \(tunMTU), transport: \(transport), tcpSNI: \(tcpSNI), tcpInsecure: \(tcpInsecure), portHop: \(portHop), paths: \(paths), obfs: \(obfsEnabled ? obfsPrefix : "off"), look: \(look.isEmpty ? "off" : "\(look)(\(lookName))"), pq: \(pqEnabled), fakeTCPPort: \(fakeTCPPort), fec: \(fecEnabled), routingPolicy: \(routingPolicy), strictPrivacyDNS: \(strictPrivacyDNS))"
     }
 }
 
@@ -288,6 +308,7 @@ public struct TelemetrySnapshot: Codable, Equatable, Sendable {
     public var logSeq: UInt64
     public var logCount: Int
     public var logCap: Int
+    public var pqSecured: Bool = false
 
     enum CodingKeys: String, CodingKey {
         case running
@@ -301,6 +322,51 @@ public struct TelemetrySnapshot: Codable, Equatable, Sendable {
         case logSeq = "log_seq"
         case logCount = "log_count"
         case logCap = "log_cap"
+        case pqSecured = "pq_secured"
+    }
+
+    public init(
+        running: Bool,
+        active: String,
+        transport: String,
+        uptimeSeconds: Int,
+        engineVersion: String,
+        memoryHeadroomMB: Double,
+        stats: TunnelStatsSnapshot,
+        paths: [PathStat],
+        logSeq: UInt64,
+        logCount: Int,
+        logCap: Int,
+        pqSecured: Bool = false
+    ) {
+        self.running = running
+        self.active = active
+        self.transport = transport
+        self.uptimeSeconds = uptimeSeconds
+        self.engineVersion = engineVersion
+        self.memoryHeadroomMB = memoryHeadroomMB
+        self.stats = stats
+        self.paths = paths
+        self.logSeq = logSeq
+        self.logCount = logCount
+        self.logCap = logCap
+        self.pqSecured = pqSecured
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        running = try c.decode(Bool.self, forKey: .running)
+        active = try c.decode(String.self, forKey: .active)
+        transport = try c.decode(String.self, forKey: .transport)
+        uptimeSeconds = try c.decode(Int.self, forKey: .uptimeSeconds)
+        engineVersion = try c.decode(String.self, forKey: .engineVersion)
+        memoryHeadroomMB = try c.decode(Double.self, forKey: .memoryHeadroomMB)
+        stats = try c.decode(TunnelStatsSnapshot.self, forKey: .stats)
+        paths = try c.decode([PathStat].self, forKey: .paths)
+        logSeq = try c.decode(UInt64.self, forKey: .logSeq)
+        logCount = try c.decode(Int.self, forKey: .logCount)
+        logCap = try c.decode(Int.self, forKey: .logCap)
+        pqSecured = try c.decodeIfPresent(Bool.self, forKey: .pqSecured) ?? false
     }
 }
 

@@ -6,8 +6,9 @@ import os
 /// Length-delimited TCP / TLS stream transport matching `tsubasa/streamconn` and
 /// `tsubasa/relay/stream.go` (`StreamClient`).
 ///
-/// Wire format: repeated `[uint16_be len][message bytes]`.
-/// FEC, obfuscation, and drop-window padding are OFF on stream transport.
+/// Supports:
+/// - Raw TCP Chrome 158 TLS 1.3 mimicry (`-look quic` / `-look tls`) + AES-256-CTR record framing (`MimicTLSClient`)
+/// - Standard TLS 1.2/1.3 (or plaintext TCP) + lossless two-step `CapPQ` ML-KEM-768 upgrade (`14+13` + confirm)
 final class TCPTLSStream: @unchecked Sendable {
     private static let streamBeatSeconds: Double = 5.0
     private static let streamJitterSpread: Double = 0.30
@@ -19,8 +20,6 @@ final class TCPTLSStream: @unchecked Sendable {
     private static let recvMaxRetainedCapacity = 262_144
     private static let sendBatchChunkLimit = 65_536
     #if os(iOS)
-    /// Bound queued outbound bytes under iOS's 50 MiB NEPacketTunnelProvider Jetsam limit
-    /// and prevent 20s+ bufferbloat from starving `streamPulse` keepalives on 5G uploads.
     private static let maxInFlightBytes = 1 * 1024 * 1024
     #else
     private static let maxInFlightBytes = 4 * 1024 * 1024
@@ -32,6 +31,9 @@ final class TCPTLSStream: @unchecked Sendable {
     private let queue: DispatchQueue
     private let onMessages: @Sendable ([Data]) -> Void
     private let onDisconnect: @Sendable (String) -> Void
+    private let mimicC2S: AESCTRStream?
+    private let mimicDecoder: MimicTLSClient.RecordDecoder?
+    private let mimicWriteLock = OSAllocatedUnfairLock(initialState: ())
 
     private struct State {
         var closed: Bool = false
@@ -53,19 +55,37 @@ final class TCPTLSStream: @unchecked Sendable {
         durationSeconds(.now - connectedAt)
     }
 
-    /// Connects TCP (wrapped in TLS by default, with strict CA verification when SNI is configured,
-    /// or certificate-agnostic TLS when SNI is empty — inner tsubasa X25519+PSK already authenticates
-    /// the peer; falls back to plaintext TCP only if TLS itself fails when no SNI is set),
-    /// completes the 1-RTT tsubasa handshake, and returns `(session, stream, rttMs)`.
     static func dialAndHandshake(
         endpoint: ServerEndpoint,
         psk: Data,
         sni: String,
         insecure: Bool,
+        look: String = "",
+        lookName: String = "",
+        pqEnabled: Bool = true,
         queue: DispatchQueue,
+        makeLink: (TsubasaSession, Int) throws -> TsubasaLink,
         onMessages: @escaping @Sendable ([Data]) -> Void,
         onDisconnect: @escaping @Sendable (String) -> Void
-    ) throws -> (session: TsubasaSession, stream: TCPTLSStream, rttMs: Int) {
+    ) throws -> (link: TsubasaLink, stream: TCPTLSStream, rttMs: Int) {
+        let lookLower = look.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !lookLower.isEmpty {
+            let trimmedLookName = lookName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmedSNI = sni.trimmingCharacters(in: .whitespacesAndNewlines)
+            let effectiveName = !trimmedLookName.isEmpty
+                ? trimmedLookName
+                : (!trimmedSNI.isEmpty ? trimmedSNI : endpoint.host)
+            return try dialMimicTLS(
+                endpoint: endpoint,
+                psk: psk,
+                serverName: effectiveName,
+                queue: queue,
+                makeLink: makeLink,
+                onMessages: onMessages,
+                onDisconnect: onDisconnect
+            )
+        }
+
         let trimmedSNI = sni.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedSNI.isEmpty {
             return try dialOnce(
@@ -74,15 +94,14 @@ final class TCPTLSStream: @unchecked Sendable {
                 useTLS: true,
                 sni: trimmedSNI,
                 insecure: insecure,
+                pqEnabled: pqEnabled,
                 queue: queue,
+                makeLink: makeLink,
                 onMessages: onMessages,
                 onDisconnect: onDisconnect
             )
         }
 
-        // Empty SNI: try TLS first (handles all dual-stack tsubasa-tun TLS listeners, both CA-signed
-        // and self-signed, while inner X25519+PSK enforces cryptographic peer authentication);
-        // fall back to plaintext TCP only if the server has no TLS listener.
         do {
             return try dialOnce(
                 endpoint: endpoint,
@@ -90,7 +109,9 @@ final class TCPTLSStream: @unchecked Sendable {
                 useTLS: true,
                 sni: "",
                 insecure: true,
+                pqEnabled: pqEnabled,
                 queue: queue,
+                makeLink: makeLink,
                 onMessages: onMessages,
                 onDisconnect: onDisconnect
             )
@@ -108,7 +129,9 @@ final class TCPTLSStream: @unchecked Sendable {
                 useTLS: false,
                 sni: "",
                 insecure: false,
+                pqEnabled: pqEnabled,
                 queue: queue,
+                makeLink: makeLink,
                 onMessages: onMessages,
                 onDisconnect: onDisconnect
             )
@@ -119,23 +142,22 @@ final class TCPTLSStream: @unchecked Sendable {
                 useTLS: false,
                 sni: "",
                 insecure: false,
+                pqEnabled: pqEnabled,
                 queue: queue,
+                makeLink: makeLink,
                 onMessages: onMessages,
                 onDisconnect: onDisconnect
             )
         }
     }
 
-    private static func dialOnce(
+    private static func dialRawNWConnection(
         endpoint: ServerEndpoint,
-        psk: Data,
         useTLS: Bool,
         sni: String,
         insecure: Bool,
-        queue: DispatchQueue,
-        onMessages: @escaping @Sendable ([Data]) -> Void,
-        onDisconnect: @escaping @Sendable (String) -> Void
-    ) throws -> (session: TsubasaSession, stream: TCPTLSStream, rttMs: Int) {
+        queue: DispatchQueue
+    ) throws -> NWConnection {
         let tcpOpts = NWProtocolTCP.Options()
         tcpOpts.noDelay = true
         tcpOpts.enableKeepalive = true
@@ -172,7 +194,6 @@ final class TCPTLSStream: @unchecked Sendable {
         )
         let conn = NWConnection(to: nwEndpoint, using: params)
 
-        // Wait synchronously for TCP + TLS ready (bounded by handshakeTimeoutSeconds).
         let readySem = DispatchSemaphore(value: 0)
         let readyResult = OSAllocatedUnfairLock<Error?>(initialState: nil)
         let signaled = OSAllocatedUnfairLock<Bool>(initialState: false)
@@ -187,7 +208,6 @@ final class TCPTLSStream: @unchecked Sendable {
                 }
                 if first { readySem.signal() }
             case .waiting(let err):
-                // TLS protocol/trust errors will not recover by waiting; fail fast instead of stalling 10s.
                 if case .tls = err {
                     let first = signaled.withLock { s -> Bool in
                         if s { return false }
@@ -236,12 +256,87 @@ final class TCPTLSStream: @unchecked Sendable {
             }
             throw TsubasaEngineError.handshakeFailed("TCP/TLS connect: \(err.localizedDescription)")
         }
+        return conn
+    }
 
-        // Send [uint16_be len][Handshake-Init]
+    /// Raw TCP Chrome 158 TLS 1.3 mimicry (`-look quic` / `-look tls`).
+    private static func dialMimicTLS(
+        endpoint: ServerEndpoint,
+        psk: Data,
+        serverName: String,
+        queue: DispatchQueue,
+        makeLink: (TsubasaSession, Int) throws -> TsubasaLink,
+        onMessages: @escaping @Sendable ([Data]) -> Void,
+        onDisconnect: @escaping @Sendable (String) -> Void
+    ) throws -> (link: TsubasaLink, stream: TCPTLSStream, rttMs: Int) {
+        let conn = try dialRawNWConnection(
+            endpoint: endpoint,
+            useTLS: false,
+            sni: "",
+            insecure: false,
+            queue: queue
+        )
+        let hsStart: ContinuousClock.Instant = .now
+        let hsResult: MimicTLSClient.HandshakeResult
+        do {
+            hsResult = try MimicTLSClient.handshake(
+                psk: psk,
+                serverName: serverName,
+                caps: TsubasaCrypto.capPQ,
+                writeAll: { data in
+                    try syncSendRaw(conn: conn, data: data, timeout: handshakeTimeoutSeconds)
+                },
+                readExact: { count in
+                    try syncReadExact(conn: conn, count: count, timeout: handshakeTimeoutSeconds)
+                }
+            )
+        } catch {
+            conn.cancel()
+            throw error
+        }
+        let rttMs = max(1, Int((durationSeconds(.now - hsStart) * 1000.0).rounded()))
+        let link: TsubasaLink
+        do {
+            link = try makeLink(hsResult.session, rttMs)
+        } catch {
+            conn.cancel()
+            throw error
+        }
+        let stream = TCPTLSStream(
+            conn: conn,
+            queue: queue,
+            mimicC2S: hsResult.c2sStream,
+            mimicS2C: hsResult.s2cStream,
+            onMessages: onMessages,
+            onDisconnect: onDisconnect
+        )
+        return (link, stream, rttMs)
+    }
+
+    private static func dialOnce(
+        endpoint: ServerEndpoint,
+        psk: Data,
+        useTLS: Bool,
+        sni: String,
+        insecure: Bool,
+        pqEnabled: Bool,
+        queue: DispatchQueue,
+        makeLink: (TsubasaSession, Int) throws -> TsubasaLink,
+        onMessages: @escaping @Sendable ([Data]) -> Void,
+        onDisconnect: @escaping @Sendable (String) -> Void
+    ) throws -> (link: TsubasaLink, stream: TCPTLSStream, rttMs: Int) {
+        let conn = try dialRawNWConnection(
+            endpoint: endpoint,
+            useTLS: useTLS,
+            sni: sni,
+            insecure: insecure,
+            queue: queue
+        )
+
         let initiator: TsubasaInitiator
         let hello: Data
         do {
-            initiator = try TsubasaInitiator(psk: psk, caps: 0)
+            initiator = try TsubasaInitiator(psk: psk, caps: pqEnabled ? TsubasaCrypto.capPQ : 0)
             hello = try initiator.makeHello()
         } catch {
             conn.cancel()
@@ -250,12 +345,17 @@ final class TCPTLSStream: @unchecked Sendable {
         let hsStart: ContinuousClock.Instant = .now
         try syncSendFramed(conn: conn, msg: hello, timeout: handshakeTimeoutSeconds)
 
-        // Read [uint16_be len][Handshake-Resp]
         let resp = try syncReadFramed(conn: conn, timeout: handshakeTimeoutSeconds)
         let rttMs = max(1, Int((durationSeconds(.now - hsStart) * 1000.0).rounded()))
         let session: TsubasaSession
+        let link: TsubasaLink
         do {
             session = try initiator.finish(response: resp)
+            link = try makeLink(session, rttMs)
+            // Lossless two-step CapPQ upgrade over stream (14 key sources -> 13 ct sources -> 1 phase-1 confirm).
+            if link.isPQPending {
+                try performLosslessPQUpgrade(conn: conn, link: link, timeout: handshakeTimeoutSeconds)
+            }
         } catch {
             conn.cancel()
             throw error
@@ -264,17 +364,52 @@ final class TCPTLSStream: @unchecked Sendable {
         let stream = TCPTLSStream(
             conn: conn,
             queue: queue,
+            mimicC2S: nil,
+            mimicS2C: nil,
             onMessages: onMessages,
             onDisconnect: onDisconnect
         )
-        return (session, stream, rttMs)
+        return (link, stream, rttMs)
     }
 
-    private static func syncSendFramed(conn: NWConnection, msg: Data, timeout: Double) throws {
-        let framed = frameMessage(msg)
+    private static func performLosslessPQUpgrade(
+        conn: NWConnection,
+        link: TsubasaLink,
+        timeout: Double
+    ) throws {
+        let first = try link.pqInitiate()
+        guard link.isPQPending else { return }
+        let deadline = ContinuousClock.now + .milliseconds(Int(timeout * 1000))
+        for w in first {
+            let rem = durationSeconds(deadline - .now)
+            if rem <= 0 { throw TsubasaEngineError.handshakeTimeout }
+            try syncSendFramed(conn: conn, msg: w, timeout: rem)
+        }
+        while link.isPQPending {
+            if let err = link.pqError() {
+                throw TsubasaEngineError.handshakeFailed("post-quantum exchange: \(err.localizedDescription)")
+            }
+            let rem = durationSeconds(deadline - .now)
+            if rem <= 0 { throw TsubasaEngineError.handshakeTimeout }
+            let msg = try syncReadFramed(conn: conn, timeout: rem)
+            if let evs = try? link.decode(msg) {
+                for ev in evs {
+                    if case .reply(let replies) = ev {
+                        for r in replies {
+                            let sendRem = durationSeconds(deadline - .now)
+                            if sendRem <= 0 { throw TsubasaEngineError.handshakeTimeout }
+                            try syncSendFramed(conn: conn, msg: r, timeout: sendRem)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private static func syncSendRaw(conn: NWConnection, data: Data, timeout: Double) throws {
         let sem = DispatchSemaphore(value: 0)
         let sendErr = OSAllocatedUnfairLock<Error?>(initialState: nil)
-        conn.send(content: framed, completion: .contentProcessed { err in
+        conn.send(content: data, completion: .contentProcessed { err in
             if let err { sendErr.withLock { $0 = err } }
             sem.signal()
         })
@@ -286,6 +421,10 @@ final class TCPTLSStream: @unchecked Sendable {
             conn.cancel()
             throw TsubasaEngineError.handshakeFailed("stream write: \(err.localizedDescription)")
         }
+    }
+
+    private static func syncSendFramed(conn: NWConnection, msg: Data, timeout: Double) throws {
+        try syncSendRaw(conn: conn, data: frameMessage(msg), timeout: timeout)
     }
 
     private static func syncReadExact(conn: NWConnection, count: Int, timeout: Double) throws -> Data {
@@ -346,11 +485,15 @@ final class TCPTLSStream: @unchecked Sendable {
     private init(
         conn: NWConnection,
         queue: DispatchQueue,
+        mimicC2S: AESCTRStream?,
+        mimicS2C: AESCTRStream?,
         onMessages: @escaping @Sendable ([Data]) -> Void,
         onDisconnect: @escaping @Sendable (String) -> Void
     ) {
         self.conn = conn
         self.queue = queue
+        self.mimicC2S = mimicC2S
+        self.mimicDecoder = mimicS2C.map { MimicTLSClient.RecordDecoder(s2c: $0) }
         self.onMessages = onMessages
         self.onDisconnect = onDisconnect
 
@@ -368,11 +511,6 @@ final class TCPTLSStream: @unchecked Sendable {
         scheduleReceive()
     }
 
-    /// Runs Wire v2 `streamPulse` on `pulseQueue` (matching `third_party/tsubasa/relay/stream.go:93`):
-    /// - Drains `link.tell()` and `link.pathProbes()`
-    /// - Sends jittered `5s ± 30%` `link.ask()` keepalive questions when `!link.isAsking`
-    /// - Checks `link.isSilent` to tear down truly dead streams without blocking `ioQueue`
-    /// - Responds asynchronously to `.answer` events via `tell()` (NEVER writes inside `readLoop`!).
     func startPulse(queue pulseQueue: DispatchQueue, link: TsubasaLink, beatSeconds: Double = streamBeatSeconds) {
         let beat = beatSeconds > 0 ? beatSeconds : Self.streamBeatSeconds
         let firstKeep = Self.jittered(beat)
@@ -398,15 +536,12 @@ final class TCPTLSStream: @unchecked Sendable {
         }
         if ok {
             timer.resume()
-            // Flush initial declarations (e.g. FieldEvery) immediately without waiting for first tick.
             tell()
         } else {
             timer.cancel()
         }
     }
 
-    /// Notes an authenticated inbound datagram and asynchronously wakes `streamPulse`
-    /// whenever the peer asked for an answer (`.answer`). NEVER writes synchronously on `ioQueue`!
     func heard(events: [LinkEvent]) {
         var needTell = false
         for ev in events {
@@ -423,7 +558,6 @@ final class TCPTLSStream: @unchecked Sendable {
         }
     }
 
-    /// Asynchronously wakes `streamPulse` on `pulseQueue` to drain pending `FieldReport`/`FieldSeen`/declarations.
     func tell() {
         let q: DispatchQueue? = stateLock.withLock { st in
             guard !st.closed, let pq = st.pulseQueue, !st.pulsePending else { return nil }
@@ -486,33 +620,50 @@ final class TCPTLSStream: @unchecked Sendable {
         return max(0.5, base * factor)
     }
 
-    func send(_ msg: Data, priority: Bool = false) {
-        guard !msg.isEmpty, msg.count <= 0xFFFF else { return }
-        let frameLen = 2 + msg.count
+    private func sendEncodedBytes(_ plainFramed: Data, priority: Bool) {
         let allowed = stateLock.withLock { st -> Bool in
             guard !st.closed else { return false }
             if !priority && st.inFlightBytes >= Self.maxInFlightBytes {
                 return false
             }
-            st.inFlightBytes += frameLen
+            st.inFlightBytes += plainFramed.count
             return true
         }
         guard allowed else { return }
-        let framed = Self.frameMessage(msg)
-        conn.send(content: framed, completion: .contentProcessed { [weak self] err in
-            guard let self else { return }
-            self.stateLock.withLock { st in
-                st.inFlightBytes = max(0, st.inFlightBytes - frameLen)
+        let trackLen = plainFramed.count
+
+        if let c2s = mimicC2S {
+            // Serialize AES-256-CTR encryption and NWConnection enqueue strictly together!
+            mimicWriteLock.withLock { _ in
+                let records = MimicTLSClient.wrapRecords(plainFramed, c2s: c2s)
+                conn.send(content: records, completion: .contentProcessed { [weak self] err in
+                    guard let self else { return }
+                    self.stateLock.withLock { st in
+                        st.inFlightBytes = max(0, st.inFlightBytes - trackLen)
+                    }
+                    if let err {
+                        self.triggerDisconnect("stream write: \(err.localizedDescription)")
+                    }
+                })
             }
-            if let err {
-                self.triggerDisconnect("stream write: \(err.localizedDescription)")
-            }
-        })
+        } else {
+            conn.send(content: plainFramed, completion: .contentProcessed { [weak self] err in
+                guard let self else { return }
+                self.stateLock.withLock { st in
+                    st.inFlightBytes = max(0, st.inFlightBytes - trackLen)
+                }
+                if let err {
+                    self.triggerDisconnect("stream write: \(err.localizedDescription)")
+                }
+            })
+        }
     }
 
-    /// Coalesces a burst of outbound wire messages into contiguous framed sends (<= 64 KiB each),
-    /// respecting the bounded `maxInFlightBytes` cap so fast TUN bursts shed cleanly instead of
-    /// overflowing iOS's 50 MiB Jetsam ceiling or starving keepalives.
+    func send(_ msg: Data, priority: Bool = false) {
+        guard !msg.isEmpty, msg.count <= 0xFFFF else { return }
+        sendEncodedBytes(Self.frameMessage(msg), priority: priority)
+    }
+
     func sendBatch(_ msgs: [Data]) {
         guard !msgs.isEmpty else { return }
         if msgs.count == 1 {
@@ -539,25 +690,7 @@ final class TCPTLSStream: @unchecked Sendable {
             chunks.append(cur)
         }
         for chunk in chunks {
-            let chunkLen = chunk.count
-            let allowed = stateLock.withLock { st -> Bool in
-                guard !st.closed else { return false }
-                if st.inFlightBytes >= Self.maxInFlightBytes {
-                    return false
-                }
-                st.inFlightBytes += chunkLen
-                return true
-            }
-            guard allowed else { break }
-            conn.send(content: chunk, completion: .contentProcessed { [weak self] err in
-                guard let self else { return }
-                self.stateLock.withLock { st in
-                    st.inFlightBytes = max(0, st.inFlightBytes - chunkLen)
-                }
-                if let err {
-                    self.triggerDisconnect("stream write: \(err.localizedDescription)")
-                }
-            })
+            sendEncodedBytes(chunk, priority: false)
         }
     }
 
@@ -586,9 +719,22 @@ final class TCPTLSStream: @unchecked Sendable {
             if closed { return }
 
             if let data, !data.isEmpty {
-                let messages = self.extractFrames(appending: data)
-                if !messages.isEmpty {
-                    self.onMessages(messages)
+                do {
+                    let plainChunk: Data
+                    if let dec = self.mimicDecoder {
+                        plainChunk = try dec.feed(data)
+                    } else {
+                        plainChunk = data
+                    }
+                    if !plainChunk.isEmpty {
+                        let messages = self.extractFrames(appending: plainChunk)
+                        if !messages.isEmpty {
+                            self.onMessages(messages)
+                        }
+                    }
+                } catch {
+                    self.triggerDisconnect("mimic TLS decode: \(error.localizedDescription)")
+                    return
                 }
             }
             if let err {
@@ -609,10 +755,6 @@ final class TCPTLSStream: @unchecked Sendable {
         }
     }
 
-    /// Compacting `[uint16_be len][msg]` frame extractor backed by `[UInt8] + offset`.
-    /// Unlike `Foundation.Data.removeFirst(_:)` (whose `startIndex` advances monotonically
-    /// without freeing backing memory when the buffer stays non-empty mid-stream), this
-    /// compacts at 64 KiB intervals so steady-state memory stays <= 256 KiB even after 100 GB.
     static func extractFrames(from buf: inout [UInt8], offset: inout Int, appending chunk: Data) -> [Data] {
         chunk.withUnsafeBytes { raw in
             if let ptr = raw.bindMemory(to: UInt8.self).baseAddress, raw.count > 0 {

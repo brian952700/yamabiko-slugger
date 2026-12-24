@@ -35,7 +35,7 @@ final class TsubasaCoreTests: XCTestCase {
     }
 
     func testWireV2HandshakeVersionNegotiationAndV1Rejection() throws {
-        XCTAssertEqual(TsubasaEngine.engineVersion, "3.1.0-swift")
+        XCTAssertEqual(TsubasaEngine.engineVersion, "3.2.0-swift")
         XCTAssertEqual(TsubasaCrypto.protocolVersion, 2)
         XCTAssertEqual(TsubasaCrypto.minProtocolVersion, 2)
         XCTAssertEqual(TsubasaCrypto.capHops, 1 << 6)
@@ -747,5 +747,307 @@ final class TsubasaCoreTests: XCTestCase {
         let cfg = TunnelConfig(name: "n", server: "198.51.100.1:443", pskHex: secret)
         XCTAssertFalse(String(reflecting: cfg).contains(secret))
         XCTAssertFalse(String(describing: cfg).contains(secret))
+    }
+
+    // MARK: - v3.2.0 Cutting-Edge Protocol Unit Tests
+
+    func testKeccakAndMLKEM768GoFIPS1403CAST() throws {
+        func hex(_ d: Data) -> String { d.map { String(format: "%02x", $0) }.joined() }
+
+        // FIPS 202 empty-input golden vectors
+        XCTAssertEqual(hex(KeccakHash.sha3_256(Data())), "a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a")
+        XCTAssertEqual(hex(KeccakHash.sha3_512(Data())), "a69f73cca23a9ac5c8b567dc185a756e97c982164fe25859e0d1dcc1475c80a615b2123af1f5f94c11e3e9402c3ac558f500199d95b6d3e301758586281dcd26")
+        XCTAssertEqual(hex(KeccakHash.shake128(Data(), outputLength: 32)), "7f9c2ba4e88f827d616045507605853ed73b8093f6efbc88eb1a6eacfa66ef26")
+        XCTAssertEqual(hex(KeccakHash.shake256(Data(), outputLength: 32)), "46b9dd2b0ba88d13233b3feb743eeb243fcd52ea62b81b82b50c27646ed5762f")
+
+        // Go 1.27.4 crypto/internal/fips140/mlkem/cast.go ML-KEM-768 CAST
+        let seed = Data((1...64).map { UInt8($0) })
+        let m = Data((0x41...0x60).map { UInt8($0) })
+        let dk = try MLKEM768.DecapsulationKey(seed: seed)
+        XCTAssertEqual(dk.encapsulationKey.bytes.count, 1184)
+        XCTAssertEqual(dk.expandedBytes.count, 2400)
+
+        let (kEnc, ct) = try dk.encapsulationKey.encapsulate(randomness: m)
+        XCTAssertEqual(ct.count, 1088)
+        let kDec = try dk.decapsulate(ciphertext: ct)
+        XCTAssertEqual(hex(kEnc), "5501fc523b745f41762a188de44a59b920f430146204ee4e793732396df7aa48")
+        XCTAssertEqual(kDec, kEnc)
+
+        let kImplicit = try dk.decapsulate(ciphertext: Data(count: 1088))
+        XCTAssertEqual(hex(kImplicit), "01a1033a2e6833807fd39180be3b4f0a1f6f505167569d0e5e5e1fdb52a910ec")
+
+        // Modulus check: coefficient 3329 (0x0D01 little-endian 12-bit) MUST fail validation
+        var badEK = Array(dk.encapsulationKey.bytes)
+        badEK[0] = 0x01
+        badEK[1] = (badEK[1] & 0xF0) | 0x0D
+        XCTAssertThrowsError(try MLKEM768.EncapsulationKey(bytes: Data(badEK))) { err in
+            XCTAssertEqual(err as? MLKEMError, .invalidEncapsulationKey)
+        }
+    }
+
+    func testCapPQDualPhaseUpgradeTwoStepLossyAndHybrid1RTT() throws {
+        let psk = try XCTUnwrap(ConfigParsers.decodeHex("9f2ee840e09cbe2d00c6f3d6982347a83ef08ecc8e975dad3e9179977099a039"))
+        let caps = TsubasaCrypto.capPQ | TsubasaCrypto.capStream | TsubasaCrypto.capDatagram
+
+        // 1. Two-step CapPQ upgrade over 30% packet loss
+        let initr = try TsubasaInitiator(psk: psk, caps: caps)
+        let hello = try initr.makeHello()
+        let resp = try TsubasaResponder(psk: psk, caps: caps)
+        let (reply, srvSess) = try resp.accept(hello: hello)
+        let cliSess = try initr.finish(response: reply)
+
+        let cliLink = try TsubasaLink(session: cliSess, maxWire: 1360)
+        let srvLink = try TsubasaLink(session: srvSess, maxWire: 1360)
+        XCTAssertTrue(cliLink.isPQPending)
+        XCTAssertFalse(cliLink.isSecured)
+        XCTAssertThrowsError(try cliLink.encode(Data("blocked".utf8))) { err in
+            XCTAssertEqual(err as? TsubasaLinkError, .notReady)
+        }
+
+        var c2s = try cliLink.pqInitiate()
+        var s2c: [Data] = []
+        var pktNum = 0
+        for round in 0..<24 where cliLink.isPQPending || srvLink.isPQPending {
+            var nextS2C: [Data] = []
+            for p in c2s {
+                pktNum += 1
+                if pktNum % 3 == 0 { continue } // ~33% drop
+                let evs = try srvLink.decode(p)
+                for ev in evs {
+                    if case .reply(let frames) = ev { nextS2C.append(contentsOf: frames) }
+                }
+            }
+            s2c.append(contentsOf: nextS2C)
+            c2s.removeAll()
+            for p in s2c {
+                pktNum += 1
+                if pktNum % 4 == 0 { continue } // ~25% drop
+                let evs = try cliLink.decode(p)
+                for ev in evs {
+                    if case .reply(let frames) = ev { c2s.append(contentsOf: frames) }
+                }
+            }
+            s2c.removeAll()
+            if cliLink.isPQPending && round > 0 {
+                c2s.append(contentsOf: cliLink.pqTick())
+            }
+        }
+        XCTAssertTrue(cliLink.isSecured)
+        XCTAssertTrue(srvLink.isSecured)
+        XCTAssertFalse(cliLink.isPQPending)
+
+        // Phase-1 application data works, while late phase-0 data after upgrade is rejected with .firstKeys
+        let appMsg = Data("post-quantum-protected-payload".utf8)
+        let wires = try cliLink.encode(appMsg)
+        var gotApp: Data?
+        for w in wires {
+            for ev in try srvLink.decode(w) {
+                if case .data(let payload, _, _) = ev { gotApp = payload }
+            }
+        }
+        XCTAssertEqual(gotApp, appMsg)
+
+        // Phase-0 packet sent after server saw phase-1 must trigger ErrFirstKeys
+        let stalePhase0 = cliSess.sealInitial(plaintext: FrameCodec.buildKeepalive(padTo: 1))
+        XCTAssertThrowsError(try srvLink.decode(stalePhase0)) { err in
+            XCTAssertEqual(err as? TsubasaLinkError, .firstKeys)
+        }
+
+        // 2. Hybrid 1-RTT handshake
+        let hi = try HybridInitiator(psk: psk, caps: caps)
+        let hInit = try hi.makeInit(sealedLen: 144)
+        let hResp = try TsubasaResponder(psk: psk, caps: caps)
+        let (hReply, hSrvSess) = try hResp.acceptHybrid(hInit)
+        let hCliSess = try hi.finish(reply: hReply)
+        XCTAssertTrue(hCliSess.isUpgraded)
+        XCTAssertTrue(hSrvSess.isUpgraded)
+        let sealed = hCliSess.seal(path: 0, plaintext: Data("hybrid-1rtt".utf8))
+        let (_, _, opened) = try hSrvSess.open(wire: sealed)
+        XCTAssertEqual(opened, Data("hybrid-1rtt".utf8))
+    }
+
+    func testRFC9001VectorsChromeTemplatesAndMimicDataShaper() throws {
+        func hex(_ d: Data) -> String { d.map { String(format: "%02x", $0) }.joined() }
+
+        let dcid = try XCTUnwrap(ConfigParsers.decodeHex("8394c8f03e515708"))
+        let secs = QUICInitialSecrets.derive(dcid: dcid)
+        XCTAssertEqual(hex(secs.initialSecret), "7db5df06e7a69e432496adedb00851923595221596ae2ae9fb8115c1e9ed0a44")
+        XCTAssertEqual(hex(secs.client.key), "1f369613dd76d5467730efcbe3b1a22d")
+        XCTAssertEqual(hex(secs.client.iv), "fa044b2f42a3fd3b46fb255c")
+        XCTAssertEqual(hex(secs.client.hpKey), "9f50449e04a0e810283a1e9933adedd2")
+        XCTAssertEqual(hex(secs.server.key), "cf3a5331653c364c88f0f379b6067e37")
+        XCTAssertEqual(hex(secs.server.iv), "0ac1493ca1905853b0bba03e")
+        XCTAssertEqual(hex(secs.server.hpKey), "c206b8d9b9f0f37644430b490eeaa314")
+
+        let cliSample = try XCTUnwrap(ConfigParsers.decodeHex("d1b1c98dd7689fb8ec11d242b123dc9b"))
+        XCTAssertEqual(hex(Data(secs.client.headerMask(sample: Array(cliSample)))), "437b9aec36")
+        let srvSample = try XCTUnwrap(ConfigParsers.decodeHex("2cd0991cd25b0aac406a5816b6394100"))
+        XCTAssertEqual(hex(Data(secs.server.headerMask(sample: Array(srvSample)))), "2ec0d8356a")
+
+        // RFC 9001 Appendix A.2 Client Initial & A.3 Server Initial seal/open exact match
+        let cliHdr = try XCTUnwrap(ConfigParsers.decodeHex("c300000001088394c8f03e5157080000449e00000002"))
+        var cliPayload = try XCTUnwrap(ConfigParsers.decodeHex(
+            "060040f1010000ed0303ebf8fa56f12939b9584a3896472ec40bb863cfd3e868"
+                + "04fe3a47f06a2b69484c00000413011302010000c000000010000e00000b6578"
+                + "616d706c652e636f6dff01000100000a00080006001d00170018001000070005"
+                + "04616c706e000500050100000000003300260024001d00209370b2c9caa47fba"
+                + "baf4559fedba753de171fa71f50f1ce15d43e994ec74d748002b000302030400"
+                + "0d0010000e0403050306030203080408050806002d00020101001c0002400100"
+                + "3900320408ffffffffffffffff05048000ffff07048000ffff08011001048000"
+                + "75300901100f088394c8f03e51570806048000ffff"
+        ))
+        cliPayload.append(Data(count: 1200 - cliHdr.count - cliPayload.count - 16))
+        let sealedCli = try secs.client.seal(header: cliHdr, pnLen: 4, pn: 2, payload: cliPayload)
+        XCTAssertEqual(sealedCli.count, 1200)
+        XCTAssertEqual(hex(sealedCli.prefix(32)), "c000000001088394c8f03e5157080000449e7b9aec34d1b1c98dd7689fb8ec11")
+        let (_, openCliPN, openCliPlain) = try secs.client.open(packet: sealedCli, pnOff: cliHdr.count - 4)
+        XCTAssertEqual(openCliPN, 2)
+        XCTAssertEqual(openCliPlain, cliPayload)
+
+        let srvHdr = try XCTUnwrap(ConfigParsers.decodeHex("c1000000010008f067a5502a4262b50040750001"))
+        let srvPayload = try XCTUnwrap(ConfigParsers.decodeHex(
+            "02000000000600405a020000560303eefce7f7b37ba1d1632e96677825ddf739"
+                + "88cfc79825df566dc5430b9a045a1200130100002e00330024001d00209d3c94"
+                + "0d89690b84d08a60993c144eca684d1081287c834d5311bcf32bb9da1a002b00"
+                + "020304"
+        ))
+        let expectedSrvPkt = try XCTUnwrap(ConfigParsers.decodeHex(
+            "cf000000010008f067a5502a4262b5004075c0d95a482cd0991cd25b0aac406a"
+                + "5816b6394100f37a1c69797554780bb38cc5a99f5ede4cf73c3ec2493a1839b3"
+                + "dbcba3f6ea46c5b7684df3548e7ddeb9c3bf9c73cc3f3bded74b562bfb19fb84"
+                + "022f8ef4cdd93795d77d06edbb7aaf2f58891850abbdca3d20398c276456cbc4"
+                + "2158407dd074ee"
+        ))
+        let sealedSrv = try secs.server.seal(header: srvHdr, pnLen: 2, pn: 1, payload: srvPayload)
+        XCTAssertEqual(sealedSrv, expectedSrvPkt)
+
+        // MimicDataShaper asymmetric 9B C->S / 1B S->C + phase bit 63 masked out of ConnID
+        let psk = try XCTUnwrap(ConfigParsers.decodeHex("9f2ee840e09cbe2d00c6f3d6982347a83ef08ecc8e975dad3e9179977099a039"))
+        let cliShaper = MimicDataShaper(psk: psk, isClient: true)
+        let srvShaper = MimicDataShaper(psk: psk, isClient: false)
+        XCTAssertEqual(cliShaper.overhead, 9)
+        XCTAssertEqual(srvShaper.overhead, 1)
+
+        var pktPhase0 = Data(count: 64)
+        pktPhase0[0] = 0x11; pktPhase0[1] = 0x22; pktPhase0[2] = 0x33; pktPhase0[3] = 0x44
+        pktPhase0[4] = 0x02 // path 2, phase 0
+        var pktPhase1 = pktPhase0
+        pktPhase1[4] = 0x82 // path 2, phase 1 (bit 63 set)
+
+        let w0 = cliShaper.wrap(pktPhase0)
+        let w1 = cliShaper.wrap(pktPhase1)
+        XCTAssertEqual(w0.count, pktPhase0.count + 9)
+        XCTAssertEqual(w0[1..<9], w1[1..<9], "ConnID must mask off key-phase bit 63")
+        XCTAssertEqual(srvShaper.peekSID(w0), 0x1122_3344)
+        XCTAssertEqual(try srvShaper.unwrap(w0), pktPhase0)
+        XCTAssertEqual(try srvShaper.unwrap(w1), pktPhase1)
+
+        let sw = srvShaper.wrap(pktPhase1)
+        XCTAssertEqual(sw.count, pktPhase1.count + 1)
+        XCTAssertEqual(try cliShaper.unwrap(sw), pktPhase1)
+    }
+
+    func testSayAddrsAndSayInPlaceOfRoundTrip() throws {
+        let psk = try XCTUnwrap(ConfigParsers.decodeHex("9f2ee840e09cbe2d00c6f3d6982347a83ef08ecc8e975dad3e9179977099a039"))
+        let caps = TsubasaCrypto.capStream | TsubasaCrypto.capDatagram
+        let init1 = try TsubasaInitiator(psk: psk, caps: caps)
+        let resp = try TsubasaResponder(psk: psk, caps: caps)
+        let (r1, srvS1) = try resp.accept(hello: try init1.makeHello())
+        let cliS1 = try init1.finish(response: r1)
+        let cliL1 = try TsubasaLink(session: cliS1, maxWire: 1360)
+        let srvL1 = try TsubasaLink(session: srvS1, maxWire: 1360)
+
+        XCTAssertTrue(cliL1.sayAddrs(["10.9.0.42/24", "fd00:10:9::2/64"]))
+        let wire1 = try XCTUnwrap(cliL1.tellOn(path: 0))
+        let evs1 = try srvL1.decode(wire1)
+        var gotAddrs: [String] = []
+        for ev in evs1 {
+            if case .addrs(let prefixes, _) = ev { gotAddrs.append(contentsOf: prefixes) }
+        }
+        XCTAssertEqual(gotAddrs, ["10.9.0.42/24", "fd00:10:9::2/64"])
+
+        // Make-before-break sayInPlaceOf
+        let init2 = try TsubasaInitiator(psk: psk, caps: caps)
+        let (r2, srvS2) = try resp.accept(hello: try init2.makeHello())
+        let cliS2 = try init2.finish(response: r2)
+        let cliL2 = try TsubasaLink(session: cliS2, maxWire: 1360)
+        let srvL2 = try TsubasaLink(session: srvS2, maxWire: 1360)
+        XCTAssertTrue(cliL2.sayInPlaceOf(cliL1))
+        let wire2 = try XCTUnwrap(cliL2.tellOn(path: 0))
+        _ = try srvL2.decode(wire2)
+        XCTAssertFalse(wire2.isEmpty)
+    }
+
+    func testFakeTCPWireRFC5961SynTokenRecordShaperAndAutoWire() throws {
+        let cliIP: (UInt8, UInt8, UInt8, UInt8) = (10, 0, 0, 2)
+        let srvIP: (UInt8, UInt8, UInt8, UInt8) = (198, 51, 100, 1)
+        let cliEP = FakeTCPEndpoint(localIP: cliIP, localPort: 45000, remoteIP: srvIP, remotePort: 443, isn: 0x1000_0001, isServer: false)
+        let srvEP = FakeTCPEndpoint(localIP: srvIP, localPort: 443, remoteIP: cliIP, remotePort: 45000, isn: 0x2000_0001, isServer: true)
+
+        // 3-way handshake
+        let syn = try XCTUnwrap(cliEP.open())
+        let parsedSyn = try FakeTCPWire.parsePacket(syn)
+        XCTAssertEqual(parsedSyn.ttl, FakeTCPConstants.dialerTTL)
+        let (srvReply1, _) = srvEP.onPacket(syn)
+        XCTAssertEqual(srvReply1.count, 1)
+        let (cliReply1, _) = cliEP.onPacket(srvReply1[0])
+        XCTAssertTrue(cliEP.isEstablished)
+        XCTAssertEqual(cliReply1.count, 1)
+        _ = srvEP.onPacket(cliReply1[0])
+        XCTAssertTrue(srvEP.isEstablished)
+
+        // Data segment round-trip
+        let msg = Data("faketcp-datagram-payload".utf8)
+        let seg = try XCTUnwrap(cliEP.seal(msg))
+        let (_, delivered) = srvEP.onPacket(seg)
+        XCTAssertEqual(delivered, [msg])
+
+        // RFC 5961 RST resistance: in-window non-exact RST must emit challenge ACK and keep endpoint established!
+        let badRST = try XCTUnwrap(FakeTCPWire.buildPacket(FakeTCPSegment(
+            srcIP: srvIP, dstIP: cliIP, srcPort: 443, dstPort: 45000,
+            seq: 0x2000_0010, ack: 0, flags: FakeTCPConstants.flagRST, window: 0, ttl: 64
+        )))
+        let (challenge, _) = cliEP.onPacket(badRST)
+        XCTAssertTrue(cliEP.isEstablished)
+        XCTAssertEqual(challenge.count, 1)
+
+        // Out-of-window RST silently dropped
+        let oowRST = try XCTUnwrap(FakeTCPWire.buildPacket(FakeTCPSegment(
+            srcIP: srvIP, dstIP: cliIP, srcPort: 443, dstPort: 45000,
+            seq: 0x2000_0001 &+ 0x4000_0000, ack: 0, flags: FakeTCPConstants.flagRST, window: 0, ttl: 64
+        )))
+        let (oowReply, _) = cliEP.onPacket(oowRST)
+        XCTAssertTrue(cliEP.isEstablished)
+        XCTAssertTrue(oowReply.isEmpty)
+
+        // SynToken + RecordShaper
+        let psk = try XCTUnwrap(ConfigParsers.decodeHex("9f2ee840e09cbe2d00c6f3d6982347a83ef08ecc8e975dad3e9179977099a039"))
+        let nowUnix: Int64 = 1_770_000_000
+        let tokenISN = FakeTCPSynToken.makeISN(psk: psk, lookEnabled: true, nowUnix: nowUnix)
+        XCTAssertTrue(FakeTCPSynToken.verify(isn: tokenISN, psk: psk, nowUnix: nowUnix + 60))
+        XCTAssertFalse(FakeTCPSynToken.verify(isn: tokenISN, psk: psk, nowUnix: nowUnix + 600))
+        XCTAssertFalse(FakeTCPSynToken.verify(isn: tokenISN, psk: Data(repeating: 0x55, count: 32), nowUnix: nowUnix))
+
+        let recShaper = FakeTCPRecordShaper(psk: psk)
+        XCTAssertEqual(recShaper.overhead, 5)
+        var inner = Data(count: 48)
+        inner[0] = 0xAA; inner[1] = 0xBB; inner[2] = 0xCC; inner[3] = 0xDD
+        let wrapped = recShaper.wrap(inner)
+        XCTAssertEqual(wrapped.count, inner.count + 5)
+        XCTAssertEqual(wrapped[0], MimicTLSRecord.applicationData)
+        XCTAssertEqual(recShaper.peekSID(wrapped), 0xAABB_CCDD)
+        XCTAssertEqual(try recShaper.unwrap(wrapped), inner)
+
+        // AutoWireStateMachine switches to Fake-TCP when UDP is carrying (4 ticks) + lossy and probe comes up
+        let aw = AutoWireStateMachine()
+        _ = aw.step(.init(bytes: 0, tookSeconds: 2.0, rttSeconds: 0.05))
+        _ = aw.step(.init(bytes: 600_000, tookSeconds: 2.0, rttSeconds: 0.05))
+        _ = aw.step(.init(bytes: 1_200_000, tookSeconds: 2.0, rttSeconds: 0.05))
+        _ = aw.step(.init(bytes: 1_800_000, tookSeconds: 2.0, rttSeconds: 0.05))
+        let a1 = aw.step(.init(bytes: 2_400_000, tookSeconds: 2.0, rttSeconds: 0.05, lossy: true))
+        XCTAssertEqual(a1, .startProbe)
+        let a2 = aw.step(.init(bytes: 3_000_000, tookSeconds: 2.0, rttSeconds: 0.05, lossy: true, probeUp: true))
+        XCTAssertEqual(a2, .toFakeTCP)
+        XCTAssertTrue(aw.isFakeTCP)
     }
 }
