@@ -1,29 +1,33 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# Required Notice: Copyright 2026 AFK-in-RL (https://github.com/AFK-in-RL)
+# Upstream source: https://github.com/AFK-in-RL/tsubasa (PolyForm Noncommercial License 1.0.0)
 # ==============================================================================
-# Yamabiko / Tsubasa 自建节点一键部署脚本 (v310.29-yamabiko / 纯净原版 310.29 + Wire Protocol v2 + 双栈 TLS)
+# Yamabiko / Tsubasa 自建节点一键部署脚本 (v310.34-yamabiko / 纯净原版 310.34 + Wire Protocol v2 + 双栈 TLS)
 #
 # 功能特性:
-#   - 严格基于上游 AFK-in-RL/tsubasa v310.29 正式版（Wire Protocol v2、随路 TLV 控制面、每路径统一 BBR/CarefulResume、暂停流防饿死、-conn-window 窗口限幅、-control 控制面），零改动协议栈核心，仅附加 QUIC/DTLS 混淆与 TCP/TLS 伪装兼容层
-#   - 开启 -streams (端到端流 BBR + Stripe-FEC + 精简 TALLY)、-multi (多设备)、-fec (AVX2/GFNI/NEON HARQ)、-obfs (QUIC 混淆)、-control (本地控制面)
+#   - 严格基于上游 AFK-in-RL/tsubasa v310.34 正式版（锁定上游 Commit SHA，Wire Protocol v2、VAES/AVX-512 加解密与 4-way FEC、Linux UDP GRO、每路径统一 BBR/CarefulResume、-conn-window 窗口限幅、-control 控制面），零改动协议栈核心，仅附加 QUIC/DTLS 混淆与限流受控 TCP/TLS 伪装兼容层
+#   - 开启 -streams (端到端流 BBR + Stripe-FEC + 精简 TALLY)、-multi (多设备)、-fec (VAES/AVX-512/GFNI/AVX2/NEON HARQ)、-obfs (QUIC 混淆)、-control (本地控制面)
 #   - 自动配置持久化 nftables IPv4/IPv6 双栈 UDP 端口跳跃 (默认 15000-15999 -> :15300)
-#   - 默认自动生成自签 ECDSA P-256 证书 (/etc/tsubasa/tls/server.{crt,key})，开箱即用 UDP + TCP/TLS 双栈回落 + HTTP 伪装
+#   - 默认自动生成自签 ECDSA P-256 证书 (/etc/tsubasa/tls/server.{crt,key}，0700 目录 + umask 077 无竞态创建)，开箱即用 UDP + TCP/TLS 双栈回落 + 限流 HTTP 伪装
 #   - 可选 --domain 自动申请 Let's Encrypt 证书并开启续签自动重启，或 --cert/--key 复用已有证书
-#   - 自动放行本机已启用的 UFW / firewalld / iptables 的 UDP 与 TCP 端口
+#   - 自动放行本机已启用的 UFW (含 tsub0 -> WAN 转发规则) / firewalld / iptables 的 UDP 与 TCP 端口
 #   - 自动适配低内存 VPS (编译降并发/临时 swap + 运行期 LZ4 zram + GOMEMLIMIT + -conn-window 16M)
-#   - 零破坏性共存：不降级已有高内核缓冲，不触碰 nginx/xray/sshd 等现有服务
+#   - 供应链与输入安全加固：严格 CLI 参数校验、Go 工具链 SHA-256 校验、上游 Git Commit SHA 校验、GOTOOLCHAIN=local、无预测 /tmp 路径、无 shell 展开 systemd ExecStart
 #   - 部署完毕自动验收并输出可直接导入全平台 Yamabiko 客户端的 tsubasa:// 链接
 #
 # 用法示例:
-#   bash yamabiko-node-install.sh                                     # 默认一键安装 (UDP + TCP/TLS 双栈 + 端口跳跃)
-#   bash yamabiko-node-install.sh --name 香港节点                      # 指定客户端显示备注名
-#   bash yamabiko-node-install.sh --domain vpn.example.com            # 使用 Let's Encrypt 证书开启 CA 认证 TCP/TLS 回落
-#   bash yamabiko-node-install.sh --port 25300 --hop 25000-25999      # 自定义端口与跳跃段
-#   bash yamabiko-node-install.sh --no-hop                            # 关闭端口跳跃
-#   bash yamabiko-node-install.sh --upgrade                           # 无损升级二进制 (保留密钥与配置)
-#   bash yamabiko-node-install.sh --upgrade --allow-protocol-upgrade  # 确认从 Wire v1 跨代升级至 Wire v2
-#   bash yamabiko-node-install.sh --show-link                         # 重新打印 tsubasa:// 分享链接
-#   bash yamabiko-node-install.sh --status                            # 查看运行状态、在线用户/流统计、网卡与跳跃计数
-#   bash yamabiko-node-install.sh --uninstall                         # 完整卸载节点服务与配置
+#   bash install-node.sh                                              # 默认一键安装 (UDP + TCP/TLS 双栈 + 端口跳跃)
+#   bash install-node.sh --name 香港节点                               # 指定客户端显示备注名
+#   bash install-node.sh --domain vpn.example.com                     # 使用 Let's Encrypt 证书开启 CA 认证 TCP/TLS 回落
+#   bash install-node.sh --port 25300 --hop 25000-25999               # 自定义端口与跳跃段
+#   bash install-node.sh --no-hop                                     # 关闭端口跳跃
+#   TSUBASA_PSK='YourStrongSecretKey' bash install-node.sh            # 通过环境变量传入密钥 (避免出现在 ps 进程列表)
+#   bash install-node.sh --upgrade                                    # 无损升级二进制 (保留密钥与配置)
+#   bash install-node.sh --upgrade --allow-protocol-upgrade           # 确认从 Wire v1 跨代升级至 Wire v2
+#   bash install-node.sh --show-link                                  # 重新打印 tsubasa:// 分享链接
+#   bash install-node.sh --status                                     # 查看运行状态、在线用户/流统计、网卡与跳跃计数
+#   bash install-node.sh --uninstall                                  # 完整卸载节点服务、zram/swap 与配置
 # ==============================================================================
 
 set -euo pipefail
@@ -31,20 +35,27 @@ export PYTHONUTF8=1
 
 # ---------- 默认参数 ----------
 TSUBASA_REPO="https://github.com/AFK-in-RL/tsubasa.git"
-TSUBASA_REF="v310.29"
-BUILD_VERSION="310.29-yamabiko"
+DEFAULT_TSUBASA_REF="v310.34"
+TSUBASA_REF="${DEFAULT_TSUBASA_REF}"
+TSUBASA_COMMIT="433632ed64f58ce201035d7445dec2baaca8c0c4"
+BUILD_VERSION="310.34-yamabiko"
 FALLBACK_GO_VER="go1.27.5"
 
 BIN_PATH="/usr/local/bin/tsubasa-tun"
+DOC_DIR="/usr/local/share/doc/tsubasa"
 CONF_DIR="/etc/tsubasa"
 TLS_DIR="${CONF_DIR}/tls"
 DEFAULT_TLS_CERT="${TLS_DIR}/server.crt"
 DEFAULT_TLS_KEY="${TLS_DIR}/server.key"
 ENV_FILE="${CONF_DIR}/tun.env"
+SWAP_MARKER_FILE="${CONF_DIR}/created-swapfile"
 HOP_NFT_FILE="${CONF_DIR}/porthop.nft"
 CONTROL_SOCK="/run/tsubasa/control.sock"
 TUN_SERVICE="/etc/systemd/system/tsubasa-tun.service"
 HOP_SERVICE="/etc/systemd/system/tsubasa-porthop.service"
+ZRAM_SERVICE="/etc/systemd/system/yamabiko-zram.service"
+ZRAM_SCRIPT="/usr/local/sbin/setup-zram.sh"
+SWAP_SYSCTL_FILE="/etc/sysctl.d/99-yamabiko-swap.conf"
 SYSCTL_FILE="/etc/sysctl.d/99-tsubasa.conf"
 CERTBOT_HOOK="/etc/letsencrypt/renewal-hooks/deploy/restart-tsubasa.sh"
 
@@ -65,7 +76,10 @@ NODE_NAME=""
 WAN_IF=""
 PREBUILT_BIN=""
 ALLOW_PROTOCOL_UPGRADE="0"
+REF_EXPLICIT="0"
+COMMIT_EXPLICIT="0"
 
+WORK_TMP_DIR=""
 BUILD_TMP_DIR=""
 TEMP_SWAP_FILE=""
 
@@ -88,6 +102,13 @@ warn() { printf "${C_YELLOW}[WARN]${C_RESET} %s\n" "$*"; }
 err()  { printf "${C_RED}[ERR ]${C_RESET} %s\n" "$*" >&2; }
 die()  { err "$*"; exit 1; }
 
+ensure_work_tmp_dir() {
+    if [[ -z "${WORK_TMP_DIR}" || ! -d "${WORK_TMP_DIR}" ]]; then
+        WORK_TMP_DIR="$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/tsubasa-install.XXXXXXXXXX")"
+        chmod 0700 "${WORK_TMP_DIR}"
+    fi
+}
+
 cleanup() {
     if [[ -n "${TEMP_SWAP_FILE}" && -f "${TEMP_SWAP_FILE}" ]]; then
         swapoff "${TEMP_SWAP_FILE}" 2>/dev/null || true
@@ -96,15 +117,18 @@ cleanup() {
     if [[ -n "${BUILD_TMP_DIR}" && -d "${BUILD_TMP_DIR}" ]]; then
         rm -rf "${BUILD_TMP_DIR}" 2>/dev/null || true
     fi
+    if [[ -n "${WORK_TMP_DIR}" && -d "${WORK_TMP_DIR}" ]]; then
+        rm -rf "${WORK_TMP_DIR}" 2>/dev/null || true
+    fi
 }
 trap cleanup EXIT
 
 usage() {
     cat <<'EOF'
-Yamabiko / Tsubasa 自建节点一键部署脚本
+Yamabiko / Tsubasa 自建节点一键部署脚本 (v310.34-yamabiko)
 
 用法:
-  bash yamabiko-node-install.sh [选项]
+  bash install-node.sh [选项]
 
 安装 / 配置选项:
   --port <端口>            主监听 UDP 端口 (默认: 15300)
@@ -112,15 +136,16 @@ Yamabiko / Tsubasa 自建节点一键部署脚本
   --hop <起始-结束>        UDP 端口跳跃范围 (默认: 15000-15999)
   --no-hop                 禁用 UDP 端口跳跃
   --domain <域名>          通过 Certbot 自动签发 Let's Encrypt 证书 (不传则自动生成自签 ECDSA P-256 证书)
-  --cert <路径>            复用已有 TLS 证书链 (需配合 --key)
-  --key <路径>             复用已有 TLS 私钥 (需配合 --cert)
-  --masquerade <URL>       非 tsubasa TCP/TLS 主动探测伪装反代目标 (默认: https://news.ycombinator.com/)
-  --psk <密钥>             指定连接密钥 (默认自动生成 32 位强密钥；重装默认沿用旧密钥)
+  --cert <路径>            复用已有 TLS 证书链绝对路径 (需配合 --key)
+  --key <路径>             复用已有 TLS 私钥绝对路径 (需配合 --cert)
+  --masquerade <URL>       非 tsubasa TCP/TLS 主动探测伪装反代目标 (默认: https://news.ycombinator.com/；传空串可禁用)
+  --psk <密钥>             指定连接密钥 (推荐使用环境变量 TSUBASA_PSK 避免暴露在 ps 中；默认自动生成 32 位强密钥)
   --reset-psk              重装时强制重新生成连接密钥
   --name <备注名>          分享链接 #后的节点名称 (默认自动检测地区/主机名)
   --tun-addr <CIDR>        服务端 TUN 网段 (默认: 10.9.0.1/24)
   --wan-if <网卡名>        手动指定公网出口网卡 (默认自动识别默认路由网卡)
-  --ref <tag/branch>       上游 tsubasa 源码版本 (默认: v310.29)
+  --ref <tag/branch>       上游 tsubasa 源码版本 (默认: v310.34；自定义时需同时指定 --commit)
+  --commit <40位SHA>       锁定上游 tsubasa Git Commit SHA (默认锁定 v310.34 正式提交)
   --binary <路径>          直接使用预编译好的 tsubasa-tun 二进制 (跳过 Go 编译)
 
 运维动作:
@@ -128,7 +153,7 @@ Yamabiko / Tsubasa 自建节点一键部署脚本
   --allow-protocol-upgrade 配合 --upgrade 使用，确认从 Wire Protocol v1 跨代升级至 v2 (将断开旧版 v1 客户端)
   --show-link              打印当前节点的 tsubasa:// 导入链接
   --status                 查看服务状态、控制面用户/流统计、虚拟网卡、端口跳跃计数与近期日志
-  --uninstall              完整卸载 tsubasa-tun、端口跳跃服务与配置文件
+  --uninstall              完整卸载 tsubasa-tun、端口跳跃服务、zram/swap 与配置文件
   -h, --help               显示本帮助信息
 EOF
 }
@@ -149,7 +174,8 @@ parse_args() {
             --name)       [[ $# -ge 2 ]] || die "--name 需要参数"; NODE_NAME="$2"; shift 2 ;;
             --tun-addr)   [[ $# -ge 2 ]] || die "--tun-addr 需要参数"; TUN_ADDR="$2"; shift 2 ;;
             --wan-if)     [[ $# -ge 2 ]] || die "--wan-if 需要参数"; WAN_IF="$2"; shift 2 ;;
-            --ref)        [[ $# -ge 2 ]] || die "--ref 需要参数"; TSUBASA_REF="$2"; shift 2 ;;
+            --ref)        [[ $# -ge 2 ]] || die "--ref 需要参数"; TSUBASA_REF="$2"; REF_EXPLICIT="1"; shift 2 ;;
+            --commit)     [[ $# -ge 2 ]] || die "--commit 需要参数"; TSUBASA_COMMIT="$2"; COMMIT_EXPLICIT="1"; shift 2 ;;
             --binary)     [[ $# -ge 2 ]] || die "--binary 需要参数"; PREBUILT_BIN="$2"; shift 2 ;;
             --upgrade)    ACTION="upgrade"; shift ;;
             --allow-protocol-upgrade) ALLOW_PROTOCOL_UPGRADE="1"; shift ;;
@@ -160,9 +186,14 @@ parse_args() {
             *)            die "未知参数: $1 (使用 --help 查看帮助)" ;;
         esac
     done
+
+    # 优先使用 --psk，否则从环境变量 TSUBASA_PSK 读取，避免密钥出现在 ps 进程参数中
+    if [[ -z "${CUSTOM_PSK}" && -n "${TSUBASA_PSK:-}" ]]; then
+        CUSTOM_PSK="${TSUBASA_PSK}"
+    fi
 }
 
-# ---------- 基础检查与工具函数 ----------
+# ---------- 基础检查与严格输入校验 ----------
 require_root() {
     if [[ "${EUID}" -ne 0 ]]; then
         die "请使用 root 权限运行本脚本 (例如: sudo bash $0)"
@@ -175,9 +206,113 @@ require_linux_systemd() {
     [[ -c /dev/net/tun ]] || die "未检测到 /dev/net/tun 设备，请在 VPS 面板中开启 TUN/TAP 支持"
 }
 
+match_strict() {
+    local val="$1" re="$2"
+    [[ "${val}" != *$'\n'* && "${val}" != *$'\r'* && ! "${val}" =~ [[:cntrl:]] && "${val}" =~ ${re} ]]
+}
+
+validate_no_traversal() {
+    local val="$1"
+    [[ "${val}" != *".."* ]]
+}
+
 validate_port() {
     local p="$1"
-    [[ "${p}" =~ ^[0-9]+$ ]] && (( p >= 1 && p <= 65535 ))
+    match_strict "${p}" '^[0-9]{1,5}$' && (( 10#${p} >= 1 && 10#${p} <= 65535 ))
+}
+
+validate_domain() {
+    local d="$1"
+    (( ${#d} >= 3 && ${#d} <= 253 )) \
+        && validate_no_traversal "${d}" \
+        && match_strict "${d}" '^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$'
+}
+
+validate_abs_path() {
+    local p="$1"
+    validate_no_traversal "${p}" && match_strict "${p}" '^/[A-Za-z0-9_./+@-]+$'
+}
+
+validate_bin_path() {
+    local p="$1"
+    validate_no_traversal "${p}" && match_strict "${p}" '^[A-Za-z0-9_./+@-]+$'
+}
+
+validate_masquerade_url() {
+    local u="$1"
+    validate_no_traversal "${u}" \
+        && match_strict "${u}" '^https?://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$'
+}
+
+validate_tun_addr() {
+    local cidr_list="$1"
+    match_strict "${cidr_list}" '^[0-9a-fA-F.:]+/[0-9]{1,3}(,[0-9a-fA-F.:]+/[0-9]{1,3})*$' || return 1
+    local part
+    local -a parts
+    IFS=',' read -r -a parts <<< "${cidr_list}"
+    for part in "${parts[@]}"; do
+        if [[ "${part}" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})/([0-9]{1,2})$ ]]; then
+            local o1="${BASH_REMATCH[1]}" o2="${BASH_REMATCH[2]}" o3="${BASH_REMATCH[3]}" o4="${BASH_REMATCH[4]}" pfx="${BASH_REMATCH[5]}"
+            (( 10#${o1} <= 255 && 10#${o2} <= 255 && 10#${o3} <= 255 && 10#${o4} <= 255 && 10#${pfx} >= 1 && 10#${pfx} <= 32 )) || return 1
+        elif [[ "${part}" == *:* ]]; then
+            if command -v python3 >/dev/null 2>&1; then
+                python3 - "${part}" <<'PY' >/dev/null 2>&1 || return 1
+import ipaddress, sys
+ipaddress.ip_interface(sys.argv[1])
+PY
+            else
+                [[ "${part}" =~ ^[0-9a-fA-F:]+/([0-9]{1,3})$ ]] || return 1
+                (( 10#${BASH_REMATCH[1]} >= 1 && 10#${BASH_REMATCH[1]} <= 128 )) || return 1
+            fi
+        else
+            return 1
+        fi
+    done
+    return 0
+}
+
+validate_psk() {
+    local p="$1"
+    match_strict "${p}" '^[A-Za-z0-9._~+-]{8,128}$'
+}
+
+validate_wan_if() {
+    local dev="$1"
+    validate_no_traversal "${dev}" && match_strict "${dev}" '^[A-Za-z0-9][A-Za-z0-9._:@-]{0,14}$'
+}
+
+validate_git_ref() {
+    local r="$1"
+    validate_no_traversal "${r}" && match_strict "${r}" '^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$'
+}
+
+validate_git_commit() {
+    local c="$1"
+    match_strict "${c}" '^[0-9a-fA-F]{40}$'
+}
+
+validate_node_name() {
+    local n="$1"
+    [[ "${n}" != *$'\n'* && "${n}" != *$'\r'* && ! "${n}" =~ [[:cntrl:]] ]] \
+        && [[ ! "${n}" =~ [\$\`\"\'\\\%\#\?\&/\;\|\<\>] ]] \
+        && (( ${#n} <= 128 ))
+}
+
+validate_exec_token() {
+    local tok="$1"
+    validate_no_traversal "${tok}" && match_strict "${tok}" '^[A-Za-z0-9._:/+@=,-]+$'
+}
+
+validate_supply_chain_inputs() {
+    validate_git_ref "${TSUBASA_REF}" || die "无效上游 Git ref: ${TSUBASA_REF}"
+    if [[ "${REF_EXPLICIT}" == "1" && "${TSUBASA_REF}" != "${DEFAULT_TSUBASA_REF}" && "${COMMIT_EXPLICIT}" != "1" ]]; then
+        die "自定义 --ref (${TSUBASA_REF}) 时必须同时通过 --commit <40位SHA> 锁定上游提交哈希"
+    fi
+    validate_git_commit "${TSUBASA_COMMIT}" || die "无效上游提交哈希 (--commit 须为 40 位十六进制 SHA): ${TSUBASA_COMMIT}"
+    if [[ -n "${PREBUILT_BIN}" ]]; then
+        validate_bin_path "${PREBUILT_BIN}" || die "无效 --binary 路径 (禁止空白/特殊字符/..): ${PREBUILT_BIN}"
+        [[ -f "${PREBUILT_BIN}" ]] || die "预编译二进制不存在: ${PREBUILT_BIN}"
+    fi
 }
 
 validate_inputs() {
@@ -188,23 +323,55 @@ validate_inputs() {
         TCP_PORT="${PORT}"
     fi
     if [[ "${ENABLE_HOP}" == "1" ]]; then
-        if [[ ! "${HOP_RANGE}" =~ ^([0-9]+)-([0-9]+)$ ]]; then
+        if ! match_strict "${HOP_RANGE}" '^([0-9]{1,5})-([0-9]{1,5})$'; then
             die "无效端口跳跃区间: ${HOP_RANGE} (格式示例: 15000-15999)"
         fi
         local lo="${BASH_REMATCH[1]}"
         local hi="${BASH_REMATCH[2]}"
-        if (( lo < 1 || hi > 65535 || lo >= hi )); then
+        if (( 10#${lo} < 1 || 10#${hi} > 65535 || 10#${lo} >= 10#${hi} )); then
             die "无效端口跳跃范围: ${HOP_RANGE}"
         fi
     fi
+    if [[ -n "${DOMAIN}" ]]; then
+        validate_domain "${DOMAIN}" || die "无效域名 (--domain 拒绝非法字符或路径穿越): ${DOMAIN}"
+    fi
     if [[ -n "${CERT_PATH}" || -n "${KEY_PATH}" ]]; then
         [[ -n "${CERT_PATH}" && -n "${KEY_PATH}" ]] || die "--cert 与 --key 必须同时提供"
+        validate_abs_path "${CERT_PATH}" || die "无效证书绝对路径 (--cert): ${CERT_PATH}"
+        validate_abs_path "${KEY_PATH}" || die "无效私钥绝对路径 (--key): ${KEY_PATH}"
         [[ -f "${CERT_PATH}" ]] || die "证书文件不存在: ${CERT_PATH}"
         [[ -f "${KEY_PATH}" ]] || die "私钥文件不存在: ${KEY_PATH}"
     fi
-    if [[ -n "${PREBUILT_BIN}" ]]; then
-        [[ -f "${PREBUILT_BIN}" ]] || die "预编译二进制不存在: ${PREBUILT_BIN}"
+    if [[ -n "${TCP_MASQUERADE}" ]]; then
+        validate_masquerade_url "${TCP_MASQUERADE}" || die "无效伪装反代目标 URL (--masquerade 须为合法 http(s):// URL 且不含空白/特殊字符): ${TCP_MASQUERADE}"
     fi
+    validate_tun_addr "${TUN_ADDR}" || die "无效 TUN 网段 (--tun-addr): ${TUN_ADDR}"
+    if [[ -n "${CUSTOM_PSK}" ]]; then
+        validate_psk "${CUSTOM_PSK}" || die "无效连接密钥 (--psk/TSUBASA_PSK 须为 8-128 位且仅含字母、数字或 ._~+-)"
+    fi
+    if [[ -n "${WAN_IF}" ]]; then
+        validate_wan_if "${WAN_IF}" || die "无效出口网卡名 (--wan-if): ${WAN_IF}"
+    fi
+    if [[ -n "${NODE_NAME}" ]]; then
+        validate_node_name "${NODE_NAME}" || die "无效节点备注名 (--name 禁止换行、控制字符及特殊符号)"
+    fi
+    validate_supply_chain_inputs
+}
+
+validate_upgrade_inputs() {
+    if [[ -n "${TCP_PORT}" ]]; then
+        validate_port "${TCP_PORT}" || die "无效 TCP 端口: ${TCP_PORT}"
+    fi
+    if [[ -n "${TCP_MASQUERADE}" ]]; then
+        validate_masquerade_url "${TCP_MASQUERADE}" || die "无效伪装反代目标 URL (--masquerade): ${TCP_MASQUERADE}"
+    fi
+    if [[ -n "${WAN_IF}" ]]; then
+        validate_wan_if "${WAN_IF}" || die "无效出口网卡名 (--wan-if): ${WAN_IF}"
+    fi
+    if [[ -n "${NODE_NAME}" ]]; then
+        validate_node_name "${NODE_NAME}" || die "无效节点备注名 (--name)"
+    fi
+    validate_supply_chain_inputs
 }
 
 detect_arch() {
@@ -217,6 +384,7 @@ detect_arch() {
 
 detect_wan_if() {
     if [[ -n "${WAN_IF}" ]]; then
+        validate_wan_if "${WAN_IF}" || die "无效出口网卡名: ${WAN_IF}"
         ip link show dev "${WAN_IF}" >/dev/null 2>&1 || die "指定网卡不存在: ${WAN_IF}"
         return
     fi
@@ -225,6 +393,7 @@ detect_wan_if() {
         WAN_IF="$(ip route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')"
     fi
     [[ -n "${WAN_IF}" ]] || die "无法自动识别公网出口网卡，请通过 --wan-if 手动指定"
+    validate_wan_if "${WAN_IF}" || die "识别到的出口网卡名异常: ${WAN_IF}"
 }
 
 detect_public_ip() {
@@ -237,7 +406,6 @@ detect_public_ip() {
             return
         fi
     done
-    # 回退到公网网卡 IPv4
     if [[ -n "${WAN_IF}" ]]; then
         ip="$(ip -4 -o addr show dev "${WAN_IF}" scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n1 || true)"
     fi
@@ -257,8 +425,8 @@ detect_default_node_name() {
 }
 
 sanitize_name() {
-    # 去除空白与影响 URI 解析的特殊字符，保持中文/字母/数字可读性
-    printf '%s' "$1" | tr '[:space:]' '-' | tr -d '#?&/'
+    # 去除空白、换行与影响 URI/env 解析的特殊字符，保持中文/字母/数字可读性
+    printf '%s' "$1" | tr -d '\r\n' | tr '[:space:]' '-' | tr -d '#?&/$`"'\''\\%|;<>'
 }
 
 read_env_var() {
@@ -396,19 +564,63 @@ PY
     fi
 }
 
-ensure_systemd_runtime_dir() {
-    [[ -f "${TUN_SERVICE}" ]] || return 0
-    if ! grep -qE '^[[:space:]]*RuntimeDirectory=' "${TUN_SERVICE}"; then
-        python3 - "${TUN_SERVICE}" <<'PY'
-import sys
-from pathlib import Path
-p = Path(sys.argv[1])
-text = p.read_text()
-if "[Service]\n" in text:
-    text = text.replace("[Service]\n", "[Service]\nRuntimeDirectory=tsubasa\nRuntimeDirectoryMode=0750\n", 1)
-    p.write_text(text)
-PY
-        systemctl daemon-reload
+write_env_file_atomic() {
+    install -d -m 0700 "${CONF_DIR}"
+    local tmp_env
+    tmp_env="$(umask 077 && mktemp "${CONF_DIR}/.tun.env.XXXXXX")"
+    chmod 0600 "${tmp_env}"
+    cat > "${tmp_env}"
+    mv -f "${tmp_env}" "${ENV_FILE}"
+    chmod 0600 "${ENV_FILE}"
+}
+
+write_tun_service() {
+    local -a args=("$@")
+    local tok exec_args=""
+    for tok in "${args[@]}"; do
+        validate_exec_token "${tok}" || die "拒绝写入不安全的 systemd 启动参数: ${tok}"
+        exec_args="${exec_args} ${tok}"
+    done
+    [[ -n "${exec_args}" ]] || die "systemd 启动参数为空"
+
+    cat > "${TUN_SERVICE}" <<EOF
+[Unit]
+Description=Tsubasa TUN VPN Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+RuntimeDirectory=tsubasa
+RuntimeDirectoryMode=0750
+EnvironmentFile=${ENV_FILE}
+ExecStart=${BIN_PATH}${exec_args}
+Restart=on-failure
+RestartSec=5s
+LimitNOFILE=65536
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_DAC_READ_SEARCH
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_DAC_READ_SEARCH
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    chmod 0644 "${TUN_SERVICE}"
+}
+
+install_upstream_docs() {
+    local src_dir="${1:-}"
+    install -d -m 0755 "${DOC_DIR}"
+    if [[ -n "${src_dir}" && -f "${src_dir}/LICENSE" ]]; then
+        install -m 0644 "${src_dir}/LICENSE" "${DOC_DIR}/LICENSE"
+    fi
+    if [[ -n "${src_dir}" && -f "${src_dir}/NOTICE" ]]; then
+        install -m 0644 "${src_dir}/NOTICE" "${DOC_DIR}/NOTICE"
+    elif [[ ! -f "${DOC_DIR}/NOTICE" ]]; then
+        cat > "${DOC_DIR}/NOTICE" <<'EOF'
+Required Notice: Copyright 2026 AFK-in-RL (https://github.com/AFK-in-RL)
+License: PolyForm Noncommercial License 1.0.0 (https://polyformproject.org/licenses/noncommercial/1.0.0)
+EOF
+        chmod 0644 "${DOC_DIR}/NOTICE"
     fi
 }
 
@@ -440,7 +652,7 @@ install_deps() {
     done
 }
 
-# ---------- 2. 安装/校验 Go 工具链 ----------
+# ---------- 2. 安装/校验 Go 工具链 (强制校验 go.dev/dl/?mode=json SHA-256) ----------
 ensure_go() {
     local min_ver="$1"
     export PATH="/usr/local/go/bin:${PATH}"
@@ -455,21 +667,124 @@ ensure_go() {
         info "当前 Go 版本 (${cur:-unknown}) 低于源码要求 (${min_ver})，将自动更新..."
     fi
 
-    local arch go_ver tgz_url tmp_tgz
+    ensure_work_tmp_dir
+    local arch dl_json dl_meta go_ver filename expected_sha tgz_url tmp_tgz actual_sha
     arch="$(detect_arch)"
-    go_ver="$(curl -fsSL --max-time 8 "https://go.dev/VERSION?m=text" 2>/dev/null | head -n1 | tr -d '[:space:]' || true)"
-    if [[ ! "${go_ver}" =~ ^go[0-9]+\.[0-9]+ ]]; then
-        go_ver="${FALLBACK_GO_VER}"
-    fi
-    local go_num="${go_ver#go}"
-    if ! version_ge "${go_num}" "${min_ver}"; then
-        go_ver="go${min_ver}"
+
+    info "从 go.dev/dl/?mode=json 查询 Go 工具链版本与 SHA-256 校验和 (${arch}, >= ${min_ver})..."
+    dl_json="$(curl -fsSL --retry 3 --retry-delay 2 --max-time 15 "https://go.dev/dl/?mode=json" 2>/dev/null || true)"
+    dl_meta=""
+    if [[ -n "${dl_json}" ]]; then
+        dl_meta="$(printf '%s' "${dl_json}" | python3 - "${min_ver}" "${arch}" <<'PY' 2>/dev/null || true
+import json, re, sys
+
+min_ver_str, arch = sys.argv[1], sys.argv[2]
+
+def parse_ver(v):
+    v = v.lstrip("go")
+    m = re.match(r"^(\d+)\.(\d+)(?:\.(\d+))?$", v)
+    return tuple(int(x or 0) for x in m.groups()) if m else None
+
+min_tuple = parse_ver(min_ver_str)
+if min_tuple is None:
+    sys.exit(2)
+
+releases = json.load(sys.stdin)
+candidates = []
+for rel in releases:
+    if not rel.get("stable"):
+        continue
+    ver = rel.get("version", "")
+    vt = parse_ver(ver)
+    if vt is None or vt < min_tuple:
+        continue
+    for f in rel.get("files", []):
+        if f.get("os") == "linux" and f.get("arch") == arch and f.get("kind") == "archive":
+            fn = f.get("filename", "")
+            sha = (f.get("sha256") or "").lower()
+            if re.fullmatch(r"go\d+\.\d+(?:\.\d+)?\.linux-(?:amd64|arm64)\.tar\.gz", fn) and re.fullmatch(r"[0-9a-f]{64}", sha):
+                candidates.append((vt, ver, fn, sha))
+
+if not candidates:
+    sys.exit(1)
+candidates.sort(key=lambda x: x[0], reverse=True)
+_, ver, fn, sha = candidates[0]
+print(f"{ver}\t{fn}\t{sha}")
+PY
+)"
     fi
 
-    tgz_url="https://go.dev/dl/${go_ver}.linux-${arch}.tar.gz"
-    tmp_tgz="/tmp/${go_ver}.linux-${arch}.tar.gz"
+    if [[ -z "${dl_meta}" ]]; then
+        dl_json="$(curl -fsSL --retry 3 --retry-delay 2 --max-time 20 "https://go.dev/dl/?mode=json&include=all" 2>/dev/null || true)"
+        if [[ -n "${dl_json}" ]]; then
+            dl_meta="$(printf '%s' "${dl_json}" | python3 - "${min_ver}" "${arch}" "${FALLBACK_GO_VER}" <<'PY' 2>/dev/null || true
+import json, re, sys
+
+min_ver_str, arch, fallback = sys.argv[1], sys.argv[2], sys.argv[3]
+
+def parse_ver(v):
+    v = v.lstrip("go")
+    m = re.match(r"^(\d+)\.(\d+)(?:\.(\d+))?$", v)
+    return tuple(int(x or 0) for x in m.groups()) if m else None
+
+min_tuple = parse_ver(min_ver_str)
+if min_tuple is None:
+    sys.exit(2)
+
+releases = json.load(sys.stdin)
+candidates = []
+for rel in releases:
+    if not rel.get("stable"):
+        continue
+    ver = rel.get("version", "")
+    vt = parse_ver(ver)
+    if vt is None or vt < min_tuple:
+        continue
+    for f in rel.get("files", []):
+        if f.get("os") == "linux" and f.get("arch") == arch and f.get("kind") == "archive":
+            fn = f.get("filename", "")
+            sha = (f.get("sha256") or "").lower()
+            if re.fullmatch(r"go\d+\.\d+(?:\.\d+)?\.linux-(?:amd64|arm64)\.tar\.gz", fn) and re.fullmatch(r"[0-9a-f]{64}", sha):
+                candidates.append((vt, ver, fn, sha))
+
+if not candidates:
+    sys.exit(1)
+candidates.sort(key=lambda x: x[0], reverse=True)
+_, ver, fn, sha = candidates[0]
+print(f"{ver}\t{fn}\t{sha}")
+PY
+)"
+        fi
+    fi
+
+    [[ -n "${dl_meta}" ]] || die "无法从 go.dev/dl/?mode=json 获取满足 >= ${min_ver} (${arch}) 的官方 Go 工具链 SHA-256，已拒绝未校验下载"
+
+    IFS=$'\t' read -r go_ver filename expected_sha <<< "${dl_meta}"
+    if ! match_strict "${filename}" '^go[0-9]+\.[0-9]+(\.[0-9]+)?\.linux-(amd64|arm64)\.tar\.gz$' \
+       || ! match_strict "${expected_sha}" '^[0-9a-f]{64}$'; then
+        die "go.dev/dl/?mode=json 返回的元数据格式异常，已中止安装"
+    fi
+
+    tgz_url="https://go.dev/dl/${filename}"
+    tmp_tgz="${WORK_TMP_DIR}/${filename}"
     info "下载官方 Go 工具链: ${go_ver} (${arch})..."
     curl -fSL --retry 3 --retry-delay 2 "${tgz_url}" -o "${tmp_tgz}"
+
+    actual_sha="$(python3 - "${tmp_tgz}" <<'PY'
+import hashlib, sys
+h = hashlib.sha256()
+with open(sys.argv[1], "rb") as f:
+    for chunk in iter(lambda: f.read(1 << 20), b""):
+        h.update(chunk)
+print(h.hexdigest())
+PY
+)"
+    if [[ "${actual_sha}" != "${expected_sha}" ]]; then
+        rm -f "${tmp_tgz}"
+        die "Go 工具链 SHA-256 校验失败！期望: ${expected_sha}，实际: ${actual_sha}"
+    fi
+    ok "Go 工具链 SHA-256 校验通过: ${actual_sha}"
+
     rm -rf /usr/local/go
     tar -C /usr/local -xzf "${tmp_tgz}"
     rm -f "${tmp_tgz}"
@@ -477,7 +792,7 @@ ensure_go() {
     ok "Go 安装完成: $(go version)"
 }
 
-# ---------- 3. 拉取源码、打 Yamabiko 兼容补丁并编译 ----------
+# ---------- 3. 拉取源码、校验 Commit SHA、打 Yamabiko 兼容补丁并编译 ----------
 build_or_install_binary() {
     if [[ -n "${PREBUILT_BIN}" ]]; then
         info "使用本地预编译二进制: ${PREBUILT_BIN}"
@@ -488,20 +803,32 @@ build_or_install_binary() {
             cp -a "${BIN_PATH}" "${BIN_PATH}.bak"
         fi
         install -m 0755 "${PREBUILT_BIN}" "${BIN_PATH}"
+        install_upstream_docs "$(dirname "${PREBUILT_BIN}")"
         ok "已安装二进制: $("${BIN_PATH}" -version 2>&1 || echo "${BIN_PATH}")"
         return
     fi
 
     command -v git >/dev/null 2>&1 || die "缺少 git，无法拉取源码"
-    BUILD_TMP_DIR="$(mktemp -d /tmp/tsubasa-build.XXXXXX)"
+    ensure_work_tmp_dir
+    BUILD_TMP_DIR="${WORK_TMP_DIR}/build"
+    mkdir -p -m 0700 "${BUILD_TMP_DIR}"
+
     info "拉取 tsubasa 源码 (${TSUBASA_REF})..."
     git clone --depth 1 --branch "${TSUBASA_REF}" "${TSUBASA_REPO}" "${BUILD_TMP_DIR}/src"
+
+    local actual_commit expected_commit
+    actual_commit="$(git -C "${BUILD_TMP_DIR}/src" rev-parse HEAD 2>/dev/null | tr '[:upper:]' '[:lower:]')"
+    expected_commit="$(printf '%s' "${TSUBASA_COMMIT}" | tr '[:upper:]' '[:lower:]')"
+    if [[ ! "${actual_commit}" =~ ^[0-9a-f]{40}$ || "${actual_commit}" != "${expected_commit}" ]]; then
+        die "上游仓库 ${TSUBASA_REF} 提交哈希校验失败！期望: ${expected_commit}，实际: ${actual_commit:-unknown}"
+    fi
+    ok "已验证上游 ${TSUBASA_REF} 提交 SHA: ${actual_commit}"
 
     local req_go
     req_go="$(awk '/^go[[:space:]]+[0-9]/ {print $2; exit}' "${BUILD_TMP_DIR}/src/go.mod" || echo "1.27.3")"
     ensure_go "${req_go}"
 
-    info "应用 Yamabiko ${BUILD_VERSION} 兼容补丁（仅 QUIC/DTLS 混淆 + TCP/TLS 伪装 + GOMEMLIMIT 缓冲，协议栈 100% 原版 v310.29）..."
+    info "应用 Yamabiko ${BUILD_VERSION} 兼容补丁（仅 QUIC/DTLS 混淆 + 限流受控 TCP/TLS 伪装 + GOMEMLIMIT 缓冲，协议栈 100% 原版 v310.34）..."
     python3 - "${BUILD_TMP_DIR}/src" <<'PY'
 import sys
 from pathlib import Path
@@ -516,21 +843,222 @@ def patch(rel, replacements):
         s = s.replace(old, new, 1)
     p.write_text(s)
 
-(root / "relay/masquerade.go").write_text('// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0\n\npackage relay\n\nimport (\n\t"context"\n\t"io"\n\t"log"\n\t"net"\n\t"net/http"\n\t"net/http/httputil"\n\t"net/url"\n\t"sync"\n\t"time"\n)\n\n// prefixConn replays pre-read bytes before reading from the underlying net.Conn,\n// and signals done when closed so a single-connection HTTP server exits cleanly.\ntype prefixConn struct {\n\tnet.Conn\n\tpre  []byte\n\tdone chan struct{}\n\tonce sync.Once\n}\n\nfunc (c *prefixConn) Read(p []byte) (int, error) {\n\tif len(c.pre) > 0 {\n\t\tn := copy(p, c.pre)\n\t\tc.pre = c.pre[n:]\n\t\treturn n, nil\n\t}\n\treturn c.Conn.Read(p)\n}\n\nfunc (c *prefixConn) Close() error {\n\tc.once.Do(func() { close(c.done) })\n\treturn c.Conn.Close()\n}\n\n// singleConnListener yields one net.Conn to http.Server.Serve and then blocks\n// until that connection closes (or ctx cancels), so Serve stays alive for the\n// full lifetime of the proxied HTTP/1.1 connection.\ntype singleConnListener struct {\n\tmu   sync.Mutex\n\tconn net.Conn\n\tdone <-chan struct{}\n\tctx  context.Context\n\taddr net.Addr\n}\n\nfunc (l *singleConnListener) Accept() (net.Conn, error) {\n\tl.mu.Lock()\n\tc := l.conn\n\tl.conn = nil\n\tl.mu.Unlock()\n\tif c != nil {\n\t\treturn c, nil\n\t}\n\tselect {\n\tcase <-l.done:\n\tcase <-l.ctx.Done():\n\t}\n\treturn nil, net.ErrClosed\n}\n\nfunc (l *singleConnListener) Close() error   { return nil }\nfunc (l *singleConnListener) Addr() net.Addr { return l.addr }\n\nvar (\n\tmasqCacheMu sync.Mutex\n\tmasqProxies = make(map[string]*httputil.ReverseProxy)\n)\n\nfunc getMasqueradeProxy(rawURL string) *httputil.ReverseProxy {\n\tmasqCacheMu.Lock()\n\tdefer masqCacheMu.Unlock()\n\tif p, ok := masqProxies[rawURL]; ok {\n\t\treturn p\n\t}\n\ttarget, err := url.Parse(rawURL)\n\tif err != nil || target.Scheme == "" || target.Host == "" {\n\t\treturn nil\n\t}\n\trp := &httputil.ReverseProxy{\n\t\tRewrite: func(pr *httputil.ProxyRequest) {\n\t\t\tpr.SetURL(target)\n\t\t\tpr.Out.Host = target.Host\n\t\t},\n\t\tTransport: &http.Transport{\n\t\t\tProxy:                 http.ProxyFromEnvironment,\n\t\t\tDialContext:           (&net.Dialer{Timeout: 8 * time.Second, KeepAlive: 30 * time.Second}).DialContext,\n\t\t\tTLSHandshakeTimeout:   8 * time.Second,\n\t\t\tResponseHeaderTimeout: 10 * time.Second,\n\t\t\tMaxIdleConns:          16,\n\t\t\tIdleConnTimeout:       30 * time.Second,\n\t\t},\n\t\tErrorLog: log.New(io.Discard, "", 0),\n\t}\n\tmasqProxies[rawURL] = rp\n\treturn rp\n}\n\n// serveMasquerade hands a non-tsubasa TCP/TLS connection (with its already-read\n// prefix bytes) to an HTTP/1.1 reverse proxy targeting s.cfg.TCPMasquerade.\nfunc (s *StreamServer) serveMasquerade(ctx context.Context, conn net.Conn, pre []byte) {\n\tproxy := getMasqueradeProxy(s.cfg.TCPMasquerade)\n\tif proxy == nil {\n\t\treturn\n\t}\n\t_ = conn.SetDeadline(time.Time{})\n\tdone := make(chan struct{})\n\tpc := &prefixConn{Conn: conn, pre: pre, done: done}\n\tln := &singleConnListener{conn: pc, done: done, ctx: ctx, addr: conn.LocalAddr()}\n\tsrv := &http.Server{\n\t\tHandler:           proxy,\n\t\tReadHeaderTimeout: 10 * time.Second,\n\t\tIdleTimeout:       15 * time.Second,\n\t\tErrorLog:          log.New(io.Discard, "", 0),\n\t}\n\t_ = srv.Serve(ln)\n}\n')
+(root / "relay/masquerade.go").write_text(r'''// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+package relay
+
+import (
+	"context"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"sync"
+	"time"
+)
+
+const (
+	masqueradeMaxConcurrent  = 64
+	masqueradeConnTimeout    = 30 * time.Second
+	masqueradeReadTimeout    = 10 * time.Second
+	masqueradeWriteTimeout   = 15 * time.Second
+	masqueradeIdleTimeout    = 10 * time.Second
+	masqueradeMaxHeaderBytes = 8 << 10
+	masqueradeMaxReqBody     = 64 << 10
+)
+
+var (
+	masqSemMu     sync.RWMutex
+	masqueradeSem = make(chan struct{}, masqueradeMaxConcurrent)
+)
+
+func acquireMasqueradeSlot() (func(), bool) {
+	masqSemMu.RLock()
+	sem := masqueradeSem
+	masqSemMu.RUnlock()
+	select {
+	case sem <- struct{}{}:
+		return func() { <-sem }, true
+	default:
+		return nil, false
+	}
+}
+
+// prefixConn replays pre-read bytes before reading from the underlying net.Conn,
+// clamps deadlines to hardDeadline so http.Server cannot extend a probe beyond
+// the connection budget, and signals done when closed so a single-connection
+// HTTP server exits cleanly.
+type prefixConn struct {
+	net.Conn
+	pre          []byte
+	done         chan struct{}
+	once         sync.Once
+	hardDeadline time.Time
+}
+
+func (c *prefixConn) clamp(t time.Time) time.Time {
+	if c.hardDeadline.IsZero() {
+		return t
+	}
+	if t.IsZero() || t.After(c.hardDeadline) {
+		return c.hardDeadline
+	}
+	return t
+}
+
+func (c *prefixConn) SetDeadline(t time.Time) error      { return c.Conn.SetDeadline(c.clamp(t)) }
+func (c *prefixConn) SetReadDeadline(t time.Time) error  { return c.Conn.SetReadDeadline(c.clamp(t)) }
+func (c *prefixConn) SetWriteDeadline(t time.Time) error { return c.Conn.SetWriteDeadline(c.clamp(t)) }
+
+func (c *prefixConn) Read(p []byte) (int, error) {
+	if len(c.pre) > 0 {
+		n := copy(p, c.pre)
+		c.pre = c.pre[n:]
+		return n, nil
+	}
+	return c.Conn.Read(p)
+}
+
+func (c *prefixConn) Close() error {
+	c.once.Do(func() { close(c.done) })
+	return c.Conn.Close()
+}
+
+// singleConnListener yields one net.Conn to http.Server.Serve and then blocks
+// until that connection closes (or ctx cancels), so Serve stays alive for the
+// full lifetime of the proxied HTTP/1.1 connection.
+type singleConnListener struct {
+	mu   sync.Mutex
+	conn net.Conn
+	done <-chan struct{}
+	ctx  context.Context
+	addr net.Addr
+}
+
+func (l *singleConnListener) Accept() (net.Conn, error) {
+	l.mu.Lock()
+	c := l.conn
+	l.conn = nil
+	l.mu.Unlock()
+	if c != nil {
+		return c, nil
+	}
+	select {
+	case <-l.done:
+	case <-l.ctx.Done():
+	}
+	return nil, net.ErrClosed
+}
+
+func (l *singleConnListener) Close() error   { return nil }
+func (l *singleConnListener) Addr() net.Addr { return l.addr }
+
+var (
+	masqCacheMu sync.Mutex
+	masqProxies = make(map[string]*httputil.ReverseProxy)
+)
+
+func getMasqueradeProxy(rawURL string) *httputil.ReverseProxy {
+	masqCacheMu.Lock()
+	defer masqCacheMu.Unlock()
+	if p, ok := masqProxies[rawURL]; ok {
+		return p
+	}
+	target, err := url.Parse(rawURL)
+	if err != nil || (target.Scheme != "http" && target.Scheme != "https") || target.Host == "" {
+		return nil
+	}
+	rp := &httputil.ReverseProxy{
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.SetURL(target)
+			pr.Out.Host = target.Host
+		},
+		Transport: &http.Transport{
+			Proxy:                 http.ProxyFromEnvironment,
+			DialContext:           (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 15 * time.Second}).DialContext,
+			TLSHandshakeTimeout:   5 * time.Second,
+			ResponseHeaderTimeout: 8 * time.Second,
+			MaxConnsPerHost:       masqueradeMaxConcurrent,
+			MaxIdleConns:          16,
+			MaxIdleConnsPerHost:   16,
+			IdleConnTimeout:       15 * time.Second,
+		},
+		ErrorLog: log.New(io.Discard, "", 0),
+	}
+	masqProxies[rawURL] = rp
+	return rp
+}
+
+// serveMasquerade hands a non-tsubasa TCP/TLS connection (with its already-read
+// prefix bytes) to a bounded HTTP/1.1 reverse proxy targeting s.cfg.TCPMasquerade.
+// Concurrency and connection lifetimes are strictly capped so unauthenticated
+// probes cannot abuse outbound bandwidth or exhaust file descriptors.
+func (s *StreamServer) serveMasquerade(ctx context.Context, conn net.Conn, pre []byte) {
+	proxy := getMasqueradeProxy(s.cfg.TCPMasquerade)
+	if proxy == nil {
+		return
+	}
+	release, ok := acquireMasqueradeSlot()
+	if !ok {
+		_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+		_, _ = io.WriteString(conn, "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+		_ = conn.SetReadDeadline(time.Now().Add(20 * time.Millisecond))
+		var discard [4096]byte
+		_, _ = conn.Read(discard[:])
+		_ = conn.Close()
+		return
+	}
+	defer release()
+
+	masqCtx, cancel := context.WithTimeout(ctx, masqueradeConnTimeout)
+	defer cancel()
+
+	hardDeadline := time.Now().Add(masqueradeConnTimeout)
+	done := make(chan struct{})
+	pc := &prefixConn{Conn: conn, pre: pre, done: done, hardDeadline: hardDeadline}
+	_ = pc.SetDeadline(hardDeadline)
+	stopClose := context.AfterFunc(masqCtx, func() { _ = pc.Close() })
+	defer stopClose()
+
+	ln := &singleConnListener{conn: pc, done: done, ctx: masqCtx, addr: conn.LocalAddr()}
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Body = http.MaxBytesReader(w, r.Body, masqueradeMaxReqBody)
+		proxy.ServeHTTP(w, r)
+	})
+	srv := &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: masqueradeReadTimeout,
+		ReadTimeout:       masqueradeReadTimeout,
+		WriteTimeout:      masqueradeWriteTimeout,
+		IdleTimeout:       masqueradeIdleTimeout,
+		MaxHeaderBytes:    masqueradeMaxHeaderBytes,
+		BaseContext:       func(net.Listener) context.Context { return masqCtx },
+		ErrorLog:          log.New(io.Discard, "", 0),
+	}
+	srv.SetKeepAlivesEnabled(false)
+	defer func() {
+		_ = pc.Close()
+		_ = srv.Close()
+	}()
+	_ = srv.Serve(ln)
+}
+''')
 
 patch('internal/obfs/obfs.go', [
     ('\tModePlain Mode = iota // random prefix: the whole datagram uniformly random\n\tModeTLS               // a TLS application-data record header\n)\n\n',
      '\tModePlain Mode = iota // random prefix: the whole datagram uniformly random\n\tModeTLS               // a TLS application-data record header\n\tModeQUIC              // RFC 9000 QUIC 1-RTT short header (01xxxxxx + 4-byte pseudo-DCID)\n\tModeDTLS              // DTLS 1.2 application-data record header (17 fe fd 00 01)\n)\n\n'),
     ('\tcase ModeTLS:\n\t\treturn "tls"\n\tdefault:\n\t\treturn "mode?"\n',
      '\tcase ModeTLS:\n\t\treturn "tls"\n\tcase ModeQUIC:\n\t\treturn "quic"\n\tcase ModeDTLS:\n\t\treturn "dtls"\n\tdefault:\n\t\treturn "mode?"\n'),
-    ('// may be changed concurrently with Wrap/Unwrap.\ntype Obfuscator struct {\n\tblock cipher.Block\n\tmode  atomic.Int32 // Mode\n}\n\n',
-     '// may be changed concurrently with Wrap/Unwrap.\ntype Obfuscator struct {\n\tblock   cipher.Block\n\tcidMask [4]byte // PSK-derived mask turning session IDs into opaque QUIC DCIDs\n\tmode    atomic.Int32\n}\n\n'),
-    ('\t\tpanic("obfs: aes key: " + err.Error()) // 32 bytes is always valid\n\t}\n\to := &Obfuscator{block: block}\n\to.mode.Store(int32(mode))\n\treturn o\n',
-     '\t\tpanic("obfs: aes key: " + err.Error()) // 32 bytes is always valid\n\t}\n\tcidHash := sha256.Sum256(append([]byte("tsubasa-cid-v1\\x00"), psk...))\n\to := &Obfuscator{block: block}\n\tcopy(o.cidMask[:], cidHash[:4])\n\to.mode.Store(int32(mode))\n\treturn o\n'),
+    ('// may be changed concurrently with Wrap/Unwrap.\ntype Obfuscator struct {\n\tctr  *vaes.CTR\n\tmode atomic.Int32 // Mode\n}\n\n',
+     '// may be changed concurrently with Wrap/Unwrap.\ntype Obfuscator struct {\n\tctr     *vaes.CTR\n\tcidMask [4]byte // PSK-derived mask turning session IDs into opaque QUIC DCIDs\n\tmode    atomic.Int32 // Mode\n}\n\n'),
+    ('func New(psk []byte, mode Mode) *Obfuscator {\n\tkey := sha256.Sum256(append([]byte("tsubasa-obfs-v1\\x00"), psk...))\n\to := &Obfuscator{ctr: vaes.NewCTR(key[:])}\n\to.mode.Store(int32(mode))\n\treturn o\n}\n',
+     'func New(psk []byte, mode Mode) *Obfuscator {\n\tkey := sha256.Sum256(append([]byte("tsubasa-obfs-v1\\x00"), psk...))\n\tcidHash := sha256.Sum256(append([]byte("tsubasa-cid-v1\\x00"), psk...))\n\to := &Obfuscator{ctr: vaes.NewCTR(key[:])}\n\tcopy(o.cidMask[:], cidHash[:4])\n\to.mode.Store(int32(mode))\n\treturn o\n}\n'),
     ('\tnonce := out[prefixLen : prefixLen+nonceLen]\n\tbody := out[prefixLen+nonceLen:]\n\tif Mode(o.mode.Load()) == ModeTLS {\n\t\t// Fake TLS application-data record header; length covers everything\n\t\t// after the 5-byte header (nonce + body), matching a real record.\n',
      '\tnonce := out[prefixLen : prefixLen+nonceLen]\n\tbody := out[prefixLen+nonceLen:]\n\tswitch Mode(o.mode.Load()) {\n\tcase ModeTLS:\n\t\t// Fake TLS application-data record header; length covers everything\n\t\t// after the 5-byte header (nonce + body), matching a real record.\n'),
     ('\t\tout[3], out[4] = byte(rlen>>8), byte(rlen)\n\t\tmustRand(nonce)\n\t} else {\n\t\t// Random prefix + nonce in one draw: no fixed bytes anywhere.\n\t\tmustRand(out[:prefixLen+nonceLen])\n',
-     '\t\tout[3], out[4] = byte(rlen>>8), byte(rlen)\n\t\tmustRand(nonce)\n\tcase ModeQUIC:\n\t\t// RFC 9000 QUIC 1-RTT Short Header: Header Form=0, Fixed Bit=1,\n\t\t// remaining 6 bits protected/random, followed by a 4-byte DCID.\n\t\t// Data packets carry a stable per-session opaque DCID (sid ^ cidMask);\n\t\t// handshake packets (sid=0) carry a fresh random DCID.\n\t\tmustRand(out[:prefixLen+nonceLen])\n\t\tout[0] = 0x40 | (out[0] & 0x3F)\n\t\tif len(pkt) >= 4 && (pkt[0]|pkt[1]|pkt[2]|pkt[3]) != 0 {\n\t\t\tout[1] = pkt[0] ^ o.cidMask[0]\n\t\t\tout[2] = pkt[1] ^ o.cidMask[1]\n\t\t\tout[3] = pkt[2] ^ o.cidMask[2]\n\t\t\tout[4] = pkt[3] ^ o.cidMask[3]\n\t\t}\n\tcase ModeDTLS:\n\t\t// DTLS 1.2 Application Data magic + version + epoch 1.\n\t\tout[0], out[1], out[2], out[3], out[4] = 0x17, 0xfe, 0xfd, 0x00, 0x01\n\t\tmustRand(nonce)\n\tdefault:\n\t\t// Random prefix + nonce in one draw: no fixed bytes anywhere.\n\t\tmustRand(out[:prefixLen+nonceLen])\n'),
+     '\t\tout[3], out[4] = byte(rlen>>8), byte(rlen)\n\t\tmustRand(nonce)\n\tcase ModeQUIC:\n\t\t// RFC 9000 QUIC 1-RTT Short Header: Header Form=0, Fixed Bit=1,\n\t\t// remaining 6 bits protected/random, followed by a 4-byte DCID.\n\t\tmustRand(out[:prefixLen+nonceLen])\n\t\tout[0] = 0x40 | (out[0] & 0x3F)\n\t\tif len(pkt) >= 4 && (pkt[0]|pkt[1]|pkt[2]|pkt[3]) != 0 {\n\t\t\tout[1] = pkt[0] ^ o.cidMask[0]\n\t\t\tout[2] = pkt[1] ^ o.cidMask[1]\n\t\t\tout[3] = pkt[2] ^ o.cidMask[2]\n\t\t\tout[4] = pkt[3] ^ o.cidMask[3]\n\t\t}\n\tcase ModeDTLS:\n\t\t// DTLS 1.2 Application Data magic + version + epoch 1.\n\t\tout[0], out[1], out[2], out[3], out[4] = 0x17, 0xfe, 0xfd, 0x00, 0x01\n\t\tmustRand(nonce)\n\tdefault:\n\t\t// Random prefix + nonce in one draw: no fixed bytes anywhere.\n\t\tmustRand(out[:prefixLen+nonceLen])\n'),
 ])
 
 patch('streamconn/streamconn.go', [
@@ -551,8 +1079,8 @@ patch('relay/obfswire.go', [
 ])
 
 patch('relay/relay.go', [
-    ('\tWorkers    int           // Server: parallel receive workers via SO_REUSEPORT (Linux; <=1 -> single)\n\tAutotune   time.Duration // Client: sweep CC/FEC configs by scorecard, re-tune this often (0 = off)\n\tObfs       bool          // wrap the wire in the PSK-keyed obfuscation layer (set on both ends)\n\tObfsPrefix string        // obfs prefix: "" / "none" (random) or "tls" (each datagram begins like a TLS record)\n\t// Look is how the wire looks to someone watching it. "": as Obfs says. "quic":\n\t// a session opens as a browser\'s QUIC handshake and every packet after is a\n',
-     '\tWorkers       int           // Server: parallel receive workers via SO_REUSEPORT (Linux; <=1 -> single)\n\tAutotune      time.Duration // Client: sweep CC/FEC configs by scorecard, re-tune this often (0 = off)\n\tObfs          bool          // wrap the wire in the PSK-keyed obfuscation layer (set on both ends)\n\tObfsPrefix    string        // obfs prefix: "" / "none" (random), "tls", "quic", or "dtls"\n\tTCPMasquerade string        // Server (TCP/TLS): optional HTTP reverse-proxy target URL for non-tsubasa probes\n\t// Look is how the wire looks to someone watching it. "": as Obfs says. "quic":\n\t// a session opens as a browser\'s QUIC handshake and every packet after is a\n'),
+    ('\tWorkers    int           // Server: parallel receive workers via SO_REUSEPORT (Linux; <=1 -> single)\n\tAutotune   time.Duration // Client: try the obfuscation\'s prefixes and keep the one that loses less, this often (0 = off)\n\tObfs       bool          // wrap the wire in the PSK-keyed obfuscation layer (set on both ends)\n\tObfsPrefix string        // obfs prefix: "" / "none" (random) or "tls" (each datagram begins like a TLS record)\n\t// Look is how the wire looks to someone watching it. "": as Obfs says. "quic":\n\t// a session opens as a browser\'s QUIC handshake and every packet after is a\n',
+     '\tWorkers    int           // Server: parallel receive workers via SO_REUSEPORT (Linux; <=1 -> single)\n\tAutotune   time.Duration // Client: try the obfuscation\'s prefixes and keep the one that loses less, this often (0 = off)\n\tObfs       bool          // wrap the wire in the PSK-keyed obfuscation layer (set on both ends)\n\tObfsPrefix    string        // obfs prefix: "" / "none" (random), "tls", "quic", or "dtls"\n\tTCPMasquerade string        // Server (TCP/TLS): optional HTTP reverse-proxy target URL for non-tsubasa probes\n\t// Look is how the wire looks to someone watching it. "": as Obfs says. "quic":\n\t// a session opens as a browser\'s QUIC handshake and every packet after is a\n'),
 ])
 
 patch('relay/stream.go', [
@@ -569,8 +1097,8 @@ patch('cmd/tsubasa-tun/main.go', [
      '\t"os"\n\t"os/signal"\n\t"runtime/debug"\n\t"strings"\n\t"syscall"\n'),
     ('\tlookName := flag.String("look-name", "", "client: "+"with -look quic: the server name the handshake asks for, the name of the site the server\'s -look-site is")\n\tlookSite := flag.String("look-site", "", "server: "+"with -look quic: the real site, host:port (UDP, as for HTTP/3), that flights which are not handshakes of this build are carried to, so that whoever probes the port talks to that site; it is sent at most three times what it sent. Over fake-TCP the same host:port over TCP, where a stranger\'s connection, its SYN not a client\'s, is carried. Empty: such flights get no answer, and a stranger\'s SYN none")\n\tobfsPrefix := flag.String("obfs-prefix", "none", "obfs prefix for this node\'s egress: none|tls (the peer decodes either, so it need NOT match)")\n\tpaths := flag.Int("paths", 1, "client: sockets to open to the server, each a path of the one session with a source port of its own. Routers send different source ports over different links, which lose differently: each end measures every path and sends on those that lose least. 1 = one path. UDP transport only")\n\treorder := flag.Bool("reorder", true, "resequence the received inner stream so path reordering doesn\'t make the inner TCP false-retransmit (each end, for what it receives; in-order traffic is unaffected)")\n',
      '\tlookName := flag.String("look-name", "", "client: "+"with -look quic: the server name the handshake asks for, the name of the site the server\'s -look-site is")\n\tlookSite := flag.String("look-site", "", "server: "+"with -look quic: the real site, host:port (UDP, as for HTTP/3), that flights which are not handshakes of this build are carried to, so that whoever probes the port talks to that site; it is sent at most three times what it sent. Over fake-TCP the same host:port over TCP, where a stranger\'s connection, its SYN not a client\'s, is carried. Empty: such flights get no answer, and a stranger\'s SYN none")\n\tobfsPrefix := flag.String("obfs-prefix", "none", "obfs prefix for this node\'s egress: none|tls|quic|dtls (the peer decodes any, so it need NOT match)")\n\tpaths := flag.Int("paths", 1, "client: sockets to open to the server, each a path of the one session with a source port of its own. Routers send different source ports over different links, which lose differently: each end measures every path and sends on those that lose least. 1 = one path. UDP transport only")\n\treorder := flag.Bool("reorder", true, "resequence the received inner stream so path reordering doesn\'t make the inner TCP false-retransmit (each end, for what it receives; in-order traffic is unaffected)")\n'),
-    ('\ttcpCert := flag.String("tcp-cert", "", "server: PEM certificate for the TCP listener (with -tcp-key enables TLS; omit for plain TCP)")\n\ttcpKey := flag.String("tcp-key", "", "server: PEM private key for the TCP listener")\n\troutes := flag.String("routes", "", "client: route these CIDRs through the tunnel, comma-separated (auto-reverted; \'0.0.0.0/0\' = full tunnel, pins the server IPs via the old gateway first; IPv6 ones too, \'::/0\' for all of it)")\n\tpassword := flag.String("password", "", "PSK password (prefer TSUBASA_PASSWORD env)")\n',
-     '\ttcpCert := flag.String("tcp-cert", "", "server: PEM certificate for the TCP listener (with -tcp-key enables TLS; omit for plain TCP)")\n\ttcpKey := flag.String("tcp-key", "", "server: PEM private key for the TCP listener")\n\ttcpMasquerade := flag.String("tcp-masquerade", "", "server: reverse-proxy non-tsubasa TCP/TLS probes to this URL (e.g. https://news.ycombinator.com/)")\n\troutes := flag.String("routes", "", "client: route these CIDRs through the tunnel, comma-separated (auto-reverted; \'0.0.0.0/0\' = full tunnel, pins the server IPs via the old gateway first; IPv6 ones too, \'::/0\' for all of it)")\n\tpassword := flag.String("password", "", "PSK password (prefer TSUBASA_PASSWORD env)")\n'),
+    ('\ttcpCert := flag.String("tcp-cert", "", "server: PEM certificate for the TCP listener (with -tcp-key enables TLS; omit for plain TCP)")\n\ttcpKey := flag.String("tcp-key", "", "server: PEM private key for the TCP listener")\n\troutes := flag.String("routes", "", "client: route these CIDRs through the tunnel, comma-separated (auto-reverted; \'0.0.0.0/0\' = full tunnel, pins the server IPs via the old gateway first; IPv6 ones too, \'::/0\' for all of it)")\n',
+     '\ttcpCert := flag.String("tcp-cert", "", "server: PEM certificate for the TCP listener (with -tcp-key enables TLS; omit for plain TCP)")\n\ttcpKey := flag.String("tcp-key", "", "server: PEM private key for the TCP listener")\n\ttcpMasquerade := flag.String("tcp-masquerade", "", "server: reverse-proxy non-tsubasa TCP/TLS probes to this URL (e.g. https://news.ycombinator.com/)")\n\troutes := flag.String("routes", "", "client: route these CIDRs through the tunnel, comma-separated (auto-reverted; \'0.0.0.0/0\' = full tunnel, pins the server IPs via the old gateway first; IPv6 ones too, \'::/0\' for all of it)")\n'),
     ('\t\tcfg.NoTailRepair = !*tailRepair\n\t\tcfg.LookTarget = *lookSite\n\t\tif cfg.MaxRate, err = relay.ParseRate(*maxRate); err != nil {\n\t\t\tlog.Fatalf("tsubasa-tun: -max-rate: %v", err)\n',
      '\t\tcfg.NoTailRepair = !*tailRepair\n\t\tcfg.LookTarget = *lookSite\n\t\tcfg.TCPMasquerade = *tcpMasquerade\n\t\tif lim := debug.SetMemoryLimit(-1); lim/32 < (8 << 20) {\n\t\t\tcfg.StreamSendBuffer = int(max(lim/32, 64<<10))\n\t\t}\n\t\tif cfg.MaxRate, err = relay.ParseRate(*maxRate); err != nil {\n\t\t\tlog.Fatalf("tsubasa-tun: -max-rate: %v", err)\n'),
     ('\t\tvar tcpLn net.Listener\n\t\tif opts.tcpCert != "" {\n\t\t\tcertPEM, readErr := os.ReadFile(opts.tcpCert)\n\t\t\tif readErr != nil {\n\t\t\t\treturn fmt.Errorf("read TCP certificate: %w", readErr)\n\t\t\t}\n\t\t\tkeyPEM, readErr := os.ReadFile(opts.tcpKey)\n\t\t\tif readErr != nil {\n\t\t\t\treturn fmt.Errorf("read TCP key: %w", readErr)\n\t\t\t}\n\t\t\ttlsConf, tlsErr := streamconn.ServerTLSConfig(certPEM, keyPEM)\n\t\t\tif tlsErr != nil {\n\t\t\t\treturn fmt.Errorf("TCP TLS: %w", tlsErr)\n',
@@ -580,27 +1108,27 @@ patch('cmd/tsubasa-tun/main.go', [
 ])
 
 patch('cmd/tsubasa-tun/modeflags.go', [
-    ('var (\n\tclientOnlyFlags = []string{"server", "calibrate", "pmtu", "paths", "keepalive", "hop", "metrics", "routes", "look-name", "via", "via-password"}\n\tserverOnlyFlags = []string{"listen", "streams", "tail-repair", "gateway", "multi", "tcp-listen", "tcp-cert", "tcp-key", "idle", "look-site", "carry-listen", "carry-password", "max-rate", "client-to-client"}\n)\n\n',
-     'var (\n\tclientOnlyFlags = []string{"server", "calibrate", "pmtu", "paths", "keepalive", "hop", "metrics", "routes", "look-name", "via", "via-password"}\n\tserverOnlyFlags = []string{"listen", "streams", "tail-repair", "gateway", "multi", "tcp-listen", "tcp-cert", "tcp-key", "tcp-masquerade", "idle", "look-site", "carry-listen", "carry-password", "max-rate", "client-to-client"}\n)\n\n'),
+    ('var (\n\tclientOnlyFlags = []string{"server", "calibrate", "pmtu", "paths", "keepalive", "hop", "metrics", "routes", "look-name", "via", "via-password"}\n\tserverOnlyFlags = []string{"listen", "streams", "tail-repair", "gateway", "multi", "tcp-listen", "tcp-cert", "tcp-key", "idle", "look-site", "carry-listen", "carry-password", "max-rate", "client-to-client", "link"}\n',
+     'var (\n\tclientOnlyFlags = []string{"server", "calibrate", "pmtu", "paths", "keepalive", "hop", "metrics", "routes", "look-name", "via", "via-password"}\n\tserverOnlyFlags = []string{"listen", "streams", "tail-repair", "gateway", "multi", "tcp-listen", "tcp-cert", "tcp-key", "tcp-masquerade", "idle", "look-site", "carry-listen", "carry-password", "max-rate", "client-to-client", "link"}\n'),
 ])
 
 patch('link/paths.go', [
     ('\tlastEval time.Time\n\tlastData atomic.Int64 // unix nanoseconds of the last application datagram\n\n\t// What carrying the session\'s traffic costs a path, as it was last seen\n',
      '\tlastEval time.Time\n\tlastData atomic.Int64 // unix nanoseconds of the last application datagram\n\n\t// Steady-path stability state (all under mu): prevents a loaded stream\n\t// path (carrying BBR traffic) from being evicted by idle keepalive-only\n\t// paths before load-induced loss is measured, and carries the learned rate\n\t// over via Careful Resume when steady does switch.\n\tsteadyAt       time.Time\n\tsteadyOnTrust  bool\n\tsteadyPromised float64\n\n\t// What carrying the session\'s traffic costs a path, as it was last seen\n'),
     ('// steadyLocked chooses the steady path again from the candidates and the new\n// active set: the one in use while it is still active, else the active one\n// that loses least, then has the shortest round trip.\nfunc (ps *pathSet) steadyLocked(cands []candidate, active []uint8) {\n\tif isActive(active, uint8(ps.steady.Load())) {\n\t\treturn\n\t}\n\tbest, found := active[0], false\n\tvar bc candidate\n\tfor _, c := range cands {\n\t\tif !isActive(active, c.id) || !c.known {\n\t\t\tcontinue\n\t\t}\n\t\tif !found || c.loss < bc.loss || (c.loss == bc.loss && c.rtt < bc.rtt) {\n\t\t\tbest, bc, found = c.id, c, true\n\t\t}\n\t}\n\tps.steady.Store(uint32(best))\n}\n',
-     '// steadyLocked chooses the steady path again from the candidates and the new\n// active set: the one in use while it is still active (or while carrying stream\n// traffic and not dead / not clearly beaten after load-loss compensation), else\n// the best active candidate, carrying its learned rate over via Careful Resume.\n// Caller holds l.ps.mu.\nfunc (l *Link) steadyLocked(cands []candidate, active []uint8, now time.Time) {\n\tps := &l.ps\n\tcur := uint8(ps.steady.Load())\n\tvar curCand candidate\n\thaveCur := false\n\tfor _, c := range cands {\n\t\tif c.id == cur {\n\t\t\tcurCand = c\n\t\t\thaveCur = true\n\t\t\tbreak\n\t\t}\n\t}\n\n\tcurEst := l.paths[cur].est\n\tcurView := curEst.View()\n\tcarryingStream := curView.Told && (curView.Bandwidth > 0 || curView.Delivered > 0)\n\tif carryingStream && ps.steadyAt.IsZero() {\n\t\tps.steadyAt = now\n\t}\n\tif ps.steadyOnTrust {\n\t\tif with, n := curEst.LossSince(int(cur)); n >= ps.judge() {\n\t\t\tps.load, ps.loadRate = max(1-(1-with)/max(1-ps.steadyPromised, 1e-9), 0), ps.rate\n\t\t\tps.steadyOnTrust = false\n\t\t}\n\t}\n\n\tif isActive(active, cur) {\n\t\treturn\n\t}\n\n\t// If cur is actively carrying stream traffic and is NOT dead, do not let\n\t// unloaded idle keepalive-only paths thrash BBR Startup or evict cur without\n\t// accounting for measured load-induced loss and a brief dwell window.\n\tif haveCur && !curCand.dead && carryingStream {\n\t\tconst (\n\t\t\tsteadyStartupGrace = 8 * time.Second\n\t\t\tsteadyDwellMin     = 4 * time.Second\n\t\t\tsteadyCatastrophic = 0.35\n\t\t)\n\t\tage := now.Sub(ps.steadyAt)\n\t\tcatastrophic := curCand.known && curCand.loss >= steadyCatastrophic\n\t\tif !catastrophic {\n\t\t\tif (!curView.Filled && age < steadyStartupGrace) || ps.steadyOnTrust || age < steadyDwellMin {\n\t\t\t\treturn\n\t\t\t}\n\t\t\t// Require a challenger in active to clearly beat cur even after\n\t\t\t// applying load-induced loss to idle challengers (using both the\n\t\t\t// historical ps.loadNow() and cur\'s own BBR unloaded-vs-loaded delta).\n\t\t\tload := ps.loadNow()\n\t\t\tif curView.LossKnown && curCand.known && curCand.loss > curView.LossBelow {\n\t\t\t\tinferred := max(1-(1-curCand.loss)/max(1-curView.LossBelow, 1e-9), 0)\n\t\t\t\tif inferred > load {\n\t\t\t\t\tload = inferred\n\t\t\t\t}\n\t\t\t}\n\t\t\tvar bestChallenger candidate\n\t\t\thaveChallenger := false\n\t\t\tfor _, c := range cands {\n\t\t\t\tif c.id == cur || !isActive(active, c.id) || !c.known || c.dead {\n\t\t\t\t\tcontinue\n\t\t\t\t}\n\t\t\t\tadj := c\n\t\t\t\tif load > 0 && l.paths[c.id].est.View().Bandwidth < curView.Bandwidth*0.25 {\n\t\t\t\t\tadj = c.loaded(load)\n\t\t\t\t}\n\t\t\t\tif clearlyBetter(adj, curCand) && (!haveChallenger || adj.loss < bestChallenger.loss || (adj.loss == bestChallenger.loss && adj.rtt < bestChallenger.rtt)) {\n\t\t\t\t\tbestChallenger = c\n\t\t\t\t\thaveChallenger = true\n\t\t\t\t}\n\t\t\t}\n\t\t\tif !haveChallenger {\n\t\t\t\treturn\n\t\t\t}\n\t\t\tl.switchSteadyLocked(cur, bestChallenger, curView, now)\n\t\t\treturn\n\t\t}\n\t}\n\n\tbest, found := active[0], false\n\tvar bc candidate\n\tfor _, c := range cands {\n\t\tif !isActive(active, c.id) || !c.known {\n\t\t\tcontinue\n\t\t}\n\t\tif !found || c.loss < bc.loss || (c.loss == bc.loss && c.rtt < bc.rtt) {\n\t\t\tbest, bc, found = c.id, c, true\n\t\t}\n\t}\n\tif !found {\n\t\tbc = candidate{id: best}\n\t}\n\tl.switchSteadyLocked(cur, bc, curView, now)\n}\n\nfunc (l *Link) switchSteadyLocked(old uint8, next candidate, oldView cc.View, now time.Time) {\n\tps := &l.ps\n\tif next.id == old {\n\t\treturn\n\t}\n\tps.steady.Store(uint32(next.id))\n\tps.steadyAt = now\n\tif next.known && l.paths[next.id].est.View().Bandwidth < oldView.Bandwidth*0.25 {\n\t\tps.steadyOnTrust = true\n\t\tps.steadyPromised = next.loss\n\t\tl.paths[next.id].est.Mark(int(next.id))\n\t} else {\n\t\tps.steadyOnTrust = false\n\t}\n\t// Transfer the previous path\'s learned delivery rate via Careful Resume so\n\t// stream BBR does not collapse back to the 32-packet initial window on switch.\n\tif oldView.Bandwidth > 0 && oldView.MinRTT > 0 && l.paths[next.id].est.View().Bandwidth < oldView.Bandwidth*0.5 {\n\t\tr, ok := l.paths[old].est.Retained()\n\t\tif !ok {\n\t\t\tseen, _ := l.paths[old].est.Loss()\n\t\t\tr = cc.Resume{Bandwidth: oldView.Bandwidth, MinRTT: oldView.MinRTT, Seen: seen}\n\t\t\tif oldView.LossKnown {\n\t\t\t\tr.Loss = oldView.LossBelow\n\t\t\t}\n\t\t}\n\t\tl.paths[next.id].est.Resume(r)\n\t}\n}\n'),
-    ('\tout := []uint8{best.id}\n\tfor _, c := range measured[1:] {\n\t\tlossLimit, rttLimit := margin, rttJoin\n\t\tif isCurrent(c.id) {\n\t\t\tlossLimit, rttLimit = 2*margin, rttStay\n\t\t}\n\t\tif c.atBest() <= best.loss+lossLimit && c.rtt <= best.rtt+rttLimit {\n\t\t\tout = append(out, c.id)\n\t\t}\n\t}\n',
-     '\t// When an idle path looks cleaner than active paths, compare active paths\n\t// against the idle path\'s expected loss under load (and keep onTrust paths\n\t// while their loaded loss is still being measured).\n\tbaseLoss := best.loss\n\tif !isCurrent(best.id) && load > 0 {\n\t\tbaseLoss = best.loaded(load).loss\n\t\tif m := lossMarginRel * baseLoss; m > margin {\n\t\t\tmargin = m\n\t\t}\n\t}\n\tout := []uint8{best.id}\n\tfor _, c := range measured[1:] {\n\t\tlossLimit, rttLimit := margin, rttJoin\n\t\trefLoss := best.loss\n\t\tif isCurrent(c.id) {\n\t\t\tlossLimit, rttLimit = 2*margin, rttStay\n\t\t\trefLoss = baseLoss\n\t\t\tif c.onTrust {\n\t\t\t\tout = append(out, c.id)\n\t\t\t\tcontinue\n\t\t\t}\n\t\t}\n\t\tif c.atBest() <= refLoss+lossLimit && c.rtt <= best.rtt+rttLimit {\n\t\t\tout = append(out, c.id)\n\t\t}\n\t}\n'),
+     '// steadyLocked chooses the steady path again from the candidates and the new\n// active set: the one in use while it is still active (or while carrying stream\n// traffic and not dead / not clearly beaten after load-loss compensation), else\n// the best active candidate, carrying its learned rate over via Careful Resume.\n// Caller holds l.ps.mu.\nfunc (l *Link) steadyLocked(cands []candidate, active []uint8, now time.Time) {\n\tps := &l.ps\n\tcur := uint8(ps.steady.Load())\n\tvar curCand candidate\n\thaveCur := false\n\tfor _, c := range cands {\n\t\tif c.id == cur {\n\t\t\tcurCand = c\n\t\t\thaveCur = true\n\t\t\tbreak\n\t\t}\n\t}\n\tcurEst := l.paths[cur].est\n\tcurView := curEst.View()\n\tcarryingStream := curView.Told && (curView.Bandwidth > 0 || curView.Delivered > 0)\n\tif carryingStream && ps.steadyAt.IsZero() {\n\t\tps.steadyAt = now\n\t}\n\tif ps.steadyOnTrust {\n\t\tif with, n := curEst.LossSince(int(cur)); n >= ps.judge() {\n\t\t\tps.load, ps.loadRate = max(1-(1-with)/max(1-ps.steadyPromised, 1e-9), 0), ps.rate\n\t\t\tps.steadyOnTrust = false\n\t\t}\n\t}\n\tif isActive(active, cur) {\n\t\treturn\n\t}\n\tif haveCur && !curCand.dead && carryingStream {\n\t\tconst (\n\t\t\tsteadyStartupGrace = 8 * time.Second\n\t\t\tsteadyDwellMin     = 4 * time.Second\n\t\t\tsteadyCatastrophic = 0.35\n\t\t)\n\t\tage := now.Sub(ps.steadyAt)\n\t\tcatastrophic := curCand.known && curCand.loss >= steadyCatastrophic\n\t\tif !catastrophic {\n\t\t\tif (!curView.Filled && age < steadyStartupGrace) || ps.steadyOnTrust || age < steadyDwellMin {\n\t\t\t\treturn\n\t\t\t}\n\t\t\tload := ps.loadNow()\n\t\t\tif curView.LossKnown && curCand.known && curCand.loss > curView.LossBelow {\n\t\t\t\tinferred := max(1-(1-curCand.loss)/max(1-curView.LossBelow, 1e-9), 0)\n\t\t\t\tif inferred > load {\n\t\t\t\t\tload = inferred\n\t\t\t\t}\n\t\t\t}\n\t\t\tvar bestChallenger candidate\n\t\t\thaveChallenger := false\n\t\t\tfor _, c := range cands {\n\t\t\t\tif c.id == cur || !isActive(active, c.id) || !c.known || c.dead {\n\t\t\t\t\tcontinue\n\t\t\t\t}\n\t\t\t\tadj := c\n\t\t\t\tif load > 0 && l.paths[c.id].est.View().Bandwidth < curView.Bandwidth*0.25 {\n\t\t\t\t\tadj = c.loaded(load)\n\t\t\t\t}\n\t\t\t\tif clearlyBetter(adj, curCand) && (!haveChallenger || adj.loss < bestChallenger.loss || (adj.loss == bestChallenger.loss && adj.rtt < bestChallenger.rtt)) {\n\t\t\t\t\tbestChallenger = c\n\t\t\t\t\thaveChallenger = true\n\t\t\t\t}\n\t\t\t}\n\t\t\tif !haveChallenger {\n\t\t\t\treturn\n\t\t\t}\n\t\t\tl.switchSteadyLocked(cur, bestChallenger, curView, now)\n\t\t\treturn\n\t\t}\n\t}\n\tbest, found := active[0], false\n\tvar bc candidate\n\tfor _, c := range cands {\n\t\tif !isActive(active, c.id) || !c.known {\n\t\t\tcontinue\n\t\t}\n\t\tif !found || c.loss < bc.loss || (c.loss == bc.loss && c.rtt < bc.rtt) {\n\t\t\tbest, bc, found = c.id, c, true\n\t\t}\n\t}\n\tif !found {\n\t\tbc = candidate{id: best}\n\t}\n\tl.switchSteadyLocked(cur, bc, curView, now)\n}\n\nfunc (l *Link) switchSteadyLocked(old uint8, next candidate, oldView cc.View, now time.Time) {\n\tps := &l.ps\n\tif next.id == old {\n\t\treturn\n\t}\n\tps.steady.Store(uint32(next.id))\n\tps.steadyAt = now\n\tif next.known && l.paths[next.id].est.View().Bandwidth < oldView.Bandwidth*0.25 {\n\t\tps.steadyOnTrust = true\n\t\tps.steadyPromised = next.loss\n\t\tl.paths[next.id].est.Mark(int(next.id))\n\t} else {\n\t\tps.steadyOnTrust = false\n\t}\n\tif oldView.Bandwidth > 0 && oldView.MinRTT > 0 && l.paths[next.id].est.View().Bandwidth < oldView.Bandwidth*0.5 {\n\t\tr, ok := l.paths[old].est.Retained()\n\t\tif !ok {\n\t\t\tseen, _ := l.paths[old].est.Loss()\n\t\t\tr = cc.Resume{Bandwidth: oldView.Bandwidth, MinRTT: oldView.MinRTT, Seen: seen}\n\t\t\tif oldView.LossKnown {\n\t\t\t\tr.Loss = oldView.LossBelow\n\t\t\t}\n\t\t}\n\t\tl.paths[next.id].est.Resume(r)\n\t}\n}\n'),
+    ('\tout := []uint8{best.id}\n\tfor _, c := range measured[1:] {\n\t\tlossLimit, rttLimit := margin, LeastDelay\n\t\tif isCurrent(c.id) {\n\t\t\tlossLimit, rttLimit = 2*margin, rttStay\n\t\t}\n\t\tif c.atBest() <= best.loss+lossLimit && c.rtt <= best.rtt+rttLimit {\n\t\t\tout = append(out, c.id)\n\t\t}\n\t}\n',
+     '\tbaseLoss := best.loss\n\tif !isCurrent(best.id) && load > 0 {\n\t\tbaseLoss = best.loaded(load).loss\n\t\tif m := lossMarginRel * baseLoss; m > margin {\n\t\t\tmargin = m\n\t\t}\n\t}\n\tout := []uint8{best.id}\n\tfor _, c := range measured[1:] {\n\t\tlossLimit, rttLimit := margin, LeastDelay\n\t\trefLoss := best.loss\n\t\tif isCurrent(c.id) {\n\t\t\tlossLimit, rttLimit = 2*margin, rttStay\n\t\t\trefLoss = baseLoss\n\t\t\tif c.onTrust {\n\t\t\t\tout = append(out, c.id)\n\t\t\t\tcontinue\n\t\t\t}\n\t\t}\n\t\tif c.atBest() <= refLoss+lossLimit && c.rtt <= best.rtt+rttLimit {\n\t\t\tout = append(out, c.id)\n\t\t}\n\t}\n'),
     ('\tps.active.Store(&next)\n\tps.steadyLocked(cands, next)\n}\n',
      '\tps.active.Store(&next)\n\tl.steadyLocked(cands, next, now)\n\tif curSteady := uint8(ps.steady.Load()); !isActive(next, curSteady) {\n\t\tkept := append(append([]uint8(nil), next...), curSteady)\n\t\tsort.Slice(kept, func(i, j int) bool { return kept[i] < kept[j] })\n\t\tps.active.Store(&kept)\n\t}\n}\n'),
     ('\t\tif uint8(ps.steady.Load()) == path {\n\t\t\tps.steady.Store(uint32(next[0]))\n\t\t}\n',
      '\t\tif uint8(ps.steady.Load()) == path {\n\t\t\tps.steady.Store(uint32(next[0]))\n\t\t\tps.steadyOnTrust = false\n\t\t\tps.steadyAt = time.Time{}\n\t\t}\n'),
 ])
 
-print("Yamabiko 310.29-yamabiko (pure upstream v310.29) compat patches applied cleanly.")
+print("Yamabiko 310.34-yamabiko (pure upstream v310.34) compat patches applied cleanly.")
 PY
 
-    # 低内存 VPS 编译保护 (避免 512M 内存机编译 OOM)
+    # 低内存 VPS 编译保护 (避免 512M 内存机编译 OOM；临时 swap 位于 0700 私有 mktemp 目录)
     local ram_mb swap_mb build_env=()
     ram_mb="$(get_ram_mb)"
     swap_mb="$(get_swap_mb)"
@@ -608,8 +1136,8 @@ PY
         info "检测到低内存环境 (${ram_mb} MiB RAM, ${swap_mb} MiB Swap)，启用低内存编译模式..."
         build_env+=(GOMAXPROCS=1 GOGC=50)
         if (( ram_mb + swap_mb < 1024 )); then
-            TEMP_SWAP_FILE="/tmp/.tsubasa-build-swap.$$"
-            if (fallocate -l 768M "${TEMP_SWAP_FILE}" 2>/dev/null || dd if=/dev/zero of="${TEMP_SWAP_FILE}" bs=1M count=768 status=none) \
+            TEMP_SWAP_FILE="${WORK_TMP_DIR}/build-swap"
+            if (umask 077 && (fallocate -l 768M "${TEMP_SWAP_FILE}" 2>/dev/null || dd if=/dev/zero of="${TEMP_SWAP_FILE}" bs=1M count=768 status=none)) \
                && chmod 600 "${TEMP_SWAP_FILE}" \
                && mkswap "${TEMP_SWAP_FILE}" >/dev/null 2>&1 \
                && swapon "${TEMP_SWAP_FILE}" 2>/dev/null; then
@@ -624,7 +1152,7 @@ PY
     info "开始编译 tsubasa-tun (${BUILD_VERSION})..."
     (
         cd "${BUILD_TMP_DIR}/src"
-        env ${build_env[@]+"${build_env[@]}"} CGO_ENABLED=0 GOTOOLCHAIN=auto \
+        env ${build_env[@]+"${build_env[@]}"} CGO_ENABLED=0 GOTOOLCHAIN=local \
             go build -trimpath \
             -ldflags "-s -w -X github.com/AFK-in-RL/tsubasa/version.Version=${BUILD_VERSION}" \
             -o "${BUILD_TMP_DIR}/tsubasa-tun" ./cmd/tsubasa-tun
@@ -638,6 +1166,7 @@ PY
         cp -a "${BIN_PATH}" "${BIN_PATH}.bak"
     fi
     install -m 0755 "${BUILD_TMP_DIR}/tsubasa-tun" "${BIN_PATH}"
+    install_upstream_docs "${BUILD_TMP_DIR}/src"
     ok "编译并安装完成: $("${BIN_PATH}" -version)"
 }
 
@@ -676,7 +1205,6 @@ configure_sysctl() {
 
     sysctl -p "${SYSCTL_FILE}" >/dev/null 2>&1 || warn "部分 sysctl 参数受宿主机内核限制未生效，已跳过"
 
-    # 将当前公网网卡运行中的 qdisc 切换为 fq（确保 BBR 精确 pacing 立即生效，无需重启网卡）
     if [[ -n "${WAN_IF}" ]] && command -v tc >/dev/null 2>&1 && sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null | grep -qw bbr; then
         tc qdisc replace dev "${WAN_IF}" root fq 2>/dev/null || true
     fi
@@ -697,6 +1225,7 @@ setup_tls_cert() {
     fi
 
     if [[ -n "${DOMAIN}" ]]; then
+        validate_domain "${DOMAIN}" || die "无效域名: ${DOMAIN}"
         local le_cert="/etc/letsencrypt/live/${DOMAIN}/fullchain.pem"
         local le_key="/etc/letsencrypt/live/${DOMAIN}/privkey.pem"
 
@@ -716,7 +1245,7 @@ setup_tls_cert() {
         KEY_PATH="${le_key}"
         SELF_SIGNED_CERT="0"
 
-        mkdir -p "$(dirname "${CERTBOT_HOOK}")"
+        install -d -m 0755 "$(dirname "${CERTBOT_HOOK}")"
         cat > "${CERTBOT_HOOK}" <<'EOF'
 #!/usr/bin/env bash
 systemctl restart tsubasa-tun.service 2>/dev/null || true
@@ -725,22 +1254,25 @@ EOF
         return
     fi
 
-    # 默认：自动生成自签 ECDSA P-256 证书，开箱启用 UDP + TCP/TLS 双栈自动回落
-    mkdir -p "${TLS_DIR}"
-    chmod 0755 "${TLS_DIR}"
+    # 默认：0700 目录 + umask 077 无竞态创建自签 ECDSA P-256 证书
+    install -d -m 0700 "${CONF_DIR}" "${TLS_DIR}"
     if [[ -s "${DEFAULT_TLS_CERT}" && -s "${DEFAULT_TLS_KEY}" ]]; then
+        chmod 0600 "${DEFAULT_TLS_KEY}"
         ok "检测到已有自签 TLS 证书，直接复用: ${DEFAULT_TLS_CERT}"
     else
         info "未指定 --domain/--cert，自动生成自签 ECDSA P-256 证书以启用 UDP + TCP/TLS 双栈回落..."
-        if ! openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
-            -sha256 -nodes -days 3650 \
-            -subj "/CN=cdn.cloudflare.net" \
-            -keyout "${DEFAULT_TLS_KEY}" \
-            -out "${DEFAULT_TLS_CERT}" >/dev/null 2>&1; then
-            openssl ecparam -name prime256v1 -genkey -noout -out "${DEFAULT_TLS_KEY}"
-            openssl req -new -x509 -sha256 -key "${DEFAULT_TLS_KEY}" \
-                -out "${DEFAULT_TLS_CERT}" -days 3650 -subj "/CN=cdn.cloudflare.net" >/dev/null 2>&1
-        fi
+        (
+            umask 077
+            if ! openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+                -sha256 -nodes -days 3650 \
+                -subj "/CN=cdn.cloudflare.net" \
+                -keyout "${DEFAULT_TLS_KEY}" \
+                -out "${DEFAULT_TLS_CERT}" >/dev/null 2>&1; then
+                openssl ecparam -name prime256v1 -genkey -noout -out "${DEFAULT_TLS_KEY}"
+                openssl req -new -x509 -sha256 -key "${DEFAULT_TLS_KEY}" \
+                    -out "${DEFAULT_TLS_CERT}" -days 3650 -subj "/CN=cdn.cloudflare.net" >/dev/null 2>&1
+            fi
+        )
         chmod 0644 "${DEFAULT_TLS_CERT}"
         chmod 0600 "${DEFAULT_TLS_KEY}"
         ok "自签 ECDSA P-256 证书已生成: ${DEFAULT_TLS_CERT}"
@@ -764,18 +1296,21 @@ configure_low_ram_swap() {
     local ram_mb="$1"
     local swap_mb avail_mb cur_zram_bytes=0
 
+    install -d -m 0700 "${CONF_DIR}"
+
     # 先确保低优先级 1 GiB 磁盘 /swapfile 就绪 (pri=-2)，再调整 zram，避免 swapoff 迁移页时触发 OOM
     swap_mb="$(get_swap_mb)"
     if (( swap_mb < 512 )) && [[ ! -f /swapfile ]]; then
         avail_mb="$(df -Pm / 2>/dev/null | awk 'NR==2{print $4}' || echo 0)"
         if [[ "${avail_mb}" =~ ^[0-9]+$ ]] && (( avail_mb >= 2048 )); then
-            if (fallocate -l 1G /swapfile 2>/dev/null || dd if=/dev/zero of=/swapfile bs=1M count=1024 status=none) \
+            if (umask 077 && (fallocate -l 1G /swapfile 2>/dev/null || dd if=/dev/zero of=/swapfile bs=1M count=1024 status=none)) \
                && chmod 600 /swapfile \
                && mkswap /swapfile >/dev/null 2>&1 \
                && swapon -p -2 /swapfile 2>/dev/null; then
                 grep -q '^/swapfile ' /etc/fstab 2>/dev/null || echo '/swapfile none swap sw,pri=-2 0 0' >> /etc/fstab
-                printf 'vm.swappiness=10\nvm.page-cluster=0\n' > /etc/sysctl.d/99-yamabiko-swap.conf
-                sysctl -p /etc/sysctl.d/99-yamabiko-swap.conf >/dev/null 2>&1 || true
+                printf '# Managed by yamabiko-node-install.sh\nvm.swappiness=10\nvm.page-cluster=0\n' > "${SWAP_SYSCTL_FILE}"
+                sysctl -p "${SWAP_SYSCTL_FILE}" >/dev/null 2>&1 || true
+                (umask 077 && printf 'created-by=install-node.sh\n' > "${SWAP_MARKER_FILE}")
                 ok "已挂载 1 GiB 兜底 /swapfile (pri=-2) 防 OOM"
             else
                 rm -f /swapfile 2>/dev/null || true
@@ -783,9 +1318,9 @@ configure_low_ram_swap() {
         fi
     fi
 
-    # 挂载/收紧受限 128 MiB LZ4 zram (物理内存硬封顶 96 MiB，避免加密不可压缩测速缓存塞满 zram 导致无法溢出到磁盘 swap 而 OOM)
+    # 挂载/收紧受限 128 MiB LZ4 zram (物理内存硬封顶 96 MiB)
     if modprobe zram num_devices=1 2>/dev/null; then
-        cat > /usr/local/sbin/setup-zram.sh <<'ZEOF'
+        cat > "${ZRAM_SCRIPT}" <<'ZEOF'
 #!/usr/bin/env bash
 set -euo pipefail
 modprobe zram num_devices=1
@@ -798,8 +1333,8 @@ if ! swapon --show | grep -q '/dev/zram0'; then
     swapon -p 100 /dev/zram0
 fi
 ZEOF
-        chmod 0755 /usr/local/sbin/setup-zram.sh
-        cat > /etc/systemd/system/yamabiko-zram.service <<'SEOF'
+        chmod 0755 "${ZRAM_SCRIPT}"
+        cat > "${ZRAM_SERVICE}" <<EOF
 [Unit]
 Description=LZ4 ZRAM compressed RAM swap for Yamabiko
 DefaultDependencies=no
@@ -809,11 +1344,12 @@ After=local-fs.target
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/usr/local/sbin/setup-zram.sh
+ExecStart=${ZRAM_SCRIPT}
 
 [Install]
 WantedBy=swap.target
-SEOF
+EOF
+        chmod 0644 "${ZRAM_SERVICE}"
         systemctl daemon-reload 2>/dev/null || true
         systemctl enable yamabiko-zram.service >/dev/null 2>&1 || true
 
@@ -821,7 +1357,7 @@ SEOF
             cur_zram_bytes="$(cat /sys/block/zram0/disksize 2>/dev/null || echo 0)"
             if [[ "${cur_zram_bytes}" =~ ^[0-9]+$ ]] && (( cur_zram_bytes > 134217728 )); then
                 info "检测到旧版超大 zram0 ($(( cur_zram_bytes / 1048576 )) MiB)，收紧为 128 MiB (物理上限 96 MiB) 防测速 OOM..."
-                if swapoff /dev/zram0 2>/dev/null && /usr/local/sbin/setup-zram.sh >/dev/null 2>&1; then
+                if swapoff /dev/zram0 2>/dev/null && "${ZRAM_SCRIPT}" >/dev/null 2>&1; then
                     ok "已将 /dev/zram0 收紧为 128 MiB LZ4 zram (物理上限 96 MiB, pri=100)"
                 else
                     echo 96M > /sys/block/zram0/mem_limit 2>/dev/null || true
@@ -830,7 +1366,7 @@ SEOF
             else
                 echo 96M > /sys/block/zram0/mem_limit 2>/dev/null || true
             fi
-        elif /usr/local/sbin/setup-zram.sh >/dev/null 2>&1; then
+        elif "${ZRAM_SCRIPT}" >/dev/null 2>&1; then
             ok "检测到小内存 VPS (${ram_mb} MiB RAM)，已启用 128 MiB LZ4 zram (物理上限 96 MiB, pri=100)"
         fi
     fi
@@ -838,21 +1374,22 @@ SEOF
 
 # ---------- 7. 写入配置与 systemd 服务 ----------
 configure_services() {
-    mkdir -p "${CONF_DIR}"
+    install -d -m 0700 "${CONF_DIR}"
 
-    # 密钥决策：优先 --psk -> 已有密钥 (除非 --reset-psk) -> 随机生成 32 位
+    # 密钥决策：优先 --psk / TSUBASA_PSK -> 已有密钥 (除非 --reset-psk) -> 随机生成 32 位
     local psk=""
     if [[ -n "${CUSTOM_PSK}" ]]; then
         psk="${CUSTOM_PSK}"
     elif [[ "${RESET_PSK}" != "1" && -f "${ENV_FILE}" ]]; then
         psk="$(read_env_var TSUBASA_PASSWORD)"
         if [[ -n "${psk}" ]]; then
-            info "保留已有连接密钥 (如需更换请传 --reset-psk 或 --psk)"
+            info "保留已有连接密钥 (如需更换请传 --reset-psk 或设置 TSUBASA_PSK)"
         fi
     fi
     if [[ -z "${psk}" ]]; then
         psk="$(python3 -c 'import secrets, string; a = string.ascii_letters + string.digits; print("".join(secrets.choice(a) for _ in range(32)))')"
     fi
+    validate_psk "${psk}" || die "连接密钥包含非法字符，已拒绝写入配置"
 
     # 节点备注名决策
     local final_name="${NODE_NAME}"
@@ -864,36 +1401,44 @@ configure_services() {
     fi
     final_name="$(sanitize_name "${final_name}")"
 
-    # 组装服务端启动参数 (默认同时启用 UDP + TCP/TLS 双栈、HTTP 主动探测伪装与本地控制面)
+    # 组装严格校验的服务端启动参数数组 (直接写入 systemd ExecStart，不经过 /bin/sh 词法展开)
     local bin_help=""
     bin_help="$("${BIN_PATH}" -h 2>&1 || true)"
-    local flags="-mode server -listen :${PORT} -tcp-listen :${TCP_PORT} -tcp-cert ${CERT_PATH} -tcp-key ${KEY_PATH}"
+    local -a flag_args=(
+        -mode server
+        -listen ":${PORT}"
+        -tcp-listen ":${TCP_PORT}"
+        -tcp-cert "${CERT_PATH}"
+        -tcp-key "${KEY_PATH}"
+    )
     if [[ -n "${TCP_MASQUERADE}" ]] && printf '%s' "${bin_help}" | grep -q -- '-tcp-masquerade'; then
-        flags="${flags} -tcp-masquerade ${TCP_MASQUERADE}"
+        flag_args+=(-tcp-masquerade "${TCP_MASQUERADE}")
     fi
-    flags="${flags} -tun-addr ${TUN_ADDR} -gateway -multi -streams -fec -obfs -obfs-prefix quic"
+    flag_args+=(-tun-addr "${TUN_ADDR}" -gateway -multi -streams -fec -obfs -obfs-prefix quic)
     if printf '%s' "${bin_help}" | grep -q -- '-control'; then
-        flags="${flags} -control unix:${CONTROL_SOCK}"
+        flag_args+=(-control "unix:${CONTROL_SOCK}")
     fi
 
-    # 自签证书保持 SNI 为空，客户端回落 TCP/TLS 时自动协商免 CA 校验 TLS (内层仍由 X25519+PSK 强认证)；
-    # 仅使用 --domain 或自定义 --cert 时写入真实 SNI。
+    # 自签证书保持 SNI 为空，仅使用 --domain 或自定义 --cert 时写入真实 SNI
     local sni_val=""
     if [[ "${SELF_SIGNED_CERT}" != "1" ]]; then
         sni_val="${DOMAIN}"
         if [[ -z "${sni_val}" && -n "${CERT_PATH}" ]]; then
             sni_val="$(openssl x509 -in "${CERT_PATH}" -noout -subject 2>/dev/null | sed -n 's/.*CN[[:space:]]*=[[:space:]]*\([^,/]*\).*/\1/p' | tr -d '[:space:]' || true)"
         fi
+        if [[ -n "${sni_val}" ]] && ! validate_domain "${sni_val}"; then
+            sni_val=""
+        fi
     fi
 
-    # 按主机内存自动配置 GOMEMLIMIT + GOGC + -conn-window，防止 512 MiB 等小内存 VPS 在百兆多流突发测速时 OOM 或 GC 抖动
+    # 按主机内存自动配置 GOMEMLIMIT + GOGC + -conn-window
     local ram_mb gomem="768MiB" gogc="100"
     ram_mb="$(get_ram_mb)"
     if (( ram_mb <= 600 )); then
         gomem="140MiB"
         gogc="50"
         if printf '%s' "${bin_help}" | grep -q -- '-conn-window'; then
-            flags="${flags} -conn-window 16M"
+            flag_args+=(-conn-window 16M)
             info "检测到小内存 VPS (${ram_mb} MiB RAM)，自动附加 -conn-window 16M（单客户端 recvCap 上限 68 MiB -> 36 MiB）"
         fi
         configure_low_ram_swap "${ram_mb}"
@@ -906,48 +1451,33 @@ configure_services() {
         hop_meta="${HOP_RANGE}"
     fi
 
-    {
-        echo "TSUBASA_PASSWORD=${psk}"
-        echo "GOMEMLIMIT=${gomem}"
-        echo "GOGC=${gogc}"
-        echo "TSUBASA_FLAGS=${flags}"
-        echo "YAMABIKO_PORT=${PORT}"
-        echo "YAMABIKO_TCP_PORT=${TCP_PORT}"
-        echo "YAMABIKO_HOP=${hop_meta}"
-        echo "YAMABIKO_TUN_ADDR=${TUN_ADDR}"
-        echo "YAMABIKO_SNI=${sni_val}"
-        echo "YAMABIKO_NODE_NAME=${final_name}"
-    } > "${ENV_FILE}"
-    chmod 0600 "${ENV_FILE}"
-
-    cat > "${TUN_SERVICE}" <<'EOF'
-[Unit]
-Description=Tsubasa TUN VPN Server
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-RuntimeDirectory=tsubasa
-RuntimeDirectoryMode=0750
-EnvironmentFile=/etc/tsubasa/tun.env
-ExecStart=/bin/sh -c 'exec /usr/local/bin/tsubasa-tun $TSUBASA_FLAGS'
-Restart=on-failure
-RestartSec=5s
-LimitNOFILE=65536
-AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_DAC_READ_SEARCH
-CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_DAC_READ_SEARCH
-
-[Install]
-WantedBy=multi-user.target
+    local flags_str="${flag_args[*]}"
+    write_env_file_atomic <<EOF
+TSUBASA_PASSWORD=${psk}
+GOMEMLIMIT=${gomem}
+GOGC=${gogc}
+TSUBASA_FLAGS=${flags_str}
+YAMABIKO_PORT=${PORT}
+YAMABIKO_TCP_PORT=${TCP_PORT}
+YAMABIKO_HOP=${hop_meta}
+YAMABIKO_TUN_ADDR=${TUN_ADDR}
+YAMABIKO_SNI=${sni_val}
+YAMABIKO_NODE_NAME=${final_name}
+YAMABIKO_WAN_IF=${WAN_IF}
 EOF
+
+    write_tun_service "${flag_args[@]}"
 
     systemctl daemon-reload
     systemctl enable tsubasa-tun.service >/dev/null
     systemctl restart tsubasa-tun.service
 
-    # 端口跳跃服务 (优先使用 table inet 支持 IPv4+IPv6 双栈，旧内核自动回落 ip+ip6/ip)
+    # 端口跳跃服务 (优先 table inet 支持 IPv4+IPv6 双栈，旧内核自动回落 ip+ip6/ip)
     if [[ "${ENABLE_HOP}" == "1" ]]; then
+        local nft_bin
+        nft_bin="$(command -v nft)"
+        validate_abs_path "${nft_bin}" || die "异常 nft 路径: ${nft_bin}"
+
         cat > "${HOP_NFT_FILE}" <<EOF
 table inet tsubasa_hop {
     chain prerouting {
@@ -983,6 +1513,7 @@ EOF
                 nft -c -f "${HOP_NFT_FILE}" || die "nft 端口跳跃规则校验失败，请检查 ${HOP_NFT_FILE}"
             fi
         fi
+        chmod 0600 "${HOP_NFT_FILE}"
 
         cat > "${HOP_SERVICE}" <<EOF
 [Unit]
@@ -993,12 +1524,18 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/bin/sh -c 'nft delete table inet tsubasa_hop 2>/dev/null || true; nft delete table ip tsubasa_hop 2>/dev/null || true; nft delete table ip6 tsubasa_hop 2>/dev/null || true; nft -f /etc/tsubasa/porthop.nft'
-ExecStop=/bin/sh -c 'nft delete table inet tsubasa_hop 2>/dev/null || true; nft delete table ip tsubasa_hop 2>/dev/null || true; nft delete table ip6 tsubasa_hop 2>/dev/null || true'
+ExecStart=-${nft_bin} delete table inet tsubasa_hop
+ExecStart=-${nft_bin} delete table ip tsubasa_hop
+ExecStart=-${nft_bin} delete table ip6 tsubasa_hop
+ExecStart=${nft_bin} -f ${HOP_NFT_FILE}
+ExecStop=-${nft_bin} delete table inet tsubasa_hop
+ExecStop=-${nft_bin} delete table ip tsubasa_hop
+ExecStop=-${nft_bin} delete table ip6 tsubasa_hop
 
 [Install]
 WantedBy=multi-user.target
 EOF
+        chmod 0644 "${HOP_SERVICE}"
         systemctl daemon-reload
         systemctl enable tsubasa-porthop.service >/dev/null
         systemctl restart tsubasa-porthop.service
@@ -1025,13 +1562,16 @@ iptables_allow_rule() {
 
 configure_firewall() {
     if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
-        info "检测到 UFW 防火墙已启用，放行节点 UDP/TCP 端口..."
+        info "检测到 UFW 防火墙已启用，放行节点 UDP/TCP 端口及 TUN 转发..."
         if [[ "${ENABLE_HOP}" == "1" ]]; then
             ufw allow "${HOP_RANGE/-/:}/udp" comment "Yamabiko Tsubasa Hop" >/dev/null 2>&1 || true
         fi
         ufw allow "${PORT}/udp" comment "Yamabiko Tsubasa UDP" >/dev/null 2>&1 || true
         ufw allow "${TCP_PORT}/tcp" comment "Yamabiko Tsubasa TLS" >/dev/null 2>&1 || true
-        ok "UFW 规则已放行 (UDP ${PORT}, TCP ${TCP_PORT})"
+        if [[ -n "${WAN_IF}" ]]; then
+            ufw route allow in on tsub0 out on "${WAN_IF}" comment "Yamabiko Tsubasa Forward" >/dev/null 2>&1 || true
+        fi
+        ok "UFW 规则已放行 (UDP ${PORT}, TCP ${TCP_PORT}, route tsub0 -> ${WAN_IF:-auto})"
     elif command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld 2>/dev/null; then
         info "检测到 firewalld 已启用，放行节点 UDP/TCP 端口..."
         if [[ "${ENABLE_HOP}" == "1" ]]; then
@@ -1115,7 +1655,6 @@ print_share_link() {
     name="${NODE_NAME:-$(read_env_var YAMABIKO_NODE_NAME)}"
     flags="$(read_env_var TSUBASA_FLAGS)"
 
-    # 兼容老版本手动安装的 tun.env (未写 YAMABIKO_* 元数据)
     if [[ -z "${port}" ]]; then
         port="$(printf '%s' "${flags}" | sed -nE 's/.*-listen[[:space:]]+[^[:space:]]*:([0-9]+).*/\1/p')"
         port="${port:-15300}"
@@ -1188,10 +1727,8 @@ print_share_link() {
 do_upgrade() {
     require_root
     require_linux_systemd
+    validate_upgrade_inputs
     [[ -f "${ENV_FILE}" ]] || die "未检测到已安装的配置 ${ENV_FILE}，请直接执行安装命令"
-    if [[ -n "${PREBUILT_BIN}" ]]; then
-        [[ -f "${PREBUILT_BIN}" ]] || die "预编译二进制不存在: ${PREBUILT_BIN}"
-    fi
 
     # 跨代 Wire Protocol 升级门禁 (v1 -> v2 必须显式传入 --allow-protocol-upgrade)
     check_protocol_upgrade_guardrail "pre"
@@ -1200,6 +1737,10 @@ do_upgrade() {
     detect_wan_if 2>/dev/null || true
     build_or_install_binary
     configure_sysctl
+
+    # 收紧历史安装目录权限，防止后续秘钥/配置暴露
+    install -d -m 0700 "${CONF_DIR}"
+    [[ -d "${TLS_DIR}" ]] && chmod 0700 "${TLS_DIR}" 2>/dev/null || true
 
     local cur_flags existing_port existing_tcp_port existing_hop existing_tun_addr need_fw="0" bin_help="" ram_mb
     cur_flags="$(read_env_var TSUBASA_FLAGS)"
@@ -1232,19 +1773,16 @@ do_upgrade() {
         ENABLE_HOP="0"
     fi
 
-    # 若老配置尚未开启 -streams，自动追加
     if [[ -n "${cur_flags}" ]] && ! printf '%s' "${cur_flags}" | grep -qE '(^|[[:space:]])-streams([[:space:]]|$)'; then
         info "检测到旧版配置未包含 -streams，自动追加端到端 BBR + Tail-FEC 流加速参数..."
         cur_flags="${cur_flags} -streams"
     fi
 
-    # 若老配置仍使用 -obfs-prefix none，自动升级为双向对称 -obfs-prefix quic（Unwrap 无关模式）
     if [[ -n "${cur_flags}" ]] && printf '%s' "${cur_flags}" | grep -qE '(^|[[:space:]])-obfs-prefix[[:space:]]+none([[:space:]]|$)'; then
         info "检测到旧版配置使用 -obfs-prefix none，自动升级为双向对称 -obfs-prefix quic 混淆..."
         cur_flags="$(printf '%s' "${cur_flags}" | sed -E 's/((^|[[:space:]])-obfs-prefix[[:space:]]+)none(([[:space:]]|$))/\1quic\3/g')"
     fi
 
-    # 若老配置尚未开启 TCP/TLS 双栈，自动生成自签 ECDSA P-256 证书并开启双栈 + 伪装
     if [[ -n "${cur_flags}" ]] && ! printf '%s' "${cur_flags}" | grep -qE '(^|[[:space:]])-tcp-listen([[:space:]]|$)'; then
         info "检测到旧版配置未开启 TCP/TLS 双栈，自动配置自签 ECDSA P-256 证书并启用双栈回落..."
         setup_tls_cert
@@ -1255,16 +1793,13 @@ do_upgrade() {
         need_fw="1"
     fi
 
-    # 若支持 -control 且尚未配置，确保 systemd RuntimeDirectory=tsubasa 并自动开启本地控制面
     if [[ -n "${cur_flags}" ]] && printf '%s' "${bin_help}" | grep -q -- '-control'; then
-        ensure_systemd_runtime_dir
         if ! printf '%s' "${cur_flags}" | grep -qE '(^|[[:space:]])-control([[:space:]]|$)'; then
             info "自动开启本地控制面接口 (-control unix:${CONTROL_SOCK})..."
             cur_flags="${cur_flags} -control unix:${CONTROL_SOCK}"
         fi
     fi
 
-    # 小内存 VPS (<=600 MiB RAM) 自动追加 -conn-window 16M、收紧 GOMEMLIMIT=140MiB/GOGC=50 及 128M/96M zram 防测速 OOM
     ram_mb="$(get_ram_mb)"
     local low_ram_flag="0"
     if (( ram_mb <= 600 )); then
@@ -1287,18 +1822,33 @@ MEOF
     fi
 
     if [[ -n "${cur_flags}" ]]; then
-        python3 - "${ENV_FILE}" "${cur_flags}" "${TCP_PORT}" "${existing_tun_addr}" "${low_ram_flag}" <<'PY'
-import sys
+        local -a upgrade_args=()
+        local tok
+        # 关闭通配符展开后按空白切分，并严格校验每一个启动参数 token
+        set -f
+        read -r -a upgrade_args <<< "${cur_flags}"
+        set +f
+        for tok in "${upgrade_args[@]}"; do
+            validate_exec_token "${tok}" || die "现有配置 TSUBASA_FLAGS 含不安全参数: ${tok}"
+        done
+        cur_flags="${upgrade_args[*]}"
+
+        python3 - "${ENV_FILE}" "${cur_flags}" "${TCP_PORT}" "${existing_tun_addr}" "${low_ram_flag}" "${WAN_IF}" <<'PY'
+import os, sys, tempfile
 from pathlib import Path
+
 p = Path(sys.argv[1])
 new_flags = sys.argv[2]
 tcp_port = sys.argv[3]
 tun_addr = sys.argv[4]
 low_ram = sys.argv[5] == "1"
+wan_if = sys.argv[6]
+
 lines = p.read_text().splitlines()
 out = []
 has_tcp_port = False
 has_tun_addr = False
+has_wan_if = False
 has_gomem = False
 has_gogc = False
 for line in lines:
@@ -1310,6 +1860,9 @@ for line in lines:
     elif line.startswith("YAMABIKO_TUN_ADDR="):
         out.append("YAMABIKO_TUN_ADDR=" + tun_addr)
         has_tun_addr = True
+    elif wan_if and line.startswith("YAMABIKO_WAN_IF="):
+        out.append("YAMABIKO_WAN_IF=" + wan_if)
+        has_wan_if = True
     elif low_ram and line.startswith("GOMEMLIMIT="):
         out.append("GOMEMLIMIT=140MiB")
         has_gomem = True
@@ -1322,17 +1875,37 @@ if not has_tcp_port:
     out.append("YAMABIKO_TCP_PORT=" + tcp_port)
 if not has_tun_addr:
     out.append("YAMABIKO_TUN_ADDR=" + tun_addr)
+if wan_if and not has_wan_if:
+    out.append("YAMABIKO_WAN_IF=" + wan_if)
 if low_ram and not has_gomem:
     out.append("GOMEMLIMIT=140MiB")
 if low_ram and not has_gogc:
     out.append("GOGC=50")
-p.write_text("\n".join(out) + "\n")
+
+fd, tmp_path = tempfile.mkstemp(prefix=".tun.env.", dir=str(p.parent))
+try:
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(out) + "\n")
+    os.replace(tmp_path, p)
+except Exception:
+    try:
+        os.unlink(tmp_path)
+    except OSError:
+        pass
+    raise
 PY
         chmod 0600 "${ENV_FILE}"
+
+        # 迁移/重写为无 /bin/sh 词法展开的直接 ExecStart 单元文件
+        write_tun_service "${upgrade_args[@]}"
+        systemctl daemon-reload
     fi
 
     if [[ "${need_fw}" == "1" ]]; then
         configure_firewall
+    elif [[ -n "${WAN_IF}" ]] && command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
+        ufw route allow in on tsub0 out on "${WAN_IF}" comment "Yamabiko Tsubasa Forward" >/dev/null 2>&1 || true
     fi
 
     systemctl restart tsubasa-tun.service
@@ -1449,8 +2022,8 @@ do_uninstall() {
     require_root
     info "开始卸载 Yamabiko / Tsubasa 节点..."
 
-    # 在删除配置目录前提取本节点 TUN 子网与控制面 socket 路径，确保精准隔离清理
-    local cur_flags tun_addr_cfg ctl_sock
+    # 在删除配置目录前提取本节点 TUN 子网、控制面 socket、公网网卡及 swapfile 归属标记
+    local cur_flags tun_addr_cfg ctl_sock wan_if_cfg created_swapfile="0"
     cur_flags="$(read_env_var TSUBASA_FLAGS)"
     tun_addr_cfg="$(read_env_var YAMABIKO_TUN_ADDR)"
     if [[ -z "${tun_addr_cfg}" && -n "${cur_flags}" ]]; then
@@ -1459,10 +2032,53 @@ do_uninstall() {
     tun_addr_cfg="${tun_addr_cfg:-${TUN_ADDR}}"
     ctl_sock="$(extract_control_sock "${cur_flags}")"
 
+    wan_if_cfg="$(read_env_var YAMABIKO_WAN_IF)"
+    if [[ -z "${wan_if_cfg}" ]]; then
+        detect_wan_if 2>/dev/null || true
+        wan_if_cfg="${WAN_IF}"
+    fi
+
+    if [[ -f "${SWAP_MARKER_FILE}" ]]; then
+        created_swapfile="1"
+    elif [[ -f "${SWAP_SYSCTL_FILE}" ]] && grep -qxF '/swapfile none swap sw,pri=-2 0 0' /etc/fstab 2>/dev/null; then
+        created_swapfile="1"
+    fi
+
     systemctl disable --now tsubasa-porthop.service 2>/dev/null || true
     systemctl disable --now tsubasa-tun.service 2>/dev/null || true
-    rm -f "${HOP_SERVICE}" "${TUN_SERVICE}" "${SYSCTL_FILE}" "${CERTBOT_HOOK}"
+
+    # 清理低内存节点安装的 zram 服务与脚本
+    if systemctl list-unit-files yamabiko-zram.service >/dev/null 2>&1 || [[ -f "${ZRAM_SERVICE}" ]]; then
+        systemctl disable --now yamabiko-zram.service 2>/dev/null || true
+        swapoff /dev/zram0 2>/dev/null || true
+    fi
+    rm -f "${HOP_SERVICE}" "${TUN_SERVICE}" "${ZRAM_SERVICE}" "${ZRAM_SCRIPT}" \
+          "${SWAP_SYSCTL_FILE}" "${SYSCTL_FILE}" "${CERTBOT_HOOK}" \
+          /etc/systemd/system/tsubasa-tun.service.d/mem.conf
+    rmdir /etc/systemd/system/tsubasa-tun.service.d 2>/dev/null || true
     systemctl daemon-reload 2>/dev/null || true
+
+    # 仅在确认 /swapfile 由 install-node.sh 创建时卸载并清理 /etc/fstab 记录
+    if [[ "${created_swapfile}" == "1" && -f /swapfile ]]; then
+        info "清理本脚本创建的 /swapfile..."
+        swapoff /swapfile 2>/dev/null || true
+        rm -f /swapfile
+        if [[ -f /etc/fstab ]]; then
+            python3 - <<'PY' 2>/dev/null || sed -i '\|^/swapfile none swap sw,pri=-2 0 0$|d' /etc/fstab 2>/dev/null || true
+from pathlib import Path
+p = Path("/etc/fstab")
+lines = p.read_text().splitlines(keepends=True)
+filtered = [l for l in lines if l.strip() != "/swapfile none swap sw,pri=-2 0 0"]
+if len(filtered) != len(lines):
+    p.write_text("".join(filtered))
+PY
+        fi
+    fi
+
+    # 若 UFW 已启用，清理添加的 tsub0 转发规则
+    if [[ -n "${wan_if_cfg}" ]] && command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
+        ufw route delete allow in on tsub0 out on "${wan_if_cfg}" >/dev/null 2>&1 || true
+    fi
 
     nft delete table inet tsubasa_hop 2>/dev/null || true
     nft delete table ip tsubasa_hop 2>/dev/null || true
@@ -1477,9 +2093,9 @@ do_uninstall() {
     if [[ -S "${ctl_sock}" ]]; then
         rm -f "${ctl_sock}" 2>/dev/null || true
     fi
-    rm -rf "${CONF_DIR}"
+    rm -rf "${CONF_DIR}" "${DOC_DIR}"
     rm -f "${BIN_PATH}" "${BIN_PATH}.bak"
-    ok "卸载完成 (未触碰 nginx / xray / TLS 证书 / Go 工具链)"
+    ok "卸载完成 (未触碰 nginx / xray / Let's Encrypt 证书 / Go 工具链)"
 }
 
 # ---------- 主流程 ----------

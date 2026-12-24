@@ -42,12 +42,14 @@
 package obfs
 
 import (
-	"crypto/aes"
-	"crypto/cipher"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/binary"
 	"errors"
+	"sync"
 	"sync/atomic"
+
+	"github.com/AFK-in-RL/tsubasa/internal/vaes"
 )
 
 // Wire layout constants. The overhead (prefixLen+nonceLen) is constant across
@@ -89,21 +91,17 @@ func (m Mode) String() string {
 // Obfuscator wraps/unwraps wire datagrams. Safe for concurrent use; the mode
 // may be changed concurrently with Wrap/Unwrap.
 type Obfuscator struct {
-	block   cipher.Block
+	ctr     *vaes.CTR
 	cidMask [4]byte // PSK-derived mask turning session IDs into opaque QUIC DCIDs
-	mode    atomic.Int32
+	mode    atomic.Int32 // Mode
 }
 
 // New derives an AES-256 obfuscation key from the PSK (domain-separated from the
 // data-plane keys) and returns an Obfuscator using the given initial mode.
 func New(psk []byte, mode Mode) *Obfuscator {
 	key := sha256.Sum256(append([]byte("tsubasa-obfs-v1\x00"), psk...))
-	block, err := aes.NewCipher(key[:])
-	if err != nil {
-		panic("obfs: aes key: " + err.Error()) // 32 bytes is always valid
-	}
 	cidHash := sha256.Sum256(append([]byte("tsubasa-cid-v1\x00"), psk...))
-	o := &Obfuscator{block: block}
+	o := &Obfuscator{ctr: vaes.NewCTR(key[:])}
 	copy(o.cidMask[:], cidHash[:4])
 	o.mode.Store(int32(mode))
 	return o
@@ -126,7 +124,20 @@ func (o *Obfuscator) SetMode(m Mode) { o.mode.Store(int32(m)) }
 // record header in ModeTLS), a fresh random nonce, then pkt XOR keystream(nonce).
 // The layout and length are identical in every mode.
 func (o *Obfuscator) Wrap(pkt []byte) []byte {
-	out := make([]byte, overhead+len(pkt))
+	return o.WrapTo(make([]byte, overhead+len(pkt)), pkt)
+}
+
+// WrapTo is Wrap into dst, which has the room.
+func (o *Obfuscator) WrapTo(dst, pkt []byte) []byte {
+	dst = dst[:overhead+len(pkt)]
+	o.wrap(dst, pkt)
+	return dst
+}
+
+// WrapIn is Wrap of the packet that begins Overhead bytes into b, there.
+func (o *Obfuscator) WrapIn(b []byte) { o.wrap(b, b[overhead:]) }
+
+func (o *Obfuscator) wrap(out, pkt []byte) {
 	nonce := out[prefixLen : prefixLen+nonceLen]
 	body := out[prefixLen+nonceLen:]
 	switch Mode(o.mode.Load()) {
@@ -140,8 +151,6 @@ func (o *Obfuscator) Wrap(pkt []byte) []byte {
 	case ModeQUIC:
 		// RFC 9000 QUIC 1-RTT Short Header: Header Form=0, Fixed Bit=1,
 		// remaining 6 bits protected/random, followed by a 4-byte DCID.
-		// Data packets carry a stable per-session opaque DCID (sid ^ cidMask);
-		// handshake packets (sid=0) carry a fresh random DCID.
 		mustRand(out[:prefixLen+nonceLen])
 		out[0] = 0x40 | (out[0] & 0x3F)
 		if len(pkt) >= 4 && (pkt[0]|pkt[1]|pkt[2]|pkt[3]) != 0 {
@@ -159,27 +168,62 @@ func (o *Obfuscator) Wrap(pkt []byte) []byte {
 		mustRand(out[:prefixLen+nonceLen])
 	}
 	o.xor(nonce, body, pkt)
-	return out
+}
+
+// drawn keeps random bytes for the packets to come, sixty packets' at a time:
+// the keystream of a key drawn from the system, which costs less than the
+// system's own bytes do and, to who has not the key, is as random as they are.
+var drawn = sync.Pool{New: func() any {
+	var key [vaes.KeySize]byte
+	if _, err := rand.Read(key[:]); err != nil {
+		panic("obfs: random bytes: " + err.Error())
+	}
+	return &draw{from: vaes.NewCTR(key[:])}
+}}
+
+type draw struct {
+	from *vaes.CTR
+	n    uint64 // draws made: the next one's nonce
+	b    [60 * (prefixLen + nonceLen)]byte
+	left int // of b, unused, at its end
 }
 
 func mustRand(b []byte) {
-	if _, err := rand.Read(b); err != nil {
-		panic("obfs: random bytes: " + err.Error())
+	d := drawn.Get().(*draw)
+	defer drawn.Put(d)
+	if d.left < len(b) {
+		var nonce [nonceLen]byte
+		binary.LittleEndian.PutUint64(nonce[:], d.n)
+		d.n++
+		clear(d.b[:])
+		d.from.XOR(d.b[:], d.b[:], &nonce)
+		d.left = len(d.b)
 	}
+	copy(b, d.b[len(d.b)-d.left:])
+	d.left -= len(b)
 }
 
 // Unwrap reverses Wrap, returning the inner wire datagram. It is mode-agnostic:
 // it always strips the constant 5-byte prefix and 12-byte nonce, so it decodes a
 // datagram regardless of which mode the sender used when wrapping it.
 func (o *Obfuscator) Unwrap(pkt []byte) ([]byte, error) {
+	return o.UnwrapTo(make([]byte, max(len(pkt)-overhead, 0)), pkt)
+}
+
+// UnwrapIn is Unwrap where the packet lies: pkt is spent.
+func (o *Obfuscator) UnwrapIn(pkt []byte) ([]byte, error) {
+	return o.UnwrapTo(pkt[min(overhead, len(pkt)):], pkt)
+}
+
+// UnwrapTo is Unwrap into dst, as much of the packet as it holds.
+func (o *Obfuscator) UnwrapTo(dst, pkt []byte) ([]byte, error) {
 	if len(pkt) < overhead {
 		return nil, errors.New("obfs: datagram shorter than header")
 	}
-	nonce := pkt[prefixLen : prefixLen+nonceLen]
-	body := pkt[prefixLen+nonceLen:]
-	out := make([]byte, len(body))
-	o.xor(nonce, out, body)
-	return out, nil
+	body := pkt[overhead:]
+	dst = dst[:min(len(dst), len(body))]
+	o.xor(pkt[prefixLen:overhead], dst, body[:len(dst)])
+	return dst, nil
 }
 
 // PeekSID un-obfuscates only the first four bytes of a wrapped datagram: the
@@ -197,8 +241,4 @@ func (o *Obfuscator) PeekSID(pkt []byte) (sid uint32, ok bool) {
 }
 
 // xor applies the AES-CTR keystream (IV = nonce padded to a block) to src->dst.
-func (o *Obfuscator) xor(nonce, dst, src []byte) {
-	var iv [aes.BlockSize]byte
-	copy(iv[:], nonce)
-	cipher.NewCTR(o.block, iv[:]).XORKeyStream(dst, src)
-}
+func (o *Obfuscator) xor(nonce, dst, src []byte) { o.ctr.XOR(dst, src, (*[nonceLen]byte)(nonce)) }

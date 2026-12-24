@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"github.com/AFK-in-RL/tsubasa/crypto"
+	"github.com/AFK-in-RL/tsubasa/internal/obfs"
 	rstream "github.com/AFK-in-RL/tsubasa/internal/stream"
 	"github.com/AFK-in-RL/tsubasa/link"
 
@@ -162,24 +163,50 @@ func (s *Server) sendStream(st *serverStreams, token uint32, p []byte, filler bo
 	return err
 }
 
+// batchRoom is where a batch's datagrams are built, each in its place from
+// the first byte on the wire to the last: sent, it is another batch's.
+var batchRoom = sync.Pool{New: func() any { return new([64][2048]byte) }}
+
 // sendStreamBatch seals stream packets and sends them in one system call.
 func (s *Server) sendStreamBatch(st *serverStreams, token uint32, pkts [][]byte, filler []bool) error {
 	ss := st.cur.Load()
 	ss.sent.Add(1)
 	peer, _ := ss.snapshot()
 	st.wires, st.addrs = st.wires[:0], st.addrs[:0]
+	room := batchRoom.Get().(*[64][2048]byte)
+	defer batchRoom.Put(room)
+	var shape wireShaper
+	if ss.key != nil {
+		shape = ss.key.obf
+	}
+	front := 0 // what goes ahead of the sealed packet, in its place
+	in, inPlace := shape.(*obfs.Obfuscator)
+	if inPlace {
+		front = in.Overhead()
+	}
 	var firstErr error
+	now := time.Now()
 	for i, p := range pkts {
-		w, err := ss.link.EncodeStream(token, p, filler[i])
+		var b []byte
+		if i < len(room) {
+			b = room[i][:front]
+		} else {
+			b = make([]byte, front)
+		}
+		w, err := ss.link.AppendStream(b, token, p, filler[i], now)
 		if err != nil {
 			if firstErr == nil {
 				firstErr = err
 			}
 			continue
 		}
-		w, a := s.outbound(ss, w, peer)
+		st.addrs = append(st.addrs, ss.leaving(w[front:], peer))
+		if inPlace {
+			in.WrapIn(w)
+		} else if shape != nil {
+			w = shape.Wrap(w)
+		}
 		st.wires = append(st.wires, w)
-		st.addrs = append(st.addrs, a)
 	}
 	// Segmented runs go only while the connection loses few packets: a run
 	// is lost whole where a queueing discipline drops it or a burst takes
@@ -418,6 +445,7 @@ type clientStreams struct {
 	token  uint32
 	server string
 	path   streamPath
+	room   []byte // sendStream's
 }
 
 // streamPath is the account of the path a stream connection's packets go
@@ -558,7 +586,7 @@ func (c *Client) streamConn() *clientStreams {
 	c.mu.Unlock()
 	cs.conn = rstream.New(rstream.Config{
 		Client:    true,
-		Send:      func(p []byte, filler bool) error { return c.sendStream(cs.token, p, filler) },
+		Send:      func(p []byte, filler bool) error { return c.sendStream(cs, p, filler) },
 		MaxPacket: c.maxStreamPacket,
 		Overhead:  overhead,
 		Path:      func() *cc.Estimator { return cs.path.of(c.currentLink()) },
@@ -599,18 +627,20 @@ func (c *Client) maxStreamPacket() int {
 	return l.MaxStreamPayload()
 }
 
-func (c *Client) sendStream(token uint32, p []byte, filler bool) error {
+func (c *Client) sendStream(cs *clientStreams, p []byte, filler bool) error {
+	now := time.Now()
 	c.mu.Lock()
 	l, tun := c.link, c.tun
-	c.lastTX = time.Now()
+	c.lastTX = now
 	c.mu.Unlock()
 	if l == nil {
 		return ErrNoStreams
 	}
-	w, err := l.EncodeStream(token, p, filler)
+	w, err := l.AppendStream(cs.room[:0], cs.token, p, filler, now)
 	if err != nil {
 		return err
 	}
+	cs.room = w
 	c.up.Add(uint64(len(p)))
 	if bw, ok := tun.(bareWire); ok {
 		_, err = bw.writeBare(w) // the wire is a chain's: its hops repair no stream packet

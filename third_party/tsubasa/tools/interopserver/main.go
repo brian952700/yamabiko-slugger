@@ -1,4 +1,6 @@
-// Localhost-only Go tsubasa test server (310.29-yamabiko / Wire Protocol v2)
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+// Localhost-only Go tsubasa test server (310.34-yamabiko / Wire Protocol v2)
 // used by Swift, Kotlin, and Rust TsubasaCore live interop tests.
 // Launches:
 //  1. UDP echo upstream + TCP echo, bulk download, and upload sink upstreams

@@ -694,10 +694,17 @@ func TestBatchedSending(t *testing.T) {
 	var calls, pkts atomic.Int64
 	batched := func(c *Config) {
 		send := c.Send
+		last := uint64(0)
 		c.SendBatch = func(ps [][]byte, filler []bool) error {
 			calls.Add(1)
 			pkts.Add(int64(len(ps)))
 			for i, p := range ps {
+				// Every one is still what was built, after all of them were.
+				pn, _, _, err := parsePacketInto(p, nil)
+				if err != nil || pn != 0 && pn <= last {
+					t.Errorf("packet %d of %d is number %d, after %d: %v", i+1, len(ps), pn, last, err)
+				}
+				last = max(last, pn)
 				_ = send(p, filler[i])
 			}
 			return nil
@@ -929,7 +936,7 @@ func TestALonePacketIsFollowedByItsRepairs(t *testing.T) {
 		{0.30, 60, false, 0},
 	} {
 		var out [][]byte
-		conn := newConn(Config{Client: true, TailRepair: c.ahead, Send: func(p []byte, _ bool) error { out = append(out, p); return nil }})
+		conn := newConn(Config{Client: true, TailRepair: c.ahead, Send: func(p []byte, _ bool) error { out = append(out, append([]byte(nil), p...)); return nil }})
 		conn.loss.share, conn.loss.seen = c.loss, lossSpan
 		s, _ := conn.Open("x:1")
 		s.sendQ.push(randomBytes(c.bytes))

@@ -253,6 +253,17 @@ func repairSeed(gen uint32, r int) uint32 {
 // is a random linear combination of its sources, length-prefixed and
 // zero-extended to E bytes.
 func encodeRepairs(gen uint32, startR, n int, src [][]byte, E int, mixed bool) ([]RepairMeta, [][]byte) {
+	if n > 1 && E > symLenHdr && best != nil && best.group > 0 {
+		full := 0
+		for _, s := range src {
+			if len(s)+symLenHdr == E {
+				full++
+			}
+		}
+		if full > 1 || best.lone && n >= best.group {
+			return encodeTogether(gen, startR, n, src, E, mixed)
+		}
+	}
 	k := len(src)
 	metas := make([]RepairMeta, n)
 	coded := make([][]byte, n)
@@ -277,6 +288,46 @@ func encodeRepairs(gen uint32, startR, n int, src [][]byte, E int, mixed bool) (
 		}
 		metas[i] = RepairMeta{Gen: gen, K: uint16(k), E: uint16(E), Seed: seed, Mixed: mixed}
 		coded[i] = c
+	}
+	return metas, coded
+}
+
+// encodeTogether is encodeRepairs with a kernel that has sum: the sources as
+// long as the longest, as those of a bulk transfer are, are added together,
+// any other into as many repairs at once as the kernel takes, where that pays,
+// and what that leaves one by one.
+func encodeTogether(gen uint32, startR, n int, src [][]byte, E int, mixed bool) ([]RepairMeta, [][]byte) {
+	k, stride, g := len(src), wide(E), best.group
+	metas := make([]RepairMeta, n)
+	rows := make([][]byte, 2*n)
+	coded, coeffs := rows[:n:n], rows[n:]
+	buf := wideBuf(n * (stride + k)) // the symbols, then their coefficients
+	for i := range metas {
+		seed := repairSeed(gen, startR+i)
+		coded[i], coeffs[i] = buf[i*stride:i*stride+E:(i+1)*stride], buf[n*stride+i*k:][:k]
+		fillCoeffs(coeffs[i], seed, mixed)
+		metas[i] = RepairMeta{Gen: gen, K: uint16(k), E: uint16(E), Seed: seed, Mixed: mixed}
+	}
+	sumBy(coded, src, coeffs, stride, E-symLenHdr)
+	for j, s := range src {
+		l := len(s)
+		if l == 0 || l+symLenHdr == E {
+			continue
+		}
+		i := 0
+		for ; best.lone && i+g <= n; i += g {
+			var one [4][]byte
+			for x := range g {
+				one[x] = coeffs[i+x][j : j+1]
+			}
+			sumBy(coded[i:i+g], src[j:j+1], one[:g], wide(l+symLenHdr), l)
+		}
+		for ; i < n; i++ {
+			c, f := coded[i], coeffs[i][j]
+			c[0] ^= gfMul[f][byte(l>>8)]
+			c[1] ^= gfMul[f][byte(l)]
+			addMul(c[symLenHdr:symLenHdr+l], s, f)
+		}
 	}
 	return metas, coded
 }
@@ -894,21 +945,24 @@ func rebuild(have [][]byte, reps []repairRow, e int) map[int][]byte {
 	if m == 0 || len(reps) < m {
 		return nil
 	}
-	var picked []repairRow
-	var rows [][]byte  // their coefficients
-	var a [][]byte     // the same at the missing columns
-	var basis [][]byte // the same, reduced to echelon form, to tell the independent ones
-	var lead []int
+	picked := make([]repairRow, 0, m)
+	each := make([][]byte, 3*m)
+	rows := each[:0:m]             // their coefficients
+	a := each[m : m : 2*m]         // the same at the missing columns
+	basis := each[2*m : 2*m : 3*m] // the same, reduced to echelon form, to tell the independent ones
+	lead := make([]int, 0, m)
+	k := len(have)
+	room := make([]byte, m*(k+2*m))
 	for _, rp := range reps {
 		if len(rp.coded) != e {
 			continue
 		}
-		c := coeffsFor(rp.seed, len(have), rp.mixed)
-		row := make([]byte, m)
+		c, row, red := room[:k:k], room[k:k+m:k+m], room[k+m:k+2*m:k+2*m] // the next repair's, if this one is not picked
+		fillCoeffs(c, rp.seed, rp.mixed)
 		for t, i := range missing {
 			row[t] = c[i]
 		}
-		red := append([]byte(nil), row...)
+		copy(red, row)
 		for j, br := range basis {
 			if f := red[lead[j]]; f != 0 {
 				addMul(red, br, f)
@@ -927,6 +981,7 @@ func rebuild(have [][]byte, reps []repairRow, e int) map[int][]byte {
 		scale(red, ginv(red[col]))
 		basis, lead = append(basis, red), append(lead, col)
 		picked, rows, a = append(picked, rp), append(rows, c), append(a, row)
+		room = room[k+2*m:]
 		if len(picked) == m {
 			break
 		}
@@ -965,8 +1020,10 @@ func rebuild(have [][]byte, reps []repairRow, e int) map[int][]byte {
 func solveWide(have [][]byte, picked []repairRow, rows, a [][]byte, e int) [][]byte {
 	m := len(picked)
 	rhs := make([][]byte, m)
+	left := scratch(m * wide(e))
+	defer left.release()
 	for j, rp := range picked {
-		rhs[j] = wideBuf(e)
+		rhs[j] = left.b[j*wide(e):][:e:wide(e)]
 		copy(rhs[j], rp.coded)
 	}
 	lens, rest := lengths(have, e)
@@ -994,8 +1051,9 @@ func solveWide(have [][]byte, picked []repairRow, rows, a [][]byte, e int) [][]b
 		return nil // cannot happen: the rows were picked independent
 	}
 	b := make([][]byte, m)
+	out := wideBuf(m * wide(e))
 	for t := range b {
-		b[t] = wideBuf(e)
+		b[t] = out[t*wide(e):][:e:wide(e)]
 	}
 	addSum(b, rhs, inv)
 	return b

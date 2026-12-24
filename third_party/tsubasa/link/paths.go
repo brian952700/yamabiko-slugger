@@ -50,11 +50,14 @@ const (
 	// at the edge from being switched in and out.
 	lossMarginAbs = 0.02
 	lossMarginRel = 0.25
+	// LeastLoss and LeastDelay are the least differences between two paths a
+	// session goes from one to the other for (clearlyBetter).
+	LeastLoss  = lossMarginAbs / 2
+	LeastDelay = 15 * time.Millisecond
 
 	// A path much slower than the best one would put its share of the packets
 	// behind everyone else's. It joins if its shortest round trip is within
-	// rttJoin of the best path's and stays within rttStay.
-	rttJoin = 15 * time.Millisecond
+	// LeastDelay of the best path's and stays within rttStay.
 	rttStay = 25 * time.Millisecond
 
 	// ReportEvery is how often an end that chooses among its paths wants a
@@ -148,7 +151,14 @@ type PathStat struct {
 	// Came is the bytes received on it, and Went this end's the peer has
 	// counted, in all: each end's account measures only its own sending.
 	Came, Went uint64
+	// Fated is this end's packets on it whose fate is known, and Lost those of
+	// them that did not arrive: counts that only grow.
+	Fated, Lost uint64
 }
+
+// CarriesIn reports whether the peer sends its traffic on the path: it came on
+// it at most this long before it last came at all.
+func (p PathStat) CarriesIn() bool { return p.DataIn >= 0 && p.DataIn < 3*time.Second }
 
 // pathSend is the sending side of one path's state. The plain fields are under
 // pathSet.mu.
@@ -293,7 +303,6 @@ func (l *Link) steadyLocked(cands []candidate, active []uint8, now time.Time) {
 			break
 		}
 	}
-
 	curEst := l.paths[cur].est
 	curView := curEst.View()
 	carryingStream := curView.Told && (curView.Bandwidth > 0 || curView.Delivered > 0)
@@ -306,14 +315,9 @@ func (l *Link) steadyLocked(cands []candidate, active []uint8, now time.Time) {
 			ps.steadyOnTrust = false
 		}
 	}
-
 	if isActive(active, cur) {
 		return
 	}
-
-	// If cur is actively carrying stream traffic and is NOT dead, do not let
-	// unloaded idle keepalive-only paths thrash BBR Startup or evict cur without
-	// accounting for measured load-induced loss and a brief dwell window.
 	if haveCur && !curCand.dead && carryingStream {
 		const (
 			steadyStartupGrace = 8 * time.Second
@@ -326,9 +330,6 @@ func (l *Link) steadyLocked(cands []candidate, active []uint8, now time.Time) {
 			if (!curView.Filled && age < steadyStartupGrace) || ps.steadyOnTrust || age < steadyDwellMin {
 				return
 			}
-			// Require a challenger in active to clearly beat cur even after
-			// applying load-induced loss to idle challengers (using both the
-			// historical ps.loadNow() and cur's own BBR unloaded-vs-loaded delta).
 			load := ps.loadNow()
 			if curView.LossKnown && curCand.known && curCand.loss > curView.LossBelow {
 				inferred := max(1-(1-curCand.loss)/max(1-curView.LossBelow, 1e-9), 0)
@@ -358,7 +359,6 @@ func (l *Link) steadyLocked(cands []candidate, active []uint8, now time.Time) {
 			return
 		}
 	}
-
 	best, found := active[0], false
 	var bc candidate
 	for _, c := range cands {
@@ -389,8 +389,6 @@ func (l *Link) switchSteadyLocked(old uint8, next candidate, oldView cc.View, no
 	} else {
 		ps.steadyOnTrust = false
 	}
-	// Transfer the previous path's learned delivery rate via Careful Resume so
-	// stream BBR does not collapse back to the 32-packet initial window on switch.
 	if oldView.Bandwidth > 0 && oldView.MinRTT > 0 && l.paths[next.id].est.View().Bandwidth < oldView.Bandwidth*0.5 {
 		r, ok := l.paths[old].est.Retained()
 		if !ok {
@@ -439,9 +437,9 @@ type candidate struct {
 var _ [cc.Marks - crypto.MaxPaths]struct{}
 
 // clearlyBetter says that a is a better path to send on than b, beyond what
-// chance would show: its loss is less by more than half the margin and two
-// standard errors of the difference, or it loses no more and is quicker by
-// more than rttJoin. The two are compared over the same time, the time since
+// chance would show: its loss is less by more than LeastLoss and two standard
+// errors of the difference, or it loses no more and is quicker by more than
+// LeastDelay. The two are compared over the same time, the time since
 // the younger flow of the two began: a path's loss moves by the second, all
 // its flows together, and a flow five seconds old that has seen only the
 // better of those seconds is not the better flow.
@@ -457,14 +455,14 @@ func clearlyBetter(a, b candidate) bool {
 	if LessLoss(la, na, lb, nb) {
 		return true
 	}
-	return la <= lb+lossMarginAbs/2 && a.rtt+rttJoin < b.rtt
+	return la <= lb+LeastLoss && a.rtt+LeastDelay < b.rtt
 }
 
 // LessLoss says that a loss of la measured on na packets is less than lb on
-// nb beyond what chance would show: by more than half the margin and two
-// standard errors of the difference. A path is taken up by it.
+// nb beyond what chance would show: by more than LeastLoss and two standard
+// errors of the difference. A path is taken up by it.
 func LessLoss(la, na, lb, nb float64) bool {
-	return lb-la > lossMarginAbs/2+2*math.Sqrt(la*(1-la)/na+lb*(1-lb)/nb)
+	return lb-la > LeastLoss+2*math.Sqrt(la*(1-la)/na+lb*(1-lb)/nb)
 }
 
 // atBest is the least the candidate's loss may be, given how little it was
@@ -544,9 +542,6 @@ func choose(cands []candidate, current []uint8, carry int, load float64) []uint8
 		}
 		return chooseFew(measured, held, isCurrent, margin, carry, load)
 	}
-	// When an idle path looks cleaner than active paths, compare active paths
-	// against the idle path's expected loss under load (and keep onTrust paths
-	// while their loaded loss is still being measured).
 	baseLoss := best.loss
 	if !isCurrent(best.id) && load > 0 {
 		baseLoss = best.loaded(load).loss
@@ -556,7 +551,7 @@ func choose(cands []candidate, current []uint8, carry int, load float64) []uint8
 	}
 	out := []uint8{best.id}
 	for _, c := range measured[1:] {
-		lossLimit, rttLimit := margin, rttJoin
+		lossLimit, rttLimit := margin, LeastDelay
 		refLoss := best.loss
 		if isCurrent(c.id) {
 			lossLimit, rttLimit = 2*margin, rttStay
@@ -597,7 +592,7 @@ func chooseFew(measured []candidate, held []uint8, isCurrent func(uint8) bool, m
 	for _, c := range rest {
 		if len(kept) < carry {
 			// Room: as without a limit, a path that may be as good is let in.
-			if len(kept) == 0 || (c.atBest() <= kept[0].loss+margin && c.rtt <= kept[0].rtt+rttJoin) {
+			if len(kept) == 0 || (c.atBest() <= kept[0].loss+margin && c.rtt <= kept[0].rtt+LeastDelay) {
 				kept = append(kept, c)
 			}
 			continue
@@ -1136,7 +1131,8 @@ func (l *Link) Paths() []PathStat {
 		}
 		v := l.paths[i].est.View()
 		st := PathStat{ID: uint8(i), Dead: ps.deadLocked(i, now), Asked: ps.send[i].asked, Questions: ps.send[i].asks, MinRTT: l.paths[i].est.MinRTT(), Sent: ps.send[i].sent.Load(),
-			SRTT: v.SRTT, RTTVar: v.RTTVar, Queue: v.Queue, Rate: v.Bandwidth, Pressed: v.Told && v.Filled && v.Sampled && v.LimitedUntil == 0, Went: v.Delivered}
+			SRTT: v.SRTT, RTTVar: v.RTTVar, Queue: v.Queue, Rate: v.Bandwidth, Pressed: v.Told && v.Filled && v.Sampled && v.LimitedUntil == 0, Went: v.Delivered,
+			Fated: v.Fated, Lost: v.Lost}
 		if v.Knee > 0 {
 			st.Rate, st.Pressed = v.Knee, true
 		}
@@ -1165,6 +1161,9 @@ func (l *Link) Paths() []PathStat {
 		if !p.dataAt.IsZero() {
 			out[i].DataIn = latest.Sub(p.dataAt)
 		}
+	}
+	if len(out) == 1 {
+		out[0].DataIn = 0 // the only way there is, and not watched
 	}
 	l.rmu.Unlock()
 	return out

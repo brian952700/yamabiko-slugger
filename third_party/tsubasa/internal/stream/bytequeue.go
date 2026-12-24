@@ -2,7 +2,11 @@
 
 package stream
 
-import "sync"
+import (
+	"sync"
+
+	"github.com/AFK-in-RL/tsubasa/internal/near"
+)
 
 // byteQueue is a FIFO of bytes kept in fixed-size chunks. A slice that is
 // appended at the back and cut at the front copies everything still in it
@@ -55,6 +59,15 @@ func (q *byteQueue) appendAt(dst []byte, off, n int) []byte {
 		off = 0
 	}
 	return dst
+}
+
+// ahead has the processor fetch the n bytes at the front, which another
+// core may have written.
+func (q *byteQueue) ahead(n int) {
+	if len(q.chunks) > 0 {
+		c := q.chunks[0][q.head:]
+		near.Read(c[:min(n, len(c))])
+	}
 }
 
 // discard drops n bytes from the front.
