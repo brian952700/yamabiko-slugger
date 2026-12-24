@@ -338,10 +338,11 @@ jobs:
       - name: Run TsubasaCore & daemon Rust tests (including live Go interop)
         working-directory: windows
         shell: pwsh
-        env:
-          CARGO_TARGET_DIR: ${{ runner.environment == 'self-hosted' && format('{0}\yamabiko-cargo-target', runner.tool_cache) || '' }}
         run: |
           $ErrorActionPreference = "Stop"
+          if ($env:RUNNER_ENVIRONMENT -eq "self-hosted" -and $env:RUNNER_TOOL_CACHE) {
+            $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TOOL_CACHE "yamabiko-cargo-target"
+          }
           cargo test --locked --release -p tsubasa-core
           cargo test --locked --release -p yamabiko-daemon
 
@@ -350,9 +351,11 @@ jobs:
         env:
           TAG: ${{ needs.meta.outputs.tag }}
           YAMABIKO_VERSION: ${{ needs.meta.outputs.version }}
-          CARGO_TARGET_DIR: ${{ runner.environment == 'self-hosted' && format('{0}\yamabiko-cargo-target', runner.tool_cache) || '' }}
         run: |
           $ErrorActionPreference = "Stop"
+          if ($env:RUNNER_ENVIRONMENT -eq "self-hosted" -and $env:RUNNER_TOOL_CACHE) {
+            $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TOOL_CACHE "yamabiko-cargo-target"
+          }
           Push-Location windows
           cargo build --locked --release --workspace
           Pop-Location

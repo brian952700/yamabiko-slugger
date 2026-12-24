@@ -43,30 +43,33 @@ jobs:
       - name: Run Rust TsubasaCore & daemon tests (including live Go interop)
         working-directory: windows
         shell: pwsh
-        env:
-          CARGO_TARGET_DIR: ${{ runner.environment == 'self-hosted' && format('{0}\yamabiko-cargo-target', runner.tool_cache) || '' }}
         run: |
           $ErrorActionPreference = "Stop"
+          if ($env:RUNNER_ENVIRONMENT -eq "self-hosted" -and $env:RUNNER_TOOL_CACHE) {
+            $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TOOL_CACHE "yamabiko-cargo-target"
+          }
           cargo test --locked --release -p tsubasa-core -- --nocapture
           cargo test --locked --release -p yamabiko-daemon
 
       - name: Build Yamabiko.exe and yamabiko-daemon.exe (x86_64 MSVC)
         working-directory: windows
         shell: pwsh
-        env:
-          CARGO_TARGET_DIR: ${{ runner.environment == 'self-hosted' && format('{0}\yamabiko-cargo-target', runner.tool_cache) || '' }}
         run: |
           $ErrorActionPreference = "Stop"
+          if ($env:RUNNER_ENVIRONMENT -eq "self-hosted" -and $env:RUNNER_TOOL_CACHE) {
+            $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TOOL_CACHE "yamabiko-cargo-target"
+          }
           cargo build --locked --release --workspace
           $targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { "target" }
           Get-Item "$targetDir\release\Yamabiko.exe", "$targetDir\release\yamabiko-daemon.exe" | Format-Table Name, Length
 
       - name: Download official WHQL-signed WinTun driver (0.14.1 amd64) & stage legal notices
         shell: pwsh
-        env:
-          CARGO_TARGET_DIR: ${{ runner.environment == 'self-hosted' && format('{0}\yamabiko-cargo-target', runner.tool_cache) || '' }}
         run: |
           $ErrorActionPreference = "Stop"
+          if ($env:RUNNER_ENVIRONMENT -eq "self-hosted" -and $env:RUNNER_TOOL_CACHE) {
+            $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TOOL_CACHE "yamabiko-cargo-target"
+          }
           $expectedHash = "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51"
           $cacheDir = Join-Path $env:RUNNER_TOOL_CACHE "yamabiko-wintun"
           New-Item -ItemType Directory -Force -Path $cacheDir | Out-Null

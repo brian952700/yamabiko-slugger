@@ -488,14 +488,15 @@ enum Blake2b {
         var m = [UInt64](repeating: 0, count: 16)
         for i in 0..<16 {
             let b = offset + i * 8
-            m[i] = UInt64(src[b])
-                | (UInt64(src[b + 1]) << 8)
-                | (UInt64(src[b + 2]) << 16)
-                | (UInt64(src[b + 3]) << 24)
-                | (UInt64(src[b + 4]) << 32)
-                | (UInt64(src[b + 5]) << 40)
-                | (UInt64(src[b + 6]) << 48)
-                | (UInt64(src[b + 7]) << 56)
+            var word = UInt64(src[b])
+            word |= UInt64(src[b + 1]) << 8
+            word |= UInt64(src[b + 2]) << 16
+            word |= UInt64(src[b + 3]) << 24
+            word |= UInt64(src[b + 4]) << 32
+            word |= UInt64(src[b + 5]) << 40
+            word |= UInt64(src[b + 6]) << 48
+            word |= UInt64(src[b + 7]) << 56
+            m[i] = word
         }
 
         var v = [UInt64](repeating: 0, count: 16)
