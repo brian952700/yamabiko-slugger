@@ -108,9 +108,11 @@ pub struct YamabikoRoot {
     edit_password: Entity<TextField>,
     edit_port_hop: Entity<TextField>,
     edit_sni: Entity<TextField>,
+    edit_look: String,
     edit_obfs: String,
     edit_transport: String,
     edit_paths: usize,
+    edit_enable_pq: bool,
 }
 
 impl YamabikoRoot {
@@ -121,7 +123,7 @@ impl YamabikoRoot {
         let edit_server = cx.new(|cx| TextField::new("例如：example.com:15300", false, cx));
         let edit_password = cx.new(|cx| TextField::new("输入连接密钥", true, cx));
         let edit_port_hop = cx.new(|cx| TextField::new("15000-15999（可留空）", false, cx));
-        let edit_sni = cx.new(|cx| TextField::new("TLS 回落域名（可选）", false, cx));
+        let edit_sni = cx.new(|cx| TextField::new("例如：www.cloudflare.com（拟态必填 / TLS 回落可选）", false, cx));
 
         Self {
             backend,
@@ -135,9 +137,11 @@ impl YamabikoRoot {
             edit_password,
             edit_port_hop,
             edit_sni,
+            edit_look: String::new(),
             edit_obfs: "quic".into(),
             edit_transport: "auto".into(),
             edit_paths: 4,
+            edit_enable_pq: true,
         }
     }
 
@@ -168,9 +172,11 @@ impl YamabikoRoot {
         self.edit_port_hop
             .update(cx, |f, cx| f.set_text(tpl.port_hop.clone(), cx));
         self.edit_sni.update(cx, |f, cx| f.set_text("", cx));
+        self.edit_look.clear();
         self.edit_obfs = "quic".into();
         self.edit_transport = "auto".into();
         self.edit_paths = 4;
+        self.edit_enable_pq = true;
         self.show_editor = true;
         cx.notify();
     }
@@ -185,8 +191,14 @@ impl YamabikoRoot {
             .update(cx, |f, cx| f.set_text(node.password.clone(), cx));
         self.edit_port_hop
             .update(cx, |f, cx| f.set_text(node.port_hop.clone(), cx));
+        let sni_val = if !node.look.trim().is_empty() && !node.look_name.trim().is_empty() {
+            node.look_name.clone()
+        } else {
+            node.tcp_sni.clone()
+        };
         self.edit_sni
-            .update(cx, |f, cx| f.set_text(node.tcp_sni.clone(), cx));
+            .update(cx, |f, cx| f.set_text(sni_val, cx));
+        self.edit_look = node.look.trim().to_ascii_lowercase();
         self.edit_obfs = if node.obfs_prefix.is_empty() {
             "quic".into()
         } else {
@@ -198,6 +210,7 @@ impl YamabikoRoot {
             node.transport.to_ascii_lowercase()
         };
         self.edit_paths = node.paths.clamp(1, 8);
+        self.edit_enable_pq = node.enable_pq;
         self.show_editor = true;
         cx.notify();
     }
@@ -218,11 +231,21 @@ impl YamabikoRoot {
         node.server = self.edit_server.read(cx).text();
         node.password = self.edit_password.read(cx).text();
         node.port_hop = self.edit_port_hop.read(cx).text();
-        node.tcp_sni = self.edit_sni.read(cx).text();
-        node.obfs_prefix = self.edit_obfs.clone();
-        node.obfs_enabled = true;
+        let sni_text = self.edit_sni.read(cx).text();
+        node.look = self.edit_look.clone();
+        if !node.look.is_empty() {
+            node.look_name = sni_text.clone();
+            node.tcp_sni = sni_text;
+            node.obfs_enabled = false;
+        } else {
+            node.look_name.clear();
+            node.tcp_sni = sni_text;
+            node.obfs_prefix = self.edit_obfs.clone();
+            node.obfs_enabled = true;
+        }
         node.transport = self.edit_transport.clone();
         node.paths = self.edit_paths.clamp(1, 8);
+        node.enable_pq = self.edit_enable_pq;
 
         match self.backend.save_node(node) {
             Ok(()) => {
@@ -473,11 +496,20 @@ impl YamabikoRoot {
         let mut chips: Vec<(String, bool)> = Vec::new();
         if let Some(n) = active_node {
             chips.push((n.obfs_display_name().into(), true));
+            if self.snap.is_connected && self.snap.telemetry.pq_secured {
+                chips.push(("抗量子 ML-KEM-768".into(), true));
+            } else if n.enable_pq {
+                chips.push(("抗量子就绪".into(), false));
+            }
             chips.push((format!("{} 路并发", n.paths), false));
             if !n.port_hop.trim().is_empty() {
                 chips.push(("端口跳跃".into(), false));
             }
-            if n.transport.eq_ignore_ascii_case("auto") {
+            if n.transport.eq_ignore_ascii_case("faketcp")
+                || n.transport.eq_ignore_ascii_case("faketcp-auto")
+            {
+                chips.push(("Fake-TCP".into(), false));
+            } else if n.transport.eq_ignore_ascii_case("auto") {
                 chips.push(("TLS 回落".into(), false));
             }
         }
@@ -1382,7 +1414,7 @@ impl YamabikoRoot {
             };
 
             let obfs_pill = |id: &'static str, val: &'static str, label: &'static str| {
-                let sel = self.edit_obfs == val;
+                let sel = self.edit_look.is_empty() && self.edit_obfs == val;
                 div()
                     .id(id)
                     .cursor(CursorStyle::PointingHand)
@@ -1398,7 +1430,31 @@ impl YamabikoRoot {
                         pal.text_secondary
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        this.edit_look.clear();
                         this.edit_obfs = val.into();
+                        cx.notify();
+                    }))
+                    .child(label)
+            };
+
+            let look_pill = |id: &'static str, val: &'static str, label: &'static str| {
+                let sel = self.edit_look == val;
+                div()
+                    .id(id)
+                    .cursor(CursorStyle::PointingHand)
+                    .px(px(10.0))
+                    .py(px(5.5))
+                    .rounded(px(7.0))
+                    .bg(if sel { pal.accent } else { pal.subcard_bg })
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if sel {
+                        rgb(0xFFFFFF)
+                    } else {
+                        pal.text_secondary
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.edit_look = val.into();
                         cx.notify();
                     }))
                     .child(label)
@@ -1485,7 +1541,14 @@ impl YamabikoRoot {
                             .child(field_box("连接密钥", self.edit_password.clone()))
                             .child(field_box("端口跳跃范围", self.edit_port_hop.clone())),
                     )
-                    .child(field_box("TLS 回落 SNI（可选）", self.edit_sni.clone()))
+                    .child(field_box(
+                        if self.edit_look.is_empty() {
+                            "TLS 回落 SNI（可选）"
+                        } else {
+                            "伪装覆盖域名 SNI（必填，如 www.cloudflare.com）"
+                        },
+                        self.edit_sni.clone(),
+                    ))
                     .child(
                         div()
                             .flex()
@@ -1500,12 +1563,23 @@ impl YamabikoRoot {
                                         div()
                                             .text_size(px(11.5))
                                             .text_color(pal.text_secondary)
-                                            .child("协议伪装"),
+                                            .child("协议伪装 / 浏览器拟态"),
                                     )
                                     .child(
                                         div()
                                             .flex()
+                                            .flex_wrap()
                                             .gap(px(6.0))
+                                            .child(look_pill(
+                                                "look-quic",
+                                                "quic",
+                                                "QUIC 浏览器拟态 (Chrome)",
+                                            ))
+                                            .child(look_pill(
+                                                "look-tls",
+                                                "tls",
+                                                "TLS 浏览器拟态 (Chrome)",
+                                            ))
                                             .child(obfs_pill("obfs-quic", "quic", "QUIC"))
                                             .child(obfs_pill("obfs-dtls", "dtls", "DTLS"))
                                             .child(obfs_pill("obfs-tls", "tls", "TLS"))
@@ -1526,10 +1600,58 @@ impl YamabikoRoot {
                                     .child(
                                         div()
                                             .flex()
+                                            .flex_wrap()
                                             .gap(px(6.0))
                                             .child(tr_pill("tr-auto", "auto", "自动"))
                                             .child(tr_pill("tr-udp", "udp", "仅 UDP"))
-                                            .child(tr_pill("tr-tcp", "tcp", "仅 TCP")),
+                                            .child(tr_pill("tr-tcp", "tcp", "仅 TCP"))
+                                            .child(tr_pill("tr-faketcp", "faketcp", "Fake-TCP"))
+                                            .child(tr_pill(
+                                                "tr-faketcp-auto",
+                                                "faketcp-auto",
+                                                "Fake-TCP 自动",
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(5.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(pal.text_secondary)
+                                            .child("抗量子密钥交换"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("toggle-pq-btn")
+                                            .cursor(CursorStyle::PointingHand)
+                                            .px(px(10.0))
+                                            .py(px(5.5))
+                                            .rounded(px(7.0))
+                                            .bg(if self.edit_enable_pq {
+                                                pal.accent
+                                            } else {
+                                                pal.subcard_bg
+                                            })
+                                            .text_size(px(12.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(if self.edit_enable_pq {
+                                                rgb(0xFFFFFF)
+                                            } else {
+                                                pal.text_secondary
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.edit_enable_pq = !this.edit_enable_pq;
+                                                cx.notify();
+                                            }))
+                                            .child(if self.edit_enable_pq {
+                                                "ML-KEM-768 已开启"
+                                            } else {
+                                                "ML-KEM-768 已关闭"
+                                            }),
                                     ),
                             )
                             .child(
@@ -1554,6 +1676,23 @@ impl YamabikoRoot {
                                             .child(path_pill(8)),
                                     ),
                             ),
+                    )
+                    .when(
+                        self.edit_transport == "faketcp" || self.edit_transport == "faketcp-auto",
+                        |el| {
+                            el.child(
+                                div()
+                                    .px(px(11.0))
+                                    .py(px(7.5))
+                                    .rounded(px(8.0))
+                                    .bg(pal.subcard_bg)
+                                    .text_size(px(11.5))
+                                    .text_color(pal.text_secondary)
+                                    .child(
+                                        "提示：Fake-TCP 在 Windows 上需要管理员系统服务（YamabikoService）及用户自行放置于服务目录的 WinDivert.dll / WinDivert64.sys；未安装时将自动回落至 UDP / TCP-TLS。",
+                                    ),
+                            )
+                        },
                     )
                     .child(
                         div()

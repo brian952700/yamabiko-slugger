@@ -5,7 +5,8 @@ use crate::link::{
     jittered_duration, HARQConfig, LinkEvent, ReorderBuffer, SizeWindowCalibrator, TsubasaLink,
     REPORT_EVERY,
 };
-use crate::obfs::{ObfsMode, Obfuscator, OVERHEAD as OBFS_OVERHEAD};
+use crate::mimic::{MimicDataShaper, WireShaper};
+use crate::obfs::{ObfsMode, Obfuscator};
 use crate::routing::SplitRules;
 use crate::stream::{
     LocalTCPBridge, PathEstimator, StreamConfig, StreamConn, StreamError, StreamStats,
@@ -17,10 +18,10 @@ use crate::transport::{
     decode_hex, parse_duration_seconds, parse_port_range, LogsSnapshot, RingLogger, ServerEndpoint,
     TelemetrySnapshot, TsubasaEngineError, TunnelConfig, TunnelStatsSnapshot,
 };
-use crate::wire::{DropWindow, ProbeSpec, SizingParams, SizingPolicy};
+use crate::wire::{DropWindow, ProbeSpec, SizingPolicy};
 use parking_lot::Mutex;
 use rand::Rng;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -139,7 +140,7 @@ struct CoreState {
     config: Option<TunnelConfig>,
     endpoint: Option<ServerEndpoint>,
     psk: Option<Vec<u8>>,
-    obfuscator: Option<Arc<Obfuscator>>,
+    shaper: Option<Arc<dyn WireShaper>>,
     hop_range: Option<(u16, u16)>,
     hop_interval_s: f64,
     keepalive_s: f64,
@@ -194,7 +195,7 @@ impl Default for CoreState {
             config: None,
             endpoint: None,
             psk: None,
-            obfuscator: None,
+            shaper: None,
             hop_range: None,
             hop_interval_s: 120.0,
             keepalive_s: 25.0,
@@ -242,7 +243,7 @@ impl Default for CoreState {
 
 type DeliverFn = Arc<dyn Fn(Vec<Vec<u8>>) + Send + Sync>;
 
-/// Pure Rust `tsubasa-stealth` VPN Tunnel Engine (Wire v2, 100% compatible with Go `v310.29`).
+/// Pure Rust `tsubasa-stealth` VPN Tunnel Engine (Wire v2, 100% compatible with Go `v310.34`).
 pub struct TsubasaEngine {
     self_weak: Weak<Self>,
     rt: tokio::runtime::Handle,
@@ -256,7 +257,7 @@ pub struct TsubasaEngine {
 }
 
 impl TsubasaEngine {
-    pub const ENGINE_VERSION: &'static str = "3.1.0-rust";
+    pub const ENGINE_VERSION: &'static str = "3.2.0-rust";
 
     #[inline]
     fn note_tx_locked(st: &mut CoreState, now: Instant) {
@@ -346,7 +347,14 @@ impl TsubasaEngine {
         let hop_range = parse_port_range(&cfg.port_hop)?;
         let hop_interval = parse_duration_seconds(&cfg.port_hop_interval, 120.0);
         let keepalive_s = parse_duration_seconds(&cfg.keepalive, 25.0);
-        let obf = if cfg.obfs_enabled {
+        let shaper: Option<Arc<dyn WireShaper>> = if cfg.is_look_quic() {
+            if cfg.effective_look_name().is_empty() {
+                return Err(TsubasaEngineError::InvalidConfig(
+                    "QUIC 浏览器拟态模式需要填写伪装域名 (SNI / look_name)".into(),
+                ));
+            }
+            Some(Arc::new(MimicDataShaper::new(&psk, true)))
+        } else if cfg.obfs_enabled && !cfg.is_look_tls() {
             Some(Arc::new(Obfuscator::new(
                 &psk,
                 ObfsMode::from_wire_name(&cfg.obfs_prefix),
@@ -362,7 +370,7 @@ impl TsubasaEngine {
             st.config = Some(cfg.clone());
             st.endpoint = Some(endpoint.clone());
             st.psk = Some(psk.clone());
-            st.obfuscator = obf.clone();
+            st.shaper = shaper.clone();
             st.hop_range = hop_range;
             st.hop_interval_s = hop_interval;
             st.keepalive_s = keepalive_s;
@@ -393,33 +401,98 @@ impl TsubasaEngine {
         self.timers_disarmed.store(false, Ordering::SeqCst);
 
         let mode = cfg.transport.to_ascii_lowercase();
+        let look_desc = if cfg.look.trim().is_empty() {
+            "none".to_string()
+        } else {
+            format!("{}({})", cfg.look.trim(), cfg.effective_look_name())
+        };
         self.logger.log(format!(
-            "--- connecting {} (transport={} obfs={} hop={} paths={} mtu={} engine=rust wire=v2) ---",
-            cfg.server, mode, cfg.obfs_prefix, cfg.port_hop, cfg.paths, cfg.tun_mtu
+            "--- connecting {} (transport={} look={} obfs={} pq={} hop={} paths={} mtu={} engine=rust wire=v2) ---",
+            cfg.server,
+            mode,
+            look_desc,
+            cfg.obfs_prefix,
+            if cfg.enable_pq { "on" } else { "off" },
+            cfg.port_hop,
+            cfg.paths,
+            cfg.tun_mtu
         ));
 
-        let res = match mode.as_str() {
-            "tcp" => self.establish_stream(&endpoint, &psk, &cfg).await,
-            "udp" => {
-                self.establish_udp(&endpoint, &psk, &cfg, obf, hop_range, hop_interval, 6.0, None)
+        let res = if cfg.look.trim().eq_ignore_ascii_case("tls") {
+            self.establish_stream(&endpoint, &psk, &cfg).await
+        } else {
+            match mode.as_str() {
+                "tcp" => self.establish_stream(&endpoint, &psk, &cfg).await,
+                "udp" => {
+                    self.establish_udp(
+                        &endpoint,
+                        &psk,
+                        &cfg,
+                        shaper,
+                        hop_range,
+                        hop_interval,
+                        6.0,
+                        None,
+                    )
                     .await
-            }
-            _ => match self
-                .establish_udp(&endpoint, &psk, &cfg, obf, hop_range, hop_interval, 6.0, None)
-                .await
-            {
-                Ok(()) => Ok(()),
-                Err(e @ TsubasaEngineError::UnsupportedVersion { .. }) => Err(e),
-                Err(e) => {
-                    if self.is_stopped() {
-                        Err(e)
-                    } else {
-                        self.logger
-                            .log(format!("auto -> UDP failed ({e}), falling back to TCP/TLS"));
-                        self.establish_stream(&endpoint, &psk, &cfg).await
+                }
+                "faketcp" | "faketcp-auto" => {
+                    self.logger.log(
+                        "faketcp: 当前未启用 WinDivert 驱动句柄（需管理员服务与用户自行安装的 WinDivert.dll/WinDivert64.sys），自动回落至 UDP / TCP-TLS",
+                    );
+                    match self
+                        .establish_udp(
+                            &endpoint,
+                            &psk,
+                            &cfg,
+                            shaper,
+                            hop_range,
+                            hop_interval,
+                            6.0,
+                            None,
+                        )
+                        .await
+                    {
+                        Ok(()) => Ok(()),
+                        Err(e @ TsubasaEngineError::UnsupportedVersion { .. }) => Err(e),
+                        Err(e) => {
+                            if self.is_stopped() {
+                                Err(e)
+                            } else {
+                                self.logger.log(format!(
+                                    "faketcp fallback -> UDP failed ({e}), falling back to TCP/TLS"
+                                ));
+                                self.establish_stream(&endpoint, &psk, &cfg).await
+                            }
+                        }
                     }
                 }
-            },
+                _ => match self
+                    .establish_udp(
+                        &endpoint,
+                        &psk,
+                        &cfg,
+                        shaper,
+                        hop_range,
+                        hop_interval,
+                        6.0,
+                        None,
+                    )
+                    .await
+                {
+                    Ok(()) => Ok(()),
+                    Err(e @ TsubasaEngineError::UnsupportedVersion { .. }) => Err(e),
+                    Err(e) => {
+                        if self.is_stopped() {
+                            Err(e)
+                        } else {
+                            self.logger
+                                .log(format!("auto -> UDP failed ({e}), falling back to TCP/TLS"));
+                            self.establish_stream(&endpoint, &psk, &cfg).await
+                        }
+                    }
+                },
+            }
         };
 
         match res {
@@ -826,6 +899,7 @@ impl TsubasaEngine {
                 transport: String::new(),
                 uptime_s: 0,
                 version: Self::ENGINE_VERSION.to_string(),
+                pq_secured: false,
                 mem_headroom_mb: 0.0,
                 stats: TunnelStatsSnapshot::default(),
                 paths: Vec::new(),
@@ -869,6 +943,7 @@ impl TsubasaEngine {
             transport,
             uptime_s,
             version: Self::ENGINE_VERSION.to_string(),
+            pq_secured: link.secured(),
             mem_headroom_mb: 0.0,
             stats: TunnelStatsSnapshot {
                 rtt_ms,
@@ -898,13 +973,37 @@ impl TsubasaEngine {
         !self.state.lock().running
     }
 
+    /// Reports whether the active session has completed ML-KEM-768 post-quantum key upgrade.
+    pub fn pq_secured(&self) -> bool {
+        self.state
+            .lock()
+            .link
+            .as_ref()
+            .is_some_and(|l| l.secured())
+    }
+
+    fn parse_tun_addrs(tun_addr: &str) -> Vec<(IpAddr, u8)> {
+        let mut out = Vec::new();
+        for part in tun_addr.split(',') {
+            let s = part.trim();
+            let Some((ip_s, bits_s)) = s.split_once('/') else {
+                continue;
+            };
+            if let (Ok(ip), Ok(bits)) = (ip_s.trim().parse::<IpAddr>(), bits_s.trim().parse::<u8>())
+            {
+                out.push((ip, bits));
+            }
+        }
+        out
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn establish_udp(
         self: &Arc<Self>,
         endpoint: &ServerEndpoint,
         psk: &[u8],
         cfg: &TunnelConfig,
-        obf: Option<Arc<Obfuscator>>,
+        shaper: Option<Arc<dyn WireShaper>>,
         hop_range: Option<(u16, u16)>,
         hop_interval: f64,
         timeout_s: f64,
@@ -916,21 +1015,22 @@ impl TsubasaEngine {
         let on_batch: Arc<dyn Fn(Vec<Vec<u8>>) + Send + Sync> = Arc::new(move |batch| {
             me_rx.handle_inbound_batch(batch, false);
         });
+        let look_quic = cfg.is_look_quic();
+        let look_name = cfg.effective_look_name().to_string();
 
-        let (session, wire, hs_rtt) = UDPMultiPath::dial_and_handshake(
+        let (session, p0) = UDPMultiPath::dial_path0(
             endpoint,
             psk,
-            cfg.paths,
-            obf.clone(),
+            shaper.clone(),
             hop_range,
-            hop_interval,
+            cfg.enable_pq,
+            look_quic,
+            &look_name,
             timeout_s,
-            eff_cancel,
-            &self.rt,
-            Arc::clone(&self.logger),
-            on_batch,
+            Arc::clone(&eff_cancel),
         )
         .await?;
+        let hs_rtt = p0.hs_rtt;
         let rtt_ms = hs_rtt.as_millis() as u64;
         let seeded_rtt = hs_rtt.clamp(Duration::from_millis(20), Duration::from_millis(300));
 
@@ -954,12 +1054,46 @@ impl TsubasaEngine {
                 link.enable_harq(HARQConfig::default());
             }
         }
-        if obf.is_some() {
-            link.enable_obfs(OBFS_OVERHEAD);
+        if let Some(ref sh) = shaper {
+            link.enable_obfs(sh.overhead());
         }
+
+        // Synchronous path-0 two-step CapPQ upgrade BEFORE opening paths 1..N or spawning readers.
+        if link.pq_pending() {
+            UDPMultiPath::upgrade_link_udp(
+                &p0.sock,
+                &link,
+                shaper.as_deref(),
+                seeded_rtt,
+                &eff_cancel,
+            )
+            .await?;
+        }
+
+        let wire = UDPMultiPath::start_multipath(
+            p0,
+            link.id(),
+            cfg.paths,
+            shaper.clone(),
+            hop_range,
+            hop_interval,
+            look_quic,
+            look_name,
+            psk.to_vec(),
+            eff_cancel,
+            &self.rt,
+            Arc::clone(&self.logger),
+            on_batch,
+        )
+        .await;
+
         link.want_reports(REPORT_EVERY);
         if wire.path_count() > 1 {
             link.open_paths(wire.path_count());
+        }
+        let addrs = Self::parse_tun_addrs(&cfg.tun_addr);
+        if !addrs.is_empty() {
+            link.say_addrs(&addrs);
         }
 
         let rb = if cfg.reorder || wire.path_count() > 1 {
@@ -1045,6 +1179,9 @@ impl TsubasaEngine {
         };
         if let Some(ref old_l) = old_link {
             link.inherit_rate(old_l);
+            if !old_l.pq_pending() {
+                link.say_in_place_of(old_l);
+            }
         }
         if let Some(c) = old_cal {
             c.stop();
@@ -1056,11 +1193,13 @@ impl TsubasaEngine {
         self.retire_old_transport(old_tr);
 
         self.logger.log(format!(
-            "UDP connected session={} rtt={}ms paths={} obfs={} maxWire={} streams={}",
+            "UDP connected session={} rtt={}ms paths={} look={} obfs={} pq={} maxWire={} streams={}",
             link.id(),
             rtt_ms,
             wire.path_count(),
-            cfg.obfs_prefix,
+            if look_quic { "quic" } else { "none" },
+            if look_quic { "mimic-9b" } else { &cfg.obfs_prefix },
+            if link.secured() { "ml-kem-768" } else { "off" },
             saved_max_wire,
             if has_streams { "on" } else { "off" }
         ));
@@ -1153,11 +1292,14 @@ impl TsubasaEngine {
     ) -> Result<(), TsubasaEngineError> {
         let me_rx = Arc::clone(self);
         let me_disc = Arc::clone(self);
-        let (session, stream, hs_rtt) = TCPTLSStream::dial_and_handshake(
+        let (link, stream, hs_rtt) = TCPTLSStream::dial_and_handshake(
             endpoint,
             psk,
             &cfg.tcp_sni,
             cfg.tcp_insecure,
+            cfg.enable_pq,
+            &cfg.look,
+            cfg.effective_look_name(),
             &self.rt,
             Arc::new(move |msg| me_rx.handle_inbound_batch(vec![msg], true)),
             Arc::new(move |reason| {
@@ -1166,20 +1308,14 @@ impl TsubasaEngine {
         )
         .await?;
 
-        let link = Arc::new(
-            TsubasaLink::new(
-                session,
-                DropWindow::default(),
-                SizingParams::MAX_UDP_PAYLOAD,
-                SizingPolicy::Auto,
-            )
-            .map_err(|e| TsubasaEngineError::InvalidConfig(e.to_string()))?,
-        );
         link.set_handshake_rtt(hs_rtt.clamp(Duration::from_millis(20), Duration::from_millis(300)));
-        link.set_lossless(TCPTLSStream::STREAM_BEAT);
         link.want_reports(REPORT_EVERY);
+        let addrs = Self::parse_tun_addrs(&cfg.tun_addr);
+        if !addrs.is_empty() {
+            link.say_addrs(&addrs);
+        }
 
-        let (old_tr, old_cal, old_sc, old_br) = {
+        let (old_tr, old_link, old_cal, old_sc, old_br) = {
             let mut st = self.state.lock();
             if let (ActiveTransport::Stream(_), Some(ref prev_l)) = (&st.transport, &st.link) {
                 let (late, answers) = prev_l.lateness();
@@ -1188,13 +1324,14 @@ impl TsubasaEngine {
             }
             link.seed_lateness(st.stream_late, st.stream_answers);
             let now = Instant::now();
-            let old_t = std::mem::replace(&mut st.transport, ActiveTransport::Stream(Arc::clone(&stream)));
+            let old_t =
+                std::mem::replace(&mut st.transport, ActiveTransport::Stream(Arc::clone(&stream)));
             let prev_c = st.calibrator.take();
             let prev_sc = st.stream_conn.take();
             st.stream_token = 0;
             let prev_br = st.tcp_bridge.take();
             st.stream_server.clear();
-            st.link = Some(Arc::clone(&link));
+            let prev_l = st.link.replace(Arc::clone(&link));
             st.last_hs = now;
             st.last_rx = now;
             st.last_progress_rx = now;
@@ -1202,8 +1339,13 @@ impl TsubasaEngine {
             st.all_dead_since = None;
             st.consecutive_dead_udps = 0;
             st.stream_began = Some(now);
-            (old_t, prev_c, prev_sc, prev_br)
+            (old_t, prev_l, prev_c, prev_sc, prev_br)
         };
+        if let Some(ref old_l) = old_link {
+            if !old_l.pq_pending() {
+                link.say_in_place_of(old_l);
+            }
+        }
         if let Some(br) = old_br {
             br.stop();
         }
@@ -1224,14 +1366,20 @@ impl TsubasaEngine {
                 me_disc2.on_stream_disconnected(reason);
             }),
         );
-        // Push initial FIELD_EVERY declaration asynchronously via pulse.
+        // Push initial FIELD_EVERY / FIELD_ADDRS4 / FIELD_PLACE declarations asynchronously.
         stream.notify_say();
 
         self.logger.log(format!(
-            "TCP/TLS connected session={} rtt={}ms sni={}",
+            "TCP/TLS connected session={} rtt={}ms look={} pq={} sni={}",
             link.id(),
             hs_rtt.as_millis(),
-            if cfg.tcp_sni.is_empty() { "none" } else { &cfg.tcp_sni }
+            if cfg.is_look_tls() { "tls" } else { "none" },
+            if link.secured() { "ml-kem-768" } else { "off" },
+            if cfg.effective_look_name().is_empty() {
+                "none"
+            } else {
+                cfg.effective_look_name()
+            }
         ));
         Ok(())
     }
@@ -1367,10 +1515,17 @@ impl TsubasaEngine {
                             cal.on_probe(gen, size);
                         }
                     }
+                    LinkEvent::Reply { datagrams } => {
+                        saw_progress = true;
+                        for w in datagrams {
+                            Self::send_wire(&w, &transport);
+                        }
+                    }
                     LinkEvent::Carry { .. }
                     | LinkEvent::Ports { .. }
                     | LinkEvent::Hops { .. }
-                    | LinkEvent::Place { .. } => {
+                    | LinkEvent::Place { .. }
+                    | LinkEvent::Addrs { .. } => {
                         saw_progress = true;
                     }
                 }
@@ -1914,13 +2069,13 @@ impl TsubasaEngine {
                 cfg,
                 ep,
                 psk,
-                st.obfuscator.clone(),
+                st.shaper.clone(),
                 st.hop_range,
                 st.hop_interval_s,
                 st.path_generation,
             )
         };
-        let (cfg, ep, psk, obf, hop_range, hop_interval, initial_gen) = snap;
+        let (cfg, ep, psk, shaper, hop_range, hop_interval, initial_gen) = snap;
         let me = Arc::clone(self);
 
         self.rt.spawn(async move {
@@ -1964,47 +2119,82 @@ impl TsubasaEngine {
                     !st.running || st.path_generation != attempt_gen
                 });
 
-                let res = match mode.as_str() {
-                    "tcp" => me.establish_stream(&ep, &psk, &cfg).await,
-                    "udp" => {
-                        me.establish_udp(&ep, &psk, &cfg, obf.clone(), hop_range, hop_interval, 3.5, Some(cancel_fn))
+                let res = if cfg.look.trim().eq_ignore_ascii_case("tls") {
+                    me.establish_stream(&ep, &psk, &cfg).await
+                } else {
+                    match mode.as_str() {
+                        "tcp" => me.establish_stream(&ep, &psk, &cfg).await,
+                        "udp" => {
+                            me.establish_udp(
+                                &ep,
+                                &psk,
+                                &cfg,
+                                shaper.clone(),
+                                hop_range,
+                                hop_interval,
+                                3.5,
+                                Some(cancel_fn),
+                            )
                             .await
-                    }
-                    _ => {
-                        if try_stream_first {
-                            match me.establish_stream(&ep, &psk, &cfg).await {
-                                Ok(()) => Ok(()),
-                                Err(e @ TsubasaEngineError::UnsupportedVersion { .. }) => Err(e),
-                                Err(e) => {
-                                    if me.is_stopped() {
-                                        return;
-                                    }
-                                    me.logger.log(format!("reconnect: TCP/TLS failed ({e}), retrying UDP"));
-                                    try_stream_first = false;
-                                    me.establish_udp(&ep, &psk, &cfg, obf.clone(), hop_range, hop_interval, 3.5, Some(cancel_fn))
+                        }
+                        _ => {
+                            if try_stream_first {
+                                match me.establish_stream(&ep, &psk, &cfg).await {
+                                    Ok(()) => Ok(()),
+                                    Err(e @ TsubasaEngineError::UnsupportedVersion { .. }) => Err(e),
+                                    Err(e) => {
+                                        if me.is_stopped() {
+                                            return;
+                                        }
+                                        me.logger.log(format!(
+                                            "reconnect: TCP/TLS failed ({e}), retrying UDP"
+                                        ));
+                                        try_stream_first = false;
+                                        me.establish_udp(
+                                            &ep,
+                                            &psk,
+                                            &cfg,
+                                            shaper.clone(),
+                                            hop_range,
+                                            hop_interval,
+                                            3.5,
+                                            Some(cancel_fn),
+                                        )
                                         .await
+                                    }
                                 }
-                            }
-                        } else {
-                            match me
-                                .establish_udp(&ep, &psk, &cfg, obf.clone(), hop_range, hop_interval, 3.5, Some(cancel_fn))
-                                .await
-                            {
-                                Ok(()) => Ok(()),
-                                Err(e @ TsubasaEngineError::UnsupportedVersion { .. }) => Err(e),
-                                Err(e) => {
-                                    if me.is_stopped() {
-                                        return;
-                                    }
-                                    if me.state.lock().path_generation != attempt_gen {
-                                        continue;
-                                    }
-                                    udp_fails += 1;
-                                    if udp_fails < 2 {
-                                        Err(e)
-                                    } else {
-                                        me.logger.log(format!("reconnect: UDP failed twice ({e}), trying TCP/TLS"));
-                                        me.establish_stream(&ep, &psk, &cfg).await
+                            } else {
+                                match me
+                                    .establish_udp(
+                                        &ep,
+                                        &psk,
+                                        &cfg,
+                                        shaper.clone(),
+                                        hop_range,
+                                        hop_interval,
+                                        3.5,
+                                        Some(cancel_fn),
+                                    )
+                                    .await
+                                {
+                                    Ok(()) => Ok(()),
+                                    Err(e @ TsubasaEngineError::UnsupportedVersion { .. }) => Err(e),
+                                    Err(e) => {
+                                        if me.is_stopped() {
+                                            return;
+                                        }
+                                        if me.state.lock().path_generation != attempt_gen {
+                                            continue;
+                                        }
+                                        udp_fails += 1;
+                                        if udp_fails < 2 {
+                                            Err(e)
+                                        } else {
+                                            me.logger.log(format!(
+                                                "reconnect: UDP failed twice ({e}), trying TCP/TLS"
+                                            ));
+                                            me.establish_stream(&ep, &psk, &cfg).await
+                                        }
                                     }
                                 }
                             }

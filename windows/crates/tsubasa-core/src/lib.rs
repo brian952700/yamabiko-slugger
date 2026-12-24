@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
 pub mod crypto;
+pub mod faketcp;
 pub mod fec;
 pub mod link;
+pub mod mimic;
 pub mod node;
 pub mod obfs;
 pub mod routing;
@@ -11,9 +13,16 @@ pub mod transport;
 pub mod wire;
 
 pub use crypto::{
-    derive_psk, derive_psk_hex, sha256_hex, ReplayVerdict, ReplayWindow, TsubasaCryptoError,
-    TsubasaInitiator, TsubasaPacketHeader, TsubasaResponder, TsubasaSession, CAP_CARRY,
-    CAP_DATAGRAM, CAP_HOPS, CAP_PQ, CAP_STREAM, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, PSK_SIZE,
+    derive_psk, derive_psk_hex, sha256_hex, DecapsulationKey768, EncapsulationKey768, HybridInit,
+    HybridInitiator, HybridReply, MlkemError, PathJoin, ReplayVerdict, ReplayWindow,
+    TsubasaCryptoError, TsubasaInitiator, TsubasaPacketHeader, TsubasaResponder, TsubasaSession,
+    CAP_CARRY, CAP_DATAGRAM, CAP_HOPS, CAP_PQ, CAP_STREAM, CIPHERTEXT_SIZE_768,
+    ENCAPSULATION_KEY_SIZE_768, HYBRID_INIT_MIN, HYBRID_KEM_CIPHER_SIZE, HYBRID_KEM_KEY_SIZE,
+    HYBRID_REPLY_MIN, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, PSK_SIZE,
+};
+pub use faketcp::{
+    AutoAct, AutoIn, AutoPhase, AutoTick, AutoWire, FakeTcpEndpoint, FakeTcpError, FakeTcpSegment,
+    LinuxLook, RecordShaper, SegClient, SynGate,
 };
 pub use fec::{
     fec_rebuild, gf_add_mul_scalar, gf_coeffs_for, gf_gen_coeffs, gf_gen_coeffs_mixed,
@@ -21,8 +30,12 @@ pub use fec::{
     FECShortfall, RecoveredSymbol, RepairMeta,
 };
 pub use link::{
-    HARQConfig, LinkEvent, PathStat, ReorderBuffer, SizeWindowCalibrator, TsubasaLink,
-    REPORT_EVERY,
+    pq_wait, HARQConfig, LinkEvent, PathStat, ReorderBuffer, SizeWindowCalibrator, TsubasaLink,
+    PQ_TIMEOUT, REPORT_EVERY,
+};
+pub use mimic::{
+    MimicClientHandshake, MimicDataShaper, MimicError, MimicServer, MimicShape, MimicTlsStream,
+    WireShaper, DATA_OVERHEAD_CLIENT, DATA_OVERHEAD_SERVER, DEFAULT_SHAPE,
 };
 pub use node::{
     AppConfig, AppearancePreference, NodeConfig, RoutingPolicy, Scorecard, ScorecardEvaluator,
@@ -41,6 +54,7 @@ pub use transport::{
     TunnelStatsSnapshot,
 };
 pub use wire::{
-    AckPayload, DropWindow, FrameCodec, FrameError, FrameType, HopStatus, NackEntry, ParsedFrame,
-    ProbeSpec, SizingChunk, SizingError, SizingParams, SizingPolicy, FLAG_FIELDS, FLAG_WANT,
+    AckPayload, DropWindow, FrameCodec, FrameError, FrameType, HopStatus, KemKind, NackEntry,
+    ParsedFrame, ProbeSpec, SizingChunk, SizingError, SizingParams, SizingPolicy, FLAG_FIELDS,
+    FLAG_WANT, KEM_CIPHER_REPAIR, KEM_CIPHER_SOURCE, KEM_HAVE, KEM_KEY_REPAIR, KEM_KEY_SOURCE,
 };

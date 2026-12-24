@@ -54,6 +54,14 @@ pub struct TunnelConfig {
     pub max_wire: usize,
     #[serde(default = "default_routing_policy")]
     pub routing_policy: String,
+    #[serde(default)]
+    pub look: String,
+    #[serde(default)]
+    pub look_name: String,
+    #[serde(default = "default_true")]
+    pub enable_pq: bool,
+    #[serde(default)]
+    pub fake_tcp_port: u16,
 }
 
 fn default_tun_addr() -> String { "10.9.0.42/24".into() }
@@ -99,6 +107,10 @@ impl fmt::Debug for TunnelConfig {
             .field("dns", &self.dns)
             .field("max_wire", &self.max_wire)
             .field("routing_policy", &self.routing_policy)
+            .field("look", &self.look)
+            .field("look_name", &self.look_name)
+            .field("enable_pq", &self.enable_pq)
+            .field("fake_tcp_port", &self.fake_tcp_port)
             .finish()
     }
 }
@@ -106,6 +118,23 @@ impl fmt::Debug for TunnelConfig {
 impl TunnelConfig {
     pub fn is_rule_mode(&self) -> bool {
         self.routing_policy.to_ascii_lowercase() != "global"
+    }
+
+    pub fn is_look_quic(&self) -> bool {
+        self.look.trim().eq_ignore_ascii_case("quic")
+    }
+
+    pub fn is_look_tls(&self) -> bool {
+        !self.look.trim().is_empty()
+    }
+
+    pub fn effective_look_name(&self) -> &str {
+        let ln = self.look_name.trim();
+        if !ln.is_empty() {
+            ln
+        } else {
+            self.tcp_sni.trim()
+        }
     }
 
     pub fn normalized(&self) -> Self {
@@ -273,6 +302,8 @@ pub struct TelemetrySnapshot {
     pub transport: String,
     pub uptime_s: u64,
     pub version: String,
+    #[serde(default)]
+    pub pq_secured: bool,
     pub mem_headroom_mb: f64,
     pub stats: TunnelStatsSnapshot,
     pub paths: Vec<PathStat>,

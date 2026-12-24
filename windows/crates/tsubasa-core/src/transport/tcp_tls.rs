@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
-use crate::crypto::{TsubasaCryptoError, TsubasaInitiator, TsubasaSession};
-use crate::link::{jittered_duration, TsubasaLink};
+use crate::crypto::{TsubasaCryptoError, TsubasaInitiator, TsubasaSession, CAP_PQ};
+use crate::link::{jittered_duration, LinkEvent, TsubasaLink};
+use crate::mimic::{MimicError, MimicTlsStream};
 use crate::transport::{ServerEndpoint, TsubasaEngineError};
+use crate::wire::{DropWindow, SizingParams, SizingPolicy};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
@@ -62,8 +64,9 @@ impl ServerCertVerifier for InsecureVerifier {
     }
 }
 
-/// Length-delimited TCP / TLS stream transport matching `tsubasa/streamconn` (`[u16_be len][msg]`)
-/// and Wire v2 `relay/stream.go` (`streamPulse`: async `EventAnswer -> tell`, `SetLossless(5s)`).
+/// Length-delimited TCP / TLS stream transport matching `tsubasa/streamconn` (`[u16_be len][msg]`),
+/// lossless `CapPQ` two-step upgrade (`14+13` + confirm), Chrome 158 `-look tls` raw TCP mimicry
+/// (`MimicTlsStream`), and Wire v2 `relay/stream.go` `streamPulse`.
 pub struct TCPTLSStream {
     tx: mpsc::Sender<Vec<u8>>,
     ka_tx: mpsc::UnboundedSender<Vec<u8>>,
@@ -87,10 +90,35 @@ impl TCPTLSStream {
         psk: &[u8],
         sni: &str,
         insecure: bool,
+        enable_pq: bool,
+        look: &str,
+        look_name: &str,
         rt: &tokio::runtime::Handle,
         on_message: Arc<dyn Fn(Vec<u8>) + Send + Sync>,
         on_disconnect: Arc<dyn Fn(String) + Send + Sync>,
-    ) -> Result<(TsubasaSession, Arc<Self>, Duration), TsubasaEngineError> {
+    ) -> Result<(Arc<TsubasaLink>, Arc<Self>, Duration), TsubasaEngineError> {
+        if !look.trim().is_empty() {
+            let eff_name = if !look_name.trim().is_empty() {
+                look_name.trim()
+            } else {
+                sni.trim()
+            };
+            if eff_name.is_empty() {
+                return Err(TsubasaEngineError::InvalidConfig(
+                    "TLS 拟态模式需要配置伪装域名 (sni / look_name)".into(),
+                ));
+            }
+            return Self::dial_look_tls(
+                endpoint,
+                psk,
+                eff_name,
+                rt,
+                on_message,
+                on_disconnect,
+            )
+            .await;
+        }
+
         let trimmed_sni = sni.trim();
         if !trimmed_sni.is_empty() {
             return Self::dial_once(
@@ -99,6 +127,7 @@ impl TCPTLSStream {
                 true,
                 trimmed_sni,
                 insecure,
+                enable_pq,
                 rt,
                 on_message,
                 on_disconnect,
@@ -113,6 +142,7 @@ impl TCPTLSStream {
             true,
             endpoint.host.as_str(),
             true,
+            enable_pq,
             rt,
             Arc::clone(&on_message),
             Arc::clone(&on_disconnect),
@@ -123,10 +153,66 @@ impl TCPTLSStream {
             Err(TsubasaEngineError::HandshakeTimeout) => Err(TsubasaEngineError::HandshakeTimeout),
             Err(e @ TsubasaEngineError::UnsupportedVersion { .. }) => Err(e),
             Err(_) => {
-                Self::dial_once(endpoint, psk, false, "", false, rt, on_message, on_disconnect)
-                    .await
+                Self::dial_once(
+                    endpoint,
+                    psk,
+                    false,
+                    "",
+                    false,
+                    enable_pq,
+                    rt,
+                    on_message,
+                    on_disconnect,
+                )
+                .await
             }
         }
+    }
+
+    async fn dial_look_tls(
+        endpoint: &ServerEndpoint,
+        psk: &[u8],
+        look_name: &str,
+        rt: &tokio::runtime::Handle,
+        on_message: Arc<dyn Fn(Vec<u8>) + Send + Sync>,
+        on_disconnect: Arc<dyn Fn(String) + Send + Sync>,
+    ) -> Result<(Arc<TsubasaLink>, Arc<Self>, Duration), TsubasaEngineError> {
+        let tcp = tokio::time::timeout(
+            Self::HS_TIMEOUT,
+            TcpStream::connect((endpoint.host.as_str(), endpoint.port)),
+        )
+        .await
+        .map_err(|_| TsubasaEngineError::HandshakeTimeout)?
+        .map_err(|e| TsubasaEngineError::HandshakeFailed(format!("TCP connect: {e}")))?;
+        let _ = tcp.set_nodelay(true);
+
+        let hs_start = Instant::now();
+        let (mimic_io, session) = tokio::time::timeout(
+            Self::HS_TIMEOUT,
+            MimicTlsStream::client_handshake(tcp, psk, look_name, 0),
+        )
+        .await
+        .map_err(|_| TsubasaEngineError::HandshakeTimeout)?
+        .map_err(|e| match e {
+            MimicError::Crypto(TsubasaCryptoError::UnsupportedVersion { peer_min, peer_max }) => {
+                TsubasaEngineError::UnsupportedVersion { peer_min, peer_max }
+            }
+            other => TsubasaEngineError::HandshakeFailed(other.to_string()),
+        })?;
+        let hs_rtt = hs_start.elapsed();
+
+        let link = Arc::new(
+            TsubasaLink::new(
+                session,
+                DropWindow::default(),
+                SizingParams::MAX_UDP_PAYLOAD,
+                SizingPolicy::Auto,
+            )
+            .map_err(|e| TsubasaEngineError::InvalidConfig(e.to_string()))?,
+        );
+        link.set_lossless(Self::STREAM_BEAT);
+        let stream = Self::spawn_io(mimic_io, rt, on_message, on_disconnect);
+        Ok((link, stream, hs_rtt))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -136,10 +222,11 @@ impl TCPTLSStream {
         use_tls: bool,
         sni: &str,
         insecure: bool,
+        enable_pq: bool,
         rt: &tokio::runtime::Handle,
         on_message: Arc<dyn Fn(Vec<u8>) + Send + Sync>,
         on_disconnect: Arc<dyn Fn(String) + Send + Sync>,
-    ) -> Result<(TsubasaSession, Arc<Self>, Duration), TsubasaEngineError> {
+    ) -> Result<(Arc<TsubasaLink>, Arc<Self>, Duration), TsubasaEngineError> {
         let tcp = tokio::time::timeout(
             Self::HS_TIMEOUT,
             TcpStream::connect((endpoint.host.as_str(), endpoint.port)),
@@ -176,23 +263,25 @@ impl TCPTLSStream {
                 .await
                 .map_err(|_| TsubasaEngineError::HandshakeTimeout)?
                 .map_err(|e| TsubasaEngineError::HandshakeFailed(format!("TLS handshake: {e}")))?;
-            Self::finish_over_io(tls_stream, psk, rt, on_message, on_disconnect).await
+            Self::finish_over_io(tls_stream, psk, enable_pq, rt, on_message, on_disconnect).await
         } else {
-            Self::finish_over_io(tcp, psk, rt, on_message, on_disconnect).await
+            Self::finish_over_io(tcp, psk, enable_pq, rt, on_message, on_disconnect).await
         }
     }
 
     async fn finish_over_io<S>(
         mut io: S,
         psk: &[u8],
+        enable_pq: bool,
         rt: &tokio::runtime::Handle,
         on_message: Arc<dyn Fn(Vec<u8>) + Send + Sync>,
         on_disconnect: Arc<dyn Fn(String) + Send + Sync>,
-    ) -> Result<(TsubasaSession, Arc<Self>, Duration), TsubasaEngineError>
+    ) -> Result<(Arc<TsubasaLink>, Arc<Self>, Duration), TsubasaEngineError>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let initiator = TsubasaInitiator::new(psk, 0)
+        let caps = if enable_pq { CAP_PQ } else { 0 };
+        let initiator = TsubasaInitiator::new(psk, caps)
             .map_err(|e| TsubasaEngineError::HandshakeFailed(e.to_string()))?;
         let hello = initiator
             .make_hello()
@@ -210,13 +299,102 @@ impl TCPTLSStream {
             .map_err(|e| TsubasaEngineError::HandshakeFailed(format!("stream read: {e}")))?;
         let hs_rtt = hs_start.elapsed();
 
-        let session = initiator.finish(&resp).map_err(|e| match e {
+        let session: TsubasaSession = initiator.finish(&resp).map_err(|e| match e {
             TsubasaCryptoError::UnsupportedVersion { peer_min, peer_max } => {
                 TsubasaEngineError::UnsupportedVersion { peer_min, peer_max }
             }
             other => TsubasaEngineError::HandshakeFailed(other.to_string()),
         })?;
 
+        let link = Arc::new(
+            TsubasaLink::new(
+                session,
+                DropWindow::default(),
+                SizingParams::MAX_UDP_PAYLOAD,
+                SizingPolicy::Auto,
+            )
+            .map_err(|e| TsubasaEngineError::InvalidConfig(e.to_string()))?,
+        );
+        // Set lossless BEFORE pq_initiate so flight() sends exactly 14 sources -> 13 sources + 1 confirm.
+        link.set_lossless(Self::STREAM_BEAT);
+        if link.pq_pending() {
+            Self::upgrade_link_stream(&mut io, &link).await?;
+        }
+
+        let stream = Self::spawn_io(io, rt, on_message, on_disconnect);
+        Ok((link, stream, hs_rtt))
+    }
+
+    async fn upgrade_link_stream<S>(
+        io: &mut S,
+        link: &TsubasaLink,
+    ) -> Result<(), TsubasaEngineError>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        let first = link
+            .pq_initiate()
+            .map_err(TsubasaEngineError::HandshakeFailed)?;
+        if !link.pq_pending() {
+            return Ok(());
+        }
+        let deadline = Instant::now() + Self::HS_TIMEOUT;
+        for w in first {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(TsubasaEngineError::HandshakeTimeout);
+            }
+            tokio::time::timeout(rem, Self::write_framed(io, &w))
+                .await
+                .map_err(|_| TsubasaEngineError::HandshakeTimeout)?
+                .map_err(|e| TsubasaEngineError::HandshakeFailed(format!("PQ write: {e}")))?;
+        }
+
+        while link.pq_pending() {
+            if let Some(err) = link.pq_err() {
+                return Err(TsubasaEngineError::HandshakeFailed(format!(
+                    "post-quantum exchange: {err}"
+                )));
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(TsubasaEngineError::HandshakeTimeout);
+            }
+            let msg = tokio::time::timeout(rem, Self::read_framed(io))
+                .await
+                .map_err(|_| TsubasaEngineError::HandshakeTimeout)?
+                .map_err(|e| TsubasaEngineError::HandshakeFailed(format!("PQ read: {e}")))?;
+            if let Ok(evs) = link.decode(&msg) {
+                for ev in evs {
+                    if let LinkEvent::Reply { datagrams } = ev {
+                        for w in datagrams {
+                            let rem2 = deadline.saturating_duration_since(Instant::now());
+                            if rem2.is_zero() {
+                                return Err(TsubasaEngineError::HandshakeTimeout);
+                            }
+                            tokio::time::timeout(rem2, Self::write_framed(io, &w))
+                                .await
+                                .map_err(|_| TsubasaEngineError::HandshakeTimeout)?
+                                .map_err(|e| {
+                                    TsubasaEngineError::HandshakeFailed(format!("PQ reply: {e}"))
+                                })?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn spawn_io<S>(
+        io: S,
+        rt: &tokio::runtime::Handle,
+        on_message: Arc<dyn Fn(Vec<u8>) + Send + Sync>,
+        on_disconnect: Arc<dyn Fn(String) + Send + Sync>,
+    ) -> Arc<Self>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
         let (mut rd, mut wr) = tokio::io::split(io);
         let (tx, mut rx) = mpsc::channel::<Vec<u8>>(Self::DATA_QUEUE_CAP);
         let (ka_tx, mut ka_rx) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -289,7 +467,9 @@ impl TCPTLSStream {
                         match res {
                             Ok(m) => {
                                 if closed_r.load(Ordering::Acquire) { break; }
-                                on_message(m);
+                                if !m.is_empty() {
+                                    on_message(m);
+                                }
                             }
                             Err(e) => {
                                 if !closed_r.swap(true, Ordering::AcqRel) {
@@ -304,17 +484,13 @@ impl TCPTLSStream {
             }
         });
 
-        Ok((
-            session,
-            Arc::new(Self {
-                tx,
-                ka_tx,
-                closed,
-                say,
-                stop_notify,
-            }),
-            hs_rtt,
-        ))
+        Arc::new(Self {
+            tx,
+            ka_tx,
+            closed,
+            say,
+            stop_notify,
+        })
     }
 
     async fn write_framed<W: AsyncWrite + Unpin>(w: &mut W, msg: &[u8]) -> std::io::Result<()> {
@@ -327,25 +503,22 @@ impl TCPTLSStream {
     }
 
     async fn read_framed<R: AsyncRead + Unpin>(r: &mut R) -> std::io::Result<Vec<u8>> {
-        let mut hdr = [0u8; 2];
-        r.read_exact(&mut hdr).await?;
-        let n = u16::from_be_bytes(hdr) as usize;
-        if n == 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "zero-length frame",
-            ));
+        loop {
+            let mut hdr = [0u8; 2];
+            r.read_exact(&mut hdr).await?;
+            let n = u16::from_be_bytes(hdr) as usize;
+            if n == 0 {
+                // `relay/stream.go:streamJunk` may emit 0-byte filler messages after a TLS look
+                // handshake; skip cleanly instead of terminating the connection.
+                continue;
+            }
+            let mut buf = vec![0u8; n];
+            r.read_exact(&mut buf).await?;
+            return Ok(buf);
         }
-        let mut buf = vec![0u8; n];
-        r.read_exact(&mut buf).await?;
-        Ok(buf)
     }
 
-    /// Async Wire v2 `streamPulse` (`relay/stream.go:93-171`):
-    /// - Immediately answers `EventAnswer` via `say` notify -> `link.tell()` on the async priority queue
-    ///   (NEVER writes synchronously from the TCP reader task, preventing bidirectional buffer deadlock).
-    /// - Emits `link.ask()` after jittered `STREAM_BEAT` (5s) of no TX when `!link.is_asking()`.
-    /// - Terminates the stream as soon as `link.silent()` becomes true.
+    /// Async Wire v2 `streamPulse` (`relay/stream.go:93-171`).
     pub fn start_pulse(
         self: &Arc<Self>,
         rt: &tokio::runtime::Handle,
@@ -401,7 +574,6 @@ impl TCPTLSStream {
         });
     }
 
-    /// Wakes `start_pulse` asynchronously when the reader decodes `LinkEvent::Answer` or needs to flush `tell()`.
     pub fn notify_say(&self) {
         if !self.closed.load(Ordering::Acquire) {
             self.say.notify_one();
@@ -412,8 +584,6 @@ impl TCPTLSStream {
         if self.closed.load(Ordering::Acquire) || msg.is_empty() || msg.len() > 0xFFFF {
             return;
         }
-        // Drop-tail when outbound channel is full so slow links shed inner packets
-        // instead of building unbounded memory or starving priority keepalives.
         let _ = self.tx.try_send(msg);
     }
 

@@ -1,5 +1,14 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
+pub mod keccak;
+pub mod mlkem768;
+
+pub use mlkem768::{
+    DecapsulationKey768, EncapsulationKey768, MlkemError, CIPHERTEXT_SIZE_768,
+    ENCAPSULATION_KEY_SIZE_768, SEED_SIZE as MLKEM_SEED_SIZE, SHARED_KEY_SIZE as MLKEM_SHARED_SIZE,
+};
+
+use crate::crypto::keccak::volatile_zeroize;
 use aes_gcm::{
     aead::{Aead, KeyInit, Payload},
     Aes256Gcm, Nonce,
@@ -9,6 +18,7 @@ use hkdf::Hkdf;
 use parking_lot::Mutex;
 use rand::{Rng, RngCore};
 use sha2::{Digest, Sha256};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use x25519_dalek::{PublicKey, StaticSecret};
@@ -43,6 +53,13 @@ const NUMBER_MASK: u64 = (1 << 56) - 1;
 const FIELD_END: u8 = 0;
 const FIELD_VERSIONS: u8 = 1;
 const FIELD_CAPS: u8 = 2;
+const FIELD_PATH: u8 = 3;
+
+pub const HYBRID_KEM_KEY_SIZE: usize = ENCAPSULATION_KEY_SIZE_768;
+pub const HYBRID_KEM_CIPHER_SIZE: usize = CIPHERTEXT_SIZE_768;
+pub const HYBRID_INIT_MIN: usize = 8 + 16 + TAG_SIZE; // 40
+pub const HYBRID_REPLY_MIN: usize = 8 + 4 + 16 + TAG_SIZE; // 44
+const HYBRID_LABEL: &[u8] = b"tsubasa-hybrid-v1|";
 
 const PSK_SALT: &[u8] = b"tsubasa-psk-v1\0\0";
 
@@ -68,6 +85,8 @@ pub enum TsubasaCryptoError {
     UnsupportedVersion { peer_min: u8, peer_max: u8 },
     #[error("crypto: invalid X25519 public key")]
     InvalidPublicKey,
+    #[error("crypto: the session takes no upgrade")]
+    NoUpgrade,
 }
 
 /// Matches Go `tsubasa/crypto.DerivePSK(password)` bit-for-bit:
@@ -261,9 +280,25 @@ impl ReplayWindow {
     }
 }
 
+struct PhaseKeys {
+    send: Aes256Gcm,
+    recv: Aes256Gcm,
+}
+
 struct SessionState {
-    send_num: [u64; MAX_PATHS],
-    windows: [Option<ReplayWindow>; MAX_PATHS],
+    phase: [Option<Arc<PhaseKeys>>; 2],
+    send_num: [[u64; MAX_PATHS]; 2],
+    windows: [[Option<Box<ReplayWindow>>; MAX_PATHS]; 2],
+    chain: Option<[u8; 32]>,
+    upgraded: bool,
+}
+
+impl Drop for SessionState {
+    fn drop(&mut self) {
+        if let Some(ref mut c) = self.chain {
+            volatile_zeroize(c);
+        }
+    }
 }
 
 pub struct TsubasaSession {
@@ -272,9 +307,35 @@ pub struct TsubasaSession {
     pub version: u8,
     pub caps: u64,
     pub peer_caps: u64,
-    send_cipher: Aes256Gcm,
-    recv_cipher: Aes256Gcm,
     state: Mutex<SessionState>,
+}
+
+fn directional_keys(hk: &Hkdf<Sha256>, context: &[u8], initiator: bool) -> Arc<PhaseKeys> {
+    let mut c2s_info = Vec::with_capacity(16 + context.len());
+    c2s_info.extend_from_slice(b"tsubasa key c2s ");
+    c2s_info.extend_from_slice(context);
+
+    let mut s2c_info = Vec::with_capacity(16 + context.len());
+    s2c_info.extend_from_slice(b"tsubasa key s2c ");
+    s2c_info.extend_from_slice(context);
+
+    let mut k_c2s = [0u8; 32];
+    let mut k_s2c = [0u8; 32];
+    hk.expand(&c2s_info, &mut k_c2s).expect("c2s key expand");
+    hk.expand(&s2c_info, &mut k_s2c).expect("s2c key expand");
+
+    let (sk, rk) = if initiator {
+        (k_c2s, k_s2c)
+    } else {
+        (k_s2c, k_c2s)
+    };
+    let keys = Arc::new(PhaseKeys {
+        send: Aes256Gcm::new_from_slice(&sk).expect("AES-256-GCM send key"),
+        recv: Aes256Gcm::new_from_slice(&rk).expect("AES-256-GCM recv key"),
+    });
+    volatile_zeroize(&mut k_c2s);
+    volatile_zeroize(&mut k_s2c);
+    keys
 }
 
 impl TsubasaSession {
@@ -297,23 +358,21 @@ impl TsubasaSession {
         transcript.extend_from_slice(eph_s);
         transcript.push(version);
 
-        let mut c2s_info = Vec::with_capacity(19 + transcript.len());
-        c2s_info.extend_from_slice(b"tsubasa key c2s v0|");
-        c2s_info.extend_from_slice(&transcript);
+        let mut ctx = Vec::with_capacity(3 + transcript.len());
+        ctx.extend_from_slice(b"v0|");
+        ctx.extend_from_slice(&transcript);
+        let p0 = directional_keys(&hk, &ctx, initiator);
 
-        let mut s2c_info = Vec::with_capacity(19 + transcript.len());
-        s2c_info.extend_from_slice(b"tsubasa key s2c v0|");
-        s2c_info.extend_from_slice(&transcript);
-
-        let mut k_c2s = [0u8; 32];
-        let mut k_s2c = [0u8; 32];
-        hk.expand(&c2s_info, &mut k_c2s).expect("c2s key expand");
-        hk.expand(&s2c_info, &mut k_s2c).expect("s2c key expand");
-
-        let (sk, rk) = if initiator {
-            (k_c2s, k_s2c)
+        let chain = if (caps & CAP_PQ) != 0 {
+            let mut info = Vec::with_capacity(17 + transcript.len() + 8);
+            info.extend_from_slice(b"tsubasa chain v1|");
+            info.extend_from_slice(&transcript);
+            info.extend_from_slice(&caps.to_le_bytes());
+            let mut ch = [0u8; 32];
+            hk.expand(&info, &mut ch).expect("chain key expand");
+            Some(ch)
         } else {
-            (k_s2c, k_c2s)
+            None
         };
 
         Self {
@@ -322,11 +381,15 @@ impl TsubasaSession {
             version,
             caps,
             peer_caps,
-            send_cipher: Aes256Gcm::new_from_slice(&sk).expect("AES-256-GCM send key"),
-            recv_cipher: Aes256Gcm::new_from_slice(&rk).expect("AES-256-GCM recv key"),
             state: Mutex::new(SessionState {
-                send_num: [0u64; MAX_PATHS],
-                windows: std::array::from_fn(|_| None),
+                phase: [Some(p0), None],
+                send_num: [[0u64; MAX_PATHS]; 2],
+                windows: [
+                    std::array::from_fn(|_| None),
+                    std::array::from_fn(|_| None),
+                ],
+                chain,
+                upgraded: false,
             }),
         }
     }
@@ -341,31 +404,77 @@ impl TsubasaSession {
         (self.peer_caps & cap) != 0
     }
 
-    /// Counts peer packets admitted across all active paths, and how many packet numbers
-    /// the peer had used up to the highest counter on each path (`crypto.Session.Arrived`).
+    #[inline]
+    pub fn upgraded(&self) -> bool {
+        self.state.lock().upgraded
+    }
+
+    /// Installs phase-1 post-quantum traffic keys derived from `chain` and `shared`, bound to
+    /// `transcript`. Succeeds at most once per `CapPQ` session (`crypto.Session.Upgrade`).
+    pub fn upgrade(&self, shared: &[u8], transcript: &[u8]) -> Result<(), TsubasaCryptoError> {
+        let mut st = self.state.lock();
+        let Some(mut chain) = st.chain.take() else {
+            return Err(TsubasaCryptoError::NoUpgrade);
+        };
+        let (_, hk) = Hkdf::<Sha256>::extract(Some(&chain), shared);
+        volatile_zeroize(&mut chain);
+        let h = Sha256::digest(transcript);
+        let mut ctx = Vec::with_capacity(6 + 32);
+        ctx.extend_from_slice(b"pq v1|");
+        ctx.extend_from_slice(&h);
+        let p1 = directional_keys(&hk, &ctx, self.is_initiator);
+        st.phase[1] = Some(p1);
+        st.upgraded = true;
+        Ok(())
+    }
+
+    fn drop_initial_keys(&self) {
+        self.state.lock().phase[0] = None;
+    }
+
+    /// Counts peer packets admitted across all active paths and both key phases, and how many
+    /// packet numbers the peer had used up to the highest counter on each (`crypto.Session.Arrived`).
     pub fn arrived(&self) -> (u64, u64) {
         let st = self.state.lock();
         let mut got = 0u64;
         let mut of = 0u64;
-        for w in st.windows.iter().flatten() {
-            if w.initialized {
-                got = got.wrapping_add(w.got);
-                of = of.wrapping_add(w.last.wrapping_add(1));
+        for ph in &st.windows {
+            for w in ph.iter().flatten() {
+                if w.initialized {
+                    got = got.wrapping_add(w.got);
+                    of = of.wrapping_add(w.last.wrapping_add(1));
+                }
             }
         }
         (got, of)
     }
 
+    /// Seals a frame under the session's active key phase (phase 1 once upgraded, else phase 0).
     pub fn seal(&self, path: u8, plaintext: &[u8]) -> Vec<u8> {
+        self.seal_inner(path, false, plaintext)
+    }
+
+    /// Seals a frame under phase 0 (initial handshake keys) on path 0, even after `upgrade()`.
+    /// Used exclusively by the two-step post-quantum `TypeKEM` exchange (`crypto.Session.SealInitial`).
+    pub fn seal_initial(&self, plaintext: &[u8]) -> Vec<u8> {
+        self.seal_inner(0, true, plaintext)
+    }
+
+    fn seal_inner(&self, path: u8, initial: bool, plaintext: &[u8]) -> Vec<u8> {
         assert!((path as usize) < MAX_PATHS, "crypto: path out of range");
-        let num = {
+        let (ph, keys, num) = {
             let mut st = self.state.lock();
-            let n = st.send_num[path as usize];
-            st.send_num[path as usize] = n + 1;
-            n
+            let ph = if st.upgraded && !initial { 1usize } else { 0usize };
+            let keys = st.phase[ph]
+                .as_ref()
+                .expect("crypto: the session has no keys of that phase")
+                .clone();
+            let n = st.send_num[ph][path as usize];
+            st.send_num[ph][path as usize] = n + 1;
+            (ph, keys, n)
         };
         assert!(num <= NUMBER_MASK, "crypto: packet numbers exhausted");
-        let ctr: u64 = ((path as u64) << PATH_SHIFT) | num;
+        let ctr: u64 = ((ph as u64) << 63) | ((path as u64) << PATH_SHIFT) | num;
 
         let mut header = [0u8; 12];
         header[0..4].copy_from_slice(&self.id.to_be_bytes());
@@ -375,8 +484,8 @@ impl TsubasaSession {
         nonce_bytes[4..12].copy_from_slice(&ctr.to_be_bytes());
         let nonce = Nonce::from_slice(&nonce_bytes);
 
-        let ct_and_tag = self
-            .send_cipher
+        let ct_and_tag = keys
+            .send
             .encrypt(
                 nonce,
                 Payload {
@@ -404,16 +513,24 @@ impl TsubasaSession {
             wire[4], wire[5], wire[6], wire[7], wire[8], wire[9], wire[10], wire[11],
         ]);
         let pk = TsubasaPacketHeader::parse(ctr);
-        if pk.upgraded || (pk.path as usize) >= MAX_PATHS {
+        if (pk.path as usize) >= MAX_PATHS {
             return Err(TsubasaCryptoError::AuthFailed);
         }
+        let ph = if pk.upgraded { 1usize } else { 0usize };
+        let keys = {
+            let st = self.state.lock();
+            st.phase[ph].clone()
+        };
+        let Some(keys) = keys else {
+            return Err(TsubasaCryptoError::AuthFailed);
+        };
 
         let mut nonce_bytes = [0u8; 12];
         nonce_bytes[4..12].copy_from_slice(&wire[4..12]);
         let nonce = Nonce::from_slice(&nonce_bytes);
 
-        let pt = self
-            .recv_cipher
+        let pt = keys
+            .recv
             .decrypt(
                 nonce,
                 Payload {
@@ -425,7 +542,8 @@ impl TsubasaSession {
 
         let verdict = {
             let mut st = self.state.lock();
-            let w = st.windows[pk.path as usize].get_or_insert_with(ReplayWindow::new);
+            let w = st.windows[ph][pk.path as usize]
+                .get_or_insert_with(|| Box::new(ReplayWindow::new()));
             w.admit(pk.number)
         };
         match verdict {
@@ -770,6 +888,445 @@ impl TsubasaResponder {
                 peer_max: self.max_ver,
             }),
         }
+    }
+
+    /// Responder side of the 1-RTT X25519+ML-KEM-768 hybrid handshake (`crypto/hybrid.go`).
+    pub fn accept_hybrid_path(
+        &self,
+        init: &HybridInit,
+        reply_len: usize,
+    ) -> Result<(HybridReply, Option<TsubasaSession>, Option<PathJoin>), TsubasaCryptoError> {
+        self.accept_hybrid_path_at(init, reply_len, unix_now())
+    }
+
+    pub fn accept_hybrid_path_at(
+        &self,
+        init: &HybridInit,
+        reply_len: usize,
+        now_unix: i64,
+    ) -> Result<(HybridReply, Option<TsubasaSession>, Option<PathJoin>), TsubasaCryptoError> {
+        if init.x25519.len() != PUB_SIZE
+            || init.kem_key.len() != HYBRID_KEM_KEY_SIZE
+            || init.nonce.len() != NONCE_SIZE
+            || init.sealed.len() < HYBRID_INIT_MIN
+            || reply_len < HYBRID_REPLY_MIN
+        {
+            return Err(TsubasaCryptoError::ShortPacket);
+        }
+        let mut aad = Vec::with_capacity(PUB_SIZE + HYBRID_KEM_KEY_SIZE);
+        aad.extend_from_slice(&init.x25519);
+        aad.extend_from_slice(&init.kem_key);
+
+        let key = hybrid_init_key(&self.psk, &init.x25519);
+        let cipher = Aes256Gcm::new_from_slice(&key).map_err(|_| TsubasaCryptoError::AuthFailed)?;
+        let pt = cipher
+            .decrypt(
+                Nonce::from_slice(&init.nonce),
+                Payload {
+                    msg: &init.sealed,
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| TsubasaCryptoError::AuthFailed)?;
+
+        if pt.len() < 8 {
+            return Err(TsubasaCryptoError::MalformedHandshake);
+        }
+        let raw_ts = u64::from_be_bytes([pt[0], pt[1], pt[2], pt[3], pt[4], pt[5], pt[6], pt[7]]);
+        if raw_ts > i64::MAX as u64 {
+            return Err(TsubasaCryptoError::StaleTimestamp);
+        }
+        let ts = raw_ts as i64;
+        if ts < now_unix - MAX_SKEW_SECONDS || ts > now_unix + MAX_SKEW_SECONDS {
+            return Err(TsubasaCryptoError::StaleTimestamp);
+        }
+        let (versions, peer_caps) =
+            parse_fields(&pt[8..]).ok_or(TsubasaCryptoError::MalformedHandshake)?;
+        if versions.len() != 2 || versions[0] > versions[1] {
+            return Err(TsubasaCryptoError::MalformedHandshake);
+        }
+        let path_join = parse_path_join(&pt[8..]);
+
+        let version = versions[1].min(self.max_ver);
+        if version < versions[0] || version < self.min_ver {
+            let mut fake_eph = [0u8; PUB_SIZE];
+            let mut fake_ct = vec![0u8; HYBRID_KEM_CIPHER_SIZE];
+            rand::thread_rng().fill_bytes(&mut fake_eph);
+            rand::thread_rng().fill_bytes(&mut fake_ct);
+            let reply = self.build_hybrid_reply(
+                &init.x25519,
+                &fake_eph,
+                &fake_ct,
+                now_unix,
+                0,
+                &[self.min_ver, self.max_ver],
+                reply_len,
+            )?;
+            return Ok((reply, None, path_join));
+        }
+
+        let ek = EncapsulationKey768::from_bytes(&init.kem_key)
+            .map_err(|_| TsubasaCryptoError::MalformedHandshake)?;
+        let mut raw_secret = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut raw_secret);
+        let secret = StaticSecret::from(raw_secret);
+        let eph_s = PublicKey::from(&secret).to_bytes();
+        let mut eph_c_arr = [0u8; 32];
+        eph_c_arr.copy_from_slice(&init.x25519);
+        let dh = secret.diffie_hellman(&PublicKey::from(eph_c_arr));
+        if !dh.was_contributory() {
+            return Err(TsubasaCryptoError::InvalidPublicKey);
+        }
+        let (mut shared, ct) = ek.encapsulate();
+        let sid: u32 = rand::thread_rng().gen_range(1..=u32::MAX);
+        let sess = hybrid_session(
+            &self.psk,
+            dh.as_bytes(),
+            &init.x25519,
+            &eph_s,
+            sid,
+            false,
+            version,
+            self.caps,
+            peer_caps,
+            &shared,
+            &init.kem_key,
+            &ct,
+        )?;
+        volatile_zeroize(&mut shared);
+        let reply = self.build_hybrid_reply(
+            &init.x25519,
+            &eph_s,
+            &ct,
+            now_unix,
+            sid,
+            &[version],
+            reply_len,
+        )?;
+        Ok((reply, Some(sess), path_join))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_hybrid_reply(
+        &self,
+        eph_c: &[u8],
+        eph_s: &[u8],
+        ct: &[u8],
+        now_unix: i64,
+        sid: u32,
+        versions: &[u8],
+        reply_len: usize,
+    ) -> Result<HybridReply, TsubasaCryptoError> {
+        let mut nonce = [0u8; NONCE_SIZE];
+        rand::thread_rng().fill_bytes(&mut nonce);
+        let mut pt = vec![0u8; reply_len - TAG_SIZE];
+        pt[0..8].copy_from_slice(&(now_unix as u64).to_be_bytes());
+        pt[8..12].copy_from_slice(&sid.to_be_bytes());
+        put_fields(&mut pt, 12, versions, self.caps);
+
+        let key = hybrid_reply_key(&self.psk, eph_c, eph_s);
+        let cipher = Aes256Gcm::new_from_slice(&key).map_err(|_| TsubasaCryptoError::AuthFailed)?;
+        let mut aad = Vec::with_capacity(eph_s.len() + ct.len());
+        aad.extend_from_slice(eph_s);
+        aad.extend_from_slice(ct);
+        let sealed = cipher
+            .encrypt(Nonce::from_slice(&nonce), Payload { msg: &pt, aad: &aad })
+            .map_err(|_| TsubasaCryptoError::AuthFailed)?;
+        Ok(HybridReply {
+            x25519: eph_s.to_vec(),
+            kem_cipher: ct.to_vec(),
+            nonce: nonce.to_vec(),
+            sealed,
+        })
+    }
+}
+
+// MARK: - 1-RTT Hybrid Post-Quantum Handshake (`crypto/hybrid.go`, used by `-look quic` / `-look tls`)
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PathJoin {
+    pub sid: u32,
+    pub path: u8,
+}
+
+#[derive(Debug, Clone)]
+pub struct HybridInit {
+    pub x25519: Vec<u8>,  // 32 bytes
+    pub kem_key: Vec<u8>, // 1184 bytes
+    pub nonce: Vec<u8>,   // 12 bytes
+    pub sealed: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+pub struct HybridReply {
+    pub x25519: Vec<u8>,     // 32 bytes
+    pub kem_cipher: Vec<u8>, // 1088 bytes
+    pub nonce: Vec<u8>,      // 12 bytes
+    pub sealed: Vec<u8>,
+}
+
+fn hybrid_init_key(psk: &[u8], eph_c: &[u8]) -> [u8; 32] {
+    let mut bind = Vec::with_capacity(HYBRID_LABEL.len() + 5 + eph_c.len());
+    bind.extend_from_slice(HYBRID_LABEL);
+    bind.extend_from_slice(b"init|");
+    bind.extend_from_slice(eph_c);
+    handshake_key(psk, &bind)
+}
+
+fn hybrid_reply_key(psk: &[u8], eph_c: &[u8], eph_s: &[u8]) -> [u8; 32] {
+    let mut bind = Vec::with_capacity(HYBRID_LABEL.len() + 6 + eph_c.len() + eph_s.len());
+    bind.extend_from_slice(HYBRID_LABEL);
+    bind.extend_from_slice(b"reply|");
+    bind.extend_from_slice(eph_c);
+    bind.extend_from_slice(eph_s);
+    handshake_key(psk, &bind)
+}
+
+fn parse_path_join(slice: &[u8]) -> Option<PathJoin> {
+    let mut idx = 0usize;
+    while slice.len().saturating_sub(idx) >= 2 && slice[idx] != FIELD_END {
+        let t = slice[idx];
+        let l = slice[idx + 1] as usize;
+        if idx + 2 + l > slice.len() {
+            return None;
+        }
+        if t == FIELD_PATH && l == 5 {
+            let sid = u32::from_be_bytes([
+                slice[idx + 2],
+                slice[idx + 3],
+                slice[idx + 4],
+                slice[idx + 5],
+            ]);
+            let path = slice[idx + 6];
+            return Some(PathJoin { sid, path });
+        }
+        idx += 2 + l;
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hybrid_session(
+    psk: &[u8],
+    dh: &[u8],
+    eph_c: &[u8],
+    eph_s: &[u8],
+    sid: u32,
+    initiator: bool,
+    version: u8,
+    mine_caps: u64,
+    peer_caps: u64,
+    shared: &[u8],
+    kem_key: &[u8],
+    kem_cipher: &[u8],
+) -> Result<TsubasaSession, TsubasaCryptoError> {
+    let s = TsubasaSession::new(
+        psk,
+        dh,
+        eph_c,
+        eph_s,
+        sid,
+        initiator,
+        version,
+        mine_caps | CAP_PQ,
+        peer_caps | CAP_PQ,
+    );
+    let mut transcript = Vec::with_capacity(HYBRID_LABEL.len() + kem_key.len() + kem_cipher.len());
+    transcript.extend_from_slice(HYBRID_LABEL);
+    transcript.extend_from_slice(kem_key);
+    transcript.extend_from_slice(kem_cipher);
+    s.upgrade(shared, &transcript)?;
+    s.drop_initial_keys();
+    Ok(s)
+}
+
+/// 1-RTT X25519 + ML-KEM-768 hybrid handshake initiator (`crypto.HybridInitiator`).
+pub struct HybridInitiator {
+    psk: [u8; PSK_SIZE],
+    secret: StaticSecret,
+    dk: DecapsulationKey768,
+    ek: Vec<u8>,
+    min_ver: u8,
+    max_ver: u8,
+    caps: u64,
+    path: Option<PathJoin>,
+}
+
+impl HybridInitiator {
+    pub fn new(psk: &[u8], caps: u64) -> Result<Self, TsubasaCryptoError> {
+        if psk.len() != PSK_SIZE {
+            return Err(TsubasaCryptoError::InvalidPskLength);
+        }
+        let mut psk_arr = [0u8; PSK_SIZE];
+        psk_arr.copy_from_slice(psk);
+        let mut raw_secret = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut raw_secret);
+        let dk = DecapsulationKey768::generate();
+        let ek = dk.encapsulation_key_bytes();
+        Ok(Self {
+            psk: psk_arr,
+            secret: StaticSecret::from(raw_secret),
+            dk,
+            ek,
+            min_ver: MIN_PROTOCOL_VERSION,
+            max_ver: PROTOCOL_VERSION,
+            caps,
+            path: None,
+        })
+    }
+
+    pub fn for_path(&mut self, join: PathJoin) -> &mut Self {
+        self.path = Some(join);
+        self
+    }
+
+    pub fn offer(&mut self, min_ver: u8, max_ver: u8) -> &mut Self {
+        self.min_ver = min_ver;
+        self.max_ver = max_ver;
+        self
+    }
+
+    pub fn announce(&mut self, caps: u64) -> &mut Self {
+        self.caps = caps;
+        self
+    }
+
+    pub fn init(&self, sealed_len: usize) -> Result<HybridInit, TsubasaCryptoError> {
+        self.init_at(sealed_len, unix_now())
+    }
+
+    pub fn init_at(
+        &self,
+        sealed_len: usize,
+        now_unix: i64,
+    ) -> Result<HybridInit, TsubasaCryptoError> {
+        if sealed_len < HYBRID_INIT_MIN {
+            return Err(TsubasaCryptoError::ShortPacket);
+        }
+        let eph_c = PublicKey::from(&self.secret).to_bytes();
+        let key = hybrid_init_key(&self.psk, &eph_c);
+        let cipher = Aes256Gcm::new_from_slice(&key).map_err(|_| TsubasaCryptoError::AuthFailed)?;
+
+        let mut nonce = [0u8; NONCE_SIZE];
+        rand::thread_rng().fill_bytes(&mut nonce);
+
+        let mut pt = vec![0u8; sealed_len - TAG_SIZE];
+        pt[0..8].copy_from_slice(&(now_unix as u64).to_be_bytes());
+        put_fields(&mut pt, 8, &[self.min_ver, self.max_ver], self.caps);
+        if let Some(pj) = self.path {
+            const AT: usize = 8 + 4 + 10;
+            if pt.len() < AT + 7 {
+                return Err(TsubasaCryptoError::ShortPacket);
+            }
+            pt[AT] = FIELD_PATH;
+            pt[AT + 1] = 5;
+            pt[AT + 2..AT + 6].copy_from_slice(&pj.sid.to_be_bytes());
+            pt[AT + 6] = pj.path;
+        }
+
+        let mut aad = Vec::with_capacity(PUB_SIZE + self.ek.len());
+        aad.extend_from_slice(&eph_c);
+        aad.extend_from_slice(&self.ek);
+
+        let sealed = cipher
+            .encrypt(Nonce::from_slice(&nonce), Payload { msg: &pt, aad: &aad })
+            .map_err(|_| TsubasaCryptoError::AuthFailed)?;
+
+        Ok(HybridInit {
+            x25519: eph_c.to_vec(),
+            kem_key: self.ek.clone(),
+            nonce: nonce.to_vec(),
+            sealed,
+        })
+    }
+
+    pub fn finish(&self, reply: &HybridReply) -> Result<TsubasaSession, TsubasaCryptoError> {
+        self.finish_at(reply, unix_now())
+    }
+
+    pub fn finish_at(
+        &self,
+        reply: &HybridReply,
+        now_unix: i64,
+    ) -> Result<TsubasaSession, TsubasaCryptoError> {
+        if reply.x25519.len() != PUB_SIZE
+            || reply.kem_cipher.len() != HYBRID_KEM_CIPHER_SIZE
+            || reply.nonce.len() != NONCE_SIZE
+            || reply.sealed.len() < HYBRID_REPLY_MIN
+        {
+            return Err(TsubasaCryptoError::ShortPacket);
+        }
+        let eph_c = PublicKey::from(&self.secret).to_bytes();
+        let key = hybrid_reply_key(&self.psk, &eph_c, &reply.x25519);
+        let cipher = Aes256Gcm::new_from_slice(&key).map_err(|_| TsubasaCryptoError::AuthFailed)?;
+
+        let mut aad = Vec::with_capacity(PUB_SIZE + HYBRID_KEM_CIPHER_SIZE);
+        aad.extend_from_slice(&reply.x25519);
+        aad.extend_from_slice(&reply.kem_cipher);
+
+        let pt = cipher
+            .decrypt(
+                Nonce::from_slice(&reply.nonce),
+                Payload {
+                    msg: &reply.sealed,
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| TsubasaCryptoError::AuthFailed)?;
+
+        if pt.len() < 12 {
+            return Err(TsubasaCryptoError::MalformedHandshake);
+        }
+        let raw_ts = u64::from_be_bytes([pt[0], pt[1], pt[2], pt[3], pt[4], pt[5], pt[6], pt[7]]);
+        if raw_ts > i64::MAX as u64 {
+            return Err(TsubasaCryptoError::StaleTimestamp);
+        }
+        let ts = raw_ts as i64;
+        if ts < now_unix - MAX_SKEW_SECONDS || ts > now_unix + MAX_SKEW_SECONDS {
+            return Err(TsubasaCryptoError::StaleTimestamp);
+        }
+        let sid = u32::from_be_bytes([pt[8], pt[9], pt[10], pt[11]]);
+        let (versions, peer_caps) =
+            parse_fields(&pt[12..]).ok_or(TsubasaCryptoError::MalformedHandshake)?;
+        if sid == 0 {
+            if versions.len() == 2 {
+                return Err(TsubasaCryptoError::UnsupportedVersion {
+                    peer_min: versions[0],
+                    peer_max: versions[1],
+                });
+            }
+            return Err(TsubasaCryptoError::MalformedHandshake);
+        }
+        if versions.len() != 1 || versions[0] < self.min_ver || versions[0] > self.max_ver {
+            return Err(TsubasaCryptoError::MalformedHandshake);
+        }
+
+        let mut eph_s_arr = [0u8; 32];
+        eph_s_arr.copy_from_slice(&reply.x25519);
+        let dh = self.secret.diffie_hellman(&PublicKey::from(eph_s_arr));
+        if !dh.was_contributory() {
+            return Err(TsubasaCryptoError::InvalidPublicKey);
+        }
+        let mut shared = self
+            .dk
+            .decapsulate(&reply.kem_cipher)
+            .map_err(|_| TsubasaCryptoError::AuthFailed)?;
+        let res = hybrid_session(
+            &self.psk,
+            dh.as_bytes(),
+            &eph_c,
+            &reply.x25519,
+            sid,
+            true,
+            versions[0],
+            self.caps,
+            peer_caps,
+            &shared,
+            &self.ek,
+            &reply.kem_cipher,
+        );
+        volatile_zeroize(&mut shared);
+        res
     }
 }
 

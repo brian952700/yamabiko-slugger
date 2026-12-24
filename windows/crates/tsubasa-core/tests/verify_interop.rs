@@ -9,6 +9,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tsubasa_core::crypto::handshake_key;
+use tsubasa_core::crypto::mlkem768::DecapsulationKey768;
+use tsubasa_core::faketcp::{
+    AutoIn, AutoPhase, AutoWire, FakeTcpEndpoint, RecordShaper, SynGate,
+};
+use tsubasa_core::mimic::{
+    chrome_quic_template, chrome_tls_template, MimicClientHandshake, MimicDataShaper, MimicServer,
+    WireShaper, DEFAULT_SHAPE,
+};
 use tsubasa_core::stream::bbr::{AckReport, PathEstimator};
 use tsubasa_core::stream::stripe::{covered, LossShare, STRIPE_MAX};
 use tsubasa_core::stream::tally::{Arrivals, HeldStripe, Tally};
@@ -16,16 +24,17 @@ use tsubasa_core::stream::wire::{StreamByteQueue, StreamFrameType, StreamWireCod
 use tsubasa_core::wire::{FIELD_HOPS, FIELD_REPORT};
 use tsubasa_core::{
     decode_hex, derive_psk_hex, encode_hex, fec_rebuild, gf_kernel_name, AckPayload, BlockRepair,
-    FECBlock, FECDecoder, FECEncoder, FrameCodec, FrameError, FrameType, HopStatus, NodeConfig,
-    ObfsMode, Obfuscator, Refuser6, ReorderBuffer, RepairMeta, ReplayVerdict, ReplayWindow,
-    SplitRules, StreamConfig, StreamConn, StreamError, TsubasaCryptoError, TsubasaEngine,
-    TsubasaEngineError, TsubasaInitiator, TsubasaResponder, TunnelConfig, CAP_DATAGRAM, CAP_HOPS,
+    DropWindow, FECBlock, FECDecoder, FECEncoder, FrameCodec, FrameError, FrameType, HopStatus,
+    HybridInitiator, LinkEvent, NodeConfig, ObfsMode, Obfuscator, Refuser6, ReorderBuffer,
+    RepairMeta, ReplayVerdict, ReplayWindow, SizingParams, SizingPolicy, SplitRules, StreamConfig,
+    StreamConn, StreamError, TsubasaCryptoError, TsubasaEngine, TsubasaEngineError,
+    TsubasaInitiator, TsubasaLink, TsubasaResponder, TunnelConfig, CAP_DATAGRAM, CAP_HOPS, CAP_PQ,
     CAP_STREAM, FLAG_FIELDS, FLAG_WANT, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION,
 };
 
 #[test]
 fn golden_vectors_vs_go_and_split_rules() {
-    assert_eq!(TsubasaEngine::ENGINE_VERSION, "3.1.0-rust");
+    assert_eq!(TsubasaEngine::ENGINE_VERSION, "3.2.0-rust");
     assert_eq!(PROTOCOL_VERSION, 2);
     assert_eq!(MIN_PROTOCOL_VERSION, 2);
     let kernel = gf_kernel_name();
@@ -561,6 +570,16 @@ struct InteropPorts {
     no_stream_port: u16,
     #[serde(default)]
     v1_reject_port: u16,
+    #[serde(default)]
+    no_pq_port: u16,
+    #[serde(default)]
+    look_quic_port: u16,
+    #[serde(default)]
+    look_quic_lossy_port: u16,
+    #[serde(default)]
+    look_quic_v1_reject_port: u16,
+    #[serde(default)]
+    look_tls_port: u16,
     tls_port: u16,
     sni: String,
     #[serde(default)]
@@ -781,6 +800,10 @@ async fn live_end_to_end_rust_vs_real_go_interopserver() {
         dns: vec!["1.1.1.1".into()],
         max_wire: 1360,
         routing_policy: "rule".into(),
+        look: String::new(),
+        look_name: String::new(),
+        enable_pq: true,
+        fake_tcp_port: 0,
     };
 
     // A. 0% Loss UDP + QUIC + 4-path + FEC + HARQ + CAP_STREAM negotiation
@@ -823,14 +846,16 @@ async fn live_end_to_end_rust_vs_real_go_interopserver() {
         let got = received.lock().clone();
         let snap = engine.telemetry_snapshot();
         let streams_ok = engine.streams_available();
+        let pq_ok = engine.pq_secured();
         engine.stop();
         assert_eq!(got.len(), 80);
         for (k, v) in &sent {
             assert_eq!(got.get(k), Some(v));
         }
-        assert_eq!(snap.version, "3.1.0-rust");
+        assert_eq!(snap.version, "3.2.0-rust");
         assert_eq!(snap.transport, "udp+bbr");
         assert!(streams_ok, "Wire v2 CAP_STREAM (1<<3) must be negotiated against Go v310.29");
+        assert!(pq_ok && snap.pq_secured, "CapPQ (1<<7) ML-KEM-768 upgrade must complete on UDP");
         assert_eq!(snap.paths.len(), 4);
     }
 
@@ -964,15 +989,17 @@ async fn live_end_to_end_rust_vs_real_go_interopserver() {
         let _ = tokio::time::timeout(Duration::from_secs(5), notify2.notified()).await;
         let got = received.lock().clone();
         let snap = engine.telemetry_snapshot();
+        let pq_ok = engine.pq_secured();
         let logs = engine.logs_snapshot().logs;
         engine.stop();
         assert_eq!(got.len(), 80, "all 40 post-silence TCP/TLS packets must echo intact");
         assert_eq!(snap.transport, "tcp/tls");
+        assert!(pq_ok && snap.pq_secured, "CapPQ lossless upgrade must complete on TCP/TLS");
         assert!(
             !logs.iter().any(|l| l.contains("TCP/TLS disconnected")),
             "TCP/TLS stream unexpectedly disconnected during 13s silence: {logs:?}"
         );
-        println!("[PASS] TCP/TLS StreamServer Wire v2 async streamPulse survived 13s silence + 80/80 echo");
+        println!("[PASS] TCP/TLS StreamServer Wire v2 async streamPulse + CapPQ survived 13s silence + 80/80 echo");
     }
 
     // D. Graceful Backward-Compatible Fallback when Server Lacks CAP_STREAM (`no_stream_port`)
@@ -1594,6 +1621,535 @@ async fn live_end_to_end_rust_vs_real_go_interopserver() {
         println!("[PASS] Live Full-Stack 8-Second Strict 0 Hz Idle Verified: tx=0, rx=0, timer_turns=0, disarmed=true!");
     }
 
+    Box::pin(run_v320_live_interop(&handle, &ports, &psk_hex)).await;
+
     let _ = child.kill();
     let _ = child.wait();
+}
+
+async fn run_v320_live_interop(
+    handle: &tokio::runtime::Handle,
+    ports: &InteropPorts,
+    psk_hex: &str,
+) {
+    let make_cfg = |name: &str, port: u16, paths: usize| TunnelConfig {
+        name: name.into(),
+        server: format!("127.0.0.1:{port}"),
+        psk_hex: psk_hex.to_string(),
+        tun_addr: "10.9.0.42/24".into(),
+        tun_mtu: 1280,
+        transport: "udp".into(),
+        tcp_sni: String::new(),
+        tcp_insecure: false,
+        port_hop: String::new(),
+        port_hop_interval: "120s".into(),
+        paths,
+        obfs_enabled: true,
+        obfs_prefix: "quic".into(),
+        fec_enabled: true,
+        fec_gen: 8,
+        fec_min: 2,
+        fec_max: 4,
+        fec_target: 0.001,
+        fec_harq: true,
+        reorder: true,
+        keepalive: "25s".into(),
+        dns: vec!["1.1.1.1".into()],
+        max_wire: 1360,
+        routing_policy: "rule".into(),
+        look: String::new(),
+        look_name: String::new(),
+        enable_pq: true,
+        fake_tcp_port: 0,
+    };
+
+    // H. Graceful CapPQ Fallback (`no_pq_port`: server disables PQ, client keeps enable_pq=true)
+    if ports.no_pq_port != 0 {
+        let engine = TsubasaEngine::new(handle.clone());
+        let received = Arc::new(Mutex::new(HashMap::<u32, Vec<u8>>::new()));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let rec_cb = Arc::clone(&received);
+        let n_cb = Arc::clone(&notify);
+
+        engine
+            .start(
+                make_cfg("Go-NoPQ-Fallback", ports.no_pq_port, 2),
+                Arc::new(move |pkts| {
+                    let mut m = rec_cb.lock();
+                    for p in pkts {
+                        if let Some(seq) = extract_seq(&p) {
+                            m.insert(seq, p);
+                        }
+                    }
+                    if m.len() >= 40 {
+                        n_cb.notify_one();
+                    }
+                }),
+            )
+            .await
+            .expect("no_pq_port UDP start");
+
+        assert!(
+            !engine.pq_secured(),
+            "pq_secured must be false when peer does not announce CAP_PQ"
+        );
+        for i in 0..40u32 {
+            engine.push_packets(&[make_fake_ipv4(i, 180)]);
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(5), notify.notified()).await;
+        let got_len = received.lock().len();
+        engine.stop();
+        assert_eq!(got_len, 40, "no_pq_port fallback must echo all 40 packets");
+        println!("[PASS] Graceful non-PQ fallback on no_pq_port (40/40 echo, pq_secured=false)");
+    }
+
+    // I. Chrome 158 `-look quic` 1-RTT Hybrid PQ + Multi-Path PathJoin + Streams (`look_quic_port`)
+    if ports.look_quic_port != 0 {
+        let engine = TsubasaEngine::new(handle.clone());
+        let received = Arc::new(Mutex::new(HashMap::<u32, Vec<u8>>::new()));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let rec_cb = Arc::clone(&received);
+        let n_cb = Arc::clone(&notify);
+
+        let mut cfg = make_cfg("Go-Look-QUIC-4Path", ports.look_quic_port, 4);
+        cfg.obfs_enabled = false;
+        cfg.look = "quic".into();
+        cfg.look_name = "www.cloudflare.com".into();
+
+        engine
+            .start(
+                cfg,
+                Arc::new(move |pkts| {
+                    let mut m = rec_cb.lock();
+                    for p in pkts {
+                        if let Some(seq) = extract_seq(&p) {
+                            m.insert(seq, p);
+                        }
+                    }
+                    if m.len() >= 64 {
+                        n_cb.notify_one();
+                    }
+                }),
+            )
+            .await
+            .expect("look_quic_port start");
+
+        assert!(engine.pq_secured(), "-look quic 1-RTT hybrid must be PQ-secured");
+        let mut sent = HashMap::new();
+        for i in 0..64u32 {
+            let p = make_fake_ipv4(i, 220);
+            sent.insert(i, p.clone());
+            engine.push_packets(&[p]);
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(5), notify.notified()).await;
+        let got = received.lock().clone();
+        assert_eq!(got.len(), 64, "look_quic_port must echo all 64 packets");
+        for (k, v) in &sent {
+            assert_eq!(got.get(k), Some(v));
+        }
+
+        // Also verify BBR StreamConn bulk transfer over `-look quic` 4-path!
+        if !ports.tcp_bulk_addr.is_empty() && engine.streams_available() {
+            let bulk_len = 256 * 1024usize;
+            let s = engine
+                .open_stream(&ports.tcp_bulk_addr)
+                .expect("open bulk stream over -look quic");
+            s.write(&(bulk_len as u32).to_be_bytes()).await.unwrap();
+            let mut acc = Vec::with_capacity(bulk_len);
+            while acc.len() < bulk_len {
+                let c = s
+                    .read(65536, Some(Duration::from_secs(10)))
+                    .await
+                    .expect("read bulk over -look quic");
+                if c.is_empty() {
+                    break;
+                }
+                acc.extend_from_slice(&c);
+            }
+            s.close();
+            assert_eq!(acc.len(), bulk_len);
+            for (i, &b) in acc.iter().enumerate() {
+                let want = ((i.wrapping_mul(31).wrapping_add(17)) & 0xFF) as u8;
+                assert_eq!(b, want, "-look quic bulk byte mismatch at {i}");
+            }
+        }
+        let snap = engine.telemetry_snapshot();
+        engine.stop();
+        assert_eq!(snap.paths.len(), 4, "expected 4 PathJoin paths under -look quic");
+        println!("[PASS] Chrome 158 -look quic 1-RTT Hybrid PQ + 4-path PathJoin + 64/64 echo + 256 KiB bulk");
+    }
+
+    // J. Chrome 158 `-look quic` Under 25% Bidirectional Loss INCLUDING Initial Flight (`look_quic_lossy_port`)
+    if ports.look_quic_lossy_port != 0 {
+        let engine = TsubasaEngine::new(handle.clone());
+        let received = Arc::new(Mutex::new(HashSet::<u32>::new()));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let rec_cb = Arc::clone(&received);
+        let n_cb = Arc::clone(&notify);
+
+        let mut cfg = make_cfg("Go-Look-QUIC-Lossy25", ports.look_quic_lossy_port, 2);
+        cfg.obfs_enabled = false;
+        cfg.look = "quic".into();
+        cfg.look_name = "www.cloudflare.com".into();
+        cfg.fec_min = 3;
+        cfg.fec_max = 6;
+
+        engine
+            .start(
+                cfg,
+                Arc::new(move |pkts| {
+                    let mut s = rec_cb.lock();
+                    for p in pkts {
+                        if let Some(seq) = extract_seq(&p) {
+                            s.insert(seq);
+                        }
+                    }
+                    if s.len() >= 48 {
+                        n_cb.notify_one();
+                    }
+                }),
+            )
+            .await
+            .expect("look_quic_lossy_port handshake must survive 25% Initial flight loss via Resend()");
+
+        assert!(engine.pq_secured());
+        for i in 0..48u32 {
+            engine.push_packets(&[make_fake_ipv4(i, 180)]);
+            if i % 8 == 7 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(10), notify.notified()).await;
+        let got_len = received.lock().len();
+        engine.stop();
+        assert_eq!(
+            got_len, 48,
+            "expected 48/48 recovered over 25% lossy -look quic"
+        );
+        println!("[PASS] Chrome 158 -look quic survived 25% bidir loss (incl. Initial flight Resend) + 48/48 echo");
+    }
+
+    // K. Chrome 158 `-look quic` Wire v1 Rejection (`look_quic_v1_reject_port`)
+    if ports.look_quic_v1_reject_port != 0 {
+        let engine = TsubasaEngine::new(handle.clone());
+        let mut cfg = make_cfg("Go-Look-QUIC-V1-Reject", ports.look_quic_v1_reject_port, 1);
+        cfg.transport = "auto".into();
+        cfg.obfs_enabled = false;
+        cfg.look = "quic".into();
+        cfg.look_name = "www.cloudflare.com".into();
+        let t0 = Instant::now();
+        let err = engine
+            .start(cfg, Arc::new(|_| {}))
+            .await
+            .expect_err("-look quic client must reject v1-only mimic server");
+        let elapsed = t0.elapsed();
+        assert!(
+            matches!(
+                err,
+                TsubasaEngineError::UnsupportedVersion {
+                    peer_min: 1,
+                    peer_max: 1
+                }
+            ),
+            "expected UnsupportedVersion(1..=1) on look_quic_v1_reject_port, got: {err:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "look_quic v1 refusal should fail fast without fallback (took {elapsed:?})"
+        );
+        println!(
+            "[PASS] Chrome 158 -look quic v1 server rejected in {}ms with: {err}",
+            elapsed.as_millis()
+        );
+    }
+
+    // L. Chrome 158 `-look tls` Raw TCP TLS 1.3 Mimicry + AES-256-CTR Record Stream (`look_tls_port`)
+    if ports.look_tls_port != 0 {
+        let engine = TsubasaEngine::new(handle.clone());
+        let received = Arc::new(Mutex::new(HashMap::<u32, Vec<u8>>::new()));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let rec_cb = Arc::clone(&received);
+        let n_cb = Arc::clone(&notify);
+
+        let mut cfg = make_cfg("Go-Look-TLS", ports.look_tls_port, 1);
+        cfg.transport = "tcp".into();
+        cfg.obfs_enabled = false;
+        cfg.obfs_prefix = "none".into();
+        cfg.look = "tls".into();
+        cfg.look_name = "www.cloudflare.com".into();
+        cfg.fec_enabled = false;
+        cfg.fec_harq = false;
+        cfg.reorder = false;
+
+        engine
+            .start(
+                cfg,
+                Arc::new(move |pkts| {
+                    let mut m = rec_cb.lock();
+                    for p in pkts {
+                        if let Some(seq) = extract_seq(&p) {
+                            m.insert(seq, p);
+                        }
+                    }
+                    if m.len() >= 64 {
+                        n_cb.notify_one();
+                    }
+                }),
+            )
+            .await
+            .expect("look_tls_port raw TCP Chrome 158 mimicry start");
+
+        assert!(engine.pq_secured(), "-look tls 1-RTT hybrid must be PQ-secured");
+        let mut sent = HashMap::new();
+        for i in 0..64u32 {
+            let p = make_fake_ipv4(i, 320);
+            sent.insert(i, p.clone());
+            engine.push_packets(&[p]);
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(5), notify.notified()).await;
+        let got = received.lock().clone();
+        let snap = engine.telemetry_snapshot();
+        engine.stop();
+        assert_eq!(got.len(), 64, "look_tls_port must echo all 64 packets");
+        for (k, v) in &sent {
+            assert_eq!(got.get(k), Some(v));
+        }
+        assert_eq!(snap.transport, "tcp/tls");
+        assert!(snap.pq_secured);
+        println!("[PASS] Chrome 158 -look tls raw TCP mimicry + AES-256-CTR record stream (64/64 echo, pq_secured=true)");
+    }
+}
+
+#[test]
+fn v320_pq_mimic_faketcp_and_quickwins_unit_suite() {
+    // 1. Go 1.27.4 FIPS 140-3 ML-KEM-768 CAST KAT verification
+    let mut seed = [0u8; 64];
+    for (i, b) in seed.iter_mut().enumerate() {
+        *b = (i + 1) as u8;
+    }
+    let dk = DecapsulationKey768::from_seed(&seed).expect("dk from CAST seed");
+    let ek = dk.encapsulation_key();
+    let mut m = [0u8; 32];
+    for (i, b) in m.iter_mut().enumerate() {
+        *b = (0x41 + i) as u8;
+    }
+    let (k_enc, ct) = ek.encapsulate_with_seed(&m);
+    assert_eq!(
+        encode_hex(&k_enc),
+        "5501fc523b745f41762a188de44a59b920f430146204ee4e793732396df7aa48"
+    );
+    let k_dec = dk.decapsulate(&ct).expect("decapsulate");
+    assert_eq!(k_dec, k_enc);
+    let k_rej = dk.decapsulate(&[0u8; 1088]).expect("implicit reject");
+    assert_eq!(
+        encode_hex(&k_rej),
+        "01a1033a2e6833807fd39180be3b4f0a1f6f505167569d0e5e5e1fdb52a910ec"
+    );
+
+    // 2. Dual-phase AEAD upgrade + double-upgrade rejection + TsubasaLink ErrNotReady / ErrFirstKeys + SayAddrs / SayInPlaceOf
+    let psk = decode_hex("9f2ee840e09cbe2d00c6f3d6982347a83ef08ecc8e975dad3e9179977099a039").unwrap();
+    let init = TsubasaInitiator::new(&psk, CAP_PQ | CAP_STREAM).unwrap();
+    let resp = TsubasaResponder::new(&psk, CAP_PQ | CAP_STREAM).unwrap();
+    let (resp_wire, srv_sess) = resp.accept(&init.make_hello().unwrap()).unwrap();
+    let cli_sess = init.finish(&resp_wire).unwrap();
+
+    let cli_link = TsubasaLink::new(
+        cli_sess,
+        DropWindow::default(),
+        SizingParams::MAX_UDP_PAYLOAD,
+        SizingPolicy::Auto,
+    )
+    .unwrap();
+    let srv_link = TsubasaLink::new(
+        srv_sess,
+        DropWindow::default(),
+        SizingParams::MAX_UDP_PAYLOAD,
+        SizingPolicy::Auto,
+    )
+    .unwrap();
+    assert!(cli_link.pq_pending());
+    assert!(!cli_link.secured());
+    assert!(matches!(cli_link.encode(b"too-early"), Err(FrameError::NotReady)));
+
+    // Complete two-step CapPQ handshake across simulated packet loss!
+    let mut c2s = cli_link.pq_initiate().unwrap();
+    let mut dropped_once = false;
+    for round in 0..8 {
+        let mut s2c = Vec::new();
+        for pkt in c2s.drain(..) {
+            if !dropped_once && round == 0 && s2c.is_empty() {
+                dropped_once = true;
+                continue; // drop first packet to test FEC recovery + tick resend
+            }
+            for ev in srv_link.decode(&pkt).unwrap() {
+                if let LinkEvent::Reply { datagrams } = ev {
+                    s2c.extend(datagrams);
+                }
+            }
+        }
+        for pkt in s2c {
+            for ev in cli_link.decode(&pkt).unwrap() {
+                if let LinkEvent::Reply { datagrams } = ev {
+                    c2s.extend(datagrams);
+                }
+            }
+        }
+        if cli_link.secured() && srv_link.secured() {
+            break;
+        }
+        c2s.extend(cli_link.pq_tick());
+        for pkt in srv_link.pq_tick() {
+            for ev in cli_link.decode(&pkt).unwrap() {
+                if let LinkEvent::Reply { datagrams } = ev {
+                    c2s.extend(datagrams);
+                }
+            }
+        }
+    }
+    assert!(cli_link.secured() && srv_link.secured());
+    // Double upgrade must be rejected with NoUpgrade
+    assert!(matches!(
+        cli_link.session.upgrade(&[0u8; 32], b"dup"),
+        Err(TsubasaCryptoError::NoUpgrade)
+    ));
+    // Phase-0 packet after upgrade must be rejected with FrameError::FirstKeys
+    let stale_p0 = cli_link
+        .session
+        .seal_initial(&FrameCodec::build_keepalive(0));
+    assert!(matches!(srv_link.decode(&stale_p0), Err(FrameError::FirstKeys)));
+
+    // SayAddrs (FieldAddrs4/6) + SayInPlaceOf (FieldPlace) quick wins
+    let old_init = TsubasaInitiator::new(&psk, CAP_STREAM).unwrap();
+    let old_resp = TsubasaResponder::new(&psk, CAP_STREAM).unwrap();
+    let (old_rw, _) = old_resp.accept(&old_init.make_hello().unwrap()).unwrap();
+    let old_link = TsubasaLink::new(
+        old_init.finish(&old_rw).unwrap(),
+        DropWindow::default(),
+        SizingParams::MAX_UDP_PAYLOAD,
+        SizingPolicy::Auto,
+    )
+    .unwrap();
+    let ip4 = std::net::IpAddr::V4(Ipv4Addr::new(10, 9, 0, 42));
+    assert!(cli_link.say_addrs(&[(ip4, 24)]));
+    assert!(cli_link.say_in_place_of(&old_link));
+    let mut saw_addrs4 = false;
+    let mut saw_addrs6 = false;
+    let mut saw_place = false;
+    for w in cli_link.encode(b"payload-with-fields").unwrap() {
+        for ev in srv_link.decode(&w).unwrap() {
+            match ev {
+                LinkEvent::Addrs { addrs, six } => {
+                    if !six {
+                        assert_eq!(addrs, vec![(ip4, 24)]);
+                        saw_addrs4 = true;
+                    } else {
+                        assert!(addrs.is_empty());
+                        saw_addrs6 = true;
+                    }
+                }
+                LinkEvent::Place { in_place_of } => {
+                    assert!(!in_place_of.is_empty());
+                    saw_place = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(
+        saw_addrs4 && saw_addrs6 && saw_place,
+        "expected FieldAddrs4, empty FieldAddrs6, and FieldPlace"
+    );
+
+    // 3. Chrome 158 templates, 1-RTT HybridInitiator, MimicDataShaper, and MimicClientHandshake loopback
+    let _qt = chrome_quic_template();
+    let _tt = chrome_tls_template();
+
+    let hyb = HybridInitiator::new(&psk, CAP_STREAM).unwrap();
+    let hi = hyb.init(160).unwrap();
+    let (hrep, hs_srv, _) = resp.accept_hybrid_path(&hi, 200).unwrap();
+    let hs_srv = hs_srv.expect("hybrid server session");
+    let hs_cli = hyb.finish(&hrep).unwrap();
+    assert!(hs_cli.upgraded() && hs_srv.upgraded());
+
+    let c_shaper = MimicDataShaper::new(&psk, true);
+    let s_shaper = MimicDataShaper::new(&psk, false);
+    assert_eq!(c_shaper.overhead(), 9);
+    assert_eq!(s_shaper.overhead(), 1);
+    let wire_p1 = hs_cli.seal(0, b"mimic-frame");
+    let shaped = c_shaper.wrap(&wire_p1);
+    assert_eq!(shaped.len(), wire_p1.len() + 9);
+    assert_eq!(s_shaper.unwrap(&shaped).unwrap(), wire_p1);
+
+    let msrv = MimicServer::new(&psk, CAP_STREAM, DEFAULT_SHAPE).unwrap();
+    let (mut mcli, first_flight) =
+        MimicClientHandshake::start(&psk, "www.cloudflare.com", CAP_STREAM, DEFAULT_SHAPE)
+            .unwrap();
+    let first_refs: Vec<&[u8]> = first_flight.iter().map(|v| v.as_slice()).collect();
+    let (reply_flight, srv_opt, _) = msrv.answer(&first_refs, 16).unwrap();
+    assert!(srv_opt.is_some());
+    assert!(!reply_flight.is_empty());
+    let mut done_sess = None;
+    for pkt in reply_flight {
+        if let Some(s) = mcli.receive(&pkt).unwrap() {
+            done_sess = Some(s);
+        }
+    }
+    assert!(done_sess.expect("MimicClientHandshake finish with hello_tail recovery").upgraded());
+
+    // 4. Portable Fake-TCP core (wire, RFC 5961 RST resistance, SynGate, RecordShaper, AutoWire)
+    let c_ep = FakeTcpEndpoint::new([10, 0, 0, 2], 50001, [198, 51, 100, 10], 443, 0x1000, false);
+    let srv_ep = FakeTcpEndpoint::new([198, 51, 100, 10], 443, [10, 0, 0, 2], 50001, 0x2000, true);
+    let syn = c_ep.open().expect("SYN");
+    let (syn_acks, _) = srv_ep.on_packet(&syn);
+    assert_eq!(syn_acks.len(), 1);
+    let (acks, _) = c_ep.on_packet(&syn_acks[0]);
+    assert_eq!(acks.len(), 1);
+    let _ = srv_ep.on_packet(&acks[0]);
+    assert!(c_ep.established() && srv_ep.established());
+    let data_pkt = c_ep.seal(b"faketcp-hello").expect("seal data");
+    let (_, delivered) = srv_ep.on_packet(&data_pkt);
+    assert_eq!(delivered, vec![b"faketcp-hello".to_vec()]);
+    // Out-of-exact-seq forged RST must be ignored (RFC 5961)
+    let forged_rst = tsubasa_core::faketcp::build_packet(&tsubasa_core::faketcp::FakeTcpSegment {
+        src_ip: [10, 0, 0, 2],
+        dst_ip: [198, 51, 100, 10],
+        src_port: 50001,
+        dst_port: 443,
+        seq: 0x1001u32.wrapping_add(1234),
+        ack: 0,
+        flags: tsubasa_core::faketcp::FLAG_RST,
+        payload: Vec::new(),
+        options: Vec::new(),
+        window: 65535,
+        id: 1,
+        ttl: 64,
+    })
+    .expect("build forged RST");
+    let _ = srv_ep.on_packet(&forged_rst);
+    assert!(!srv_ep.is_closed(), "RFC 5961: in-window non-exact RST must not close");
+
+    let gate = SynGate::new(&[psk.as_slice()]);
+    let now_s = 1_750_000_000i64;
+    let isn = tsubasa_core::faketcp::syn_isn(&psk, now_s, true);
+    let from1: SocketAddr = "10.0.0.2:50001".parse().unwrap();
+    let from2: SocketAddr = "10.0.0.3:50002".parse().unwrap();
+    assert!(gate.admit(isn, from1, now_s));
+    assert!(
+        !gate.admit(isn, from2, now_s),
+        "cross-IP token replay must be rejected"
+    );
+
+    let rec = RecordShaper::new(&psk);
+    assert_eq!(rec.overhead(), 5);
+    let wrapped_rec = rec.wrap(&wire_p1);
+    assert_eq!(wrapped_rec.len(), wire_p1.len() + 5);
+    assert_eq!(rec.unwrap(&wrapped_rec).unwrap(), wire_p1);
+
+    let mut aw = AutoWire::new();
+    assert_eq!(aw.phase(), AutoPhase::Steady);
+    let _ = aw.step(AutoIn {
+        silent: true,
+        ..Default::default()
+    });
+    assert_eq!(aw.phase(), AutoPhase::Probing);
 }

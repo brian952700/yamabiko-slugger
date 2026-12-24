@@ -5,21 +5,213 @@ pub mod fields;
 pub use crate::stream::bbr::{AckReport, LossTally, PathEstimator, PathView, StreamResume};
 pub use fields::{HopsProviderFn, LinkControl};
 
-use crate::crypto::{TsubasaPacketHeader, TsubasaSession, MAX_PATHS, OVERHEAD as CRYPTO_OVERHEAD};
+use crate::crypto::{
+    DecapsulationKey768, EncapsulationKey768, TsubasaPacketHeader, TsubasaSession, CAP_PQ,
+    CIPHERTEXT_SIZE_768, ENCAPSULATION_KEY_SIZE_768, HS_PAD_MAX, HS_PAD_MIN, MAX_PATHS,
+    OVERHEAD as CRYPTO_OVERHEAD,
+};
 use crate::fec::{FECDecoder, FECEncoder, FECMath, RepairMeta, MAX_GEN_K, SYM_OVERHEAD};
 use crate::wire::{
     AckPayload, DropWindow, FrameCodec, FrameError, FrameType, HopStatus, NackEntry, ParsedFrame,
     ProbeSpec, Reassembler, SizingParams, SizingPolicy, FIELD_ADDRS4, FIELD_ADDRS6, FIELD_CARRY,
     FIELD_DECL_HI, FIELD_DECL_LO, FIELD_EVERY, FIELD_FEC, FIELD_HOPS, FIELD_PLACE, FIELD_PORTS,
-    FIELD_REPORT, FIELD_SEEN, FIELD_SHAPE, FIELD_WANT_HOPS, FLAG_WANT,
+    FIELD_REPORT, FIELD_SEEN, FIELD_SHAPE, FIELD_WANT_HOPS, FLAG_WANT, KEM_CIPHER_REPAIR,
+    KEM_CIPHER_SOURCE, KEM_HAVE, KEM_KEY_REPAIR, KEM_KEY_SOURCE,
 };
 use parking_lot::Mutex;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+/// Post-quantum two-step `TypeKEM` exchange constants (`link/pq.go`, `relay/pq.go`).
+pub const PQ_FRAME: usize = HS_PAD_MIN - CRYPTO_OVERHEAD; // 100
+pub const PQ_FRAME_MAX: usize = HS_PAD_MAX - CRYPTO_OVERHEAD; // 252
+pub const PQ_SYMBOL: usize = PQ_FRAME - FrameCodec::KEM_HDR - 2; // 89
+pub const PQ_EXTRA: usize = 8;
+pub const PQ_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// How long the initiator waits between `PQTick` retransmits: `clamp(rtt + rtt/4 + 20ms, 60ms, 1000ms)`.
+pub fn pq_wait(rtt: Duration) -> Duration {
+    (rtt + rtt / 4 + Duration::from_millis(20))
+        .clamp(Duration::from_millis(60), Duration::from_secs(1))
+}
+
+fn pq_pad() -> usize {
+    rand::thread_rng().gen_range(PQ_FRAME..=PQ_FRAME_MAX)
+}
+
+struct PQSender {
+    frames: Vec<Vec<u8>>,
+    n: usize,
+    next: usize,
+}
+
+impl PQSender {
+    fn new(blob: &[u8], source_kind: u8, repair_kind: u8) -> Self {
+        let n = blob.len().div_ceil(PQ_SYMBOL);
+        let mut padded = vec![0u8; n * PQ_SYMBOL];
+        padded[..blob.len()].copy_from_slice(blob);
+        let mut enc = FECEncoder::new(); // mixed = false, gen = 0
+        let mut frames = Vec::with_capacity(2 * n + PQ_EXTRA);
+        for i in 0..n {
+            let src = &padded[i * PQ_SYMBOL..(i + 1) * PQ_SYMBOL];
+            enc.add_source(src.to_vec());
+            let f = FrameCodec::build_kem(source_kind, n as u8, i as u8, 0, src, pq_pad())
+                .expect("pq source frame");
+            frames.push(f);
+        }
+        let (metas, coded) = enc.seal(n + PQ_EXTRA);
+        for (m, c) in metas.into_iter().zip(coded.into_iter()) {
+            let f = FrameCodec::build_kem(repair_kind, n as u8, 0, m.seed, &c, pq_pad())
+                .expect("pq repair frame");
+            frames.push(f);
+        }
+        Self { frames, n, next: 0 }
+    }
+
+    fn take(&mut self, count: usize) -> Vec<Vec<u8>> {
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            let idx = self.next % self.frames.len();
+            out.push(self.frames[idx].clone());
+            self.next += 1;
+        }
+        out
+    }
+}
+
+struct PQReceiver {
+    n: usize,
+    size: usize,
+    source_kind: u8,
+    repair_kind: u8,
+    dec: FECDecoder,
+    got: HashMap<usize, Vec<u8>>,
+    seen_repairs: HashSet<u32>,
+}
+
+impl PQReceiver {
+    fn new(size: usize, source_kind: u8, repair_kind: u8) -> Self {
+        Self {
+            n: size.div_ceil(PQ_SYMBOL),
+            size,
+            source_kind,
+            repair_kind,
+            dec: FECDecoder::new(1, 0),
+            got: HashMap::new(),
+            seen_repairs: HashSet::new(),
+        }
+    }
+
+    fn add(&mut self, f: &ParsedFrame) -> bool {
+        if (f.kem_n as usize) != self.n || self.got.len() == self.n {
+            return self.got.len() == self.n;
+        }
+        let out = if f.kem_kind == self.source_kind {
+            let idx = f.kem_idx as usize;
+            if f.data.len() != PQ_SYMBOL || idx >= self.n || self.got.contains_key(&idx) {
+                return false;
+            }
+            self.dec.add_source(0, idx, &f.data)
+        } else if f.kem_kind == self.repair_kind {
+            if f.data.len() != PQ_SYMBOL + 2 {
+                return false;
+            }
+            self.seen_repairs.insert(f.kem_seed);
+            self.dec.add_repair(
+                RepairMeta {
+                    gen: 0,
+                    k: self.n as u16,
+                    e: f.data.len() as u16,
+                    seed: f.kem_seed,
+                    mixed: false,
+                },
+                &f.data,
+            )
+        } else {
+            return false;
+        };
+        for rec in out {
+            if rec.idx < self.n && rec.payload.len() == PQ_SYMBOL {
+                self.got.insert(rec.idx, rec.payload);
+            }
+        }
+        self.got.len() == self.n
+    }
+
+    fn held(&self) -> usize {
+        if self.got.len() == self.n {
+            self.n
+        } else {
+            (self.got.len() + self.seen_repairs.len()).min(self.n - 1)
+        }
+    }
+
+    fn blob(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.n * PQ_SYMBOL);
+        for i in 0..self.n {
+            if let Some(s) = self.got.get(&i) {
+                out.extend_from_slice(s);
+            }
+        }
+        out.truncate(self.size);
+        out
+    }
+}
+
+struct PQInner {
+    initiator: bool,
+    dk: Option<DecapsulationKey768>,
+    key: Vec<u8>,
+    try_num: u8,
+    out: Option<PQSender>,
+    in_recv: Option<PQReceiver>,
+    answered: HashSet<u8>,
+    failed: Option<String>,
+    lossless: bool,
+}
+
+struct PQState {
+    inner: Mutex<PQInner>,
+    done: AtomicBool,
+    confirmed: AtomicBool,
+}
+
+impl PQState {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(PQInner {
+                initiator: false,
+                dk: None,
+                key: Vec::new(),
+                try_num: 0,
+                out: None,
+                in_recv: None,
+                answered: HashSet::new(),
+                failed: None,
+                lossless: false,
+            }),
+            done: AtomicBool::new(false),
+            confirmed: AtomicBool::new(false),
+        }
+    }
+
+    fn confirm(&self) {
+        if self.confirmed.load(Ordering::Acquire) {
+            return;
+        }
+        let mut p = self.inner.lock();
+        if self.done.load(Ordering::Acquire) {
+            p.out = None;
+            p.answered.clear();
+            self.confirmed.store(true, Ordering::Release);
+        }
+    }
+}
 
 /// `v310` ±30% uniform interval jitter (`relay/jitter.go: jitterSpread = 0.3`).
 pub fn jittered_duration(d: Duration) -> Duration {
@@ -1106,6 +1298,14 @@ pub enum LinkEvent {
     Place {
         in_place_of: Vec<u8>,
     },
+    Addrs {
+        addrs: Vec<(IpAddr, u8)>,
+        six: bool,
+    },
+    /// Datagrams to transmit immediately for the two-step post-quantum exchange (`EventReply`).
+    Reply {
+        datagrams: Vec<Vec<u8>>,
+    },
     /// Peer asked for an immediate report or sent a fresh declaration; reply with `tell_on(path)`.
     Answer {
         path: u8,
@@ -1232,6 +1432,7 @@ pub struct TsubasaLink {
     recv: Mutex<RecvState>,
     counters: Mutex<Counters>,
     on_report: Mutex<Vec<OnReportFn>>,
+    pq: Option<PQState>,
 }
 
 impl TsubasaLink {
@@ -1269,6 +1470,11 @@ impl TsubasaLink {
                 e
             })
             .collect();
+        let pq = if session.has_capability(CAP_PQ) && !session.upgraded() {
+            Some(PQState::new())
+        } else {
+            None
+        };
         Ok(Self {
             session,
             epoch: now,
@@ -1324,6 +1530,7 @@ impl TsubasaLink {
             }),
             counters: Mutex::new(Counters::default()),
             on_report: Mutex::new(Vec::new()),
+            pq,
         })
     }
 
@@ -1360,7 +1567,210 @@ impl TsubasaLink {
     }
 
     pub fn set_lossless(&self, wait_most: Duration) {
+        if let Some(ref pq) = self.pq {
+            pq.inner.lock().lossless = true;
+        }
         self.path_set.set_lossless(wait_most);
+    }
+
+    /// Reports whether the session is protected by post-quantum phase-1 keys (`link.Link.Secured`).
+    pub fn secured(&self) -> bool {
+        self.session.upgraded()
+    }
+
+    /// Reports whether this link is waiting for the two-step post-quantum exchange to complete.
+    pub fn pq_pending(&self) -> bool {
+        self.pq
+            .as_ref()
+            .is_some_and(|pq| !pq.done.load(Ordering::Acquire))
+    }
+
+    /// Returns any fatal error that prevented the post-quantum exchange from completing.
+    pub fn pq_err(&self) -> Option<String> {
+        self.pq
+            .as_ref()
+            .and_then(|pq| pq.inner.lock().failed.clone())
+    }
+
+    /// Initiates the two-step `CapPQ` ML-KEM-768 exchange, returning the first flight of sealed
+    /// phase-0 datagrams. Returns an empty Vec on sessions without `CapPQ` (or already upgraded).
+    pub fn pq_initiate(&self) -> Result<Vec<Vec<u8>>, String> {
+        let Some(ref pq) = self.pq else {
+            return Ok(Vec::new());
+        };
+        let frames = {
+            let mut p = pq.inner.lock();
+            if p.initiator {
+                return Err("link: the post-quantum exchange was begun already".into());
+            }
+            let dk = DecapsulationKey768::generate();
+            let ek = dk.encapsulation_key_bytes();
+            let mut sender = PQSender::new(&ek, KEM_KEY_SOURCE, KEM_KEY_REPAIR);
+            p.initiator = true;
+            p.dk = Some(dk);
+            p.key = ek;
+            p.in_recv = Some(PQReceiver::new(
+                CIPHERTEXT_SIZE_768,
+                KEM_CIPHER_SOURCE,
+                KEM_CIPHER_REPAIR,
+            ));
+            let count = if p.lossless {
+                sender.n
+            } else {
+                2 * sender.n + rand::thread_rng().gen_range(0..=(PQ_EXTRA / 2))
+            };
+            let take = sender.take(count);
+            p.out = Some(sender);
+            take
+        };
+        Ok(self.seal_initial_frames(&frames))
+    }
+
+    /// Initiator retransmit timer: emits additional key symbols (if no ciphertext symbols have
+    /// arrived yet) plus a `KEM_HAVE` progress probe.
+    pub fn pq_tick(&self) -> Vec<Vec<u8>> {
+        let Some(ref pq) = self.pq else {
+            return Vec::new();
+        };
+        let frames = {
+            let mut p = pq.inner.lock();
+            if !p.initiator || pq.done.load(Ordering::Acquire) {
+                return Vec::new();
+            }
+            let held = p.in_recv.as_ref().map_or(0, |r| r.held());
+            let mut out = Vec::new();
+            if held == 0 {
+                if let Some(ref mut sender) = p.out {
+                    let count = sender.n.div_ceil(2);
+                    out.extend(sender.take(count));
+                }
+            }
+            p.try_num = p.try_num.wrapping_add(1);
+            let have = FrameCodec::build_kem(KEM_HAVE, held as u8, p.try_num, 0, &[], pq_pad())
+                .expect("KEM_HAVE frame");
+            out.push(have);
+            out
+        };
+        self.seal_initial_frames(&frames)
+    }
+
+    fn seal_initial_frames(&self, frames: &[Vec<u8>]) -> Vec<Vec<u8>> {
+        frames
+            .iter()
+            .map(|f| self.session.seal_initial(f))
+            .collect()
+    }
+
+    fn pq_handle(&self, pq: &PQState, f: &ParsedFrame) -> Vec<Vec<u8>> {
+        let mut p = pq.inner.lock();
+        if p.failed.is_some() {
+            return Vec::new();
+        }
+        match f.kem_kind {
+            KEM_KEY_SOURCE | KEM_KEY_REPAIR => {
+                if p.initiator || pq.done.load(Ordering::Acquire) {
+                    return Vec::new();
+                }
+                let recv = p.in_recv.get_or_insert_with(|| {
+                    PQReceiver::new(ENCAPSULATION_KEY_SIZE_768, KEM_KEY_SOURCE, KEM_KEY_REPAIR)
+                });
+                if !recv.add(f) {
+                    return Vec::new();
+                }
+                let key = recv.blob();
+                let ek = match EncapsulationKey768::from_bytes(&key) {
+                    Ok(ek) => ek,
+                    Err(e) => {
+                        p.failed = Some(e.to_string());
+                        return Vec::new();
+                    }
+                };
+                let (shared, ct) = ek.encapsulate();
+                let mut transcript = Vec::with_capacity(key.len() + ct.len());
+                transcript.extend_from_slice(&key);
+                transcript.extend_from_slice(&ct);
+                if let Err(e) = self.session.upgrade(&shared, &transcript) {
+                    p.failed = Some(e.to_string());
+                    return Vec::new();
+                }
+                let mut sender = PQSender::new(&ct, KEM_CIPHER_SOURCE, KEM_CIPHER_REPAIR);
+                p.in_recv = None;
+                p.answered.clear();
+                let count = if p.lossless {
+                    sender.n
+                } else {
+                    2 * sender.n + rand::thread_rng().gen_range(0..=(PQ_EXTRA / 2))
+                };
+                let frames = sender.take(count);
+                p.out = Some(sender);
+                pq.done.store(true, Ordering::Release);
+                drop(p);
+                self.seal_initial_frames(&frames)
+            }
+            KEM_HAVE => {
+                if p.initiator || !pq.done.load(Ordering::Acquire) {
+                    return Vec::new();
+                }
+                if p.out.is_none() || p.answered.contains(&f.kem_idx) {
+                    return Vec::new();
+                }
+                p.answered.insert(f.kem_idx);
+                let frames = if let Some(ref mut sender) = p.out {
+                    let missing = sender.n.saturating_sub(f.kem_n as usize);
+                    if missing == 0 {
+                        return Vec::new();
+                    }
+                    sender.take(missing + 2)
+                } else {
+                    return Vec::new();
+                };
+                drop(p);
+                self.seal_initial_frames(&frames)
+            }
+            KEM_CIPHER_SOURCE | KEM_CIPHER_REPAIR => {
+                if !p.initiator || pq.done.load(Ordering::Acquire) {
+                    return Vec::new();
+                }
+                let Some(ref mut recv) = p.in_recv else {
+                    return Vec::new();
+                };
+                if !recv.add(f) {
+                    return Vec::new();
+                }
+                let ct = recv.blob();
+                let Some(ref dk) = p.dk else {
+                    return Vec::new();
+                };
+                let shared = match dk.decapsulate(&ct) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        p.failed = Some(e.to_string());
+                        return Vec::new();
+                    }
+                };
+                let mut transcript = Vec::with_capacity(p.key.len() + ct.len());
+                transcript.extend_from_slice(&p.key);
+                transcript.extend_from_slice(&ct);
+                if let Err(e) = self.session.upgrade(&shared, &transcript) {
+                    p.failed = Some(e.to_string());
+                    return Vec::new();
+                }
+                p.dk = None;
+                p.out = None;
+                p.in_recv = None;
+                pq.done.store(true, Ordering::Release);
+                drop(p);
+                // Emit 1 phase-1 empty frame (`TypeNone`, flags=0, traffic=false) so responder
+                // confirms upgrade and releases its cached ciphertext.
+                vec![self.seal_with(
+                    self.path_set.pick(),
+                    vec![FrameType::None as u8],
+                    0,
+                    false,
+                )]
+            }
+            _ => Vec::new(),
+        }
     }
 
     pub fn lateness(&self) -> (u64, u64) {
@@ -1527,6 +1937,9 @@ impl TsubasaLink {
         pkt: &[u8],
         filler: bool,
     ) -> Result<Vec<u8>, FrameError> {
+        if self.pq_pending() {
+            return Err(FrameError::NotReady);
+        }
         let p = self.stream_params();
         let chunks = p.plan(pkt.len()).map_err(|_| FrameError::OutOfBounds)?;
         if chunks.len() != 1 || chunks[0].is_frag {
@@ -1704,6 +2117,9 @@ impl TsubasaLink {
 
     /// Emits a standalone `FrameType::None` datagram carrying pending fields on `path`, or `None`.
     pub fn tell_on(&self, path: u8) -> Option<Vec<u8>> {
+        if self.pq_pending() {
+            return None;
+        }
         let ps = *self.params.lock();
         let ov = CRYPTO_OVERHEAD + ps.obfs_overhead;
         let room = ps.base_max_wire.saturating_sub(ov + 1 + 2);
@@ -1790,6 +2206,36 @@ impl TsubasaLink {
         self.ctl.declare(FIELD_PLACE, &moved)
     }
 
+    /// Declares the client's inner tunnel networks (`FieldAddrs4` / `FieldAddrs6`, `PROTOCOL.md §5.10`).
+    pub fn say_addrs(&self, addrs: &[(IpAddr, u8)]) -> bool {
+        let mut v4 = Vec::new();
+        let mut v6 = Vec::new();
+        for &(ip, bits) in addrs {
+            match ip {
+                IpAddr::V4(a) => {
+                    if v4.len() + 5 <= 250 {
+                        v4.extend_from_slice(&a.octets());
+                        v4.push(bits.min(32));
+                    }
+                }
+                IpAddr::V6(a) => {
+                    if let Some(mapped4) = a.to_ipv4_mapped() {
+                        if v4.len() + 5 <= 250 {
+                            v4.extend_from_slice(&mapped4.octets());
+                            v4.push(bits.saturating_sub(96).min(32));
+                        }
+                    } else if v6.len() + 17 <= 238 {
+                        v6.extend_from_slice(&a.octets());
+                        v6.push(bits.min(128));
+                    }
+                }
+            }
+        }
+        let c4 = self.ctl.declare(FIELD_ADDRS4, &v4);
+        let c6 = self.ctl.declare(FIELD_ADDRS6, &v6);
+        c4 || c6
+    }
+
     pub fn ask_hops(&self) -> bool {
         let now = Instant::now();
         let now_ns = (now.saturating_duration_since(self.epoch).as_nanos() as u64).saturating_add(1);
@@ -1851,6 +2297,7 @@ impl TsubasaLink {
             None
         };
         if traffic
+            && !self.pq_pending()
             && ((self.ctl.owed.load(Ordering::Acquire) & (1u32 << path)) != 0
                 || self.ctl.due.load(Ordering::Acquire) != 0)
         {
@@ -2118,6 +2565,9 @@ impl TsubasaLink {
     pub fn encode(&self, app: &[u8]) -> Result<Vec<Vec<u8>>, FrameError> {
         if app.len() > 0xFFFF {
             return Err(FrameError::OutOfBounds);
+        }
+        if self.pq_pending() {
+            return Err(FrameError::NotReady);
         }
         if self.path_set.is_watched() {
             self.path_set.note_data_activity(Instant::now());
@@ -2460,6 +2910,25 @@ impl TsubasaLink {
             Err(e) => (Err(e), &[][..], false),
         };
 
+        if let Some(ref pq) = self.pq {
+            let is_kem = frame_res
+                .as_ref()
+                .ok()
+                .is_some_and(|f| f.frame_type == FrameType::Kem);
+            if is_kem != !pk.upgraded {
+                return Err(FrameError::FirstKeys);
+            }
+            if is_kem {
+                let frame = frame_res?;
+                let reply = self.pq_handle(pq, &frame);
+                if !reply.is_empty() {
+                    return Ok(vec![LinkEvent::Reply { datagrams: reply }]);
+                }
+                return Ok(Vec::new());
+            }
+            pq.confirm();
+        }
+
         if wire.len() >= 12 {
             let ctr = u64::from_be_bytes([
                 wire[4], wire[5], wire[6], wire[7], wire[8], wire[9], wire[10], wire[11],
@@ -2668,7 +3137,33 @@ impl TsubasaLink {
                 }
                 Vec::new()
             }
-            FIELD_ADDRS4 | FIELD_ADDRS6 => Vec::new(),
+            FIELD_ADDRS4 => {
+                let mut addrs = Vec::with_capacity(v.len() / 5);
+                let mut i = 0usize;
+                while i + 5 <= v.len() {
+                    let ip = Ipv4Addr::new(v[i], v[i + 1], v[i + 2], v[i + 3]);
+                    let bits = v[i + 4];
+                    if bits <= 32 {
+                        addrs.push((IpAddr::V4(ip), bits));
+                    }
+                    i += 5;
+                }
+                vec![LinkEvent::Addrs { addrs, six: false }]
+            }
+            FIELD_ADDRS6 => {
+                let mut addrs = Vec::with_capacity(v.len() / 17);
+                let mut i = 0usize;
+                while i + 17 <= v.len() {
+                    let mut oct = [0u8; 16];
+                    oct.copy_from_slice(&v[i..i + 16]);
+                    let bits = v[i + 16];
+                    if bits <= 128 {
+                        addrs.push((IpAddr::V6(Ipv6Addr::from(oct)), bits));
+                    }
+                    i += 17;
+                }
+                vec![LinkEvent::Addrs { addrs, six: true }]
+            }
             _ => Vec::new(),
         }
     }

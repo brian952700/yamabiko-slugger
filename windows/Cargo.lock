@@ -5842,7 +5842,7 @@ checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 
 [[package]]
 name = "tsubasa-core"
-version = "3.1.1"
+version = "3.2.0"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm",
@@ -6999,7 +6999,7 @@ checksum = "7a5a4b21e1a62b67a2970e6831bc091d7b87e119e7f9791aef9702e3bef04448"
 
 [[package]]
 name = "yamabiko-app"
-version = "3.1.1"
+version = "3.2.0"
 dependencies = [
  "gpui",
  "gpui_platform",
@@ -7018,7 +7018,7 @@ dependencies = [
 
 [[package]]
 name = "yamabiko-daemon"
-version = "3.1.1"
+version = "3.2.0"
 dependencies = [
  "parking_lot",
  "rand 0.8.8",

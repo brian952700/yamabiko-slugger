@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
+use crate::mimic::{MimicError, WireShaper};
 use aes::Aes256;
 use ctr::cipher::{KeyIvInit, StreamCipher};
 use parking_lot::Mutex;
@@ -148,5 +149,27 @@ impl Obfuscator {
             cipher.apply_keystream(&mut out);
         }
         Ok(out)
+    }
+}
+
+impl WireShaper for Obfuscator {
+    fn overhead(&self) -> usize {
+        OVERHEAD
+    }
+
+    fn wrap(&self, pkt: &[u8]) -> Vec<u8> {
+        Obfuscator::wrap(self, pkt)
+    }
+
+    fn unwrap(&self, pkt: &[u8]) -> Result<Vec<u8>, MimicError> {
+        Obfuscator::unwrap(self, pkt).map_err(|_| MimicError::ShortPacket)
+    }
+
+    fn peek_sid(&self, pkt: &[u8]) -> Option<u32> {
+        let raw = Obfuscator::unwrap(self, pkt).ok()?;
+        if raw.len() < 4 {
+            return None;
+        }
+        Some(u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]))
     }
 }

@@ -383,11 +383,37 @@ impl Backend {
         node.name = node.name.trim().to_string();
         node.tcp_sni = node.tcp_sni.trim().to_string();
         node.port_hop = node.port_hop.trim().to_string();
+        node.look = node.look.trim().to_ascii_lowercase();
+        node.look_name = node.look_name.trim().to_string();
+        node.transport = node.transport.trim().to_ascii_lowercase();
+        if node.transport.is_empty() {
+            node.transport = "auto".into();
+        }
+        if !matches!(
+            node.transport.as_str(),
+            "auto" | "udp" | "tcp" | "faketcp" | "faketcp-auto"
+        ) {
+            return Err(format!("不支持的传输通道：{}", node.transport));
+        }
 
         let ep = ServerEndpoint::parse(&node.server)
             .ok_or_else(|| "服务器地址必须为 主机:端口".to_string())?;
         if node.password.is_empty() {
             return Err("请填写连接密钥".into());
+        }
+        if !node.look.is_empty() {
+            if node.look != "quic" && node.look != "tls" {
+                return Err(format!("不支持的浏览器拟态类型：{}", node.look));
+            }
+            if node.look_name.is_empty() {
+                node.look_name = node.tcp_sni.clone();
+            } else if node.tcp_sni.is_empty() {
+                node.tcp_sni = node.look_name.clone();
+            }
+            if node.look_name.is_empty() {
+                return Err("浏览器拟态模式需要填写伪装覆盖域名（如 www.cloudflare.com）".into());
+            }
+            node.obfs_enabled = false;
         }
         parse_port_range(&node.port_hop).map_err(|e| e.to_string())?;
         if node.name.is_empty() {

@@ -188,6 +188,14 @@ pub struct NodeConfig {
     pub keepalive: String,
     #[serde(default = "default_dns")]
     pub dns: Vec<String>,
+    #[serde(default)]
+    pub look: String,
+    #[serde(default)]
+    pub look_name: String,
+    #[serde(default = "default_true")]
+    pub enable_pq: bool,
+    #[serde(default)]
+    pub fake_tcp_port: u16,
 }
 
 fn default_mtu() -> usize { 1280 }
@@ -228,6 +236,10 @@ impl fmt::Debug for NodeConfig {
             .field("reorder", &self.reorder)
             .field("keepalive", &self.keepalive)
             .field("dns", &self.dns)
+            .field("look", &self.look)
+            .field("look_name", &self.look_name)
+            .field("enable_pq", &self.enable_pq)
+            .field("fake_tcp_port", &self.fake_tcp_port)
             .finish()
     }
 }
@@ -261,10 +273,19 @@ impl NodeConfig {
             reorder: true,
             keepalive: "15s".into(),
             dns: default_dns(),
+            look: String::new(),
+            look_name: String::new(),
+            enable_pq: true,
+            fake_tcp_port: 0,
         }
     }
 
     pub fn obfs_display_name(&self) -> &'static str {
+        match self.look.trim().to_ascii_lowercase().as_str() {
+            "quic" => return "QUIC 浏览器拟态 (Chrome)",
+            "tls" => return "TLS 浏览器拟态 (Chrome)",
+            _ => {}
+        }
         match self.obfs_prefix.to_ascii_lowercase().as_str() {
             "quic" => "QUIC 伪装",
             "dtls" => "DTLS 伪装",
@@ -282,7 +303,10 @@ impl NodeConfig {
         }
         out.push_str(&self.server);
         let mut q = Vec::new();
-        if self.obfs_enabled {
+        let look = self.look.trim().to_ascii_lowercase();
+        if !look.is_empty() {
+            q.push(format!("look={}", url_encode_component(&look)));
+        } else if self.obfs_enabled {
             let p = if self.obfs_prefix.is_empty() {
                 "quic"
             } else {
@@ -290,17 +314,27 @@ impl NodeConfig {
             };
             q.push(format!("obfs={}", p.to_ascii_lowercase()));
         }
-        let tr = self.transport.to_ascii_lowercase();
-        if tr == "tcp" || tr == "udp" {
+        let tr = self.transport.trim().to_ascii_lowercase();
+        if matches!(tr.as_str(), "tcp" | "udp" | "faketcp" | "faketcp-auto") {
             q.push(format!("transport={tr}"));
+        }
+        if self.fake_tcp_port > 0 {
+            q.push(format!("faketcp={}", self.fake_tcp_port));
         }
         let hop = self.port_hop.trim();
         if !hop.is_empty() {
             q.push(format!("hop={hop}"));
         }
-        let sni = self.tcp_sni.trim();
+        let sni = if !look.is_empty() && !self.look_name.trim().is_empty() {
+            self.look_name.trim()
+        } else {
+            self.tcp_sni.trim()
+        };
         if !sni.is_empty() {
             q.push(format!("sni={}", url_encode_component(sni)));
+        }
+        if !self.enable_pq {
+            q.push("pq=0".into());
         }
         if !q.is_empty() {
             out.push('?');
@@ -337,14 +371,34 @@ impl NodeConfig {
             } else if !user.is_empty() {
                 n.password = user;
             }
+            let mut explicit_obfs: Option<String> = None;
+            let mut explicit_look: Option<String> = None;
+            let mut explicit_transport = false;
             for (k, v) in parsed.query_pairs() {
                 let val = v.trim();
                 match k.to_ascii_lowercase().as_str() {
                     "obfs" if !val.is_empty() => {
-                        n.obfs_enabled = true;
-                        n.obfs_prefix = val.to_ascii_lowercase();
+                        explicit_obfs = Some(val.to_ascii_lowercase());
                     }
-                    "transport" if !val.is_empty() => n.transport = val.to_ascii_lowercase(),
+                    "look" if !val.is_empty() => {
+                        explicit_look = Some(val.to_ascii_lowercase());
+                    }
+                    "transport" if !val.is_empty() => {
+                        let tr = val.to_ascii_lowercase();
+                        if !matches!(tr.as_str(), "auto" | "udp" | "tcp" | "faketcp" | "faketcp-auto") {
+                            return Err(format!("不支持的传输通道: {tr}"));
+                        }
+                        n.transport = tr;
+                        explicit_transport = true;
+                    }
+                    "faketcp" if !val.is_empty() => {
+                        let p = val
+                            .parse::<u16>()
+                            .ok()
+                            .filter(|&p| p > 0)
+                            .ok_or_else(|| format!("无效的 Fake-TCP 端口: {val}"))?;
+                        n.fake_tcp_port = p;
+                    }
                     "sni" if !val.is_empty() => {
                         n.tcp_sni = val.to_string();
                         n.tcp_insecure = false;
@@ -356,8 +410,14 @@ impl NodeConfig {
                             n.port_hop = val.to_string();
                         }
                     }
-                    "tun" if !val.is_empty() => {
+                    "tun" | "ip" if !val.is_empty() => {
                         n.tun_addr = val.to_string();
+                    }
+                    "pq" if !val.is_empty() => {
+                        n.enable_pq = !matches!(
+                            val.to_ascii_lowercase().as_str(),
+                            "0" | "false" | "off" | "no"
+                        );
                     }
                     "paths" => {
                         if let Ok(p) = val.parse::<usize>() {
@@ -367,6 +427,28 @@ impl NodeConfig {
                     "insecure" => n.tcp_insecure = matches!(val.to_ascii_lowercase().as_str(), "1" | "true" | "yes"),
                     _ => {}
                 }
+            }
+            if let Some(look) = explicit_look {
+                if look != "quic" && look != "tls" {
+                    return Err(format!("不支持的浏览器拟态模式: {look}（仅支持 quic / tls）"));
+                }
+                if let Some(ref o) = explicit_obfs {
+                    if o != "none" && o != "plain" {
+                        return Err(format!("look={look} 已替代外层混淆，不能与 obfs={o} 同时使用"));
+                    }
+                }
+                if n.tcp_sni.trim().is_empty() {
+                    return Err(format!("look={look} 需要指定伪装域名 sni=（如 sni=www.cloudflare.com）"));
+                }
+                n.look = look.clone();
+                n.look_name = n.tcp_sni.clone();
+                n.obfs_enabled = false;
+                if look == "tls" && !explicit_transport {
+                    n.transport = "tcp".into();
+                }
+            } else if let Some(o) = explicit_obfs {
+                n.obfs_enabled = true;
+                n.obfs_prefix = o;
             }
             // Never let `&insecure=1` override strict TLS verification when `sni` is set,
             // regardless of query parameter ordering.
@@ -444,6 +526,10 @@ impl NodeConfig {
             },
             max_wire: 1360,
             routing_policy: routing_policy.as_str().to_string(),
+            look: self.look.clone(),
+            look_name: self.look_name.clone(),
+            enable_pq: self.enable_pq,
+            fake_tcp_port: self.fake_tcp_port,
         }
     }
 }
@@ -677,6 +763,86 @@ mod tests {
         let dbg_tc = format!("{tc:?}");
         assert!(!dbg_tc.contains("deadbeef"));
         assert!(dbg_tc.contains("[REDACTED]"));
+        assert!(tc.enable_pq);
+        assert!(tc.look.is_empty());
+    }
+
+    #[test]
+    fn parse_import_supports_v320_look_ip_alias_faketcp_and_legacy_obfs() {
+        // 1. look=quic + sni + ip= alias + share_uri roundtrip (omits obfs=)
+        let n_quic = NodeConfig::parse_import(
+            "tsubasa://pw123@edge.example.com:443?look=quic&sni=www.cloudflare.com&hop=15000-15999&ip=10.9.0.55/24#ChromeEdge",
+            "",
+        )
+        .expect("parse look=quic");
+        assert_eq!(n_quic.look, "quic");
+        assert_eq!(n_quic.look_name, "www.cloudflare.com");
+        assert_eq!(n_quic.tcp_sni, "www.cloudflare.com");
+        assert!(!n_quic.obfs_enabled);
+        assert_eq!(n_quic.tun_addr, "10.9.0.55/24");
+        assert!(n_quic.enable_pq);
+        assert_eq!(n_quic.obfs_display_name(), "QUIC 浏览器拟态 (Chrome)");
+        let uri = n_quic.share_uri();
+        assert!(uri.contains("look=quic"));
+        assert!(uri.contains("sni=www.cloudflare.com"));
+        assert!(!uri.contains("obfs="), "look URI must omit obfs=: {uri}");
+        let round = NodeConfig::parse_import(&uri, "").expect("roundtrip look=quic");
+        assert_eq!(round.look, "quic");
+        assert_eq!(round.look_name, "www.cloudflare.com");
+
+        // 2. look=tls defaults transport to tcp
+        let n_tls = NodeConfig::parse_import(
+            "tsubasa://pw123@edge.example.com:443?look=tls&sni=www.cloudflare.com",
+            "",
+        )
+        .expect("parse look=tls");
+        assert_eq!(n_tls.look, "tls");
+        assert_eq!(n_tls.transport, "tcp");
+        assert!(!n_tls.obfs_enabled);
+
+        // 3. look=quic without sni -> error; look + obfs -> error; unknown look -> error
+        assert!(NodeConfig::parse_import("tsubasa://pw@edge.example.com:443?look=quic", "").is_err());
+        assert!(NodeConfig::parse_import(
+            "tsubasa://pw@edge.example.com:443?look=quic&obfs=quic&sni=www.cloudflare.com",
+            ""
+        )
+        .is_err());
+        assert!(NodeConfig::parse_import(
+            "tsubasa://pw@edge.example.com:443?look=http3&sni=www.cloudflare.com",
+            ""
+        )
+        .is_err());
+
+        // 4. faketcp port + transport=faketcp-auto + pq=0
+        let n_ftcp = NodeConfig::parse_import(
+            "tsubasa://pw@edge.example.com:15300?transport=faketcp-auto&faketcp=25443&obfs=dtls&pq=0",
+            "",
+        )
+        .expect("parse faketcp-auto");
+        assert_eq!(n_ftcp.transport, "faketcp-auto");
+        assert_eq!(n_ftcp.fake_tcp_port, 25443);
+        assert_eq!(n_ftcp.obfs_prefix, "dtls");
+        assert!(n_ftcp.obfs_enabled);
+        assert!(!n_ftcp.enable_pq);
+        let ftcp_uri = n_ftcp.share_uri();
+        assert!(ftcp_uri.contains("transport=faketcp-auto"));
+        assert!(ftcp_uri.contains("faketcp=25443"));
+        assert!(ftcp_uri.contains("pq=0"));
+        let tc = n_ftcp.to_tunnel_config("11".repeat(32), "10.9.0.42/24", RoutingPolicy::Rule);
+        assert_eq!(tc.fake_tcp_port, 25443);
+        assert!(!tc.enable_pq);
+
+        // 5. Legacy obfs=quic|dtls|tls|none 100% backward compatibility
+        for obfs in ["quic", "dtls", "tls", "none"] {
+            let n = NodeConfig::parse_import(
+                &format!("tsubasa://pw@example.com:15300?obfs={obfs}"),
+                "",
+            )
+            .expect("legacy obfs");
+            assert!(n.look.is_empty());
+            assert!(n.obfs_enabled);
+            assert_eq!(n.obfs_prefix, obfs);
+        }
     }
 
     #[test]

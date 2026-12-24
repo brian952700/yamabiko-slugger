@@ -61,6 +61,36 @@ impl FrameType {
     }
 }
 
+/// `TypeKEM` sub-kinds (`internal/frame/frame.go`).
+pub const KEM_KEY_SOURCE: u8 = 1;
+pub const KEM_KEY_REPAIR: u8 = 2;
+pub const KEM_CIPHER_SOURCE: u8 = 3;
+pub const KEM_CIPHER_REPAIR: u8 = 4;
+pub const KEM_HAVE: u8 = 5;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum KemKind {
+    KeySource = 1,
+    KeyRepair = 2,
+    CipherSource = 3,
+    CipherRepair = 4,
+    Have = 5,
+}
+
+impl KemKind {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::KeySource),
+            2 => Some(Self::KeyRepair),
+            3 => Some(Self::CipherSource),
+            4 => Some(Self::CipherRepair),
+            5 => Some(Self::Have),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum FrameError {
     #[error("frame: truncated")]
@@ -71,6 +101,10 @@ pub enum FrameError {
     OutOfBounds,
     #[error("frame: malformed trailing fields")]
     MalformedFields,
+    #[error("link: the post-quantum exchange has not finished")]
+    NotReady,
+    #[error("link: frame under the wrong keys for a post-quantum session")]
+    FirstKeys,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,6 +167,12 @@ pub struct ParsedFrame {
     pub fec_seed: u32,
     pub nacks: Vec<NackEntry>,
 
+    // KEM (TypeKEM = 0x0E)
+    pub kem_kind: u8,
+    pub kem_n: u8,
+    pub kem_idx: u8,
+    pub kem_seed: u32,
+
     // STREAM
     pub token: u32,
 }
@@ -156,6 +196,10 @@ impl ParsedFrame {
             fec_e: 0,
             fec_seed: 0,
             nacks: Vec::new(),
+            kem_kind: 0,
+            kem_n: 0,
+            kem_idx: 0,
+            kem_seed: 0,
             token: 0,
         }
     }
@@ -455,6 +499,29 @@ impl FrameCodec {
         Ok(out)
     }
 
+    pub fn build_kem(
+        kind: u8,
+        n: u8,
+        idx: u8,
+        seed: u32,
+        data: &[u8],
+        pad_to: usize,
+    ) -> Result<Vec<u8>, FrameError> {
+        if data.len() > 255 {
+            return Err(FrameError::OutOfBounds);
+        }
+        let need = Self::KEM_HDR + data.len();
+        let mut out = vec![0u8; need.max(pad_to)];
+        out[0] = FrameType::Kem as u8;
+        out[1] = kind;
+        out[2] = n;
+        out[3] = idx;
+        out[4..8].copy_from_slice(&seed.to_be_bytes());
+        out[8] = data.len() as u8;
+        out[Self::KEM_HDR..need].copy_from_slice(data);
+        Ok(out)
+    }
+
     pub fn build_stream(token: u32, data: &[u8], pad_to: usize) -> Result<Vec<u8>, FrameError> {
         if data.len() > 0xFFFF {
             return Err(FrameError::OutOfBounds);
@@ -610,7 +677,13 @@ impl FrameCodec {
                 if Self::KEM_HDR + n > plain.len() {
                     return Err(FrameError::OutOfBounds);
                 }
-                Ok(ParsedFrame::new(FrameType::Kem))
+                let mut f = ParsedFrame::new(FrameType::Kem);
+                f.kem_kind = plain[1];
+                f.kem_n = plain[2];
+                f.kem_idx = plain[3];
+                f.kem_seed = read_be32(plain, 4);
+                f.data = plain[Self::KEM_HDR..Self::KEM_HDR + n].to_vec();
+                Ok(f)
             }
             FrameType::Stream => {
                 if plain.len() < Self::STREAM_HDR {

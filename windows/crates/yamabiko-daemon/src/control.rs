@@ -14,7 +14,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
 use tsubasa_core::{ServerEndpoint, SplitRules, TelemetrySnapshot, TsubasaEngine, TunnelConfig};
 
-pub const DAEMON_VERSION: &str = "3.1.0-rust";
+pub const DAEMON_VERSION: &str = "3.2.0-rust";
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 
@@ -195,6 +195,31 @@ pub fn validate_connect_request(req: &DaemonConnectRequest) -> Result<(), String
     {
         return Err(format!("TLS SNI 包含非法字符: {sni}"));
     }
+    let tr = req.tunnel.transport.trim().to_ascii_lowercase();
+    if !tr.is_empty()
+        && !matches!(
+            tr.as_str(),
+            "auto" | "udp" | "tcp" | "faketcp" | "faketcp-auto"
+        )
+    {
+        return Err(format!("无效的传输通道: {}", req.tunnel.transport));
+    }
+    let look = req.tunnel.look.trim().to_ascii_lowercase();
+    if !look.is_empty() && look != "quic" && look != "tls" {
+        return Err(format!("无效的浏览器拟态模式: {}", req.tunnel.look));
+    }
+    let look_name = req.tunnel.look_name.trim();
+    if !look_name.is_empty()
+        && (look_name.len() > 255
+            || !look_name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-')))
+    {
+        return Err(format!("伪装域名 (look_name) 包含非法字符: {look_name}"));
+    }
+    if !look.is_empty() && req.tunnel.effective_look_name().is_empty() {
+        return Err(format!("浏览器拟态模式 look={look} 需要配置伪装域名 (look_name / sni)"));
+    }
     Ok(())
 }
 
@@ -305,6 +330,19 @@ impl DaemonController {
 
         let ep = ServerEndpoint::parse(&req.tunnel.server)
             .ok_or_else(|| "服务器地址格式无效".to_string())?;
+        let tr = req.tunnel.transport.trim().to_ascii_lowercase();
+        if tr == "faketcp" || tr == "faketcp-auto" {
+            let probe = crate::faketcp_win::probe_windivert_availability(self.is_service, None);
+            let port_note = if req.tunnel.fake_tcp_port > 0 {
+                format!(" (fake_tcp_port={})", req.tunnel.fake_tcp_port)
+            } else {
+                String::new()
+            };
+            self.engine.log(format!(
+                "faketcp-win{port_note}: {}",
+                probe.status_message()
+            ));
+        }
         let rule_mode = req.tunnel.is_rule_mode();
         let want_tun = req.mode.eq_ignore_ascii_case("tun");
         let socks_port = if req.socks_port > 0 { req.socks_port } else { 1080 };
@@ -1188,6 +1226,22 @@ mod tests {
                 "tunnel": { "server": "1.2.3.4:443", "psk_hex": "00", "tun_addr": "10.9.0.42/24", "dns": ["1.1.1.1"] },
                 "mode": "proxy", "socks_port": 80, "http_port": 1081
             }),
+            serde_json::json!({
+                "tunnel": { "server": "1.2.3.4:443", "psk_hex": "00", "tun_addr": "10.9.0.42/24", "dns": ["1.1.1.1"], "look": "http3", "look_name": "www.cloudflare.com" },
+                "mode": "proxy", "socks_port": 1080, "http_port": 1081
+            }),
+            serde_json::json!({
+                "tunnel": { "server": "1.2.3.4:443", "psk_hex": "00", "tun_addr": "10.9.0.42/24", "dns": ["1.1.1.1"], "look": "quic" },
+                "mode": "proxy", "socks_port": 1080, "http_port": 1081
+            }),
+            serde_json::json!({
+                "tunnel": { "server": "1.2.3.4:443", "psk_hex": "00", "tun_addr": "10.9.0.42/24", "dns": ["1.1.1.1"], "look": "quic", "look_name": "bad;host.com" },
+                "mode": "proxy", "socks_port": 1080, "http_port": 1081
+            }),
+            serde_json::json!({
+                "tunnel": { "server": "1.2.3.4:443", "psk_hex": "00", "tun_addr": "10.9.0.42/24", "dns": ["1.1.1.1"], "transport": "kcp" },
+                "mode": "proxy", "socks_port": 1080, "http_port": 1081
+            }),
         ];
         for p in bad_payloads {
             let body = serde_json::to_string(&p).unwrap();
@@ -1198,6 +1252,26 @@ mod tests {
             let r = raw_http(port, &req).await;
             assert!(r.starts_with("HTTP/1.1 400"), "expected 400 for {body}, got: {r}");
         }
+
+        // 10. Valid v3.2.0 look=quic & faketcp-auto payloads pass validate_connect_request
+        let good_look: DaemonConnectRequest = serde_json::from_value(serde_json::json!({
+            "tunnel": {
+                "server": "1.2.3.4:443",
+                "psk_hex": "00",
+                "tun_addr": "10.9.0.42/24",
+                "dns": ["1.1.1.1"],
+                "transport": "faketcp-auto",
+                "look": "quic",
+                "look_name": "www.cloudflare.com",
+                "fake_tcp_port": 25443,
+                "enable_pq": true
+            },
+            "mode": "proxy",
+            "socks_port": 1080,
+            "http_port": 1081
+        }))
+        .unwrap();
+        assert!(validate_connect_request(&good_look).is_ok());
 
         stop.notify_waiters();
         let _ = srv.await;

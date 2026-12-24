@@ -7,7 +7,7 @@
 /// - `--uninstall-service` stops and deletes `YamabikoService` via Win32 SCM and cleans up the
 ///   staged service files and `%ProgramData%\Yamabiko\control.token`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[allow(dead_code)]
 pub const SERVICE_NAME: &str = "YamabikoService";
@@ -17,6 +17,26 @@ pub const SERVICE_PORT: u16 = 19301;
 pub const SERVICE_DISPLAY_NAME: &str = "Yamabiko Tunnel Service";
 #[allow(dead_code)]
 pub const SERVICE_DESCRIPTION: &str = "Yamabiko secure tunnel service (WinTun / Smart-DNS)";
+
+/// Checks whether optional user-supplied `WinDivert.dll` + `WinDivert64.sys` exist alongside the
+/// installer/exe and rejects symlinks/reparse points before staging into `%ProgramFiles%\Yamabiko\Service\`.
+#[allow(dead_code)]
+pub fn optional_windivert_pair(src_dir: &Path) -> Result<Option<(PathBuf, PathBuf)>, String> {
+    let dll = src_dir.join(crate::faketcp_win::WINDIVERT_DLL_NAME);
+    let sys = src_dir.join(crate::faketcp_win::WINDIVERT_SYS_NAME);
+    let dll_exists = std::fs::symlink_metadata(&dll).is_ok();
+    let sys_exists = std::fs::symlink_metadata(&sys).is_ok();
+    if !dll_exists && !sys_exists {
+        return Ok(None);
+    }
+    if !dll_exists || !sys_exists {
+        return Err(
+            "检测到不完整的 WinDivert 文件：WinDivert.dll 与 WinDivert64.sys 必须成对存在".into(),
+        );
+    }
+    let pair = crate::faketcp_win::verify_windivert_files(src_dir, None)?;
+    Ok(Some(pair))
+}
 
 /// Validates `%ProgramFiles%` and computes `%ProgramFiles%\Yamabiko\Service`.
 /// Rejects empty, relative, or traversal-containing paths so SYSTEM binaries are never
@@ -192,6 +212,8 @@ mod imp {
 
         // Verify wintun.dll integrity BEFORE stopping existing service or copying.
         verify_wintun_sha256(&src_wintun)?;
+        // Optionally validate user-installed WinDivert.dll + WinDivert64.sys (rejecting symlinks/reparse points).
+        let optional_windivert = optional_windivert_pair(src_dir)?;
 
         let svc_dir = ensure_safe_service_dir()?;
         let dst_exe = svc_dir.join("yamabiko-daemon.exe");
@@ -209,6 +231,14 @@ mod imp {
         copy_if_distinct(&src_wintun, &dst_wintun)?;
         // Re-verify staged wintun.dll inside Program Files to defeat TOCTOU swaps.
         verify_wintun_sha256(&dst_wintun)?;
+
+        if let Some((src_wd_dll, src_wd_sys)) = optional_windivert {
+            let dst_wd_dll = svc_dir.join(crate::faketcp_win::WINDIVERT_DLL_NAME);
+            let dst_wd_sys = svc_dir.join(crate::faketcp_win::WINDIVERT_SYS_NAME);
+            copy_if_distinct(&src_wd_dll, &dst_wd_dll)?;
+            copy_if_distinct(&src_wd_sys, &dst_wd_sys)?;
+            crate::faketcp_win::verify_windivert_files(&svc_dir, None)?;
+        }
 
         let info = ServiceInfo {
             name: OsString::from(SERVICE_NAME),
@@ -255,6 +285,8 @@ mod imp {
             if !running_from_svc_dir {
                 let _ = std::fs::remove_file(svc_dir.join("yamabiko-daemon.exe"));
                 let _ = std::fs::remove_file(svc_dir.join("wintun.dll"));
+                let _ = std::fs::remove_file(svc_dir.join(crate::faketcp_win::WINDIVERT_DLL_NAME));
+                let _ = std::fs::remove_file(svc_dir.join(crate::faketcp_win::WINDIVERT_SYS_NAME));
                 let _ = std::fs::remove_dir(&svc_dir);
             }
         }

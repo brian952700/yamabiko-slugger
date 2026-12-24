@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod control;
+mod faketcp_win;
 mod netstack;
 mod proxy;
 mod service_win;
