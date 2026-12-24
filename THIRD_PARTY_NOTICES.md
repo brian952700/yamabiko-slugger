@@ -22,17 +22,19 @@ applicable licenses and required notices.
   ```
 - **Scope in this repository**:
   - Vendored Go server & protocol reference under `third_party/tsubasa/` (synced to `v310.34`, version string `310.34-yamabiko`).
-  - Derivative native protocol ports in `packages/TsubasaCore/` (Swift + C NEON), `android/tsubasa-core/` (Kotlin), and `windows/crates/tsubasa-core/` (Rust).
+  - Derivative native protocol ports in `packages/TsubasaCore/` (Swift + C99 constant-time FIPS 202/203 ML-KEM-768 & ARM64 NEON GF(256) SIMD), `android/tsubasa-core/` (pure Kotlin/JVM, including ML-KEM-768 & Chrome 158 mimicry), and `windows/crates/tsubasa-core/` (pure Rust, including ML-KEM-768, Chrome 158 mimicry, and portable Fake-TCP core) — zero new external third-party dependencies.
   - Full license text is located in [LICENSE](LICENSE) and `third_party/tsubasa/LICENSE`.
 - **Local modifications in `third_party/tsubasa/`** (on top of upstream `AFK-in-RL/tsubasa` `v310.34`):
   - `relay/masquerade.go` & `relay/stealth_test.go`: Added bounded HTTP reverse-proxy masquerade handler with concurrency semaphore and read/write deadlines for unauthenticated probes on the dual-stack TCP/TLS listener.
-  - `relay/config.go`, `relay/obfswire.go`, `relay/relay.go`, `relay/stream.go`: Wired dual-stack obfuscated TCP/TLS listener, masquerade fallback, and idle/stream tunings.
-  - `internal/obfs/obfs.go`: Extended obfuscated framing helpers for Yamabiko stealth transport.
-  - `streamconn/streamconn.go`: Stream connection framing and interop adjustments.
+  - `relay/config.go`, `relay/obfswire.go`, `relay/relay.go`, `relay/stream.go`: Wired dual-stack obfuscated TCP/TLS listener, masquerade fallback (`Config.TCPMasquerade`), exported `Config.DisablePQ`, and idle/stream tunings.
+  - `relay/pq.go`: Honored exported `Config.DisablePQ` alongside `noPQ` in `announced()` and `newInitiator()` for post-quantum fallback testing and explicit configuration.
+  - `relay/faketcp_wire.go` & `relay/dual_test.go`: Added `RunTripleTunServer` serving UDP + TCP/TLS stream + Fake-TCP simultaneously over a single shared `tunHub` (preserving `synGate` + gVisor `sitestack` under `-look`), plus `DisablePQ` and triple-stack unit tests.
+  - `internal/obfs/obfs.go`: Extended obfuscated framing helpers for Yamabiko stealth transport (`quic`/`dtls`).
+  - `streamconn/streamconn.go`: Added hot-reloading `ServerTLSConfigFiles` and stream connection framing adjustments.
   - `link/paths.go`: Path selection and stability adjustments under multi-path load.
-  - `cmd/tsubasa-tun/main.go` & `cmd/tsubasa-tun/modeflags.go`: Added CLI flags for masquerade target and stealth listener configuration.
+  - `cmd/tsubasa-tun/main.go`, `cmd/tsubasa-tun/modeflags.go`, & `cmd/tsubasa-tun/faketcp_flags_test.go`: Added `-tcp-masquerade`, `-faketcp-listen` (single IPv4 port or `<= 64`-port range, validated against `-tcp-listen` overlap, wiring `RunTripleTunServer` / `RunDualUDPFakeTCPServer`), and `GOMEMLIMIT`-aware `StreamSendBuffer` sizing.
   - `version/version.go`: Tagged local build version string as `310.34-yamabiko` to distinguish patched builds from unmodified upstream releases.
-  - `tools/interopserver/main.go` & `tools/interopserver/main_test.go`: Added local Go interop test harness used by Swift, Kotlin, and Rust CI tests.
+  - `tools/interopserver/main.go` & `tools/interopserver/main_test.go`: Added local Go interop test harness covering `CapPQ`, `no_pq_port`, `-look quic` (normal, 25% lossy, v1 reject), `-look tls`, and legacy `-obfs` endpoints used by Swift, Kotlin, and Rust CI tests.
 
 ### 1.2 `AFK-in-RL/yamabiko` (Reused Apple Icon & Logo Assets)
 - **Source**: <https://github.com/AFK-in-RL/yamabiko>
@@ -51,12 +53,21 @@ applicable licenses and required notices.
 
 ---
 
-## 2. Windows Bundled Driver — Wintun (`wintun.dll` 0.14.1, amd64)
+## 2. Windows Drivers — Bundled Wintun (`wintun.dll` 0.14.1) & Optional Unbundled WinDivert 2.2+
+
+### 2.1 Bundled Driver — Wintun (`wintun.dll` 0.14.1, amd64)
 
 - **Project**: Wintun — Layer 3 TUN Driver for Windows (<https://www.wintun.net/>)
 - **Copyright**: Copyright © 2018-2021 WireGuard LLC. All Rights Reserved.
 - **License**: **WireGuard LLC Prebuilt Binaries License (PBL)**
 - **Redistribution note**: The Wintun driver source code is licensed under GPLv2. Yamabiko does **not** compile or modify Wintun source code; Windows binary releases (`Portable.zip` and `Setup.exe`) redistribute only the unmodified official WHQL-signed prebuilt `wintun.dll` (`v0.14.1`, `amd64`) downloaded from <https://www.wintun.net/builds/wintun-0.14.1.zip> and accessed exclusively via the `wintun.h` Permitted API. WireGuard LLC, the WireGuard project, and the Wintun project do not endorse or sponsor Yamabiko.
+
+### 2.2 Optional User-Supplied Driver (NOT Bundled) — WinDivert 2.2+
+
+- **Project**: WinDivert — Windows Packet Divert (<https://reqrypt.org/windivert.html>)
+- **Upstream License**: Dual-licensed under **LGPLv3 / GPLv2**
+- **Non-bundling policy**: **WinDivert binaries (`WinDivert.dll`, `WinDivert64.sys`) and source code are NEVER bundled, statically linked, or redistributed in this repository or in any Yamabiko release archive** (avoiding LGPLv3/GPLv2 copyleft incompatibility with PolyForm Noncommercial releases).
+- **Optional runtime integration**: `windows/crates/yamabiko-daemon/src/faketcp_win.rs` contains only an optional dynamic `LoadLibraryExW` FFI loader restricted exclusively to `current_exe().parent()` (Admin-only `%ProgramFiles%\Yamabiko\Service\` in service mode, rejecting symlinks/reparse points with zero `PATH` fallback). Users who wish to enable Windows Fake-TCP must independently download official WHQL-signed WinDivert 2.2+ (`WinDivert.dll` + `WinDivert64.sys`) directly from upstream under WinDivert's own license and place both files alongside `yamabiko-daemon.exe` prior to installing `YamabikoService`. When WinDivert is absent, Yamabiko gracefully falls back to UDP / TCP-TLS.
 
 ### Verbatim Wintun Prebuilt Binaries License (`LICENSE.txt`)
 

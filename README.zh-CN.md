@@ -1,4 +1,4 @@
-# Yamabiko (`v3.1.1`)
+# Yamabiko (`v3.2.0`)
 
 > **语言 / Languages**: [English](README.md) | 简体中文
 
@@ -36,20 +36,20 @@
 
 | 平台 | 最低系统 / 架构 | 技术栈与关键依赖 | 隧道 / 路由模式 | 界面语言 |
 |---|---|---|---|---|
-| **iOS** | iOS `17.0+`（`arm64`） | SwiftUI + Swift Charts + `NEPacketTunnelProvider` + `packages/TsubasaCore`（Swift + C ARM64 NEON/EOR3 `CTsubasaGF` GF(256) 向量加速 + `CryptoKit`/`CommonCrypto`/`Network.framework`） | 系统 VPN（规则分流 / 全局模式） | 简体中文（`zh_CN`）* |
-| **macOS** | macOS `14.0+`（`arm64` / `x86_64`） | SwiftUI + `MenuBarExtra` + `YamabikoDaemon`（`utun` + 启动随机 Bearer Token 鉴权的本地 IPC）+ `packages/TsubasaCore` | **代理模式**（本地 SOCKS5/HTTP；协商 `-streams` 后直连原生 `TsubasaStream`，否则回落 `utun`）与 **TUN 模式**（`utun`，规则/全局） | 简体中文（`zh_CN`）* |
-| **Android** | Android `8.0+`（`API 26–35`，架构无关 JVM/Kotlin） | Kotlin + Jetpack Compose Material 3 + `VpnService` + 快捷开关磁贴 + `android/tsubasa-core`（Kotlin/JVM，零 NDK/CGO）+ `tsubasa://` 深度链接导入确认弹窗 + 可选 Root 辅助 | 系统 VPN（规则分流 / 全局模式 + 分应用绕过） | 简体中文（`zh_CN`）* |
-| **Windows** | Windows `10 / 11 / Server`（`x64`） | Rust + `gpui`（Apache-2.0 GPU 加速原生界面）+ `yamabiko-daemon`（启动随机 Bearer Token 鉴权的本地 IPC）+ `tsubasa-core`（`rustls` + `ring` C/汇编密码学）+ `smoltcp` 回落 + `YamabikoService`（安装至 `%ProgramFiles%\Yamabiko\Service\`）+ 官方 WHQL 签名 `wintun.dll` 0.14.1（SHA-256 校验） | **代理模式**（免管理员权限；协商 `-streams` 后直连 `TsubasaStream`，否则回落 `smoltcp`）与 **TUN 模式**（`wintun.dll` + 系统服务，规则/全局） | 简体中文（`zh_CN`）* |
-| **Linux 服务端** | Debian 12/13、Ubuntu 22.04/24.04、Rocky/Alma 9（`amd64` / `arm64`） | Go `1.27.3+`，内置 `third_party/tsubasa/`（`310.34-yamabiko` / Wire Protocol v2），`nftables`（`inet tsubasa_hop`）、`systemd`、`-control` Unix Socket | UDP + TCP/TLS 双栈 + 有界 HTTP 伪装 + UDP 端口跳跃 | 命令行（中英双语文档） |
+| **iOS** | iOS `17.0+`（`arm64`） | SwiftUI + Swift Charts + `NEPacketTunnelProvider` + `packages/TsubasaCore`（Swift + C99 恒定时间 FIPS 203 ML-KEM-768 与 ARM64 NEON/EOR3 `CTsubasaGF` GF(256) 向量加速 + Chrome 158 `-look quic`/`-look tls` + `CryptoKit`/`CommonCrypto`/`Network.framework`） | 系统 VPN（规则分流 / 全局模式；受沙盒限制不开放原始套接字，自动使用 Chrome 158 `-look quic`/`-look tls` + `CapPQ`） | 简体中文（`zh_CN`）* |
+| **macOS** | macOS `14.0+`（`arm64` / `x86_64`） | SwiftUI + `MenuBarExtra` + `YamabikoDaemon`（`utun` + 启动随机 Bearer Token 鉴权的本地 IPC + Root 权限门控的 XNU Fake-TCP：`SOCK_RAW` + `/dev/bpf*` + 引用计数 `pf` 锚点）+ `packages/TsubasaCore` | **代理模式**（本地 SOCKS5/HTTP；协商 `-streams` 后直连原生 `TsubasaStream`，否则回落 `utun`）与 **TUN 模式**（`utun`，规则/全局，支持 Root Fake-TCP） | 简体中文（`zh_CN`）* |
+| **Android** | Android `8.0+`（`API 26–35`，架构无关 JVM/Kotlin） | Kotlin + Jetpack Compose Material 3 + `VpnService` + 快捷开关磁贴 + `android/tsubasa-core`（纯 Kotlin/JVM FIPS 203 ML-KEM-768 + Chrome 158 `-look quic`/`-look tls`，零 NDK/CGO）+ `tsubasa://` 深度链接导入确认弹窗 + 可选 Root 辅助 | 系统 VPN（规则分流 / 全局模式 + 分应用绕过；非 Root 自动使用 Chrome 158 `-look quic`/`-look tls` + `CapPQ`） | 简体中文（`zh_CN`）* |
+| **Windows** | Windows `10 / 11 / Server`（`x64`） | Rust + `gpui`（Apache-2.0 GPU 加速原生界面）+ `yamabiko-daemon`（启动随机 Bearer Token 鉴权的本地 IPC + 可选动态加载用户自备 WinDivert 2.2+）+ `tsubasa-core`（纯 Rust FIPS 203 ML-KEM-768 + Chrome 158 拟态 + `rustls`/`ring`）+ `smoltcp` 回落 + `YamabikoService`（`%ProgramFiles%\Yamabiko\Service\`）+ 官方 WHQL 签名 `wintun.dll` 0.14.1（SHA-256 校验） | **代理模式**（免管理员权限；协商 `-streams` 后直连 `TsubasaStream`，否则回落 `smoltcp`）与 **TUN 模式**（`wintun.dll` + 系统服务，规则/全局，放入自备 WinDivert 后支持 Fake-TCP） | 简体中文（`zh_CN`）* |
+| **Linux 服务端** | Debian 12/13、Ubuntu 22.04/24.04、Rocky/Alma 9（`amd64` / `arm64`） | Go `1.27.3+`，内置 `third_party/tsubasa/`（`310.34-yamabiko` / Wire Protocol v2），`nftables`（`inet tsubasa_hop`）、`systemd`、`-control` Unix Socket | UDP + TCP/TLS + 可选 Fake-TCP（`-faketcp-listen`）三栈共存 + Chrome 158 `-look quic` 免证书拟态或 `-obfs` + 有界 HTTP 伪装 + UDP 端口跳跃 | 命令行（中英双语文档） |
 
 \* *当前四端客户端界面均为简体中文；欢迎提交多语言本地化 PR（见 [CONTRIBUTING.md](CONTRIBUTING.md)）。*
 
 ### 核心协议特性（`tsubasa` Wire v2 / `310.34-yamabiko`）
-- **1-RTT 认证握手**：X25519 + Argon2id 派生 PSK（64 MiB / 4 并发道，在 UI 进程异步派生，确保移动端 VPN 扩展不触发内存上限）、HKDF-SHA256、AES-256-GCM 与 8,128 槽位抗重放窗口。
-- **端到端 BBR + Stripe-FEC 可靠流（`-streams` / `CapStream`）**：TCP 流量经端到端 BBR 可靠流与尾部纠错传输，避免 TCP-over-TCP 拥塞崩溃；UDP/DNS 数据报走多路径 GF(256) 随机线性 FEC + HARQ NACK 补包。
-- **多路径 UDP、端口跳跃与流混淆**：默认 4 路并发 UDP 路径 + 先建后断后台端口跳跃（`inet tsubasa_hop`）+ AES-256-CTR 外层混淆前缀（`quic`、`dtls`、`tls`、`none`）。
-- **TCP/TLS 自动回落**：在封锁或严重劣化 UDP 的网络下自动切换至 TCP/TLS，UDP 恢复后自动切回。
-- **新干线风格主题与实时诊断**：内置新干线灵感配色方案、实时吞吐曲线、多路径健康轨道与 60 秒 FEC 评分卡。
+- **后量子混合握手（`CapPQ` / FIPS 203 ML-KEM-768）**：X25519 + ML-KEM-768 + Argon2id 派生 PSK（64 MiB / 4 并发道，在 UI 进程异步派生，确保移动端 VPN 扩展不触发内存上限）、HKDF-SHA256、AES-256-GCM 与 8,128 槽位抗重放窗口 —— 四端零新增第三方依赖，同时支持两阶段 `TypeKEM (0x0E)` FEC 升级与 1-RTT 混合握手。
+- **Chrome 158 浏览器拟态（`-look quic` 与 `-look tls`）**：四端原生实现 RFC 9001 QUIC v1 Initial（`X25519MLKEM768` / ECH ClientHello）+ 非对称 9B/1B `DataShaper` + `PathJoin`，配合 REALITY 风格的裸 TCP Chrome TLS 1.3 回落（`-look tls`），**服务端无需任何本地 TLS 证书**（非认证探测流量自动转发至 `--look-site`，默认 `www.cloudflare.com:443`）；同时 100% 向后兼容传统 `-obfs`（`quic`、`dtls`、`tls`、`none`）。
+- **端到端 BBR + Stripe-FEC 可靠流（`-streams` / `CapStream`）**：TCP 流量经端到端 BBR 可靠流与尾部纠错传输，避免 TCP-over-TCP 拥塞崩溃；UDP/DNS 数据报走多路径 GF(256) 随机线性 FEC + HARQ NACK 补包，并支持 `SayAddrs`（`FieldAddrs4/6`）与先建后断无感重握手 `SayInPlaceOf`（`FieldPlace`）。
+- **多路径 UDP、端口跳跃、TCP/TLS 回落与三栈 Fake-TCP**：默认 4 路并发 UDP 路径 + 先建后断端口跳跃（`inet tsubasa_hop`）+ 自动 TCP/TLS 回落，并在 Linux 服务端（`-faketcp-listen`）、macOS Root TUN 守护进程与 Windows 管理员服务（配合用户自备 WinDivert 2.2+）上支持可选 **Fake-TCP**。
+- **新干线风格主题与实时诊断**：内置新干线灵感配色方案、实时吞吐曲线、后量子（`PQ`）状态标识、多路径健康轨道与 60 秒 FEC 评分卡。
 
 ---
 
@@ -60,17 +60,25 @@
 在 Linux VPS（Debian 12/13、Ubuntu 22.04/24.04、Rocky/Alma 9，`amd64` 或 `arm64`）的云安全组 / 防火墙中放行以下端口：
 - **`UDP 15000-15999`**（UDP 端口跳跃区间）
 - **`TCP 15300`**（TCP/TLS 自动回落端口）
+- **`TCP 15301`**（可选 —— 仅在使用 `--faketcp-port 15301` 开启 Fake-TCP 时需要）
 - **`TCP 80`**（仅在使用 `--domain` 申请 Let's Encrypt 证书时临时需要）
 
 下载并运行加固版一键部署脚本（`310.34-yamabiko` / Wire Protocol v2）：
 
 ```bash
-# 默认一键安装（UDP + 自签 TCP/TLS 双栈 + HTTP 伪装 + UDP 15000-15999 端口跳跃）
 curl -fsSL https://raw.githubusercontent.com/theslugger/yamabiko-slugger/main/scripts/install-node.sh -o yamabiko-node-install.sh
-sudo bash yamabiko-node-install.sh
 
-# 推荐：绑定自有域名自动申请 Let's Encrypt 证书（开启严格外层 TLS SNI 校验）
+# 方案 A（v3.2.0+ 推荐）：免证书 Chrome 158 QUIC/TLS 1.3 拟态 + ML-KEM-768 后量子握手
+sudo bash yamabiko-node-install.sh --look quic --look-site www.cloudflare.com:443 --name MyNode
+
+# 方案 A+（三栈同服）：Chrome 158 拟态 + 可选 Fake-TCP 监听（UDP + TLS + Fake-TCP 共享同一 TUN）
+sudo bash yamabiko-node-install.sh --look quic --look-site www.cloudflare.com:443 --faketcp-port 15301 --name MyNode
+
+# 方案 B（传统自有域名 CA 证书）：Let's Encrypt 证书 + 严格外层 SNI 校验 + 有界 HTTP 伪装
 sudo bash yamabiko-node-install.sh --domain vpn.example.com --name MyNode
+
+# 方案 C（默认零参数安装）：UDP + 自签 TCP/TLS 双栈 + HTTP 伪装 + UDP 15000-15999 端口跳跃
+sudo bash yamabiko-node-install.sh
 ```
 
 安装完成后，脚本会自动打印可直接导入的 **`tsubasa://`** 分享链接。更多高级参数、自有证书与 Wire v1 → v2 跨代升级详见 [docs/server-setup-guide.md](docs/server-setup-guide.md)（[English Guide](docs/server-setup.md)）。
@@ -170,15 +178,18 @@ yamabiko-slugger/
    - **未命中域名与严格隐私 DNS**：规则模式默认下，未命中上述两张后缀表的未知 `A` 域名会并行竞速国内明文 UDP:53 与隧道 DNS 以实现自动分流。如希望未知海外域名**零国内 DNS 暴露**，请开启**严格隐私 DNS（Strict Privacy DNS）**（仅 261 个直连后缀查国内 DNS，其余未知域名全部走加密隧道）或切换至**全局模式**。
    - **企业内网 / 局域网域名限制**：TUN 规则模式使用固定公共国内 DNS（`223.5.5.5`/`119.29.29.29`），且 `isDirectPublicIPv4` 会过滤 RFC 1918 私网地址，因此多级企业内网域名（如 `*.corp.internal`）在 TUN 规则模式下不会由本地路由器 DHCP DNS 解析（桌面代理模式对 `.local`、`.lan` 与单标签主机名仍回退系统解析）。
    - **TCP:53**：`PacketDNSInterceptor` 仅拦截 UDP:53（且不缓存截断标志 `TC=1` 的应答）；发往 `virtualDNSIP` 的 TCP:53 查询会经由 `LocalTCPBridge` 直接转发至隧道远端 DNS。
-6. **外层 TLS SNI 与自签证书行为**：
-   - 配置了 `sni`（使用 `--domain` 或 CA 签名证书部署）时，所有客户端均严格校验外层 TLS 证书链与主机名（且 `&insecure=1` 不会覆盖 `sni`）。
-   - `sni` 为空（`scripts/install-node.sh` 默认自签证书模式）时，外层 TCP/TLS 会跳过 CA 证书校验，并在外层 TLS 失败时可能回退至外层明文 TCP；隧道载荷仍由内层 X25519 + PSK 握手保证机密性与身份认证，但外层无法防御主动 TLS 中间人。生产环境建议使用 `--domain` 部署真实证书。
+6. **Chrome 158 拟态与外层 TLS SNI / 自签证书行为**：
+   - 在 **`--look quic`** 模式（`v3.2.0+`）下，服务端无需任何本地 TLS 证书：UDP（`-look quic`）与 TCP 回落（`-look tls`）均在 Chrome 158 ClientHello 帧内完成 X25519 + ML-KEM-768 加密鉴权，非认证探测流量自动转发至 `--look-site`（默认 `www.cloudflare.com:443`）。
+   - 在传统 **`-obfs`** 模式下，配置 `sni`（使用 `--domain` 或 CA 签名证书部署）时，所有客户端均严格校验外层 TLS 证书链与主机名（且 `&insecure=1` 不会覆盖 `sni`）；`sni` 为空（`scripts/install-node.sh` 默认自签证书模式）时，外层 TCP/TLS 会跳过 CA 证书校验，并在外层 TLS 失败时可能回退至外层明文 TCP（内层仍由 X25519 + ML-KEM-768 + PSK 保护，但外层无法防御主动 TLS 中间人）。生产环境推荐使用 `--look quic` 或 `--domain`。
 7. **仅 IPv4 出口（`Refuser6`）**：
    - 隧道刻意采用 IPv4 单栈出口，通过 `Refuser6` 主动拒绝 IPv6 包以让双栈应用瞬间回退到 IPv4，避免 Happy Eyeballs 卡顿。
-8. **尚未移植至客户端的上游特性**：
-   - 上游 `AFK-in-RL/tsubasa` 中的 **`CapPQ`（ML-KEM-768 后量子混合握手）**、**`-look quic` 浏览器 ClientHello 拟态**与 **`Fake-TCP`** 尚未在原生 Swift/Kotlin/Rust 客户端中实现。
+8. **协议覆盖范围、Fake-TCP 平台限制与尚未移植的上游特性**：
+   - **`CapPQ`（FIPS 203 ML-KEM-768）**、**`-look quic`** 与 **`-look tls`** Chrome 158 浏览器拟态已**在四端原生客户端（iOS / macOS / Android / Windows）完整实现**，且零新增第三方依赖。
+   - **`Fake-TCP`** 支持 **Linux 服务端**（`-faketcp-listen`）、**macOS Root TUN 守护进程**（`SOCK_RAW` + `/dev/bpf*` + 引用计数 `pf` 锚点）与 **Windows 管理员服务**（需用户自行从上游获取官方 WHQL 签名 **WinDivert 2.2+** 的 `WinDivert.dll` + `WinDivert64.sys`，并在安装 `YamabikoService` 前放入 `yamabiko-daemon.exe` 同目录 —— 因 LGPLv3/GPLv2 许可限制，本仓库与发行包**永不内置** WinDivert 二进制）。
+   - **iOS（`NEPacketTunnelProvider` 沙盒）** 与 **非 Root Android（`VpnService`）** 受操作系统内核限制无法打开原始套接字，导入 Fake-TCP 链接时会自动回落至 UDP / TCP-TLS，并完整保留 Chrome 158 `-look quic` / `-look tls` + `CapPQ` 能力。
+   - **其余尚未移植的上游 `AFK-in-RL/tsubasa` 特性**：多跳中继链（`CapCarry` / `CapHops`，`via=`）、HTTP/Base64 订阅自动拉取与 IPv6 出口 TUN。
 9. **`tsubasa://` 链接字段范围**：
-   - 分享链接用于交换核心连接字段（密钥、主机端口、`obfs`、`hop`、`sni`、`transport`，导入时额外识别 `tun` 与 `paths`），不包含 `tunMTU`、`portHopInterval`、`fec*`、`reorder`、`keepalive`、`dns` 等高级本地调优项。
+   - 分享链接用于交换核心连接字段（密钥、主机端口、`look`、`obfs`、`hop`、`sni`/`look_name`、`transport` [`auto`/`udp`/`tcp`/`faketcp`/`faketcp-auto`]、`faketcp`、`pq`，导入时额外识别 `tun`/`ip` 与 `paths`），不包含 `tunMTU`、`portHopInterval`、`fec*`、`reorder`、`keepalive`、`dns` 等高级本地调优项。
 
 ---
 
@@ -210,7 +221,7 @@ GOOS=linux GOARCH=amd64 CGO_ENABLED=0 GOTOOLCHAIN=local \
 # 运行 Swift 线协议校验与 Swift <-> Go 实测互通套件
 (cd packages/TsubasaCore && swift run -c release TsubasaVerify)
 
-# 构建 Yamabiko.app、YamabikoDaemon 与 macos/dist/Yamabiko-macOS-v3.1.1-<arch>.dmg
+# 构建 Yamabiko.app、YamabikoDaemon 与 macos/dist/Yamabiko-macOS-v3.2.0-<arch>.dmg
 ./macos/build.sh
 
 # 可选：同时安装至 /Applications/Yamabiko.app
@@ -256,7 +267,7 @@ cargo test --locked -p yamabiko-daemon
 cargo build --release --workspace
 ```
 
-便携运行时，请从 [wintun.net](https://www.wintun.net/) 获取官方 WHQL 签名 `wintun.dll`（0.14.1 `amd64`）与 `WINTUN-LICENSE.txt`（由 `wintun-0.14.1.zip` 中的 `wintun/LICENSE.txt` 重命名），并与仓库根目录的 `LICENSE`、`NOTICE`、`THIRD_PARTY_NOTICES.md` 一同放置于 `Yamabiko.exe` / `yamabiko-daemon.exe` 同目录；安装包构建请使用 Inno Setup 6 编译 `windows/installer/yamabiko.iss`（完整 SHA-256 校验打包步骤见 [.github/workflows/build-windows.yml](.github/workflows/build-windows.yml)）。
+便携运行时，请从 [wintun.net](https://www.wintun.net/) 获取官方 WHQL 签名 `wintun.dll`（0.14.1 `amd64`）与 `WINTUN-LICENSE.txt`（由 `wintun-0.14.1.zip` 中的 `wintun/LICENSE.txt` 重命名），并与仓库根目录的 `LICENSE`、`NOTICE`、`THIRD_PARTY_NOTICES.md` 一同放置于 `Yamabiko.exe` / `yamabiko-daemon.exe` 同目录；安装包构建请使用 Inno Setup 6 编译 `windows/installer/yamabiko.iss`（完整 SHA-256 校验打包步骤见 [.github/workflows/build-windows.yml](.github/workflows/build-windows.yml)）。如需在 Windows 管理员服务模式下启用 **Fake-TCP**，请自行从上游获取官方 WHQL 签名 **WinDivert 2.2+**（`WinDivert.dll` + `WinDivert64.sys`，本仓库与发行包永不内置），并在安装 `YamabikoService` 前放入 `yamabiko-daemon.exe` 同目录。
 
 ---
 

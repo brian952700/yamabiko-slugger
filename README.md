@@ -1,4 +1,4 @@
-# Yamabiko (`v3.1.1`)
+# Yamabiko (`v3.2.0`)
 
 > **Languages**: English | [简体中文](README.zh-CN.md)
 
@@ -36,20 +36,20 @@ Third-party libraries, drivers (including WireGuard LLC's prebuilt `wintun.dll` 
 
 | Platform | Minimum OS / Arch | Implementation & Key Dependencies | Tunnel / Routing Modes | UI Language |
 |---|---|---|---|---|
-| **iOS** | iOS `17.0+` (`arm64`) | SwiftUI + Swift Charts + `NEPacketTunnelProvider` + `packages/TsubasaCore` (Swift + C ARM64 NEON/EOR3 `CTsubasaGF` GF(256) SIMD + `CryptoKit`/`CommonCrypto`/`Network.framework`) | System VPN (Rule Mode / Global Mode) | Simplified Chinese (`zh_CN`)* |
-| **macOS** | macOS `14.0+` (`arm64` / `x86_64`) | SwiftUI + `MenuBarExtra` + `YamabikoDaemon` (`utun`, authenticated loopback IPC with per-boot Bearer token) + `packages/TsubasaCore` | **Proxy Mode** (local SOCKS5/HTTP; opens native `TsubasaStream` directly when `-streams` is negotiated, `utun` fallback otherwise) & **TUN Mode** (`utun`, Rule/Global) | Simplified Chinese (`zh_CN`)* |
-| **Android** | Android `8.0+` (`API 26–35`, ABI-independent JVM/Kotlin) | Kotlin + Jetpack Compose Material 3 + `VpnService` + Quick Settings Tile + `android/tsubasa-core` (Kotlin/JVM, zero NDK/CGO) + confirmation dialog on `tsubasa://` deep links + optional Root helper | System VPN (Rule Mode / Global Mode + per-app bypass) | Simplified Chinese (`zh_CN`)* |
-| **Windows** | Windows `10 / 11 / Server` (`x64`) | Rust + `gpui` (Apache-2.0 GPU-accelerated UI) + `yamabiko-daemon` (authenticated loopback IPC with per-boot Bearer token) + `tsubasa-core` (`rustls` + `ring` C/asm) + `smoltcp` fallback + `YamabikoService` (`%ProgramFiles%\Yamabiko\Service\`) + official WHQL-signed `wintun.dll` 0.14.1 (SHA-256 verified) | **Proxy Mode** (no admin required; native `TsubasaStream` directly when `-streams` is negotiated, `smoltcp` fallback) & **TUN Mode** (`wintun.dll` + Windows Service, Rule/Global) | Simplified Chinese (`zh_CN`)* |
-| **Linux Server** | Debian 12/13, Ubuntu 22.04/24.04, Rocky/Alma 9 (`amd64` / `arm64`) | Go `1.27.3+`, vendored `third_party/tsubasa/` (`310.34-yamabiko`, Wire Protocol v2), `nftables` (`inet tsubasa_hop`), `systemd`, `-control` Unix socket | UDP + TCP/TLS dual-stack + bounded HTTP masquerade + UDP port hopping | CLI (Chinese/English docs) |
+| **iOS** | iOS `17.0+` (`arm64`) | SwiftUI + Swift Charts + `NEPacketTunnelProvider` + `packages/TsubasaCore` (Swift + C99 constant-time FIPS 203 ML-KEM-768 & ARM64 NEON/EOR3 `CTsubasaGF` GF(256) SIMD + Chrome 158 `-look quic`/`-look tls` + `CryptoKit`/`CommonCrypto`/`Network.framework`) | System VPN (Rule Mode / Global Mode; sandboxed — uses Chrome 158 `-look quic`/`-look tls` + `CapPQ`) | Simplified Chinese (`zh_CN`)* |
+| **macOS** | macOS `14.0+` (`arm64` / `x86_64`) | SwiftUI + `MenuBarExtra` + `YamabikoDaemon` (`utun`, authenticated loopback IPC with per-boot Bearer token, root-gated XNU Fake-TCP via `SOCK_RAW` + `/dev/bpf*` + ref-counted `pf` anchor) + `packages/TsubasaCore` | **Proxy Mode** (local SOCKS5/HTTP; opens native `TsubasaStream` directly when `-streams` is negotiated, `utun` fallback otherwise) & **TUN Mode** (`utun`, Rule/Global, optional root Fake-TCP) | Simplified Chinese (`zh_CN`)* |
+| **Android** | Android `8.0+` (`API 26–35`, ABI-independent JVM/Kotlin) | Kotlin + Jetpack Compose Material 3 + `VpnService` + Quick Settings Tile + `android/tsubasa-core` (pure Kotlin/JVM FIPS 203 ML-KEM-768 + Chrome 158 `-look quic`/`-look tls`, zero NDK/CGO) + confirmation dialog on `tsubasa://` deep links + optional Root helper | System VPN (Rule Mode / Global Mode + per-app bypass; non-root — uses Chrome 158 `-look quic`/`-look tls` + `CapPQ`) | Simplified Chinese (`zh_CN`)* |
+| **Windows** | Windows `10 / 11 / Server` (`x64`) | Rust + `gpui` (Apache-2.0 GPU-accelerated UI) + `yamabiko-daemon` (authenticated loopback IPC with per-boot Bearer token, optional dynamic FFI loader for user-supplied WinDivert 2.2+) + `tsubasa-core` (pure Rust FIPS 203 ML-KEM-768 + Chrome 158 mimicry + `rustls`/`ring`) + `smoltcp` fallback + `YamabikoService` (`%ProgramFiles%\Yamabiko\Service\`) + official WHQL-signed `wintun.dll` 0.14.1 (SHA-256 verified) | **Proxy Mode** (no admin required; native `TsubasaStream` directly when `-streams` is negotiated, `smoltcp` fallback) & **TUN Mode** (`wintun.dll` + Windows Service, Rule/Global, optional Fake-TCP with user-supplied WinDivert) | Simplified Chinese (`zh_CN`)* |
+| **Linux Server** | Debian 12/13, Ubuntu 22.04/24.04, Rocky/Alma 9 (`amd64` / `arm64`) | Go `1.27.3+`, vendored `third_party/tsubasa/` (`310.34-yamabiko`, Wire Protocol v2), `nftables` (`inet tsubasa_hop`), `systemd`, `-control` Unix socket | UDP + TCP/TLS + optional Fake-TCP (`-faketcp-listen`) triple-stack + Chrome 158 `-look quic` zero-cert mimicry or `-obfs` + bounded HTTP masquerade + UDP port hopping | CLI (Chinese/English docs) |
 
 \* *Client UI strings are currently in Simplified Chinese; localization PRs are welcome (see [CONTRIBUTING.md](CONTRIBUTING.md)).*
 
 ### Protocol Highlights (`tsubasa` Wire v2 / `310.34-yamabiko`)
-- **1-RTT Authenticated Handshake**: X25519 + Argon2id-derived PSK (64 MiB, 4 lanes; derived asynchronously in the UI process so mobile VPN extensions stay within strict memory caps), HKDF-SHA256, AES-256-GCM, and an 8,128-slot anti-replay window.
-- **End-to-End BBR + Stripe-FEC Streams (`-streams` / `CapStream`)**: TCP traffic runs over end-to-end BBR reliable streams with Stripe-FEC, avoiding TCP-over-TCP congestion collapse; UDP/DNS datagrams use multi-path GF(256) Random Linear FEC + HARQ NACK recovery.
-- **Multi-Path UDP, Port Hopping & Obfuscation**: Concurrent multi-path UDP sockets (default 4) with make-before-break port hopping (`inet tsubasa_hop`) and AES-256-CTR obfuscation prefixes (`quic`, `dtls`, `tls`, `none`).
-- **Automatic TCP/TLS Fallback**: Falls back to TCP/TLS when UDP is blocked or severely degraded, and automatically recovers to UDP when available.
-- **Shinkansen-Inspired Themes & Telemetry**: Real-time throughput charts, multi-path health tracks, and 60-second FEC scorecards across clients.
+- **Post-Quantum Hybrid Handshake (`CapPQ` / FIPS 203 ML-KEM-768)**: X25519 + ML-KEM-768 + Argon2id-derived PSK (64 MiB, 4 lanes; derived asynchronously in the UI process so mobile VPN extensions stay within strict memory caps), HKDF-SHA256, AES-256-GCM, and an 8,128-slot anti-replay window — supporting both two-step `TypeKEM (0x0E)` FEC upgrades and 1-RTT hybrid handshakes across all four native clients with zero new external dependencies.
+- **Chrome 158 Browser Mimicry (`-look quic` & `-look tls`)**: Native RFC 9001 QUIC v1 Initial (`X25519MLKEM768`/ECH ClientHello) + asymmetric 9 B / 1 B `DataShaper` + `PathJoin`, alongside REALITY-style raw TCP Chrome TLS 1.3 fallback (`-look tls`) requiring **zero local VPS TLS certificates** (unauthenticated probes are relayed to `--look-site`, default `www.cloudflare.com:443`). Fully backward-compatible with legacy `-obfs` (`quic`, `dtls`, `tls`, `none`).
+- **End-to-End BBR + Stripe-FEC Streams (`-streams` / `CapStream`)**: TCP traffic runs over end-to-end BBR reliable streams with Stripe-FEC, avoiding TCP-over-TCP congestion collapse; UDP/DNS datagrams use multi-path GF(256) Random Linear FEC + HARQ NACK recovery, with `SayAddrs` (`FieldAddrs4/6`) and seamless make-before-break `SayInPlaceOf` (`FieldPlace`) re-handshakes.
+- **Multi-Path UDP, Port Hopping, TCP/TLS Fallback & Triple-Stack Fake-TCP**: Concurrent multi-path UDP sockets (default 4) with make-before-break port hopping (`inet tsubasa_hop`), automatic TCP/TLS fallback, and optional **Fake-TCP** (`-faketcp-listen`) on Linux Server + macOS Root TUN Daemon + Windows Admin Service (user-supplied WinDivert 2.2+).
+- **Shinkansen-Inspired Themes & Telemetry**: Real-time throughput charts, Post-Quantum (`PQ`) status badge, multi-path health tracks, and 60-second FEC scorecards across clients.
 
 ---
 
@@ -60,17 +60,25 @@ Third-party libraries, drivers (including WireGuard LLC's prebuilt `wintun.dll` 
 Open these firewall / cloud security group ports on your Linux VPS (Debian 12/13, Ubuntu 22.04/24.04, Rocky/Alma 9, `amd64` or `arm64`):
 - **`UDP 15000-15999`** (UDP port-hopping range)
 - **`TCP 15300`** (TCP/TLS fallback listener)
+- **`TCP 15301`** (optional — only when enabling Fake-TCP via `--faketcp-port 15301`)
 - **`TCP 80`** (only needed when issuing a Let's Encrypt certificate via `--domain`)
 
 Download and run the hardened installer (`310.34-yamabiko` / Wire Protocol v2):
 
 ```bash
-# Default install (UDP + self-signed TCP/TLS dual-stack + HTTP masquerade + UDP 15000-15999 port hopping)
 curl -fsSL https://raw.githubusercontent.com/theslugger/yamabiko-slugger/main/scripts/install-node.sh -o yamabiko-node-install.sh
-sudo bash yamabiko-node-install.sh
 
-# Recommended: CA-verified Let's Encrypt TLS certificate for strict outer SNI verification
+# Option A (Recommended for v3.2.0+): Zero-cert Chrome 158 QUIC/TLS 1.3 mimicry + ML-KEM-768 PQ
+sudo bash yamabiko-node-install.sh --look quic --look-site www.cloudflare.com:443 --name MyNode
+
+# Option A+ (Triple-stack): Chrome 158 mimicry + optional Fake-TCP listener (UDP + TLS + Fake-TCP on one TUN)
+sudo bash yamabiko-node-install.sh --look quic --look-site www.cloudflare.com:443 --faketcp-port 15301 --name MyNode
+
+# Option B (Traditional CA-verified TLS): Let's Encrypt cert + strict outer SNI verification + HTTP masquerade
 sudo bash yamabiko-node-install.sh --domain vpn.example.com --name MyNode
+
+# Option C (Default zero-flag install): UDP + self-signed TCP/TLS dual-stack + HTTP masquerade + UDP 15000-15999 hop
+sudo bash yamabiko-node-install.sh
 ```
 
 When installation completes, the script automatically prints your ready-to-import **`tsubasa://`** share URI. For advanced options, custom certificates, and Wire v1 → v2 upgrades, see [docs/server-setup.md](docs/server-setup.md) ([中文部署指南](docs/server-setup-guide.md)).
@@ -170,15 +178,18 @@ We prefer transparent engineering trade-offs over marketing claims:
    - **Unlisted domains & Strict Privacy DNS**: By default in Rule Mode, unknown `A` domains not in either list race domestic UDP:53 against encrypted tunnel DNS for split-routing classification. If you require zero domestic DNS queries for unlisted overseas domains, enable **Strict Privacy DNS** (only the 261 direct suffixes query domestic DNS; all unknown domains go exclusively through the encrypted tunnel) or use **Global Mode**.
    - **LAN / Corporate Intranet caveat**: TUN Rule Mode uses hardcoded public domestic resolvers (`223.5.5.5`/`119.29.29.29`) and rejects RFC 1918 replies in `isDirectPublicIPv4`, so private dotted intranet domains (e.g. `*.corp.internal`) will not resolve via your router's DHCP DNS in TUN Rule Mode (Proxy Mode falls back to OS resolution for `.local`, `.lan`, and single-label names).
    - **TCP:53**: `PacketDNSInterceptor` intercepts UDP:53 only (never caching truncated `TC=1` replies); TCP:53 queries to `virtualDNSIP` are forwarded by `LocalTCPBridge` directly to remote tunnel DNS.
-6. **Outer TLS SNI vs. Self-Signed Certificates**:
-   - When `sni` is set (deployed with `--domain` or a CA-signed certificate), all clients enforce strict outer TLS certificate chain and hostname verification (`&insecure=1` never overrides `sni`).
-   - When `sni` is empty (the default self-signed certificate mode of `scripts/install-node.sh`), outer TLS skips CA verification and may fall back to plaintext outer TCP; tunnel confidentiality and authentication still rely on the inner X25519 + PSK handshake, but outer TLS is not protected against active MITM. Use `--domain` for strict outer TLS verification.
+6. **Chrome 158 Mimicry vs. Outer TLS SNI / Self-Signed Certificates**:
+   - In **`--look quic`** mode (`v3.2.0+`), no local TLS certificate is required: both UDP (`-look quic`) and TCP fallback (`-look tls`) authenticate peers cryptographically with X25519 + ML-KEM-768 inside Chrome 158 ClientHello frames while forwarding unauthenticated active probes to `--look-site` (default `www.cloudflare.com:443`).
+   - In traditional **`-obfs`** mode, when `sni` is set (deployed with `--domain` or a CA-signed certificate), all clients enforce strict outer TLS certificate chain and hostname verification (`&insecure=1` never overrides `sni`). When `sni` is empty (the default self-signed certificate mode of `scripts/install-node.sh`), outer TLS skips CA verification and may fall back to plaintext outer TCP; inner confidentiality and authentication still rely on X25519 + ML-KEM-768 + PSK, but outer TLS is not protected against active MITM. Prefer `--look quic` or `--domain` in production.
 7. **IPv4-Only Exit (`Refuser6`)**:
    - Tunnels intentionally operate IPv4-only and immediately refuse IPv6 packets via `Refuser6` so dual-stack applications fall back to IPv4 without Happy Eyeballs timeouts.
-8. **Upstream Features Not Yet Ported to Clients**:
-   - Upstream `AFK-in-RL/tsubasa` features **`CapPQ` (ML-KEM-768 post-quantum hybrid)**, **`-look quic` browser ClientHello mimicry**, and **`Fake-TCP`** are not yet implemented in the native Swift/Kotlin/Rust clients.
+8. **Protocol Coverage, Fake-TCP Platform Limits & Remaining Unported Upstream Features**:
+   - **`CapPQ` (FIPS 203 ML-KEM-768)**, **`-look quic`**, and **`-look tls`** Chrome 158 mimicry are **fully implemented natively across all four clients** (iOS, macOS, Android, Windows) with zero new external dependencies.
+   - **`Fake-TCP`** is supported on **Linux Server** (`-faketcp-listen`), **macOS Root TUN Daemon** (`SOCK_RAW` + `/dev/bpf*` + ref-counted `pf` anchor), and **Windows Admin Service** (requires user-supplied official WHQL-signed **WinDivert 2.2+** `WinDivert.dll` + `WinDivert64.sys` placed next to `yamabiko-daemon.exe` before installing `YamabikoService` — **never bundled** in this repository or release archives due to LGPLv3/GPLv2 licensing).
+   - **iOS (`NEPacketTunnelProvider` sandbox)** and **non-root Android (`VpnService`)** cannot open raw sockets due to OS kernel limits; Fake-TCP links automatically fall back to UDP / TCP-TLS while retaining full Chrome 158 `-look quic` / `-look tls` + `CapPQ` support.
+   - **Remaining upstream `AFK-in-RL/tsubasa` features not yet ported**: multi-hop relay chains (`CapCarry` / `CapHops`, `via=`), HTTP/base64 subscription auto-fetch, and IPv6 exit TUN.
 9. **`tsubasa://` URI Scope**:
-   - Share URIs exchange core connection parameters (`user`/PSK, `host:port`, `obfs`, `hop`, `sni`, `transport`, plus `tun` and `paths` on import). Advanced per-node tuning parameters (`tunMTU`, `portHopInterval`, `fec*`, `reorder`, `keepalive`, `dns`) are intentionally kept client-local rather than serialized into share links.
+   - Share URIs exchange core connection parameters (`user`/PSK, `host:port`, `look`, `obfs`, `hop`, `sni`/`look_name`, `transport` [`auto`/`udp`/`tcp`/`faketcp`/`faketcp-auto`], `faketcp`, `pq`, plus `tun`/`ip` and `paths` on import). Advanced per-node tuning parameters (`tunMTU`, `portHopInterval`, `fec*`, `reorder`, `keepalive`, `dns`) are intentionally kept client-local rather than serialized into share links.
 
 ---
 
@@ -210,7 +221,7 @@ For full VPS deployment (systemd, dual-stack UDP + TCP/TLS, `inet tsubasa_hop`, 
 # Run Swift wire verification & live Swift <-> Go interop suite
 (cd packages/TsubasaCore && swift run -c release TsubasaVerify)
 
-# Build Yamabiko.app, YamabikoDaemon, and macos/dist/Yamabiko-macOS-v3.1.1-<arch>.dmg
+# Build Yamabiko.app, YamabikoDaemon, and macos/dist/Yamabiko-macOS-v3.2.0-<arch>.dmg
 ./macos/build.sh
 
 # Optional: also copy Yamabiko.app into /Applications/
@@ -256,7 +267,7 @@ cargo test --locked -p yamabiko-daemon
 cargo build --release --workspace
 ```
 
-Place the official WHQL-signed `wintun.dll` (0.14.1 `amd64`) and `WINTUN-LICENSE.txt` (renamed from `wintun/LICENSE.txt` in `wintun-0.14.1.zip` from [wintun.net](https://www.wintun.net/)), along with root `LICENSE`, `NOTICE`, and `THIRD_PARTY_NOTICES.md`, next to `Yamabiko.exe` and `yamabiko-daemon.exe` for portable use, or compile `windows/installer/yamabiko.iss` with Inno Setup 6 (see [.github/workflows/build-windows.yml](.github/workflows/build-windows.yml) for the exact SHA-256-verified packaging steps).
+Place the official WHQL-signed `wintun.dll` (0.14.1 `amd64`) and `WINTUN-LICENSE.txt` (renamed from `wintun/LICENSE.txt` in `wintun-0.14.1.zip` from [wintun.net](https://www.wintun.net/)), along with root `LICENSE`, `NOTICE`, and `THIRD_PARTY_NOTICES.md`, next to `Yamabiko.exe` and `yamabiko-daemon.exe` for portable use, or compile `windows/installer/yamabiko.iss` with Inno Setup 6 (see [.github/workflows/build-windows.yml](.github/workflows/build-windows.yml) for the exact SHA-256-verified packaging steps). To optionally enable **Fake-TCP** in Windows Admin Service mode, place user-supplied official WHQL-signed **WinDivert 2.2+** (`WinDivert.dll` + `WinDivert64.sys`, obtained directly from upstream — never bundled in this repo or releases) alongside `yamabiko-daemon.exe` before installing `YamabikoService`.
 
 ---
 

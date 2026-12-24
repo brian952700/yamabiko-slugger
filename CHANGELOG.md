@@ -10,6 +10,36 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [3.2.0] - 2026-12-24
+
+### Post-Quantum Hybrid Handshake (`CapPQ` / FIPS 203 ML-KEM-768)
+- Implemented clean-room FIPS 203 final **ML-KEM-768** + FIPS 202 **Keccak / SHA3 / SHAKE** natively across all four clients with **zero new external dependencies**:
+  - **iOS 17+ & macOS 14+ (`packages/TsubasaCore`)**: Constant-time C99 implementation in `CTsubasaGF/{keccak.c,mlkem768.c,include/CTsubasaPQ.h}` with Swift wrapper `MLKEM768.swift` and `memset_s` secret zeroization.
+  - **Android (`android/tsubasa-core`)**: Pure Kotlin/JVM implementation (`Keccak.kt`, `MLKEM768.kt`), zero NDK/CGO and zero new Gradle dependencies.
+  - **Windows (`windows/crates/tsubasa-core`)**: Pure Rust implementation (`crypto/{keccak.rs,mlkem768.rs}`), heap-boxed for Windows 1 MiB stack safety and volatile-zeroized on `Drop`, zero new Cargo crates.
+- Verified byte-exact against Go `1.27.4` FIPS 140-3 CAST vectors (including `ByteDecode_12` `< 3329` modulus rejection and constant-time implicit reject).
+- Added full **`CapPQ` (`1<<7`)** dual-phase AEAD upgrade support across all four clients: both two-step **`TypeKEM (0x0E)`** FEC-coded upgrades on `-obfs` UDP / lossless `14+13+confirm` TCP-TLS links and **1-RTT `HybridInitiator`** ML-KEM-768 + X25519 hybrid handshakes under `-look quic` / `-look tls`, with automatic phase-0 classical fallback when `CapPQ` is disabled (`Config.DisablePQ` / `pq=0`).
+
+### Chrome 158 Browser Mimicry (`-look quic` & `-look tls`)
+- Implemented native Chrome 158 QUIC v1 & TLS 1.3 mimicry across all four clients (`packages/TsubasaCore/Sources/TsubasaCore/Mimic/`, `android/tsubasa-core/.../mimic/`, `windows/crates/tsubasa-core/src/mimic/`) and `scripts/install-node.sh` (`--look quic --look-site www.cloudflare.com:443`).
+- Embedded exact Chrome 158 `X25519MLKEM768`/ECH ClientHello templates (`quic_clienthello_158.hex` 1,913 B and `tls_clienthello_158.hex` 1,912 B), RFC 9001 QUIC v1 Initial protection, coalesced RX & loss recovery (`Resend`, 64 B `helloTail` recovery, `FlightRepeat`), asymmetric 9 B C→S / 1 B S→C `MimicDataShaper` (AES-128-ECB), and parallel `PathJoin` across extra UDP paths and port hops.
+- Added REALITY-style raw TCP Chrome TLS 1.3 mimicry (`-look tls` / `-tcp-listen` under `-look quic`) with AES-256-CTR record framing requiring **zero local VPS TLS certificates** (unauthenticated probes are forwarded to `--look-site`, default `www.cloudflare.com:443`).
+
+### Fake-TCP Transport (Linux Server & Desktop Clients)
+- **Linux Server (`third_party/tsubasa/` & `scripts/install-node.sh`)**: Added triple-stack **`-faketcp-listen`** (`RunTripleTunServer` serving UDP + TCP/TLS + Fake-TCP simultaneously over a single shared `tunHub`, preserving `synGate` + gVisor `sitestack` active-probe forwarding under `-look quic`, plus distinct-port `RunDualUDPFakeTCPServer`) and `scripts/install-node.sh --faketcp-port <port|first-last>` (strictly validated `<= 64` ports, non-overlapping with `--port`/`--tcp-port`, firewall rules, dual share links, and `--upgrade` support).
+- **Portable Fake-TCP Core**: Implemented IPv4+TCP framing/checksums, Windows-desktop stack look, RFC 5961 RST resistance, `SynToken`/`SynGate` (±2 m skew + cross-IP protection), `TLSSegments` (1,400 B segments + 5 B `RecordShaper`), and `AutoWire` (`faketcp-auto`) in Swift (`TsubasaCore/FakeTCP/`) and Rust (`tsubasa-core/src/faketcp/`).
+- **macOS Root TUN Daemon (`YamabikoDaemon/FakeTCPTransport.swift`)**: Added XNU privileged backend strictly gated on `geteuid() == 0` (`SOCK_RAW` + `IP_HDRINCL` TX, kernel-filtered `/dev/bpf*` + `BIOCSETF` RX, and ref-counted `pfctl -E`/`-X` anchor RST drop that never flushes the main `pf` ruleset and cleans up on disconnect/`SIGINT`/`SIGTERM`).
+- **Windows Admin Service (`yamabiko-daemon/src/faketcp_win.rs` & `service_win.rs`)**: Added dynamic `LoadLibraryExW` FFI loader for optional user-supplied official WHQL-signed **WinDivert 2.2+** (`WinDivert.dll` + `WinDivert64.sys`) staged alongside `yamabiko-daemon.exe` inside Admin-only `%ProgramFiles%\Yamabiko\Service\` (symlink/reparse rejected, zero `PATH` fallback; **never bundled** in PolyForm releases due to LGPLv3/GPLv2 licensing).
+- **Graceful Fallback**: Non-root macOS Proxy Mode, non-elevated/WinDivert-absent Windows, sandboxed iOS (`NEPacketTunnelProvider`), and non-root Android (`VpnService`) gracefully fall back to UDP / TCP-TLS while retaining full Chrome 158 `-look quic` / `-look tls` + `CapPQ` support.
+
+### Wire v2 Parity, `tsubasa://` URIs, Interop & Release Versioning
+- Wired **`SayAddrs`** (`FieldAddrs4`/`FieldAddrs6`) on connect and seamless make-before-break **`SayInPlaceOf`** (`FieldPlace`) on re-handshake across Swift, Kotlin, and Rust.
+- Updated `tsubasa://` URI import/export and all four native client UIs to support upstream `-link` parameters (`look=quic|tls`, `sni=`/`look_name=`, `ip=` alias for `tun=`, `faketcp=`, `pq=`, `transport=faketcp|faketcp-auto`), while preserving full backward compatibility with `obfs=quic|dtls|tls|none`.
+- Expanded `third_party/tsubasa/tools/interopserver/` with 5 live v3.2.0 test endpoints (`no_pq_port`, `look_quic_port`, `look_quic_lossy_port`, `look_quic_v1_reject_port`, `look_tls_port`) verified across Swift, Kotlin, and Rust live interop suites.
+- Bumped client versions to **`3.2.0`** (build **`34`** on iOS/macOS/Android) and native engine versions to `3.2.0-swift`, `3.2.0-kotlin`, and `3.2.0-rust`.
+
+---
+
 ## [3.1.1] - 2026-12-24
 
 ### Public Release (`theslugger/yamabiko-slugger`), Unsigned iOS IPA & Quick Start Docs
