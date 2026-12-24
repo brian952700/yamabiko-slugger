@@ -1,0 +1,29 @@
+Required Notice: Copyright 2026 AFK-in-RL (https://github.com/AFK-in-RL)
+
+Yamabiko (Multi-Platform Native Client — https://github.com/theslugger/yamabiko)
+Copyright 2026 theslugger and contributors.
+
+This project is an independent, unofficial native client implementation
+(Swift / Kotlin / Rust) for the tsubasa transport protocol and includes a
+modified copy of AFK-in-RL/tsubasa under third_party/tsubasa/. It is inspired
+by AFK-in-RL/yamabiko and is NOT affiliated with, maintained by, or endorsed
+by AFK-in-RL.
+
+All portions derived from AFK-in-RL/tsubasa — including third_party/tsubasa/
+and the native protocol ports in packages/TsubasaCore/, android/tsubasa-core/,
+and windows/crates/tsubasa-core/ — as well as the combined repository and
+distributed binaries, remain governed by the PolyForm Noncommercial License
+1.0.0 (see LICENSE, https://polyformproject.org/licenses/noncommercial/1.0.0).
+Commercial use requires a separate commercial license from AFK-in-RL
+(see https://github.com/AFK-in-RL/tsubasa).
+
+Upstream Icon & Logo Assets:
+The Apple icon and logo image assets in macos/Assets/logo.png,
+macos/Assets/logo-night.png, macos/Assets/mark.png, and
+ios/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon.png are reused from
+AFK-in-RL/yamabiko (https://github.com/AFK-in-RL/yamabiko), Copyright 2026
+AFK-in-RL, under the PolyForm Noncommercial License 1.0.0. Their inclusion
+here is solely under the upstream license terms and does not imply affiliation
+with, sponsorship by, or endorsement from AFK-in-RL.
+
+For third-party library, driver, and dataset licenses, see THIRD_PARTY_NOTICES.md.

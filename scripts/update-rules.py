@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 """
-Fetches the latest Loyalsoldier/geoip (IPIP.net + @gaoyifan/china-operator-ip)
-IPv4 CIDR list and generates compact, zero-allocation Swift & Kotlin rule tables
-for Yamabiko's Rule Mode across iOS, macOS, and Android.
+Fetches the latest gaoyifan/china-operator-ip (MIT License) IPv4 CIDR list
+(`ip-lists/china.txt`) and generates compact, zero-allocation Swift, Kotlin,
+and Rust rule tables for Yamabiko's Rule Mode across iOS, macOS, Android,
+and Windows.
 
 Binary encoding: 5 bytes per CIDR (4-byte big-endian IPv4 network + 1-byte prefixLen),
-Base64-encoded into a string literal so swiftc/kotlinc compile in < 50ms with zero
-JVM bytecode size limit issues.
+Base64-encoded into a string literal so swiftc/kotlinc/rustc compile in < 50ms with
+zero JVM bytecode size limit issues.
 """
 
 from __future__ import annotations
@@ -19,7 +21,32 @@ import struct
 import sys
 import urllib.request
 
-GEOIP_CN_URL = "https://raw.githubusercontent.com/Loyalsoldier/geoip/release/text/cn.txt"
+GEOIP_CN_URLS = (
+    "https://raw.githubusercontent.com/gaoyifan/china-operator-ip/ip-lists/china.txt",
+    "https://cdn.jsdelivr.net/gh/gaoyifan/china-operator-ip@ip-lists/china.txt",
+)
+
+MIN_PREFIX_LEN = 8
+MIN_CIDR_COUNT = 2000
+MAX_CIDR_COUNT = 25000
+
+# Non-public / reserved IPv4 blocks that must NEVER appear in direct-bypass rules.
+DISALLOWED_NETWORKS: tuple[ipaddress.IPv4Network, ...] = (
+    ipaddress.IPv4Network("0.0.0.0/8"),       # RFC 1122 "this network" / default
+    ipaddress.IPv4Network("10.0.0.0/8"),      # RFC 1918 private
+    ipaddress.IPv4Network("100.64.0.0/10"),   # RFC 6598 CGNAT
+    ipaddress.IPv4Network("127.0.0.0/8"),     # RFC 1122 loopback
+    ipaddress.IPv4Network("169.254.0.0/16"),  # RFC 3927 link-local
+    ipaddress.IPv4Network("172.16.0.0/12"),   # RFC 1918 private
+    ipaddress.IPv4Network("192.0.0.0/24"),    # RFC 6890 IETF protocol assignments
+    ipaddress.IPv4Network("192.0.2.0/24"),    # RFC 5737 TEST-NET-1
+    ipaddress.IPv4Network("192.168.0.0/16"),  # RFC 1918 private
+    ipaddress.IPv4Network("198.18.0.0/15"),   # RFC 2544 benchmarking / fake-IP
+    ipaddress.IPv4Network("198.51.100.0/24"), # RFC 5737 TEST-NET-2
+    ipaddress.IPv4Network("203.0.113.0/24"),  # RFC 5737 TEST-NET-3
+    ipaddress.IPv4Network("224.0.0.0/4"),     # RFC 5771 multicast
+    ipaddress.IPv4Network("240.0.0.0/4"),     # RFC 1112 reserved / broadcast
+)
 
 # Curated high-frequency direct domain suffixes (fast-path for Smart-DNS;
 # any unlisted domestic domain is still automatically detected via geoip:cn Smart-DNS).
@@ -99,16 +126,63 @@ DIRECT_DOMAIN_SUFFIXES = sorted(set([
 ]))
 
 
-def fetch_geoip_cidrs() -> list[ipaddress.IPv4Network]:
-    req = urllib.request.Request(GEOIP_CN_URL, headers={"User-Agent": "Yamabiko-RuleGen/2.0"})
-    raw = urllib.request.urlopen(req, timeout=20).read().decode("utf-8")
+def is_disallowed_network(net: ipaddress.IPv4Network) -> bool:
+    if net.prefixlen < MIN_PREFIX_LEN:
+        return True
+    if not net.is_global:
+        return True
+    return any(net.overlaps(bad) for bad in DISALLOWED_NETWORKS)
+
+
+def parse_and_validate_cidrs(raw: str) -> list[ipaddress.IPv4Network]:
     nets: list[ipaddress.IPv4Network] = []
+    skipped_reserved: list[str] = []
     for line in raw.splitlines():
         s = line.strip()
         if not s or s.startswith("#") or ":" in s:
             continue
-        nets.append(ipaddress.IPv4Network(s, strict=False))
-    return sorted(ipaddress.collapse_addresses(nets), key=lambda n: int(n.network_address))
+        net = ipaddress.IPv4Network(s, strict=False)
+        if net.prefixlen < MIN_PREFIX_LEN:
+            raise ValueError(
+                f"Rejected suspicious overly broad CIDR (< /{MIN_PREFIX_LEN} or default route): {net}"
+            )
+        if is_disallowed_network(net):
+            skipped_reserved.append(str(net))
+            continue
+        nets.append(net)
+
+    if skipped_reserved:
+        print(
+            f"Warning: skipped {len(skipped_reserved)} non-public/reserved CIDRs: {skipped_reserved[:5]}",
+            file=sys.stderr,
+        )
+
+    collapsed = sorted(ipaddress.collapse_addresses(nets), key=lambda n: int(n.network_address))
+    # Re-verify after collapsing that no entry became overly broad or overlaps reserved space.
+    for net in collapsed:
+        if is_disallowed_network(net):
+            raise ValueError(f"Collapsed CIDR failed security guard: {net}")
+
+    if not (MIN_CIDR_COUNT <= len(collapsed) <= MAX_CIDR_COUNT):
+        raise ValueError(
+            f"CIDR count {len(collapsed)} out of expected bounds [{MIN_CIDR_COUNT}, {MAX_CIDR_COUNT}]"
+        )
+    return collapsed
+
+
+def fetch_geoip_cidrs() -> list[ipaddress.IPv4Network]:
+    last_err: Exception | None = None
+    for url in GEOIP_CN_URLS:
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Yamabiko-RuleGen/3.1"})
+            raw = urllib.request.urlopen(req, timeout=20).read().decode("utf-8")
+            nets = parse_and_validate_cidrs(raw)
+            print(f"Fetched & verified {len(nets)} collapsed CIDRs from {url}")
+            return nets
+        except Exception as exc:
+            last_err = exc
+            print(f"Source failed ({url}): {exc}", file=sys.stderr)
+    raise RuntimeError(f"All China IPv4 list sources failed; last error: {last_err}")
 
 
 def pack_cidrs_b64(nets: list[ipaddress.IPv4Network]) -> str:
@@ -123,10 +197,14 @@ def chunk_lines(s: str, width: int = 100) -> list[str]:
 
 
 def write_swift(out_path: pathlib.Path, nets: list[ipaddress.IPv4Network], b64: str, date_str: str) -> None:
+    total_ips = sum(n.num_addresses for n in nets)
     b64_lines = "\n".join(f'        "{line}",' for line in chunk_lines(b64, 100))
     dom_lines = "\n".join(f'        "{d}",' for d in DIRECT_DOMAIN_SUFFIXES)
-    content = f'''// Auto-generated by scripts/update-rules.py on {date_str}
-// Source: Loyalsoldier/geoip (IPIP.net + china-operator-ip merged), {len(nets)} collapsed IPv4 CIDRs.
+    content = f'''// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Auto-generated by scripts/update-rules.py on {date_str}
+// Data source: gaoyifan/china-operator-ip (MIT License) — ip-lists/china.txt
+// Copyright (c) 2017 Yifan Gao (https://github.com/gaoyifan/china-operator-ip)
+// {len(nets)} collapsed IPv4 CIDRs ({total_ips:,} IPv4 addresses).
 // Do not edit manually.
 
 import Foundation
@@ -152,11 +230,15 @@ public enum SplitRuleData {{
 
 def write_kotlin(out_path: pathlib.Path, nets: list[ipaddress.IPv4Network], b64: str, date_str: str) -> None:
     # Kotlin string concatenation of chunked literals avoids constant-pool 64KB UTF-8 limit.
+    total_ips = sum(n.num_addresses for n in nets)
     chunks = chunk_lines(b64, 100)
     b64_array = ",\n".join(f'        "{line}"' for line in chunks)
     dom_lines = ",\n".join(f'        "{d}"' for d in DIRECT_DOMAIN_SUFFIXES)
-    content = f'''// Auto-generated by scripts/update-rules.py on {date_str}
-// Source: Loyalsoldier/geoip (IPIP.net + china-operator-ip merged), {len(nets)} collapsed IPv4 CIDRs.
+    content = f'''// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Auto-generated by scripts/update-rules.py on {date_str}
+// Data source: gaoyifan/china-operator-ip (MIT License) — ip-lists/china.txt
+// Copyright (c) 2017 Yifan Gao (https://github.com/gaoyifan/china-operator-ip)
+// {len(nets)} collapsed IPv4 CIDRs ({total_ips:,} IPv4 addresses).
 // Do not edit manually.
 
 package com.theslugger.tsubasa.routing
@@ -181,11 +263,15 @@ object SplitRuleData {{
 
 
 def write_rust(out_path: pathlib.Path, nets: list[ipaddress.IPv4Network], b64: str, date_str: str) -> None:
+    total_ips = sum(n.num_addresses for n in nets)
     chunks = chunk_lines(b64, 100)
     b64_concat = "\n".join(f'    "{line}",' for line in chunks)
     dom_lines = "\n".join(f'    "{d}",' for d in DIRECT_DOMAIN_SUFFIXES)
-    content = f'''// Auto-generated by scripts/update-rules.py on {date_str}
-// Source: Loyalsoldier/geoip (IPIP.net + china-operator-ip merged), {len(nets)} collapsed IPv4 CIDRs.
+    content = f'''// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Auto-generated by scripts/update-rules.py on {date_str}
+// Data source: gaoyifan/china-operator-ip (MIT License) — ip-lists/china.txt
+// Copyright (c) 2017 Yifan Gao (https://github.com/gaoyifan/china-operator-ip)
+// {len(nets)} collapsed IPv4 CIDRs ({total_ips:,} IPv4 addresses).
 // Do not edit manually.
 
 pub const RULE_VERSION: &str = "{date_str}";
@@ -219,9 +305,13 @@ def main() -> int:
     write_kotlin(kotlin_out, nets, b64, date_str)
     write_rust(rust_out, nets, b64, date_str)
 
-    p18 = sum(1 for n in nets if n.prefixlen <= 18)
-    p19 = sum(1 for n in nets if n.prefixlen <= 19)
-    print(f"Generated rules ({date_str}): {len(nets)} CIDRs (<= /18: {p18}, <= /19: {p19}), {len(DIRECT_DOMAIN_SUFFIXES)} direct domains, b64={len(b64)} bytes")
+    total_ips = sum(n.num_addresses for n in nets)
+    print(f"Generated rules ({date_str}): {len(nets)} collapsed CIDRs, {total_ips:,} total IPs, {len(DIRECT_DOMAIN_SUFFIXES)} direct domains, b64={len(b64)} bytes")
+    for max_p, label in ((17, "Android 8-12"), (18, "iOS"), (19, "Android 13+")):
+        sub = [n for n in nets if n.prefixlen <= max_p]
+        sub_ips = sum(n.num_addresses for n in sub)
+        pct = (sub_ips / total_ips * 100.0) if total_ips else 0.0
+        print(f"  <= /{max_p} ({label}): {len(sub)} / {len(nets)} CIDRs ({len(sub)/len(nets)*100:.1f}%), {sub_ips:,} IPs ({pct:.2f}%)")
     print(f"  -> {swift_out}")
     print(f"  -> {kotlin_out}")
     print(f"  -> {rust_out}")

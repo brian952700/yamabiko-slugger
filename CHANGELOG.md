@@ -1,0 +1,126 @@
+# Changelog
+
+All notable changes to **Yamabiko (`theslugger/yamabiko`)** are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses semantic versioning for client releases alongside vendored `tsubasa` wire-protocol generation versions.
+
+---
+
+## [Unreleased] — Pre-Open-Source Compliance, Security Hardening & `310.34-yamabiko`
+
+### Legal, Attribution & Community Health
+- Added root [LICENSE](LICENSE) (**PolyForm Noncommercial License 1.0.0**, verbatim copy of `third_party/tsubasa/LICENSE`), [NOTICE](NOTICE) preserving verbatim `Required Notice: Copyright 2026 AFK-in-RL (https://github.com/AFK-in-RL)` and transparently attributing reused `AFK-in-RL/yamabiko` icon assets alongside the unofficial-client non-endorsement disclaimer, and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) (covering `AFK-in-RL/tsubasa`, `AFK-in-RL/yamabiko`, WireGuard LLC Wintun Prebuilt Binaries License, `gaoyifan/china-operator-ip` MIT, Rust crates, Go modules, and Android dependencies).
+- Added [SECURITY.md](SECURITY.md), [CONTRIBUTING.md](CONTRIBUTING.md), [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) (Contributor Covenant 2.1), [CHANGELOG.md](CHANGELOG.md), and GitHub issue/PR templates.
+- Bundled `LICENSE`, `NOTICE`, and `THIRD_PARTY_NOTICES.md` (plus Wintun `LICENSE.txt` on Windows) into macOS `.app`/`.dmg`, Windows Portable ZIP & Inno Setup installer, Android APK assets, and `/usr/local/share/doc/tsubasa/` on Linux servers, and added in-app License & Attribution sections across all four client UIs.
+- Added `SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0` headers across native core libraries, `third_party/tsubasa/tools/interopserver/`, and `scripts/`.
+
+### GeoIP Dataset Migration (`MIT License`)
+- Migrated `scripts/update-rules.py`, embedded `SplitRuleData.{swift,kt,rs}`, and runtime Rule Mode updaters across Apple, Android, and Windows from `Loyalsoldier/geoip` (`CC-BY-SA-4.0`) to **`gaoyifan/china-operator-ip`** (`MIT License`, `ip-lists/china.txt`: 4,111 collapsed IPv4 CIDRs covering 285,107,711 IPv4 addresses; mobile bypass coverage `98.16%` on iOS `<= /18`, `98.89%` on Android 13+ `<= /19`, `97.19%` on Android 8–12 `<= /17`).
+- Added prefix security guards rejecting prefixes `< /8`, default routes, and RFC 1918 / loopback / link-local / CGNAT / multicast ranges in both `scripts/update-rules.py` and client runtime auto-updaters.
+
+### Server & Node Installer (`310.34-yamabiko`)
+- Upgraded vendored `third_party/tsubasa/` and `scripts/install-node.sh` from `310.29-yamabiko` to **`310.34-yamabiko`** (wire-compatible Wire Protocol v2).
+- Hardened `relay/masquerade.go` with bounded reverse-proxy concurrency semaphore and read/write deadlines.
+- Hardened `scripts/install-node.sh`: pinned upstream `v310.34` commit SHA, Go tarball SHA-256 verification against `go.dev/dl/?mode=json`, `GOTOOLCHAIN=local`, strict CLI input validation, `mktemp -d` (`0700`) temp handling, `umask 077` secret file creation, UFW `tsub0` route allow rules, and full `--uninstall` zram/swap cleanup.
+
+### Security Hardening (Desktop, Mobile & Repo Hygiene)
+- **macOS & Windows Control API (`127.0.0.1:19301`)**: Required 256-bit cryptographically random `Authorization: Bearer` tokens stored in restricted files, strict `Host` validation, rejection of `Origin`/`Sec-Fetch-Site` headers (blocking browser CSRF & DNS rebinding), bounded HTTP body parsing (fixing negative `Content-Length` crash on macOS), and strict validation of `tunAddr`/`dns`/`server` inputs.
+- **Windows Service & Driver Security**: Eliminated `cmd.exe /C` service installation injection and user-writable SYSTEM binary LPE by installing `YamabikoService` under Admin-only `%ProgramFiles%\Yamabiko\Service\` via Win32 SCM APIs, verifying `wintun.dll` SHA-256 without PATH fallback, resolving explicit `%SystemRoot%\System32\netsh.exe`, and switching Inno Setup to `PrivilegesRequired=admin`.
+- **macOS Helper & Storage**: Added SHA-256 verification before privileged helper installation, graceful `launchctl bootout`, `0600` permissions on `config.json`, secret redaction in `CustomDebugStringConvertible`, and `.private` unified log redaction.
+- **Android**: Added interactive Material 3 confirmation dialog before importing/activating `tsubasa://` deep links, validated `packageName` regex in `RootHelper`, redacted secrets in `NodeConfig`/`TsubasaConfig` `toString()`, and enabled fail-closed CI release signing.
+- **Repo Hygiene**: Expanded `.gitignore` with certificate/key/binary/IDE/Xcode/environment patterns (`*.pem`, `*.p8`, `*.pfx`, `*.crt`, `*.ipa`, `*.dmg`, `*.exe`, `*.msi`, `*.dll`, `*.xcarchive`, `*.dSYM`, `*.xcuserstate`, `xcuserdata/`, `DerivedData/`, `.swiftpm/`, `.env`, `.env.*`, `*.log`, `Local.xcconfig`, `.vscode/`, `.idea/`, `Thumbs.db`).
+
+### Cross-Platform Routing, DNS Privacy & Parity
+- Added a canonical 61-domain overseas proxy fast-path and optional **Strict Privacy DNS** mode across Apple, Android, and Windows so common overseas domains bypass plaintext domestic DNS queries with zero probe latency.
+- Unified `AAAA` (28) / `SVCB` (64) / `HTTPS` (65) suppression and truncated (`TC=1`) UDP DNS cache skipping across all three native engines.
+- Fixed Windows `tsubasa://` URI parity (`hop=off|none`, `tun=`, blocking `&insecure=1` override when `sni=` is set), WinTun RFC 1918 / link-local / CGNAT bypass routes, 60 ms remote DNS buffer timer + `extract_min_ttl`, live Rule↔Global `LocalTCPBridge` DNS sync, and intermittent Rust ↔ Go interop EOF race.
+- Fixed Android blocking `InetAddress.getByName` in `YamabikoVpnService` and API <33 Global Mode LAN excludes.
+
+### CI & Documentation
+- Added public-safe GitHub-hosted `.github/workflows/ci.yml` covering Go, Apple Swift, Android Kotlin, Windows Rust, script linting, and license/notice compliance checks.
+- Hardened build/release/rule-update workflows (GitHub-hosted defaults, minimal `permissions`, dynamic versioning, PR-based rule updates, dynamic `CHANGELOG.md` release notes).
+- Rewrote bilingual `README.md` / `README.zh-CN.md` and `docs/server-setup-guide.md` / `docs/server-setup.md` for `v3.1.0` / Wire Protocol v2 / `310.34-yamabiko`.
+
+---
+
+## [3.1.0] — 2026-12-23
+
+> **Breaking Change — Wire Protocol v2**: All `v3.1.0` clients require **Wire Protocol v2** (`min=2, max=2`) and refuse connections to older Wire v1 (`v3.0.x` / `v2.x` / `v1.0.0-rc.*`) servers. Existing nodes must be upgraded with `scripts/install-node.sh --upgrade --allow-protocol-upgrade`.
+
+### Added
+- Upgraded full stack (Apple Swift, Android Kotlin, Windows Rust, vendored `third_party/tsubasa`, and `scripts/install-node.sh`) to **`tsubasa v310.29` (Wire Protocol v2)**.
+- Stabilized steady stream path selection under multi-path load and added Careful Resume transfer-rate stabilization on the server.
+- Tuned low-memory VPS (`<= 600 MiB` RAM) setup in `scripts/install-node.sh` with capped LZ4 zram (`128M` / `96M` `mem_limit`) and `GOMEMLIMIT=140MiB GOGC=50`.
+- Added `PYTHONUTF8=1` handling for `install-node.sh --status` on non-UTF-8 VPS locales.
+
+---
+
+## [3.0.1] — 2026-12-20
+
+### Changed
+- Aligned full stack strictly to upstream `tsubasa 1.0.0-rc.3` rebuilt (`a17fa40`), including `v300.04`–`v301.01` `stripeCount` reap fixes, zero-allocation frame parsing, zero-copy FEC encoding, and XCTest alignment.
+
+---
+
+## [3.0.0] — 2026-12-20
+
+### Added
+- Upgraded full stack to `tsubasa 1.0.0-rc.3` **stripe-streams** with 4-path sharding across Swift, Kotlin, and Rust.
+- Added C ARM64 NEON / EOR3 SIMD GF(256) acceleration kernel (`packages/TsubasaCore/Sources/CTsubasaGF/gf256_neon.c`) for Apple Silicon / iOS.
+- Fixed Windows stripe unit test timer granularity and stamped `3.0.0` in Windows Inno Setup packaging.
+
+---
+
+## [2.2.8] — 2026-12-19
+
+### Performance & Fixes
+- Restored 110+ Mbps sustained throughput via 4-path sharded Streams, `utun` batch caps, TCP SACK/Timestamps in `LocalTCPBridge`, and high-loss UDP fallback fixes.
+- Fixed Swift `StreamBBR` spurious-loss rollback scaling by fold bucket.
+
+---
+
+## [2.2.7] — 2026-12-18
+
+### Performance
+- Boosted UDP + Streams throughput to 120+ Mbps via BBRv3 fast ramp, BDP fate folding, and iOS bridge packet batching.
+
+---
+
+## [2.2.6] — 2026-12-18
+
+### Fixed
+- Resolved TCP/TLS speedtest disconnects, iOS NetworkExtension Jetsam memory leak, and BBR 5G cellular stall conditions.
+
+---
+
+## [2.2.5] — 2026-12-18
+
+### Changed
+- Upgraded full stack (Apple, Android, Windows, and vendored server) to `tsubasa v1.0.0-rc.2.5`.
+
+---
+
+## [2.2.0] — 2026-12-17
+
+### Added
+- Upgraded full stack to `tsubasa v1.0.0-rc.2.1` **Streams** (BBR + Tail-FEC), `LocalTCPBridge`, SplitMix64 FEC, and full-stack idle quiescence / 0 Hz adaptive timers for mobile battery life.
+- Added one-click Linux server deployment script (`scripts/install-node.sh`) and initial server setup documentation.
+- Added instant ICMPv6 unreachable handling (`Refuser6`) on IPv4-only tunnels and fixed `10.0.0.0/8` overlap and `StreamConn` deadlocks.
+
+---
+
+## [2.1.1] & [2.1.0] — 2026-12-15
+
+### Added
+- Added **Rule Mode** split routing across all clients with automated weekly rule updates, seamless handoff, and one-tap node switching.
+- Added automated macOS system proxy management in Proxy Mode, `.dmg` packaging, and unified GitHub Actions release workflow.
+- Added Windows native desktop client (**Rust + GPUI + `yamabiko-daemon` + WinTun**).
+
+---
+
+## [2.0.0] — 2026-12-15
+
+### Added
+- Rebuilt iOS and macOS around the native Swift `TsubasaCore` engine and shared `YamabikoShared` UI package (replacing the initial `v1.0.5`–`v1.0.6` iOS MyGo prototype).
+- Added native Kotlin `tsubasa-core` + Jetpack Compose Material 3 Android client.
+- Added multi-path cellular failover, `SHAPECFG` + Calibrator tuning, O(1) path estimator rings, and high-throughput packet batching.
