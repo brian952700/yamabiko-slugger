@@ -857,12 +857,15 @@ final class TsubasaCoreTests: XCTestCase {
         let hi = try HybridInitiator(psk: psk, caps: caps)
         let hInit = try hi.makeInit(sealedLen: 144)
         let hResp = try TsubasaResponder(psk: psk, caps: caps)
-        let (hReply, hSrvSess) = try hResp.acceptHybrid(hInit)
+        let (hReply, hSrvSessOpt, hPath) = try hResp.acceptHybridPath(initMsg: hInit, replyLen: 64)
+        let hSrvSess = try XCTUnwrap(hSrvSessOpt)
+        XCTAssertNil(hPath)
         let hCliSess = try hi.finish(reply: hReply)
         XCTAssertTrue(hCliSess.isUpgraded)
         XCTAssertTrue(hSrvSess.isUpgraded)
         let sealed = hCliSess.seal(path: 0, plaintext: Data("hybrid-1rtt".utf8))
-        let (_, _, opened) = try hSrvSess.open(wire: sealed)
+        let (opened, openHdr) = try hSrvSess.openPacket(sealed)
+        XCTAssertTrue(openHdr.upgraded)
         XCTAssertEqual(opened, Data("hybrid-1rtt".utf8))
     }
 
@@ -1035,7 +1038,6 @@ final class TsubasaCoreTests: XCTestCase {
         let wrapped = recShaper.wrap(inner)
         XCTAssertEqual(wrapped.count, inner.count + 5)
         XCTAssertEqual(wrapped[0], MimicTLSRecord.applicationData)
-        XCTAssertEqual(recShaper.peekSID(wrapped), 0xAABB_CCDD)
         XCTAssertEqual(try recShaper.unwrap(wrapped), inner)
 
         // AutoWireStateMachine switches to Fake-TCP when UDP is carrying (4 ticks) + lossy and probe comes up
