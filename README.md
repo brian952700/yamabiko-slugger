@@ -1,4 +1,4 @@
-# Yamabiko (`v3.1.0`)
+# Yamabiko (`v3.1.1`)
 
 > **Languages**: English | [简体中文](README.zh-CN.md)
 
@@ -50,6 +50,54 @@ Third-party libraries, drivers (including WireGuard LLC's prebuilt `wintun.dll` 
 - **Multi-Path UDP, Port Hopping & Obfuscation**: Concurrent multi-path UDP sockets (default 4) with make-before-break port hopping (`inet tsubasa_hop`) and AES-256-CTR obfuscation prefixes (`quic`, `dtls`, `tls`, `none`).
 - **Automatic TCP/TLS Fallback**: Falls back to TCP/TLS when UDP is blocked or severely degraded, and automatically recovers to UDP when available.
 - **Shinkansen-Inspired Themes & Telemetry**: Real-time throughput charts, multi-path health tracks, and 60-second FEC scorecards across clients.
+
+---
+
+## Quick Start: Deploy & Connect in 3 Minutes
+
+### Step 1 — One-Command Linux VPS Server Deployment
+
+Open these firewall / cloud security group ports on your Linux VPS (Debian 12/13, Ubuntu 22.04/24.04, Rocky/Alma 9, `amd64` or `arm64`):
+- **`UDP 15000-15999`** (UDP port-hopping range)
+- **`TCP 15300`** (TCP/TLS fallback listener)
+- **`TCP 80`** (only needed when issuing a Let's Encrypt certificate via `--domain`)
+
+Download and run the hardened installer (`310.34-yamabiko` / Wire Protocol v2):
+
+```bash
+# Default install (UDP + self-signed TCP/TLS dual-stack + HTTP masquerade + UDP 15000-15999 port hopping)
+curl -fsSL https://raw.githubusercontent.com/theslugger/yamabiko/main/scripts/install-node.sh -o yamabiko-node-install.sh
+sudo bash yamabiko-node-install.sh
+
+# Recommended: CA-verified Let's Encrypt TLS certificate for strict outer SNI verification
+sudo bash yamabiko-node-install.sh --domain vpn.example.com --name MyNode
+```
+
+When installation completes, the script automatically prints your ready-to-import **`tsubasa://`** share URI. For advanced options, custom certificates, and Wire v1 → v2 upgrades, see [docs/server-setup.md](docs/server-setup.md) ([中文部署指南](docs/server-setup-guide.md)).
+
+### Step 2 — Install Clients & Import `tsubasa://`
+
+Download the latest release assets from **[GitHub Releases (`releases/latest`)](https://github.com/theslugger/yamabiko/releases/latest)**, then import the `tsubasa://` link printed in Step 1:
+
+- **macOS (`macOS 14.0+`)**: Install `Yamabiko-macOS-vX.Y.Z-arm64.dmg` (drag `Yamabiko.app` into `/Applications`). If macOS Gatekeeper warns on an ad-hoc signed build, run:
+  ```bash
+  xattr -cr /Applications/Yamabiko.app
+  ```
+- **Windows (`Windows 10 / 11 / Server x64`)**: Run `Yamabiko-Windows-vX.Y.Z-x64-Setup.exe` (Admin Inno Setup installer) or extract `Yamabiko-Windows-vX.Y.Z-x64-Portable.zip`.
+- **Android (`Android 8.0+ / API 26–35`)**: Install `Yamabiko-Android-vX.Y.Z.apk` (signed Release APK).
+- **iOS (`iOS 17.0+`, Unsigned IPA — Self-Sign)**: Download `Yamabiko-iOS-vX.Y.Z-unsigned.ipa`:
+  - **TrollStore**: Install directly — the IPA embeds `Network Extensions (packet-tunnel-provider)` entitlements so TrollStore preserves VPN tunnel capability out of the box.
+  - **Paid Apple Developer Certificate (Feather / ESign / Sideloadly / Xcode)**: Sign both the main app (`<your.bundle.id>`) and `PlugIns/PacketTunnel.appex` (`<your.bundle.id>.tunnel`) with the **`Network Extensions (packet-tunnel-provider)`** entitlement (matching `App Groups` `group.<your.bundle.id>` is optional and supported; Yamabiko requires no hardcoded App Group and automatically derives `<your.bundle.id>.tunnel` from your signed Bundle ID at runtime without recompiling).
+  - **Free 7-day Apple ID caveat**: Free personal Apple IDs cannot sign `NEPacketTunnelProvider` Network Extensions; use **TrollStore**, a **paid Apple Developer certificate** with Network Extensions enabled, or build locally in **Xcode** with a paid developer team.
+
+### Step 3 — Common Node Maintenance
+
+```bash
+sudo bash yamabiko-node-install.sh --status      # Check service health, /v1/users, /v1/flows, hop counters & logs
+sudo bash yamabiko-node-install.sh --show-link   # Reprint the tsubasa:// share URI
+sudo bash yamabiko-node-install.sh --upgrade     # Lossless Wire v2 server upgrade (preserves PSK & config)
+sudo bash yamabiko-node-install.sh --uninstall   # Cleanly remove service, nft/UFW rules, config & script-created swap/zram
+```
 
 ---
 
@@ -162,7 +210,7 @@ For full VPS deployment (systemd, dual-stack UDP + TCP/TLS, `inet tsubasa_hop`, 
 # Run Swift wire verification & live Swift <-> Go interop suite
 (cd packages/TsubasaCore && swift run -c release TsubasaVerify)
 
-# Build Yamabiko.app, YamabikoDaemon, and macos/dist/Yamabiko-macOS-v3.1.0-<arch>.dmg
+# Build Yamabiko.app, YamabikoDaemon, and macos/dist/Yamabiko-macOS-v3.1.1-<arch>.dmg
 ./macos/build.sh
 
 # Optional: also copy Yamabiko.app into /Applications/

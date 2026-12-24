@@ -29,8 +29,8 @@ body:
     id: app_version
     attributes:
       label: Client Version & OS Version
-      description: e.g., Yamabiko v3.1.0 on macOS 15.2 (arm64) / Android 14 / Windows 11 24H2
-      placeholder: "v3.1.0 / OS ..."
+      description: e.g., Yamabiko v3.1.1 on macOS 15.2 (arm64) / Android 14 / Windows 11 24H2
+      placeholder: "v3.1.1 / OS ..."
     validations:
       required: true
 

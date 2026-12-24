@@ -2207,9 +2207,11 @@ impl YamabikoRoot {
                 div()
                     .text_size(px(11.5))
                     .text_color(pal.text_secondary)
-                    .child(
-                        "Yamabiko Windows v3.1.0 · 非官方 tsubasa 原生客户端（theslugger/yamabiko），与原作者无官方隶属关系。",
-                    ),
+                    .child(concat!(
+                        "Yamabiko Windows v",
+                        env!("CARGO_PKG_VERSION"),
+                        " · 非官方 tsubasa 原生客户端（theslugger/yamabiko），与原作者无官方隶属关系。",
+                    )),
             )
             .child(
                 div()

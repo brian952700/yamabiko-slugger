@@ -1,4 +1,4 @@
-name: Release (macOS DMG + Windows x64 + Android APK)
+name: Release (macOS DMG + Windows x64 + Android APK + iOS Unsigned IPA)
 
 on:
   push:
@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build & publish (e.g. v3.1.0)"
+        description: "Release tag to build & publish (e.g. v3.1.1)"
         required: true
         type: string
 
@@ -118,6 +118,121 @@ jobs:
         with:
           name: release-macos-dmg
           path: macos/dist/Yamabiko-macOS-*.dmg
+          retention-days: 7
+
+  build-ios:
+    needs: meta
+    runs-on: ${{ vars.MACOS_RUNNER || 'macos-15' }}
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.meta.outputs.tag }}
+
+      - name: Verify Xcode & iOS SDK
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          swift --version
+
+      - name: Install XcodeGen
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+
+      - name: Generate Xcode project via XcodeGen
+        working-directory: ios
+        run: xcodegen generate --spec project.yml
+
+      - name: Archive & package unsigned iOS IPA
+        env:
+          TAG: ${{ needs.meta.outputs.tag }}
+          YAMABIKO_VERSION: ${{ needs.meta.outputs.version }}
+          YAMABIKO_BUILD: ${{ needs.meta.outputs.build_num }}
+        run: |
+          set -euo pipefail
+          ARCHIVE_PATH="$RUNNER_TEMP/Yamabiko.xcarchive"
+          WORK="$RUNNER_TEMP/unsigned-ipa"
+          OUT_DIR="dist/ios-arm64"
+          rm -rf "$ARCHIVE_PATH" "$WORK" "$OUT_DIR"
+          mkdir -p "$WORK/Payload" "$OUT_DIR"
+
+          xcodebuild archive \
+            -project ios/Yamabiko.xcodeproj \
+            -scheme Yamabiko \
+            -configuration Release \
+            -destination "generic/platform=iOS" \
+            -archivePath "$ARCHIVE_PATH" \
+            MARKETING_VERSION="$YAMABIKO_VERSION" \
+            CURRENT_PROJECT_VERSION="$YAMABIKO_BUILD" \
+            APP_BUNDLE_ID="com.theslugger.yamabiko" \
+            EXT_BUNDLE_ID="com.theslugger.yamabiko.tunnel" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+
+          cp -R "$ARCHIVE_PATH/Products/Applications/Yamabiko.app" "$WORK/Payload/"
+          for doc in LICENSE NOTICE THIRD_PARTY_NOTICES.md; do
+            if [ ! -f "$doc" ]; then
+              echo "ERROR: Missing mandatory legal file: $doc" >&2
+              exit 1
+            fi
+            cp "$doc" "$WORK/Payload/Yamabiko.app/$doc"
+          done
+
+          # Stamp ad-hoc entitlements inside-out so TrollStore preserves packet-tunnel-provider
+          # directly and paid-cert signers (Feather/ESign/Sideloadly/Xcode) can cleanly re-sign.
+          if [ -d "$WORK/Payload/Yamabiko.app/Frameworks" ]; then
+            find "$WORK/Payload/Yamabiko.app/Frameworks" -maxdepth 1 \( -name "*.framework" -o -name "*.dylib" \) -exec codesign --force --sign - {} \;
+          fi
+          codesign --force --sign - --entitlements ios/Extension/PacketTunnel.entitlements "$WORK/Payload/Yamabiko.app/PlugIns/PacketTunnel.appex"
+          codesign --force --sign - --entitlements ios/App/Yamabiko.entitlements "$WORK/Payload/Yamabiko.app"
+
+          OUT_IPA="$(cd "$OUT_DIR" && pwd)/Yamabiko-iOS-${TAG}-unsigned.ipa"
+          (cd "$WORK" && ditto -c -k --sequesterRsrc --keepParent Payload "$OUT_IPA")
+          ls -lh "$OUT_IPA"
+
+      - name: Verify unsigned iOS IPA contents & metadata
+        env:
+          TAG: ${{ needs.meta.outputs.tag }}
+          YAMABIKO_VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          IPA="dist/ios-arm64/Yamabiko-iOS-${TAG}-unsigned.ipa"
+          TMP="$RUNNER_TEMP/ipa-verify"
+          rm -rf "$TMP" && mkdir -p "$TMP"
+          unzip -q "$IPA" -d "$TMP"
+          APP="$TMP/Payload/Yamabiko.app"
+          EXT="$APP/PlugIns/PacketTunnel.appex"
+
+          test -f "$APP/Yamabiko"
+          test -f "$EXT/PacketTunnel"
+          for doc in LICENSE NOTICE THIRD_PARTY_NOTICES.md; do
+            test -s "$APP/$doc"
+          done
+
+          APP_VER="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP/Info.plist")"
+          EXT_VER="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$EXT/Info.plist")"
+          APP_BUILD="$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$APP/Info.plist")"
+          echo "iOS App version: ${APP_VER} (build ${APP_BUILD}), Extension version: ${EXT_VER}"
+          if [ "$APP_VER" != "$YAMABIKO_VERSION" ] || [ "$EXT_VER" != "$YAMABIKO_VERSION" ]; then
+            echo "ERROR: CFBundleShortVersionString mismatch (expected ${YAMABIKO_VERSION}, got app=${APP_VER}, ext=${EXT_VER})" >&2
+            exit 1
+          fi
+
+          codesign -d --entitlements - --xml "$APP" 2>&1 | grep -Fq "packet-tunnel-provider"
+          codesign -d --entitlements - --xml "$EXT" 2>&1 | grep -Fq "packet-tunnel-provider"
+          du -sh "$IPA" "$APP" "$APP/Yamabiko" "$EXT" "$EXT/PacketTunnel"
+          rm -rf "$TMP"
+
+      - name: Upload iOS unsigned IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-ios-unsigned-ipa
+          path: dist/ios-arm64/Yamabiko-iOS-*-unsigned.ipa
           retention-days: 7
 
   build-android:
@@ -296,7 +411,7 @@ jobs:
           retention-days: 7
 
   publish-release:
-    needs: [meta, verify-go-server, build-macos, build-android, build-windows]
+    needs: [meta, verify-go-server, build-macos, build-ios, build-android, build-windows]
     runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     permissions:
       contents: write
@@ -391,7 +506,10 @@ jobs:
           - **macOS (`macOS 14.0+`)**: `Yamabiko-macOS-{tag}-*.dmg` (includes `Yamabiko.app`, `YamabikoDaemon`, `LICENSE`, `NOTICE`, and `THIRD_PARTY_NOTICES.md`). For ad-hoc signed builds, run `xattr -cr /Applications/Yamabiko.app` on first launch if macOS Gatekeeper warns.
           - **Windows (`Windows 10 / 11 / Server x64`)**: `Yamabiko-Windows-{tag}-x64-Setup.exe` (Admin Inno Setup installer) or `Yamabiko-Windows-{tag}-x64-Portable.zip` (both include WHQL-signed `wintun.dll` 0.14.1, Wintun `WINTUN-LICENSE.txt`, `LICENSE`, `NOTICE`, and `THIRD_PARTY_NOTICES.md`).
           - **Android (`Android 8.0+ / API 26–35`)**: `Yamabiko-Android-{tag}.apk` (signed with the Release Keystore; bundles `LICENSE`, `NOTICE`, and `THIRD_PARTY_NOTICES.md`).
-          - **iOS (`iOS 17.0+`)**: Public releases do not ship personally signed `.ipa` archives; build from source with Xcode + XcodeGen or use `.github/workflows/build-ios.yml` with your own Apple Developer credentials.
+          - **iOS (`iOS 17.0+`, Unsigned Self-Signable IPA)**: `Yamabiko-iOS-{tag}-unsigned.ipa` (bundles `Yamabiko.app`, `PlugIns/PacketTunnel.appex`, `LICENSE`, `NOTICE`, and `THIRD_PARTY_NOTICES.md`, with ad-hoc-embedded `packet-tunnel-provider` entitlements and dynamic bundle-ID derivation so arbitrary `<your.bundle.id>` + `<your.bundle.id>.tunnel` re-signing works without recompiling and without requiring a hardcoded App Group).
+            - **TrollStore**: install directly (preserves `Network Extensions (packet-tunnel-provider)` entitlements).
+            - **Paid Apple Developer Certificate (Feather / ESign / Sideloadly / Xcode)**: sign both the main app (`<your.bundle.id>`) and `PlugIns/PacketTunnel.appex` (`<your.bundle.id>.tunnel`) with `Network Extensions (packet-tunnel-provider)` enabled (matching `App Groups` `group.<your.bundle.id>` is optional and supported if provisioned).
+            - **Free 7-day Apple ID limitation**: Free personal Apple IDs cannot sign `NEPacketTunnelProvider` Network Extensions; use TrollStore, a paid developer certificate with Network Extensions enabled, or build locally in Xcode.
           - **Linux Server Installer**: `yamabiko-node-install.sh` (`scripts/install-node.sh`).
           - **Checksums**: `SHA256SUMS.txt`.
 

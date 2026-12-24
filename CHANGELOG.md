@@ -6,7 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
-## [Unreleased] — Pre-Open-Source Compliance, Security Hardening & `310.34-yamabiko`
+## [Unreleased]
+
+---
+
+## [3.1.1] - 2026-12-24
+
+### Public Release (`theslugger/yamabiko`), Unsigned iOS IPA & Quick Start Docs
+- Published the repository under **`theslugger/yamabiko`** (`https://github.com/theslugger/yamabiko`) and bumped client release versions across iOS, macOS, Android, and Windows to **`3.1.1`**.
+- Added **`Yamabiko-iOS-v3.1.1-unsigned.ipa`** to `.github/workflows/release.yml` (and updated `.github/workflows/build-ios.yml`) with bundled PolyForm `LICENSE`, `NOTICE`, and `THIRD_PARTY_NOTICES.md`, plus ad-hoc-embedded `Network Extensions (packet-tunnel-provider)` entitlements for direct TrollStore installation and clean re-signing with paid Apple Developer certificates (Feather / ESign / Sideloadly / Xcode).
+- Made iOS bundle/extension runtime identifiers (`VPNManager.swift` & `PacketTunnelProvider.swift`) derive dynamically from `Bundle.main.bundleIdentifier` with zero hardcoded App Group dependency so self-signing across arbitrary `<your.bundle.id>` + `<your.bundle.id>.tunnel` (with or without `group.<your.bundle.id>`) works out-of-the-box without recompiling.
+- Added prominent bilingual **"Quick Start: Deploy & Connect in 3 Minutes"** / **"快速开始：3 分钟自建部署与使用"** sections to `README.md` and `README.zh-CN.md`, and direct `curl` installer download commands to `docs/server-setup.md` and `docs/server-setup-guide.md`.
 
 ### Legal, Attribution & Community Health
 - Added root [LICENSE](LICENSE) (**PolyForm Noncommercial License 1.0.0**, verbatim copy of `third_party/tsubasa/LICENSE`), [NOTICE](NOTICE) preserving verbatim `Required Notice: Copyright 2026 AFK-in-RL (https://github.com/AFK-in-RL)` and transparently attributing reused `AFK-in-RL/yamabiko` icon assets alongside the unofficial-client non-endorsement disclaimer, and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) (covering `AFK-in-RL/tsubasa`, `AFK-in-RL/yamabiko`, WireGuard LLC Wintun Prebuilt Binaries License, `gaoyifan/china-operator-ip` MIT, Rust crates, Go modules, and Android dependencies).

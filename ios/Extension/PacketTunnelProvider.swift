@@ -12,10 +12,20 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
     private static let maxWriteBatch = 32
     private static let cachedIPv4Protocols: [NSNumber] = Array(repeating: NSNumber(value: AF_INET), count: maxWriteBatch)
 
+    /// Derived dynamically from the extension's signed bundle ID (`<main>.tunnel`) so any
+    /// re-signed IPA works across arbitrary Bundle IDs without hardcoded identifiers.
+    private static let extensionBundleID = Bundle.main.bundleIdentifier ?? "com.theslugger.yamabiko.tunnel"
+    private static let mainBundleID: String = {
+        if extensionBundleID.hasSuffix(".tunnel") {
+            return String(extensionBundleID.dropLast(".tunnel".count))
+        }
+        return extensionBundleID
+    }()
+
     private let engine = TsubasaEngine()
     private let refuser6 = Refuser6()
-    private let tunnelQueue = DispatchQueue(label: "com.theslugger.yamabiko.packet-tunnel", qos: .userInitiated)
-    private let logger = Logger(subsystem: "com.theslugger.yamabiko.tunnel", category: "PacketTunnel")
+    private let tunnelQueue = DispatchQueue(label: "\(mainBundleID).packet-tunnel", qos: .userInitiated)
+    private let logger = Logger(subsystem: extensionBundleID, category: "PacketTunnel")
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
 
@@ -413,6 +423,6 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     private func makeError(code: Int, message: String) -> NSError {
-        NSError(domain: "com.theslugger.yamabiko.tunnel", code: code, userInfo: [NSLocalizedDescriptionKey: message])
+        NSError(domain: Self.extensionBundleID, code: code, userInfo: [NSLocalizedDescriptionKey: message])
     }
 }

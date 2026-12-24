@@ -46,9 +46,12 @@
 
 ## 2. One-Command Deployment (Recommended)
 
-Copy [scripts/install-node.sh](../scripts/install-node.sh) (or `yamabiko-node-install.sh` from a GitHub Release) onto your VPS and run as `root`:
+Download [scripts/install-node.sh](../scripts/install-node.sh) directly onto your VPS (or use `yamabiko-node-install.sh` from a GitHub Release) and run as `root`:
 
 ```bash
+# Download the installer script directly from main
+curl -fsSL https://raw.githubusercontent.com/theslugger/yamabiko/main/scripts/install-node.sh -o yamabiko-node-install.sh
+
 # 1. Default install (UDP + self-signed TCP/TLS dual-stack + bounded masquerade + UDP 15000-15999 hop + control socket)
 sudo bash yamabiko-node-install.sh
 

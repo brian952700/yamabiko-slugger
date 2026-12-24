@@ -121,7 +121,7 @@ jobs:
           raw_bid = (os.environ.get("INPUT_BUNDLE_ID") or os.environ.get("SECRET_BUNDLE_ID") or "").strip()
           if not raw_bid:
               if dist == "unsigned":
-                  bid = "org.yamabiko.client"
+                  bid = "com.theslugger.yamabiko"
               else:
                   sys.exit("ERROR: Signed iOS builds require bundle_id input or IOS_BUNDLE_ID secret.")
           else:
@@ -359,6 +359,7 @@ jobs:
               -configuration Release \
               -destination "generic/platform=iOS" \
               -archivePath "$ARCHIVE_PATH" \
+              MARKETING_VERSION="$APP_VERSION" \
               APP_BUNDLE_ID="$BUNDLE_ID" \
               EXT_BUNDLE_ID="$EXT_BUNDLE_ID" \
               CURRENT_PROJECT_VERSION="$BUILD_NUM" \
@@ -367,8 +368,21 @@ jobs:
               CODE_SIGN_IDENTITY=""
 
             WORK="$RUNNER_TEMP/unsigned-ipa"
+            rm -rf "$WORK"
             mkdir -p "$WORK/Payload"
             cp -R "$ARCHIVE_PATH/Products/Applications/Yamabiko.app" "$WORK/Payload/"
+            for doc in LICENSE NOTICE THIRD_PARTY_NOTICES.md; do
+              if [ ! -f "$doc" ]; then
+                echo "ERROR: Missing mandatory legal file: $doc" >&2
+                exit 1
+              fi
+              cp "$doc" "$WORK/Payload/Yamabiko.app/$doc"
+            done
+            if [ -d "$WORK/Payload/Yamabiko.app/Frameworks" ]; then
+              find "$WORK/Payload/Yamabiko.app/Frameworks" -maxdepth 1 \( -name "*.framework" -o -name "*.dylib" \) -exec codesign --force --sign - {} \;
+            fi
+            codesign --force --sign - --entitlements ios/Extension/PacketTunnel.entitlements "$WORK/Payload/Yamabiko.app/PlugIns/PacketTunnel.appex"
+            codesign --force --sign - --entitlements ios/App/Yamabiko.entitlements "$WORK/Payload/Yamabiko.app"
             (cd "$WORK" && ditto -c -k --sequesterRsrc --keepParent Payload "$(cd "$GITHUB_WORKSPACE/$OUT_DIR" && pwd)/Yamabiko-iOS-v${APP_VERSION}-unsigned-b${BUILD_NUM}.ipa")
           fi
 
@@ -384,6 +398,8 @@ jobs:
           unzip -q "$IPA" -d "$TMP"
           APP="$TMP/Payload/Yamabiko.app"
           EXT="$APP/PlugIns/PacketTunnel.appex"
+          test -f "$APP/Yamabiko"
+          test -f "$EXT/PacketTunnel"
           echo "=== Binary sizes ==="
           du -sh "$APP" "$APP/Yamabiko" "$EXT" "$EXT/PacketTunnel"
           echo "=== Bundle version metadata ==="
@@ -392,6 +408,13 @@ jobs:
           if [ "$SIGNED" = "true" ]; then
             codesign --verify --deep --strict "$APP"
             echo "Code signature verified."
+          else
+            for doc in LICENSE NOTICE THIRD_PARTY_NOTICES.md; do
+              test -s "$APP/$doc"
+            done
+            codesign -d --entitlements - --xml "$APP" 2>&1 | grep -Fq "packet-tunnel-provider"
+            codesign -d --entitlements - --xml "$EXT" 2>&1 | grep -Fq "packet-tunnel-provider"
+            echo "Unsigned/ad-hoc IPA legal notices and packet-tunnel-provider entitlements verified."
           fi
           rm -rf "$TMP"
 

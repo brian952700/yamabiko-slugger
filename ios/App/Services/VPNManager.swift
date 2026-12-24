@@ -16,7 +16,12 @@ import YamabikoShared
 @MainActor
 @Observable
 final class VPNManager {
-    private static let tunnelBundleID = (Bundle.main.bundleIdentifier ?? "com.theslugger.yamabiko") + ".tunnel"
+    /// Derived dynamically from the running bundle ID so re-signed IPAs with arbitrary
+    /// `<your.bundle.id>` + `<your.bundle.id>.tunnel` work without recompiling (config and
+    /// telemetry travel via `NETunnelProviderProtocol.providerConfiguration` and
+    /// `sendProviderMessage`, requiring no hardcoded App Group container).
+    private static let mainBundleID = Bundle.main.bundleIdentifier ?? "com.theslugger.yamabiko"
+    private static let tunnelBundleID = "\(mainBundleID).tunnel"
     private static let tunnelDescription = "Yamabiko"
 
     // Persisted configuration
@@ -609,7 +614,7 @@ final class VPNManager {
     private func loadConfigWithMigration() {
         let fm = FileManager.default
         let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-        let bundleID = Bundle.main.bundleIdentifier ?? "com.theslugger.yamabiko"
+        let bundleID = Self.mainBundleID
 
         // Check our v2 path first, then legacy v1.0.x MyGo paths so upgrading never loses user nodes!
         let candidates: [URL] = [

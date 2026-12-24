@@ -46,9 +46,12 @@
 
 ## 二、一键脚本部署（推荐）
 
-将本仓库的 [scripts/install-node.sh](../scripts/install-node.sh)（或 GitHub Release 附件中的 `yamabiko-node-install.sh`）上传至 VPS，以 `root` 权限执行：
+在 VPS 上直接下载本仓库的 [scripts/install-node.sh](../scripts/install-node.sh)（或使用 GitHub Release 附件中的 `yamabiko-node-install.sh`），以 `root` 权限执行：
 
 ```bash
+# 直接从 main 分支下载安装脚本
+curl -fsSL https://raw.githubusercontent.com/theslugger/yamabiko/main/scripts/install-node.sh -o yamabiko-node-install.sh
+
 # 1. 默认一键安装（UDP + 自签 TCP/TLS 双栈 + HTTP 伪装 + 15000-15999 端口跳跃 + 本地控制面）
 sudo bash yamabiko-node-install.sh
 

@@ -1,4 +1,4 @@
-# Yamabiko (`v3.1.0`)
+# Yamabiko (`v3.1.1`)
 
 > **语言 / Languages**: [English](README.md) | 简体中文
 
@@ -50,6 +50,54 @@
 - **多路径 UDP、端口跳跃与流混淆**：默认 4 路并发 UDP 路径 + 先建后断后台端口跳跃（`inet tsubasa_hop`）+ AES-256-CTR 外层混淆前缀（`quic`、`dtls`、`tls`、`none`）。
 - **TCP/TLS 自动回落**：在封锁或严重劣化 UDP 的网络下自动切换至 TCP/TLS，UDP 恢复后自动切回。
 - **新干线风格主题与实时诊断**：内置新干线灵感配色方案、实时吞吐曲线、多路径健康轨道与 60 秒 FEC 评分卡。
+
+---
+
+## 快速开始：3 分钟自建部署与使用
+
+### 第 1 步 — Linux VPS 一键部署服务端
+
+在 Linux VPS（Debian 12/13、Ubuntu 22.04/24.04、Rocky/Alma 9，`amd64` 或 `arm64`）的云安全组 / 防火墙中放行以下端口：
+- **`UDP 15000-15999`**（UDP 端口跳跃区间）
+- **`TCP 15300`**（TCP/TLS 自动回落端口）
+- **`TCP 80`**（仅在使用 `--domain` 申请 Let's Encrypt 证书时临时需要）
+
+下载并运行加固版一键部署脚本（`310.34-yamabiko` / Wire Protocol v2）：
+
+```bash
+# 默认一键安装（UDP + 自签 TCP/TLS 双栈 + HTTP 伪装 + UDP 15000-15999 端口跳跃）
+curl -fsSL https://raw.githubusercontent.com/theslugger/yamabiko/main/scripts/install-node.sh -o yamabiko-node-install.sh
+sudo bash yamabiko-node-install.sh
+
+# 推荐：绑定自有域名自动申请 Let's Encrypt 证书（开启严格外层 TLS SNI 校验）
+sudo bash yamabiko-node-install.sh --domain vpn.example.com --name MyNode
+```
+
+安装完成后，脚本会自动打印可直接导入的 **`tsubasa://`** 分享链接。更多高级参数、自有证书与 Wire v1 → v2 跨代升级详见 [docs/server-setup-guide.md](docs/server-setup-guide.md)（[English Guide](docs/server-setup.md)）。
+
+### 第 2 步 — 安装客户端并导入 `tsubasa://` 链接
+
+前往 **[GitHub Releases（`releases/latest`）](https://github.com/theslugger/yamabiko/releases/latest)** 下载对应平台安装包，导入第 1 步生成的 `tsubasa://` 链接即可一键连接：
+
+- **macOS（`macOS 14.0+`）**：安装 `Yamabiko-macOS-vX.Y.Z-arm64.dmg`（拖入 `/Applications`）。若 Ad-Hoc 签名触发系统 Gatekeeper 提示，请执行：
+  ```bash
+  xattr -cr /Applications/Yamabiko.app
+  ```
+- **Windows（`Windows 10 / 11 / Server x64`）**：运行 `Yamabiko-Windows-vX.Y.Z-x64-Setup.exe`（管理员安装包）或解压 `Yamabiko-Windows-vX.Y.Z-x64-Portable.zip`（便携版）。
+- **Android（`Android 8.0+ / API 26–35`）**：直接安装 `Yamabiko-Android-vX.Y.Z.apk`（正式签名 Release APK）。
+- **iOS（`iOS 17.0+`，未签名 IPA — 自签安装）**：下载 `Yamabiko-iOS-vX.Y.Z-unsigned.ipa`：
+  - **TrollStore（巨魔商店）**：直接导入安装即可——包内已嵌入 `Network Extensions (packet-tunnel-provider)` 权限声明，TrollStore 会自动保留 VPN 隧道扩展权限。
+  - **付费 Apple 开发者证书（Feather / ESign / Sideloadly / Xcode）**：使用你自己的证书同时签名主应用（`<your.bundle.id>`）和扩展 `PlugIns/PacketTunnel.appex`（`<your.bundle.id>.tunnel`），并启用 **`Network Extensions (packet-tunnel-provider)`** 权限（若证书配置了 `App Groups` `group.<your.bundle.id>` 同样兼容，但非必需；Yamabiko 无硬编码 App Group，运行期自动根据已签名的 Bundle ID 动态推导 `<your.bundle.id>.tunnel`，无需重新编译）。
+  - **免费 7 天个人 Apple ID 说明**：免费个人 Apple ID 无法签发 `NEPacketTunnelProvider` 网络扩展权限；请使用 **TrollStore**、带网络扩展权限的**付费开发者证书**，或在 **Xcode** 中配合付费开发者账号本地编译。
+
+### 第 3 步 — 常用节点运维命令
+
+```bash
+sudo bash yamabiko-node-install.sh --status      # 查看服务状态、/v1/users 与 /v1/flows 统计、端口跳跃计数与日志
+sudo bash yamabiko-node-install.sh --show-link   # 重新打印 tsubasa:// 分享链接
+sudo bash yamabiko-node-install.sh --upgrade     # 同代 Wire v2 无损升级（保留密钥与配置）
+sudo bash yamabiko-node-install.sh --uninstall   # 完整卸载服务、nft/UFW 规则、配置文件与脚本创建的 zram/swap
+```
 
 ---
 
@@ -162,7 +210,7 @@ GOOS=linux GOARCH=amd64 CGO_ENABLED=0 GOTOOLCHAIN=local \
 # 运行 Swift 线协议校验与 Swift <-> Go 实测互通套件
 (cd packages/TsubasaCore && swift run -c release TsubasaVerify)
 
-# 构建 Yamabiko.app、YamabikoDaemon 与 macos/dist/Yamabiko-macOS-v3.1.0-<arch>.dmg
+# 构建 Yamabiko.app、YamabikoDaemon 与 macos/dist/Yamabiko-macOS-v3.1.1-<arch>.dmg
 ./macos/build.sh
 
 # 可选：同时安装至 /Applications/Yamabiko.app
