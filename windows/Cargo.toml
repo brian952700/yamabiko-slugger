@@ -10,7 +10,7 @@ members = [
 version = "3.1.1"
 edition = "2021"
 license = "PolyForm-Noncommercial-1.0.0"
-repository = "https://github.com/theslugger/yamabiko"
+repository = "https://github.com/theslugger/yamabiko-slugger"
 
 [profile.release]
 opt-level = 3

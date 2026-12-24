@@ -338,7 +338,7 @@ fun SettingsScreen(
         SettingsSectionCard("许可与致谢") {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    text = "Yamabiko (theslugger/yamabiko) 是基于 tsubasa 传输协议的独立非官方原生客户端，与 AFK-in-RL 无关且未获其背书。",
+                    text = "Yamabiko (theslugger/yamabiko-slugger) 是基于 tsubasa 传输协议的独立非官方原生客户端，与 AFK-in-RL 无关且未获其背书。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

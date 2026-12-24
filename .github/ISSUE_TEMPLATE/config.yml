@@ -4,5 +4,5 @@ contact_links:
     url: https://github.com/AFK-in-RL/tsubasa
     about: Report core transport protocol issues or commercial licensing inquiries to upstream AFK-in-RL/tsubasa.
   - name: Security Vulnerability Disclosure
-    url: https://github.com/theslugger/yamabiko/blob/main/SECURITY.md
+    url: https://github.com/theslugger/yamabiko-slugger/blob/main/SECURITY.md
     about: Please follow SECURITY.md for private disclosure of security vulnerabilities.

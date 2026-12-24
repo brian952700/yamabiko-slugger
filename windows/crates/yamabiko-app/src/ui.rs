@@ -2210,7 +2210,7 @@ impl YamabikoRoot {
                     .child(concat!(
                         "Yamabiko Windows v",
                         env!("CARGO_PKG_VERSION"),
-                        " · 非官方 tsubasa 原生客户端（theslugger/yamabiko），与原作者无官方隶属关系。",
+                        " · 非官方 tsubasa 原生客户端（theslugger/yamabiko-slugger），与原作者无官方隶属关系。",
                     )),
             )
             .child(

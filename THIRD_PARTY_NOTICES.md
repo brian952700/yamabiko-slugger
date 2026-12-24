@@ -1,10 +1,10 @@
 # Third-Party Notices & Attributions
 
 This document lists third-party upstream works, libraries, drivers, and datasets
-used or redistributed by **Yamabiko (`theslugger/yamabiko`)**, along with their
+used or redistributed by **Yamabiko (`theslugger/yamabiko-slugger`)**, along with their
 applicable licenses and required notices.
 
-> **Disclaimer**: `theslugger/yamabiko` is an independent, unofficial multi-platform
+> **Disclaimer**: `theslugger/yamabiko-slugger` is an independent, unofficial multi-platform
 > native client (Swift / Kotlin / Rust) for the `tsubasa` transport protocol. It is
 > **not** affiliated with, maintained by, or endorsed by **AFK-in-RL**, **WireGuard LLC**,
 > or any other upstream author listed below.

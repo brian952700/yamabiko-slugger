@@ -18,7 +18,7 @@ Only the current **Wire Protocol v2** release series (`v3.1.x` paired with serve
 
 Instead, use GitHub's private vulnerability reporting channel:
 
-- **GitHub Security Advisories**: <https://github.com/theslugger/yamabiko/security/advisories/new>
+- **GitHub Security Advisories**: <https://github.com/theslugger/yamabiko-slugger/security/advisories/new>
 
 If the vulnerability originates in the upstream **`tsubasa`** wire protocol, cryptography, or unmodified server code, please also review the upstream repository (<https://github.com/AFK-in-RL/tsubasa>) so upstream maintainers can coordinate a fix.
 

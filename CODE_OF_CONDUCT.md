@@ -60,7 +60,7 @@ representative at an online or offline event.
 
 Instances of abusive, harassing, or otherwise unacceptable behavior may be
 reported to the community leaders responsible for enforcement via private
-report on the repository (<https://github.com/theslugger/yamabiko/security/advisories/new>)
+report on the repository (<https://github.com/theslugger/yamabiko-slugger/security/advisories/new>)
 or by contacting the repository maintainers directly through GitHub.
 All complaints will be reviewed and investigated promptly and fairly.
 

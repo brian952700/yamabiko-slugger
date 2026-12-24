@@ -50,7 +50,7 @@ Download [scripts/install-node.sh](../scripts/install-node.sh) directly onto you
 
 ```bash
 # Download the installer script directly from main
-curl -fsSL https://raw.githubusercontent.com/theslugger/yamabiko/main/scripts/install-node.sh -o yamabiko-node-install.sh
+curl -fsSL https://raw.githubusercontent.com/theslugger/yamabiko-slugger/main/scripts/install-node.sh -o yamabiko-node-install.sh
 
 # 1. Default install (UDP + self-signed TCP/TLS dual-stack + bounded masquerade + UDP 15000-15999 hop + control socket)
 sudo bash yamabiko-node-install.sh
@@ -97,8 +97,8 @@ This repository vendors the patched `310.34-yamabiko` server source under `third
 ### 3.1 Cross-Compile Locally & Install via `--binary`
 
 ```bash
-git clone https://github.com/theslugger/yamabiko.git
-cd yamabiko/third_party/tsubasa
+git clone https://github.com/theslugger/yamabiko-slugger.git
+cd yamabiko-slugger/third_party/tsubasa
 
 go version   # Requires Go 1.27.3+
 GOOS=linux GOARCH=amd64 CGO_ENABLED=0 GOTOOLCHAIN=local \

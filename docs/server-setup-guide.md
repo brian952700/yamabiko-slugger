@@ -50,7 +50,7 @@
 
 ```bash
 # 直接从 main 分支下载安装脚本
-curl -fsSL https://raw.githubusercontent.com/theslugger/yamabiko/main/scripts/install-node.sh -o yamabiko-node-install.sh
+curl -fsSL https://raw.githubusercontent.com/theslugger/yamabiko-slugger/main/scripts/install-node.sh -o yamabiko-node-install.sh
 
 # 1. 默认一键安装（UDP + 自签 TCP/TLS 双栈 + HTTP 伪装 + 15000-15999 端口跳跃 + 本地控制面）
 sudo bash yamabiko-node-install.sh
@@ -97,8 +97,8 @@ sudo bash yamabiko-node-install.sh --uninstall   # 完整卸载服务、nft/UFW 
 ### 3.1 从本仓库本地交叉编译并交由脚本安装
 
 ```bash
-git clone https://github.com/theslugger/yamabiko.git
-cd yamabiko/third_party/tsubasa
+git clone https://github.com/theslugger/yamabiko-slugger.git
+cd yamabiko-slugger/third_party/tsubasa
 
 # 确认 Go >= 1.27.3
 go version

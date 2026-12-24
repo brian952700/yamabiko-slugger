@@ -182,7 +182,7 @@ struct MacSettingsView: View {
         VStack(alignment: .leading, spacing: 8) {
             Text("许可与致谢").font(.subheadline.weight(.semibold))
 
-            Text("Yamabiko（theslugger/yamabiko）是基于 tsubasa 协议构建的非官方独立原生客户端，受 AFK-in-RL/yamabiko 启发，与 AFK-in-RL 无任何隶属或背书关系。")
+            Text("Yamabiko（theslugger/yamabiko-slugger）是基于 tsubasa 协议构建的非官方独立原生客户端，受 AFK-in-RL/yamabiko 启发，与 AFK-in-RL 无任何隶属或背书关系。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -214,7 +214,7 @@ struct MacSettingsView: View {
                 Spacer(minLength: 0)
                 Link(
                     "THIRD_PARTY_NOTICES.md",
-                    destination: URL(string: "https://github.com/theslugger/yamabiko/blob/main/THIRD_PARTY_NOTICES.md")!
+                    destination: URL(string: "https://github.com/theslugger/yamabiko-slugger/blob/main/THIRD_PARTY_NOTICES.md")!
                 )
                 .font(.caption2)
             }

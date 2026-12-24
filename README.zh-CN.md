@@ -8,7 +8,7 @@
 
 ## 上游致谢与免责声明
 
-本仓库（`theslugger/yamabiko`）是实现 [`AFK-in-RL/tsubasa`](https://github.com/AFK-in-RL/tsubasa) 传输协议的**独立、非官方多平台原生客户端**，灵感来自 [`AFK-in-RL/yamabiko`](https://github.com/AFK-in-RL/yamabiko)。本项目**与 `AFK-in-RL` 无任何隶属、维护或背书关系**。
+本仓库（`theslugger/yamabiko-slugger`）是实现 [`AFK-in-RL/tsubasa`](https://github.com/AFK-in-RL/tsubasa) 传输协议的**独立、非官方多平台原生客户端**，灵感来自 [`AFK-in-RL/yamabiko`](https://github.com/AFK-in-RL/yamabiko)。本项目**与 `AFK-in-RL` 无任何隶属、维护或背书关系**。
 
 - **核心协议与参考 Go 服务端**：核心协议设计、线协议格式、拥塞控制、FEC/HARQ 算法及 `third_party/tsubasa/` 下的参考 Go 服务端，版权均归 [AFK-in-RL](https://github.com/AFK-in-RL)（Copyright 2026）所有。
 - **原生客户端协议引擎**：`packages/TsubasaCore/`（Swift + C SIMD）、`android/tsubasa-core/`（Kotlin）与 `windows/crates/tsubasa-core/`（Rust）均为 `AFK-in-RL/tsubasa` 的衍生移植实现。
@@ -66,7 +66,7 @@
 
 ```bash
 # 默认一键安装（UDP + 自签 TCP/TLS 双栈 + HTTP 伪装 + UDP 15000-15999 端口跳跃）
-curl -fsSL https://raw.githubusercontent.com/theslugger/yamabiko/main/scripts/install-node.sh -o yamabiko-node-install.sh
+curl -fsSL https://raw.githubusercontent.com/theslugger/yamabiko-slugger/main/scripts/install-node.sh -o yamabiko-node-install.sh
 sudo bash yamabiko-node-install.sh
 
 # 推荐：绑定自有域名自动申请 Let's Encrypt 证书（开启严格外层 TLS SNI 校验）
@@ -77,7 +77,7 @@ sudo bash yamabiko-node-install.sh --domain vpn.example.com --name MyNode
 
 ### 第 2 步 — 安装客户端并导入 `tsubasa://` 链接
 
-前往 **[GitHub Releases（`releases/latest`）](https://github.com/theslugger/yamabiko/releases/latest)** 下载对应平台安装包，导入第 1 步生成的 `tsubasa://` 链接即可一键连接：
+前往 **[GitHub Releases（`releases/latest`）](https://github.com/theslugger/yamabiko-slugger/releases/latest)** 下载对应平台安装包，导入第 1 步生成的 `tsubasa://` 链接即可一键连接：
 
 - **macOS（`macOS 14.0+`）**：安装 `Yamabiko-macOS-vX.Y.Z-arm64.dmg`（拖入 `/Applications`）。若 Ad-Hoc 签名触发系统 Gatekeeper 提示，请执行：
   ```bash
@@ -104,7 +104,7 @@ sudo bash yamabiko-node-install.sh --uninstall   # 完整卸载服务、nft/UFW 
 ## 仓库目录结构
 
 ```text
-yamabiko/
+yamabiko-slugger/
 ├── packages/
 │   ├── TsubasaCore/          # Swift + C ARM64 NEON (CTsubasaGF) Wire v2 引擎（iOS + macOS）
 │   └── YamabikoShared/       # 共享 NodeConfig、tsubasa:// URI 解析/导出、新干线灵感配色与评分卡
@@ -187,8 +187,8 @@ yamabiko/
 首先克隆本仓库：
 
 ```bash
-git clone https://github.com/theslugger/yamabiko.git
-cd yamabiko
+git clone https://github.com/theslugger/yamabiko-slugger.git
+cd yamabiko-slugger
 ```
 
 ### 1. Linux 服务端（`third_party/tsubasa` — 需要 Go `1.27.3+`）

@@ -132,7 +132,7 @@ struct SettingsView: View {
 
                 // Legal & Attribution Section
                 Section("许可与致谢") {
-                    Text("Yamabiko（theslugger/yamabiko）是基于 tsubasa 协议构建的非官方独立原生客户端，受 AFK-in-RL/yamabiko 启发，与 AFK-in-RL 无任何隶属或背书关系。")
+                    Text("Yamabiko（theslugger/yamabiko-slugger）是基于 tsubasa 协议构建的非官方独立原生客户端，受 AFK-in-RL/yamabiko 启发，与 AFK-in-RL 无任何隶属或背书关系。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
 
@@ -153,7 +153,7 @@ struct SettingsView: View {
                             .foregroundStyle(.secondary)
                         Link(
                             "第三方许可声明（THIRD_PARTY_NOTICES.md）",
-                            destination: URL(string: "https://github.com/theslugger/yamabiko/blob/main/THIRD_PARTY_NOTICES.md")!
+                            destination: URL(string: "https://github.com/theslugger/yamabiko-slugger/blob/main/THIRD_PARTY_NOTICES.md")!
                         )
                         .font(.caption)
                     }

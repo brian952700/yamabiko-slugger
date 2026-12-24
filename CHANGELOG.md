@@ -1,6 +1,6 @@
 # Changelog
 
-All notable changes to **Yamabiko (`theslugger/yamabiko`)** are documented in this file.
+All notable changes to **Yamabiko (`theslugger/yamabiko-slugger`)** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses semantic versioning for client releases alongside vendored `tsubasa` wire-protocol generation versions.
 
@@ -12,8 +12,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [3.1.1] - 2026-12-24
 
-### Public Release (`theslugger/yamabiko`), Unsigned iOS IPA & Quick Start Docs
-- Published the repository under **`theslugger/yamabiko`** (`https://github.com/theslugger/yamabiko`) and bumped client release versions across iOS, macOS, Android, and Windows to **`3.1.1`**.
+### Public Release (`theslugger/yamabiko-slugger`), Unsigned iOS IPA & Quick Start Docs
+- Published the repository under **`theslugger/yamabiko-slugger`** (`https://github.com/theslugger/yamabiko-slugger`) and bumped client release versions across iOS, macOS, Android, and Windows to **`3.1.1`**.
 - Added **`Yamabiko-iOS-v3.1.1-unsigned.ipa`** to `.github/workflows/release.yml` (and updated `.github/workflows/build-ios.yml`) with bundled PolyForm `LICENSE`, `NOTICE`, and `THIRD_PARTY_NOTICES.md`, plus ad-hoc-embedded `Network Extensions (packet-tunnel-provider)` entitlements for direct TrollStore installation and clean re-signing with paid Apple Developer certificates (Feather / ESign / Sideloadly / Xcode).
 - Made iOS bundle/extension runtime identifiers (`VPNManager.swift` & `PacketTunnelProvider.swift`) derive dynamically from `Bundle.main.bundleIdentifier` with zero hardcoded App Group dependency so self-signing across arbitrary `<your.bundle.id>` + `<your.bundle.id>.tunnel` (with or without `group.<your.bundle.id>`) works out-of-the-box without recompiling.
 - Added prominent bilingual **"Quick Start: Deploy & Connect in 3 Minutes"** / **"快速开始：3 分钟自建部署与使用"** sections to `README.md` and `README.zh-CN.md`, and direct `curl` installer download commands to `docs/server-setup.md` and `docs/server-setup-guide.md`.

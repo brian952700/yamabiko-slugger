@@ -1,4 +1,4 @@
-# Contributing to Yamabiko (`theslugger/yamabiko`)
+# Contributing to Yamabiko (`theslugger/yamabiko-slugger`)
 
 Thank you for your interest in contributing to **Yamabiko**, an independent, unofficial multi-platform native client (iOS, macOS, Android, Windows) for the [`tsubasa`](https://github.com/AFK-in-RL/tsubasa) transport protocol.
 
@@ -9,7 +9,7 @@ Thank you for your interest in contributing to **Yamabiko**, an independent, uno
 ### Licensing of Contributions
 This repository is **source-available (noncommercial)** under the **[PolyForm Noncommercial License 1.0.0](LICENSE)** (`PolyForm-Noncommercial-1.0.0`) — **not** an OSI-approved open-source license.
 
-By submitting a pull request, patch, or other contribution to `theslugger/yamabiko`, you agree that:
+By submitting a pull request, patch, or other contribution to `theslugger/yamabiko-slugger`, you agree that:
 1. Your contribution is licensed under the **[PolyForm Noncommercial License 1.0.0](LICENSE)**, matching the governing license of this repository.
 2. You have the right to submit the contribution under these terms, and it does not introduce third-party code, assets, or datasets under incompatible licenses (such as **GPL**, **AGPL**, or **CC-BY-SA**, which conflict with PolyForm Noncommercial 1.0.0).
 3. All redistributions and new source files preserve the required upstream attribution and notices in [LICENSE](LICENSE) and [NOTICE](NOTICE), including the verbatim line:
@@ -24,7 +24,7 @@ By submitting a pull request, patch, or other contribution to `theslugger/yamabi
 ### Where Your Change Belongs (Upstream vs. This Repo)
 - **Core protocol & upstream server changes → [`AFK-in-RL/tsubasa`](https://github.com/AFK-in-RL/tsubasa)**:
   Wire protocol design, handshake/cryptography specifications, congestion control (BBR), FEC/HARQ wire formats, and core Go server improvements belong upstream at `AFK-in-RL/tsubasa` under its contributor terms. Keep `third_party/tsubasa/` aligned with upstream releases; avoid diverging from the Wire Protocol v2 specification.
-- **Native client ports, platform integration, UI, packaging & docs → `theslugger/yamabiko`**:
+- **Native client ports, platform integration, UI, packaging & docs → `theslugger/yamabiko-slugger`**:
   Bug fixes, security hardening, cross-platform parity across Swift (`packages/TsubasaCore`, `ios/`, `macos/`), Kotlin (`android/`), and Rust (`windows/`), localization (including English UI translations), Rule Mode routing improvements, CI, and documentation are welcome here.
 
 ---
