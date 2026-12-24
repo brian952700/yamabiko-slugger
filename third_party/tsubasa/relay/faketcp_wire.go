@@ -242,6 +242,51 @@ func RunDualUDPFakeTCPServer(ctx context.Context, udp, ftcp packetWire, dev tunD
 	return runServerPair(runCtx, "UDP", udpSrv.Run, "fake-TCP", ftSrv.Run)
 }
 
+// RunTripleTunServer serves VPN clients over UDP, TCP/TLS stream, and fake-TCP
+// listeners simultaneously, sharing one TUN device through a single
+// demultiplexing hub. Each listener runs with its own transport-specific config
+// (including SYN-gate + gVisor sitestack on fake-TCP when cfg.Look is set),
+// while sharing the hub, Config.Users peer reload group, and optional carried chain.
+func RunTripleTunServer(ctx context.Context, udp packetWire, tcpLn net.Listener, ftcp packetWire, dev tunDevice, cfg Config) error {
+	hub := newTunHub(dev)
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	udpCfg := cfg
+	udpCfg.Transport = "udp"
+	strCfg := cfg
+	strCfg.Transport = "udp"
+	ftCfg := cfg
+	ftCfg.Transport = "faketcp"
+	udpSrv := newMultiTunServerHub(udp, hub, udpCfg)
+	strSrv := newStreamServerHub(tcpLn, hub, strCfg)
+	ftSrv := newMultiTunServerHub(ftcp, hub, ftCfg)
+	alsoCarried(runCtx, hub, udpCfg)
+	errs := make(chan namedRunError, 4)
+	go func() { errs <- namedRunError{"TUN hub", hub.run(runCtx)} }()
+	go func() { errs <- namedRunError{"UDP", udpSrv.Run(runCtx)} }()
+	go func() { errs <- namedRunError{"stream", strSrv.Run(runCtx)} }()
+	go func() { errs <- namedRunError{"fake-TCP", ftSrv.Run(runCtx)} }()
+	var first namedRunError
+	received := 0
+	select {
+	case <-ctx.Done():
+	case first = <-errs:
+		received = 1
+	}
+	cancel()
+	for received < 4 {
+		<-errs
+		received++
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if first.err == nil {
+		return fmt.Errorf("%s stopped unexpectedly", first.name)
+	}
+	return fmt.Errorf("%s: %w", first.name, first.err)
+}
+
 // ListenWire opens the server wire for the given transport: a UDP socket
 // ("" / "udp") or a fake-TCP listener ("faketcp"). Both satisfy the Server's
 // socket. reusePort asks for SO_REUSEPORT on the UDP socket so Config.Workers > 1

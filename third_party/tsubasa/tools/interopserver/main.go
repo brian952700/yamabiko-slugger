@@ -12,6 +12,12 @@
 //  4. Packet-only fallback UDP relay.Server (no_stream_port, Streams=false)
 //  5. Real tsubasa TCP/TLS relay.StreamServer (ephemeral self-signed cert, 5s streamPulse)
 //  6. Simulated v1-only UDP responder (v1_reject_port, Speak(1,1)) for VersionError tests
+//  7. Non-PQ fallback UDP relay.Server (no_pq_port, DisablePQ=true)
+//  8. QUIC mimicry UDP relay.Server (look_quic_port, Look="quic", Obfs=false)
+//  9. Lossy QUIC mimicry UDP proxy (look_quic_lossy_port, ~25% drop including Initial flight)
+//
+// 10. Simulated v1-only QUIC mimicry responder (look_quic_v1_reject_port, Speak(1,1))
+// 11. Raw TCP Chrome TLS 1.3 mimicry relay.StreamServer (look_tls_port, Look="quic")
 //
 // Prints JSON with listening ports on stdout, then serves until EOF on stdin or SIGTERM.
 package main
@@ -39,6 +45,7 @@ import (
 	"time"
 
 	"github.com/AFK-in-RL/tsubasa/crypto"
+	"github.com/AFK-in-RL/tsubasa/internal/mimic"
 	"github.com/AFK-in-RL/tsubasa/internal/obfs"
 	"github.com/AFK-in-RL/tsubasa/relay"
 	"github.com/AFK-in-RL/tsubasa/sizing"
@@ -130,6 +137,50 @@ func startV1RejectServer(ctx context.Context, psk []byte) (int, error) {
 	return c.LocalAddr().(*net.UDPAddr).Port, nil
 }
 
+// startLookQUICV1RejectServer listens on UDP with a mimic.Server whose
+// Responder only speaks Wire Protocol v1 (Speak(1, 1)). Any Wire v2 -look quic
+// client receives an authenticated sid=0 VersionError inside the QUIC Handshake
+// reply packet.
+func startLookQUICV1RejectServer(ctx context.Context, psk []byte) (int, error) {
+	c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		return 0, err
+	}
+	srv := mimic.NewServer([][]byte{psk}, mimic.DefaultShape)
+	srv.Responder().Speak(1, 1)
+	acc := mimic.NewAcceptor(srv, nil)
+	go func() {
+		<-ctx.Done()
+		_ = c.Close()
+	}()
+	go func() {
+		t := time.NewTicker(5 * time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				acc.Sweep()
+			}
+		}
+	}()
+	go func() {
+		buf := make([]byte, 65535)
+		for {
+			n, addr, err := c.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			o := acc.Offer(addr.AddrPort(), buf[:n])
+			for _, d := range o.Out {
+				_, _ = c.WriteToUDP(d, addr)
+			}
+		}
+	}()
+	return c.LocalAddr().(*net.UDPAddr).Port, nil
+}
+
 type proxyFlow struct {
 	back   *net.UDPConn
 	client *net.UDPAddr
@@ -142,6 +193,12 @@ type proxyFlow struct {
 // independent 5-tuples). Drops dropNum out of every dropDen packets after the
 // first 4 packets on a flow.
 func startLossyProxy(ctx context.Context, target *net.UDPAddr, upDropNum, upDropDen, downDropNum, downDropDen uint64) (int, error) {
+	return startLossyProxyOpts(ctx, target, upDropNum, upDropDen, downDropNum, downDropDen, 4, 0, 0)
+}
+
+// startLossyProxyOpts is startLossyProxy with configurable initial-packet skip
+// and phase offsets so handshake flights can also experience deterministic loss.
+func startLossyProxyOpts(ctx context.Context, target *net.UDPAddr, upDropNum, upDropDen, downDropNum, downDropDen, skipFirst, upPhase, downPhase uint64) (int, error) {
 	front, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
 	if err != nil {
 		return 0, err
@@ -160,12 +217,12 @@ func startLossyProxy(ctx context.Context, target *net.UDPAddr, upDropNum, upDrop
 		mu.Unlock()
 	}()
 
-	shouldDrop := func(seq, num, den uint64) bool {
-		if num == 0 || den == 0 || seq <= 4 {
+	shouldDrop := func(seq, num, den, phase uint64) bool {
+		if num == 0 || den == 0 || seq <= skipFirst {
 			return false
 		}
 		// Spread drops evenly across the denominator cycle (Bresenham-style).
-		return ((seq * num) % den) < num
+		return (((seq + phase) * num) % den) < num
 	}
 
 	getFlow := func(caddr *net.UDPAddr) (*proxyFlow, error) {
@@ -193,7 +250,7 @@ func startLossyProxy(ctx context.Context, target *net.UDPAddr, upDropNum, upDrop
 					return
 				}
 				seq := fl.downN.Add(1)
-				if shouldDrop(seq, downDropNum, downDropDen) {
+				if shouldDrop(seq, downDropNum, downDropDen, downPhase) {
 					continue
 				}
 				_, _ = front.WriteToUDP(buf[:n], fl.client)
@@ -214,7 +271,7 @@ func startLossyProxy(ctx context.Context, target *net.UDPAddr, upDropNum, upDrop
 				continue
 			}
 			seq := fl.upN.Add(1)
-			if shouldDrop(seq, upDropNum, upDropDen) {
+			if shouldDrop(seq, upDropNum, upDropDen, upPhase) {
 				continue
 			}
 			_, _ = fl.back.Write(buf[:n])
@@ -478,21 +535,79 @@ func main() {
 	streamSrv := relay.NewStreamServer(tlsLn, echoAddr, cfg)
 	go func() { _ = streamSrv.Run(ctx) }()
 
+	// Non-PQ fallback UDP server (DisablePQ: true) for graceful phase-0 fallback testing.
+	noPQSock, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		panic(err)
+	}
+	defer noPQSock.Close()
+	noPQCfg := cfg
+	noPQCfg.DisablePQ = true
+	noPQSrv := relay.NewServer(noPQSock, echoAddr, noPQCfg)
+	go func() { _ = noPQSrv.Run(ctx) }()
+
+	// Chrome 158 QUIC mimicry UDP server (Look: "quic", Obfs: false) + FEC/HARQ/Reorder/Streams.
+	lookQUICSock, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		panic(err)
+	}
+	defer lookQUICSock.Close()
+	lookQUICAddr := lookQUICSock.LocalAddr().(*net.UDPAddr)
+	lookQUICCfg := cfg
+	lookQUICCfg.Obfs = false
+	lookQUICCfg.ObfsPrefix = ""
+	lookQUICCfg.Look = "quic"
+	lookQUICSrv := relay.NewServer(lookQUICSock, echoAddr, lookQUICCfg)
+	go func() { _ = lookQUICSrv.Run(ctx) }()
+
+	// 25% bidirectional loss proxy to look_quic_port INCLUDING Initial flight:
+	// upPhase=3 drops seq=1,5,9,... (1st client Initial datagram -> forces Resend + OOO CRYPTO reassembly);
+	// downPhase=2 drops seq=2,6,10,... (server Handshake reply on 1st answer -> forces FlightRepeat).
+	lookQUICLossyPort, err := startLossyProxyOpts(ctx, lookQUICAddr, 1, 4, 1, 4, 0, 3, 2)
+	if err != nil {
+		panic(err)
+	}
+
+	// Simulated v1-only QUIC mimicry responder for authenticated sid=0 VersionError tests.
+	lookQUICV1RejectPort, err := startLookQUICV1RejectServer(ctx, psk)
+	if err != nil {
+		panic(err)
+	}
+
+	// Raw TCP Chrome 158 TLS 1.3 mimicry StreamServer (Look: "quic", no outer tls.NewListener).
+	lookTCPLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		panic(err)
+	}
+	defer lookTCPLn.Close()
+	lookTCPAddr := lookTCPLn.Addr().(*net.TCPAddr)
+	lookTLSCfg := cfg
+	lookTLSCfg.Obfs = false
+	lookTLSCfg.ObfsPrefix = ""
+	lookTLSCfg.Look = "quic"
+	lookTLSSrv := relay.NewStreamServer(lookTCPLn, echoAddr, lookTLSCfg)
+	go func() { _ = lookTLSSrv.Run(ctx) }()
+
 	info := map[string]any{
-		"udp_port":             udpAddr.Port,
-		"lossy_port":           lossyPort,
-		"lossy14_bidir_port":   lossy14BidirPort,
-		"lossy30_port":         lossy30Port,
-		"no_stream_port":       noStreamSock.LocalAddr().(*net.UDPAddr).Port,
-		"v1_reject_port":       v1RejectPort,
-		"tls_port":             tcpAddr.Port,
-		"sni":                  *sni,
-		"tcp_echo_addr":        tcpEchoAddr,
-		"tcp_bulk_addr":        tcpBulkAddr,
-		"tcp_sink_addr":        tcpSinkAddr,
-		"protocol_version":     crypto.Version,
-		"min_protocol_version": crypto.MinVersion,
-		"version":              version.Version,
+		"udp_port":                 udpAddr.Port,
+		"lossy_port":               lossyPort,
+		"lossy14_bidir_port":       lossy14BidirPort,
+		"lossy30_port":             lossy30Port,
+		"no_stream_port":           noStreamSock.LocalAddr().(*net.UDPAddr).Port,
+		"v1_reject_port":           v1RejectPort,
+		"tls_port":                 tcpAddr.Port,
+		"no_pq_port":               noPQSock.LocalAddr().(*net.UDPAddr).Port,
+		"look_quic_port":           lookQUICAddr.Port,
+		"look_quic_lossy_port":     lookQUICLossyPort,
+		"look_quic_v1_reject_port": lookQUICV1RejectPort,
+		"look_tls_port":            lookTCPAddr.Port,
+		"sni":                      *sni,
+		"tcp_echo_addr":            tcpEchoAddr,
+		"tcp_bulk_addr":            tcpBulkAddr,
+		"tcp_sink_addr":            tcpSinkAddr,
+		"protocol_version":         crypto.Version,
+		"min_protocol_version":     crypto.MinVersion,
+		"version":                  version.Version,
 	}
 	raw, _ := json.Marshal(info)
 	fmt.Println(string(raw))

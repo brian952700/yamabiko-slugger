@@ -67,10 +67,10 @@ type Config struct {
 	// Inner is the inner networks a client holds: its adapter's addresses.
 	// It says them to a server of several clients when its session is made,
 	// which then sends it what is for them before it has sent anything.
-	Inner      []netip.Prefix
-	Workers    int           // Server: parallel receive workers via SO_REUSEPORT (Linux; <=1 -> single)
-	Autotune   time.Duration // Client: try the obfuscation's prefixes and keep the one that loses less, this often (0 = off)
-	Obfs       bool          // wrap the wire in the PSK-keyed obfuscation layer (set on both ends)
+	Inner         []netip.Prefix
+	Workers       int           // Server: parallel receive workers via SO_REUSEPORT (Linux; <=1 -> single)
+	Autotune      time.Duration // Client: try the obfuscation's prefixes and keep the one that loses less, this often (0 = off)
+	Obfs          bool          // wrap the wire in the PSK-keyed obfuscation layer (set on both ends)
 	ObfsPrefix    string        // obfs prefix: "" / "none" (random), "tls", "quic", or "dtls"
 	TCPMasquerade string        // Server (TCP/TLS): optional HTTP reverse-proxy target URL for non-tsubasa probes
 	// Look is how the wire looks to someone watching it. "": as Obfs says. "quic":
@@ -113,15 +113,16 @@ type Config struct {
 	// before the old one is let go, and streams go on across it. To an
 	// observer a session is then a flow of minutes to one address and port,
 	// not of days. 0: never.
-	Hop      time.Duration
-	noPQ     bool                                      // tests: do not announce the post-quantum exchange
-	judgeOn  int                                       // tests: packets a path is judged on (link.JudgeOn); 0 for the link's own
-	wayOutOf func(server *net.UDPAddr) (net.IP, error) // tests: the local address a socket to server would have
-	carry    *CarryPort                                // the session's wire is a channel of a chain, not a socket (NewCarriedClient)
-	bare     bool                                      // this end carries for others, and takes bare payloads to carry (crypto.CapCarry)
-	relays   bool                                      // this end is a chain's relay: it says how the hops beyond it are doing (crypto.CapHops)
-	noBare   bool                                      // tests: it carries, but does not announce crypto.CapCarry
-	Router   PacketRouter                              // Client (VPN): optional per-app router; nil = plain split tunnel (unchanged path)
+	Hop       time.Duration
+	DisablePQ bool                                      // do not announce the post-quantum exchange (crypto.CapPQ)
+	noPQ      bool                                      // tests: do not announce the post-quantum exchange
+	judgeOn   int                                       // tests: packets a path is judged on (link.JudgeOn); 0 for the link's own
+	wayOutOf  func(server *net.UDPAddr) (net.IP, error) // tests: the local address a socket to server would have
+	carry     *CarryPort                                // the session's wire is a channel of a chain, not a socket (NewCarriedClient)
+	bare      bool                                      // this end carries for others, and takes bare payloads to carry (crypto.CapCarry)
+	relays    bool                                      // this end is a chain's relay: it says how the hops beyond it are doing (crypto.CapHops)
+	noBare    bool                                      // tests: it carries, but does not announce crypto.CapCarry
+	Router    PacketRouter                              // Client (VPN): optional per-app router; nil = plain split tunnel (unchanged path)
 	// Peers (Server) are clients with a key of their own, each optionally bound
 	// to the inner addresses it may use; see Peer. A server with peers may leave
 	// PSK empty, and then serves nobody else.

@@ -34,6 +34,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -92,6 +93,7 @@ func main() {
 	peersPath := flag.String("peers", "", "server: file giving each client a password of its own and the inner addresses it may use (one [name] section each: password, ips); implies -multi. Without it every client shares the one password, and any of them can take over another's inner address. With it, the shared password may be left out, and then only the listed clients are served")
 	controlAddr := flag.String("control", "", "server: serve the local control interface here, a loopback address (127.0.0.1:PORT) or unix:PATH: POST /v1/reload reads the -peers file again (as SIGHUP does), GET /v1/users counts each client, GET /v1/flows lists the connections the server has open for them (docs/how-it-works.md)")
 	tcpListen := flag.String("tcp-listen", "", "server: also accept the TCP/TLS stream transport here (e.g. :443) — the UDP-blocked fallback, sharing one TUN (implies multi)")
+	faketcpListen := flag.String("faketcp-listen", "", "server: also accept fake-TCP flows here (e.g. :15301 or :15400-15463), sharing one TUN with UDP and optional -tcp-listen (implies -multi; must not overlap -tcp-listen port)")
 	clientToClient := flag.Bool("client-to-client", false, "server: clients reach each other through the server: a packet from one for another's inner address is handed to that client here, on any system and without -gateway. Off, such a packet is dropped and a stream to another client's address refused (implies -multi)")
 	carryListen := flag.String("carry-listen", "", "server: also take clients that come through a chain of relays which carries their sessions (a client's -via). The chain's last hop comes here as to a tsubasa-server, under -carry-password, and a client that came through it is a client like the others, under its own password (implies -multi). HOST:FIRST-LAST listens on a range of ports")
 	carryPassword := flag.String("carry-password", "", "server: the password of the chain's last hop (prefer TSUBASA_CARRY_PASSWORD). The chain's, and none of the server's own: a relay that held one of those could answer the server's clients in its place")
@@ -123,6 +125,9 @@ func main() {
 	}
 
 	if err := validateTransportFlags(*mode, *transport, *tcpListen); err != nil {
+		log.Fatal("tsubasa-tun: " + err.Error())
+	}
+	if err := validateFakeTCPListenFlags(*mode, *transport, *tcpListen, *faketcpListen); err != nil {
 		log.Fatal("tsubasa-tun: " + err.Error())
 	}
 	for _, w := range wrongModeFlags(flag.CommandLine, *mode) {
@@ -222,6 +227,13 @@ func main() {
 	}
 	if err := cfg.Validate(); err != nil {
 		log.Fatalf("tsubasa-tun: %v", err)
+	}
+	if *mode == "server" && *faketcpListen != "" {
+		ftCfg := cfg
+		ftCfg.Transport = "faketcp"
+		if err := ftCfg.Validate(); err != nil {
+			log.Fatalf("tsubasa-tun: -faketcp-listen: %v", err)
+		}
 	}
 	// A chain that carries sessions: its last hop, at a server; its first, at
 	// a client.
@@ -334,7 +346,7 @@ func main() {
 		err := runTunServer(ctx, dev, cfg, tunServerOptions{
 			listen: *listen, transport: *transport, idle: *idle, gateway: *gateway,
 			tunSubnet: tunSubnet, multi: *multi, tcpListen: *tcpListen,
-			tcpCert: *tcpCert, tcpKey: *tcpKey,
+			tcpCert: *tcpCert, tcpKey: *tcpKey, faketcpListen: *faketcpListen,
 		})
 		if err != nil && !errors.Is(err, context.Canceled) {
 			log.Fatalf("tsubasa-tun: %v", err)
@@ -424,6 +436,7 @@ type tunServerOptions struct {
 	idle                         time.Duration
 	gateway, multi               bool
 	tcpListen, tcpCert, tcpKey   string
+	faketcpListen                string
 }
 
 func runTunServer(ctx context.Context, dev *tun.Device, cfg relay.Config, opts tunServerOptions) error {
@@ -435,7 +448,7 @@ func runTunServer(ctx context.Context, dev *tun.Device, cfg relay.Config, opts t
 		}
 		defer revert() // runs before main reports any later listener/runtime error
 	}
-	if !cfg.ClientToClient && (opts.multi || opts.tcpListen != "" || opts.transport == "auto") {
+	if !cfg.ClientToClient && (opts.multi || opts.tcpListen != "" || opts.faketcpListen != "" || opts.transport == "auto") {
 		log.Print("tsubasa-tun: clients of this server are kept apart; -client-to-client lets them reach each other")
 	}
 	if opts.tcpListen != "" {
@@ -458,9 +471,34 @@ func runTunServer(ctx context.Context, dev *tun.Device, cfg relay.Config, opts t
 			return fmt.Errorf("TCP listen: %w", err)
 		}
 		defer tcpLn.Close()
+		if opts.faketcpListen != "" {
+			ftConn, err := relay.ListenFakeTCP(opts.faketcpListen)
+			if err != nil {
+				return fmt.Errorf("fake-TCP listen: %w", err)
+			}
+			defer ftConn.Close()
+			log.Printf("tsubasa-tun triple server: UDP %s + TCP %s (tls=%v masquerade=%q) + fake-TCP %s | %s -> kernel | gateway=%v",
+				opts.listen, opts.tcpListen, opts.tcpCert != "", cfg.TCPMasquerade, opts.faketcpListen, dev.Name(), opts.gateway)
+			return relay.RunTripleTunServer(ctx, udpConn, tcpLn, ftConn, dev, cfg)
+		}
 		log.Printf("tsubasa-tun dual server: UDP %s + TCP %s (tls=%v masquerade=%q) | %s -> kernel | gateway=%v",
 			opts.listen, opts.tcpListen, opts.tcpCert != "", cfg.TCPMasquerade, dev.Name(), opts.gateway)
 		return relay.RunDualTunServer(ctx, udpConn, tcpLn, dev, cfg)
+	}
+	if opts.faketcpListen != "" {
+		udpConn, err := relay.ListenPorts(opts.listen, false)
+		if err != nil {
+			return fmt.Errorf("UDP listen: %w", err)
+		}
+		defer udpConn.Close()
+		ftConn, err := relay.ListenFakeTCP(opts.faketcpListen)
+		if err != nil {
+			return fmt.Errorf("fake-TCP listen: %w", err)
+		}
+		defer ftConn.Close()
+		log.Printf("tsubasa-tun dual UDP+faketcp server: UDP %s + fake-TCP %s | %s -> kernel | gateway=%v",
+			opts.listen, opts.faketcpListen, dev.Name(), opts.gateway)
+		return relay.RunDualUDPFakeTCPServer(ctx, udpConn, ftConn, dev, cfg)
 	}
 	if opts.transport == "auto" {
 		udpConn, err := relay.ListenPorts(opts.listen, false)
@@ -500,6 +538,60 @@ func validateTransportFlags(mode, transport, tcpListen string) error {
 	}
 	if mode == "server" && tcpListen != "" && transport != "udp" {
 		return fmt.Errorf("-transport %s cannot be combined with -tcp-listen (use -transport udp for UDP+TCP stream, or -transport auto for UDP+fake-TCP)", transport)
+	}
+	return nil
+}
+
+func parseFakeTCPPortRange(addr string) (first, last int, err error) {
+	host, ports, err := net.SplitHostPort(addr)
+	if err != nil {
+		return 0, 0, fmt.Errorf("invalid -faketcp-listen %q: %w", addr, err)
+	}
+	if host != "" {
+		ip, perr := netip.ParseAddr(host)
+		if perr != nil {
+			return 0, 0, fmt.Errorf("invalid -faketcp-listen %q: %w", addr, perr)
+		}
+		if !ip.Is4() {
+			return 0, 0, fmt.Errorf("invalid -faketcp-listen %q: IPv4 only", addr)
+		}
+	}
+	if a, b, ranged := strings.Cut(ports, "-"); ranged {
+		first, err1 := strconv.Atoi(a)
+		last, err2 := strconv.Atoi(b)
+		if err1 != nil || err2 != nil || first < 1 || last > 65535 || first > last {
+			return 0, 0, fmt.Errorf("invalid -faketcp-listen %q: port range must be FIRST-LAST within 1..65535", addr)
+		}
+		if last-first+1 > 64 {
+			return 0, 0, fmt.Errorf("invalid -faketcp-listen %q: %d ports exceeds maximum of 64", addr, last-first+1)
+		}
+		return first, last, nil
+	}
+	p, err := strconv.Atoi(ports)
+	if err != nil || p < 1 || p > 65535 {
+		return 0, 0, fmt.Errorf("invalid -faketcp-listen %q: port must be in 1..65535", addr)
+	}
+	return p, p, nil
+}
+
+func validateFakeTCPListenFlags(mode, transport, tcpListen, faketcpListen string) error {
+	if mode != "server" || faketcpListen == "" {
+		return nil
+	}
+	if transport != "udp" {
+		return fmt.Errorf("-transport %s cannot be combined with -faketcp-listen (use -transport udp with -faketcp-listen, or omit -faketcp-listen for -transport %s)", transport, transport)
+	}
+	ftFirst, ftLast, err := parseFakeTCPPortRange(faketcpListen)
+	if err != nil {
+		return err
+	}
+	if tcpListen != "" {
+		_, tcpPortStr, err := net.SplitHostPort(tcpListen)
+		if err == nil {
+			if tcpPort, perr := net.LookupPort("tcp", tcpPortStr); perr == nil && tcpPort >= ftFirst && tcpPort <= ftLast {
+				return fmt.Errorf("-faketcp-listen %q overlaps -tcp-listen %q (fake-TCP raw sockets and RST-drop rules must use distinct TCP port(s))", faketcpListen, tcpListen)
+			}
+		}
 	}
 	return nil
 }

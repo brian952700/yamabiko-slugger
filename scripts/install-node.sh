@@ -7,9 +7,10 @@
 #
 # 功能特性:
 #   - 严格基于上游 AFK-in-RL/tsubasa v310.34 正式版（锁定上游 Commit SHA，Wire Protocol v2、VAES/AVX-512 加解密与 4-way FEC、Linux UDP GRO、每路径统一 BBR/CarefulResume、-conn-window 窗口限幅、-control 控制面），零改动协议栈核心，仅附加 QUIC/DTLS 混淆与限流受控 TCP/TLS 伪装兼容层
-#   - 开启 -streams (端到端流 BBR + Stripe-FEC + 精简 TALLY)、-multi (多设备)、-fec (VAES/AVX-512/GFNI/AVX2/NEON HARQ)、-obfs (QUIC 混淆)、-control (本地控制面)
+#   - 开启 -streams (端到端流 BBR + Stripe-FEC + 精简 TALLY)、-multi (多设备)、-fec (VAES/AVX-512/GFNI/AVX2/NEON HARQ)、-obfs (QUIC 混淆) 或 -look quic (Chrome 158 QUIC/TLS 1.3 拟态)、-control (本地控制面)
 #   - 自动配置持久化 nftables IPv4/IPv6 双栈 UDP 端口跳跃 (默认 15000-15999 -> :15300)
-#   - 默认自动生成自签 ECDSA P-256 证书 (/etc/tsubasa/tls/server.{crt,key}，0700 目录 + umask 077 无竞态创建)，开箱即用 UDP + TCP/TLS 双栈回落 + 限流 HTTP 伪装
+#   - 默认自动生成自签 ECDSA P-256 证书 (/etc/tsubasa/tls/server.{crt,key}，0700 目录 + umask 077 无竞态创建)，开箱即用 UDP + TCP/TLS 双栈回落 + 限流 HTTP 伪装；启用 --look quic 时免本地证书直接模拟 --look-site 的 Chrome 158 QUIC/TLS 1.3 握手
+#   - 可选 --faketcp-port 开启 UDP + TCP/TLS + Fake-TCP 三栈共存 (共享同一 TUN 网卡)
 #   - 可选 --domain 自动申请 Let's Encrypt 证书并开启续签自动重启，或 --cert/--key 复用已有证书
 #   - 自动放行本机已启用的 UFW (含 tsub0 -> WAN 转发规则) / firewalld / iptables 的 UDP 与 TCP 端口
 #   - 自动适配低内存 VPS (编译降并发/临时 swap + 运行期 LZ4 zram + GOMEMLIMIT + -conn-window 16M)
@@ -18,6 +19,8 @@
 #
 # 用法示例:
 #   bash install-node.sh                                              # 默认一键安装 (UDP + TCP/TLS 双栈 + 端口跳跃)
+#   bash install-node.sh --look quic                                  # 启用 Chrome 158 QUIC/TLS 拟态 (默认伪装 www.cloudflare.com:443，免证书)
+#   bash install-node.sh --look quic --faketcp-port 15301             # Chrome 拟态 + UDP/TLS/Fake-TCP 三栈同服
 #   bash install-node.sh --name 香港节点                               # 指定客户端显示备注名
 #   bash install-node.sh --domain vpn.example.com                     # 使用 Let's Encrypt 证书开启 CA 认证 TCP/TLS 回落
 #   bash install-node.sh --port 25300 --hop 25000-25999               # 自定义端口与跳跃段
@@ -62,8 +65,11 @@ CERTBOT_HOOK="/etc/letsencrypt/renewal-hooks/deploy/restart-tsubasa.sh"
 ACTION="install"
 PORT="15300"
 TCP_PORT=""
+FAKETCP_PORT=""
 HOP_RANGE="15000-15999"
 ENABLE_HOP="1"
+LOOK="none"
+LOOK_SITE=""
 TUN_ADDR="10.9.0.1/24"
 DOMAIN=""
 CERT_PATH=""
@@ -133,6 +139,9 @@ Yamabiko / Tsubasa 自建节点一键部署脚本 (v310.34-yamabiko)
 安装 / 配置选项:
   --port <端口>            主监听 UDP 端口 (默认: 15300)
   --tcp-port <端口>        TCP/TLS 回落监听端口 (默认与 --port 相同，默认开启双栈)
+  --faketcp-port <端口|段> 可选 Fake-TCP 监听端口或范围 (如 15301 或 15400-15463，最多 64 端口，须与 --port/--tcp-port 不同，开启三栈共存)
+  --look <none|quic>       浏览器拟态模式 (默认: none；quic 启用 Chrome 158 QUIC/TLS 1.3 拟态，替代 -obfs 且免本地证书)
+  --look-site <host:port>  配合 --look quic 使用的伪装目标站点 (默认: www.cloudflare.com:443)
   --hop <起始-结束>        UDP 端口跳跃范围 (默认: 15000-15999)
   --no-hop                 禁用 UDP 端口跳跃
   --domain <域名>          通过 Certbot 自动签发 Let's Encrypt 证书 (不传则自动生成自签 ECDSA P-256 证书)
@@ -163,6 +172,9 @@ parse_args() {
         case "$1" in
             --port)       [[ $# -ge 2 ]] || die "--port 需要参数"; PORT="$2"; shift 2 ;;
             --tcp-port)   [[ $# -ge 2 ]] || die "--tcp-port 需要参数"; TCP_PORT="$2"; shift 2 ;;
+            --faketcp-port) [[ $# -ge 2 ]] || die "--faketcp-port 需要参数"; FAKETCP_PORT="$2"; shift 2 ;;
+            --look)       [[ $# -ge 2 ]] || die "--look 需要参数"; LOOK="$2"; shift 2 ;;
+            --look-site)  [[ $# -ge 2 ]] || die "--look-site 需要参数"; LOOK_SITE="$2"; shift 2 ;;
             --hop)        [[ $# -ge 2 ]] || die "--hop 需要参数"; HOP_RANGE="$2"; ENABLE_HOP="1"; shift 2 ;;
             --no-hop)     ENABLE_HOP="0"; shift ;;
             --domain)     [[ $# -ge 2 ]] || die "--domain 需要参数"; DOMAIN="$2"; shift 2 ;;
@@ -219,6 +231,37 @@ validate_no_traversal() {
 validate_port() {
     local p="$1"
     match_strict "${p}" '^[0-9]{1,5}$' && (( 10#${p} >= 1 && 10#${p} <= 65535 ))
+}
+
+validate_faketcp_port() {
+    local v="$1"
+    if match_strict "${v}" '^([0-9]{1,5})$'; then
+        validate_port "${v}"
+        return $?
+    fi
+    if match_strict "${v}" '^([0-9]{1,5})-([0-9]{1,5})$'; then
+        local lo="${BASH_REMATCH[1]}" hi="${BASH_REMATCH[2]}"
+        (( 10#${lo} >= 1 && 10#${hi} <= 65535 && 10#${lo} <= 10#${hi} && (10#${hi} - 10#${lo} + 1) <= 64 ))
+        return $?
+    fi
+    return 1
+}
+
+port_overlaps_spec() {
+    local p="$1" spec="$2"
+    if [[ "${spec}" == *-* ]]; then
+        local lo="${spec%-*}" hi="${spec#*-}"
+        (( 10#${p} >= 10#${lo} && 10#${p} <= 10#${hi} ))
+    else
+        (( 10#${p} == 10#${spec} ))
+    fi
+}
+
+validate_look_site() {
+    local s="$1"
+    match_strict "${s}" '^([A-Za-z0-9.-]+):([0-9]{1,5})$' || return 1
+    local host="${BASH_REMATCH[1]}" port="${BASH_REMATCH[2]}"
+    [[ ! "${host}" =~ ^[0-9.]+$ ]] && validate_domain "${host}" && validate_port "${port}"
 }
 
 validate_domain() {
@@ -322,6 +365,26 @@ validate_inputs() {
     else
         TCP_PORT="${PORT}"
     fi
+    if [[ "${LOOK}" != "none" && "${LOOK}" != "quic" ]]; then
+        die "无效拟态模式 (--look 仅支持 none 或 quic): ${LOOK}"
+    fi
+    if [[ "${LOOK}" == "quic" ]]; then
+        if [[ -z "${LOOK_SITE}" ]]; then
+            LOOK_SITE="www.cloudflare.com:443"
+        fi
+        validate_look_site "${LOOK_SITE}" || die "无效伪装站点 (--look-site 须为合法域名:端口，如 www.cloudflare.com:443): ${LOOK_SITE}"
+        if [[ -n "${DOMAIN}" || -n "${CERT_PATH}" || -n "${KEY_PATH}" ]]; then
+            die "--look quic 模式下不可同时指定 --domain/--cert/--key（TCP 回落直接模拟 --look-site 的 TLS 1.3 证书与握手）"
+        fi
+    elif [[ -n "${LOOK_SITE}" ]]; then
+        die "--look-site 仅可配合 --look quic 使用"
+    fi
+    if [[ -n "${FAKETCP_PORT}" ]]; then
+        validate_faketcp_port "${FAKETCP_PORT}" || die "无效 Fake-TCP 端口 (--faketcp-port 须为 1-65535 单端口或不超过 64 个端口的 FIRST-LAST 区间): ${FAKETCP_PORT}"
+        if port_overlaps_spec "${PORT}" "${FAKETCP_PORT}" || port_overlaps_spec "${TCP_PORT}" "${FAKETCP_PORT}"; then
+            die "--faketcp-port (${FAKETCP_PORT}) 不能与 --port (${PORT}) 或 --tcp-port (${TCP_PORT}) 重叠"
+        fi
+    fi
     if [[ "${ENABLE_HOP}" == "1" ]]; then
         if ! match_strict "${HOP_RANGE}" '^([0-9]{1,5})-([0-9]{1,5})$'; then
             die "无效端口跳跃区间: ${HOP_RANGE} (格式示例: 15000-15999)"
@@ -361,6 +424,15 @@ validate_inputs() {
 validate_upgrade_inputs() {
     if [[ -n "${TCP_PORT}" ]]; then
         validate_port "${TCP_PORT}" || die "无效 TCP 端口: ${TCP_PORT}"
+    fi
+    if [[ "${LOOK}" != "none" && "${LOOK}" != "quic" ]]; then
+        die "无效拟态模式 (--look 仅支持 none 或 quic): ${LOOK}"
+    fi
+    if [[ -n "${LOOK_SITE}" ]]; then
+        validate_look_site "${LOOK_SITE}" || die "无效伪装站点 (--look-site): ${LOOK_SITE}"
+    fi
+    if [[ -n "${FAKETCP_PORT}" ]]; then
+        validate_faketcp_port "${FAKETCP_PORT}" || die "无效 Fake-TCP 端口 (--faketcp-port): ${FAKETCP_PORT}"
     fi
     if [[ -n "${TCP_MASQUERADE}" ]]; then
         validate_masquerade_url "${TCP_MASQUERADE}" || die "无效伪装反代目标 URL (--masquerade): ${TCP_MASQUERADE}"
@@ -828,7 +900,7 @@ build_or_install_binary() {
     req_go="$(awk '/^go[[:space:]]+[0-9]/ {print $2; exit}' "${BUILD_TMP_DIR}/src/go.mod" || echo "1.27.3")"
     ensure_go "${req_go}"
 
-    info "应用 Yamabiko ${BUILD_VERSION} 兼容补丁（仅 QUIC/DTLS 混淆 + 限流受控 TCP/TLS 伪装 + GOMEMLIMIT 缓冲，协议栈 100% 原版 v310.34）..."
+    info "应用 Yamabiko ${BUILD_VERSION} 兼容补丁（QUIC/DTLS 混淆 + 限流受控 TCP/TLS 伪装 + GOMEMLIMIT 缓冲 + DisablePQ + 三栈 -faketcp-listen，协议栈 100% 原版 v310.34）..."
     python3 - "${BUILD_TMP_DIR}/src" <<'PY'
 import sys
 from pathlib import Path
@@ -1079,8 +1151,22 @@ patch('relay/obfswire.go', [
 ])
 
 patch('relay/relay.go', [
-    ('\tWorkers    int           // Server: parallel receive workers via SO_REUSEPORT (Linux; <=1 -> single)\n\tAutotune   time.Duration // Client: try the obfuscation\'s prefixes and keep the one that loses less, this often (0 = off)\n\tObfs       bool          // wrap the wire in the PSK-keyed obfuscation layer (set on both ends)\n\tObfsPrefix string        // obfs prefix: "" / "none" (random) or "tls" (each datagram begins like a TLS record)\n\t// Look is how the wire looks to someone watching it. "": as Obfs says. "quic":\n\t// a session opens as a browser\'s QUIC handshake and every packet after is a\n',
-     '\tWorkers    int           // Server: parallel receive workers via SO_REUSEPORT (Linux; <=1 -> single)\n\tAutotune   time.Duration // Client: try the obfuscation\'s prefixes and keep the one that loses less, this often (0 = off)\n\tObfs       bool          // wrap the wire in the PSK-keyed obfuscation layer (set on both ends)\n\tObfsPrefix    string        // obfs prefix: "" / "none" (random), "tls", "quic", or "dtls"\n\tTCPMasquerade string        // Server (TCP/TLS): optional HTTP reverse-proxy target URL for non-tsubasa probes\n\t// Look is how the wire looks to someone watching it. "": as Obfs says. "quic":\n\t// a session opens as a browser\'s QUIC handshake and every packet after is a\n'),
+    ('\tInner      []netip.Prefix\n\tWorkers    int           // Server: parallel receive workers via SO_REUSEPORT (Linux; <=1 -> single)\n\tAutotune   time.Duration // Client: try the obfuscation\'s prefixes and keep the one that loses less, this often (0 = off)\n\tObfs       bool          // wrap the wire in the PSK-keyed obfuscation layer (set on both ends)\n\tObfsPrefix string        // obfs prefix: "" / "none" (random) or "tls" (each datagram begins like a TLS record)\n\t// Look is how the wire looks to someone watching it. "": as Obfs says. "quic":\n\t// a session opens as a browser\'s QUIC handshake and every packet after is a\n',
+     '\tInner         []netip.Prefix\n\tWorkers       int           // Server: parallel receive workers via SO_REUSEPORT (Linux; <=1 -> single)\n\tAutotune      time.Duration // Client: try the obfuscation\'s prefixes and keep the one that loses less, this often (0 = off)\n\tObfs          bool          // wrap the wire in the PSK-keyed obfuscation layer (set on both ends)\n\tObfsPrefix    string        // obfs prefix: "" / "none" (random), "tls", "quic", or "dtls"\n\tTCPMasquerade string        // Server (TCP/TLS): optional HTTP reverse-proxy target URL for non-tsubasa probes\n\t// Look is how the wire looks to someone watching it. "": as Obfs says. "quic":\n\t// a session opens as a browser\'s QUIC handshake and every packet after is a\n'),
+    ('\tHop      time.Duration\n\tnoPQ     bool                                      // tests: do not announce the post-quantum exchange\n\tjudgeOn  int                                       // tests: packets a path is judged on (link.JudgeOn); 0 for the link\'s own\n\twayOutOf func(server *net.UDPAddr) (net.IP, error) // tests: the local address a socket to server would have\n\tcarry    *CarryPort                                // the session\'s wire is a channel of a chain, not a socket (NewCarriedClient)\n\tbare     bool                                      // this end carries for others, and takes bare payloads to carry (crypto.CapCarry)\n\trelays   bool                                      // this end is a chain\'s relay: it says how the hops beyond it are doing (crypto.CapHops)\n\tnoBare   bool                                      // tests: it carries, but does not announce crypto.CapCarry\n\tRouter   PacketRouter                              // Client (VPN): optional per-app router; nil = plain split tunnel (unchanged path)\n',
+     '\tHop       time.Duration\n\tDisablePQ bool                                      // do not announce the post-quantum exchange (crypto.CapPQ)\n\tnoPQ      bool                                      // tests: do not announce the post-quantum exchange\n\tjudgeOn   int                                       // tests: packets a path is judged on (link.JudgeOn); 0 for the link\'s own\n\twayOutOf  func(server *net.UDPAddr) (net.IP, error) // tests: the local address a socket to server would have\n\tcarry     *CarryPort                                // the session\'s wire is a channel of a chain, not a socket (NewCarriedClient)\n\tbare      bool                                      // this end carries for others, and takes bare payloads to carry (crypto.CapCarry)\n\trelays    bool                                      // this end is a chain\'s relay: it says how the hops beyond it are doing (crypto.CapHops)\n\tnoBare    bool                                      // tests: it carries, but does not announce crypto.CapCarry\n\tRouter    PacketRouter                              // Client (VPN): optional per-app router; nil = plain split tunnel (unchanged path)\n'),
+])
+
+patch('relay/pq.go', [
+    ('func (c Config) announced(caps crypto.Caps) crypto.Caps {\n\tif c.noPQ {\n\t\tcaps &^= crypto.CapPQ\n\t}\n',
+     'func (c Config) announced(caps crypto.Caps) crypto.Caps {\n\tif c.noPQ || c.DisablePQ {\n\t\tcaps &^= crypto.CapPQ\n\t}\n'),
+    ('func (c Config) newInitiator() (*crypto.Initiator, error) {\n\ti, err := crypto.NewInitiator(c.PSK)\n\tif err == nil && (c.noPQ || c.bare) {\n',
+     'func (c Config) newInitiator() (*crypto.Initiator, error) {\n\ti, err := crypto.NewInitiator(c.PSK)\n\tif err == nil && (c.noPQ || c.DisablePQ || c.bare) {\n'),
+])
+
+patch('relay/faketcp_wire.go', [
+    ('\talsoCarried(runCtx, hub, udpCfg)\n\treturn runServerPair(runCtx, "UDP", udpSrv.Run, "fake-TCP", ftSrv.Run)\n}\n',
+     '\talsoCarried(runCtx, hub, udpCfg)\n\treturn runServerPair(runCtx, "UDP", udpSrv.Run, "fake-TCP", ftSrv.Run)\n}\n\n// RunTripleTunServer serves VPN clients over UDP, TCP/TLS stream, and fake-TCP\n// listeners simultaneously, sharing one TUN device through a single\n// demultiplexing hub. Each listener runs with its own transport-specific config\n// (including SYN-gate + gVisor sitestack on fake-TCP when cfg.Look is set),\n// while sharing the hub, Config.Users peer reload group, and optional carried chain.\nfunc RunTripleTunServer(ctx context.Context, udp packetWire, tcpLn net.Listener, ftcp packetWire, dev tunDevice, cfg Config) error {\n\thub := newTunHub(dev)\n\trunCtx, cancel := context.WithCancel(ctx)\n\tdefer cancel()\n\tudpCfg := cfg\n\tudpCfg.Transport = "udp"\n\tstrCfg := cfg\n\tstrCfg.Transport = "udp"\n\tftCfg := cfg\n\tftCfg.Transport = "faketcp"\n\tudpSrv := newMultiTunServerHub(udp, hub, udpCfg)\n\tstrSrv := newStreamServerHub(tcpLn, hub, strCfg)\n\tftSrv := newMultiTunServerHub(ftcp, hub, ftCfg)\n\talsoCarried(runCtx, hub, udpCfg)\n\terrs := make(chan namedRunError, 4)\n\tgo func() { errs <- namedRunError{"TUN hub", hub.run(runCtx)} }()\n\tgo func() { errs <- namedRunError{"UDP", udpSrv.Run(runCtx)} }()\n\tgo func() { errs <- namedRunError{"stream", strSrv.Run(runCtx)} }()\n\tgo func() { errs <- namedRunError{"fake-TCP", ftSrv.Run(runCtx)} }()\n\tvar first namedRunError\n\treceived := 0\n\tselect {\n\tcase <-ctx.Done():\n\tcase first = <-errs:\n\t\treceived = 1\n\t}\n\tcancel()\n\tfor received < 4 {\n\t\t<-errs\n\t\treceived++\n\t}\n\tif ctx.Err() != nil {\n\t\treturn ctx.Err()\n\t}\n\tif first.err == nil {\n\t\treturn fmt.Errorf("%s stopped unexpectedly", first.name)\n\t}\n\treturn fmt.Errorf("%s: %w", first.name, first.err)\n}\n'),
 ])
 
 patch('relay/stream.go', [
@@ -1094,22 +1180,30 @@ patch('relay/stream.go', [
 
 patch('cmd/tsubasa-tun/main.go', [
     ('\t"os"\n\t"os/signal"\n\t"strings"\n\t"syscall"\n',
-     '\t"os"\n\t"os/signal"\n\t"runtime/debug"\n\t"strings"\n\t"syscall"\n'),
+     '\t"os"\n\t"os/signal"\n\t"runtime/debug"\n\t"strconv"\n\t"strings"\n\t"syscall"\n'),
     ('\tlookName := flag.String("look-name", "", "client: "+"with -look quic: the server name the handshake asks for, the name of the site the server\'s -look-site is")\n\tlookSite := flag.String("look-site", "", "server: "+"with -look quic: the real site, host:port (UDP, as for HTTP/3), that flights which are not handshakes of this build are carried to, so that whoever probes the port talks to that site; it is sent at most three times what it sent. Over fake-TCP the same host:port over TCP, where a stranger\'s connection, its SYN not a client\'s, is carried. Empty: such flights get no answer, and a stranger\'s SYN none")\n\tobfsPrefix := flag.String("obfs-prefix", "none", "obfs prefix for this node\'s egress: none|tls (the peer decodes either, so it need NOT match)")\n\tpaths := flag.Int("paths", 1, "client: sockets to open to the server, each a path of the one session with a source port of its own. Routers send different source ports over different links, which lose differently: each end measures every path and sends on those that lose least. 1 = one path. UDP transport only")\n\treorder := flag.Bool("reorder", true, "resequence the received inner stream so path reordering doesn\'t make the inner TCP false-retransmit (each end, for what it receives; in-order traffic is unaffected)")\n',
      '\tlookName := flag.String("look-name", "", "client: "+"with -look quic: the server name the handshake asks for, the name of the site the server\'s -look-site is")\n\tlookSite := flag.String("look-site", "", "server: "+"with -look quic: the real site, host:port (UDP, as for HTTP/3), that flights which are not handshakes of this build are carried to, so that whoever probes the port talks to that site; it is sent at most three times what it sent. Over fake-TCP the same host:port over TCP, where a stranger\'s connection, its SYN not a client\'s, is carried. Empty: such flights get no answer, and a stranger\'s SYN none")\n\tobfsPrefix := flag.String("obfs-prefix", "none", "obfs prefix for this node\'s egress: none|tls|quic|dtls (the peer decodes any, so it need NOT match)")\n\tpaths := flag.Int("paths", 1, "client: sockets to open to the server, each a path of the one session with a source port of its own. Routers send different source ports over different links, which lose differently: each end measures every path and sends on those that lose least. 1 = one path. UDP transport only")\n\treorder := flag.Bool("reorder", true, "resequence the received inner stream so path reordering doesn\'t make the inner TCP false-retransmit (each end, for what it receives; in-order traffic is unaffected)")\n'),
+    ('\ttcpListen := flag.String("tcp-listen", "", "server: also accept the TCP/TLS stream transport here (e.g. :443) — the UDP-blocked fallback, sharing one TUN (implies multi)")\n',
+     '\ttcpListen := flag.String("tcp-listen", "", "server: also accept the TCP/TLS stream transport here (e.g. :443) — the UDP-blocked fallback, sharing one TUN (implies multi)")\n\tfaketcpListen := flag.String("faketcp-listen", "", "server: also accept fake-TCP flows here (e.g. :15301 or :15400-15463), sharing one TUN with UDP and optional -tcp-listen (implies -multi; must not overlap -tcp-listen port)")\n'),
     ('\ttcpCert := flag.String("tcp-cert", "", "server: PEM certificate for the TCP listener (with -tcp-key enables TLS; omit for plain TCP)")\n\ttcpKey := flag.String("tcp-key", "", "server: PEM private key for the TCP listener")\n\troutes := flag.String("routes", "", "client: route these CIDRs through the tunnel, comma-separated (auto-reverted; \'0.0.0.0/0\' = full tunnel, pins the server IPs via the old gateway first; IPv6 ones too, \'::/0\' for all of it)")\n',
      '\ttcpCert := flag.String("tcp-cert", "", "server: PEM certificate for the TCP listener (with -tcp-key enables TLS; omit for plain TCP)")\n\ttcpKey := flag.String("tcp-key", "", "server: PEM private key for the TCP listener")\n\ttcpMasquerade := flag.String("tcp-masquerade", "", "server: reverse-proxy non-tsubasa TCP/TLS probes to this URL (e.g. https://news.ycombinator.com/)")\n\troutes := flag.String("routes", "", "client: route these CIDRs through the tunnel, comma-separated (auto-reverted; \'0.0.0.0/0\' = full tunnel, pins the server IPs via the old gateway first; IPv6 ones too, \'::/0\' for all of it)")\n'),
+    ('\tif err := validateTransportFlags(*mode, *transport, *tcpListen); err != nil {\n\t\tlog.Fatal("tsubasa-tun: " + err.Error())\n\t}\n',
+     '\tif err := validateTransportFlags(*mode, *transport, *tcpListen); err != nil {\n\t\tlog.Fatal("tsubasa-tun: " + err.Error())\n\t}\n\tif err := validateFakeTCPListenFlags(*mode, *transport, *tcpListen, *faketcpListen); err != nil {\n\t\tlog.Fatal("tsubasa-tun: " + err.Error())\n\t}\n'),
     ('\t\tcfg.NoTailRepair = !*tailRepair\n\t\tcfg.LookTarget = *lookSite\n\t\tif cfg.MaxRate, err = relay.ParseRate(*maxRate); err != nil {\n\t\t\tlog.Fatalf("tsubasa-tun: -max-rate: %v", err)\n',
      '\t\tcfg.NoTailRepair = !*tailRepair\n\t\tcfg.LookTarget = *lookSite\n\t\tcfg.TCPMasquerade = *tcpMasquerade\n\t\tif lim := debug.SetMemoryLimit(-1); lim/32 < (8 << 20) {\n\t\t\tcfg.StreamSendBuffer = int(max(lim/32, 64<<10))\n\t\t}\n\t\tif cfg.MaxRate, err = relay.ParseRate(*maxRate); err != nil {\n\t\t\tlog.Fatalf("tsubasa-tun: -max-rate: %v", err)\n'),
-    ('\t\tvar tcpLn net.Listener\n\t\tif opts.tcpCert != "" {\n\t\t\tcertPEM, readErr := os.ReadFile(opts.tcpCert)\n\t\t\tif readErr != nil {\n\t\t\t\treturn fmt.Errorf("read TCP certificate: %w", readErr)\n\t\t\t}\n\t\t\tkeyPEM, readErr := os.ReadFile(opts.tcpKey)\n\t\t\tif readErr != nil {\n\t\t\t\treturn fmt.Errorf("read TCP key: %w", readErr)\n\t\t\t}\n\t\t\ttlsConf, tlsErr := streamconn.ServerTLSConfig(certPEM, keyPEM)\n\t\t\tif tlsErr != nil {\n\t\t\t\treturn fmt.Errorf("TCP TLS: %w", tlsErr)\n',
-     '\t\tvar tcpLn net.Listener\n\t\tif opts.tcpCert != "" {\n\t\t\ttlsConf, tlsErr := streamconn.ServerTLSConfigFiles(opts.tcpCert, opts.tcpKey)\n\t\t\tif tlsErr != nil {\n\t\t\t\treturn fmt.Errorf("TCP TLS: %w", tlsErr)\n'),
-    ('\t\t}\n\t\tdefer tcpLn.Close()\n\t\tlog.Printf("tsubasa-tun dual server: UDP %s + TCP %s (tls=%v) | %s -> kernel | gateway=%v",\n\t\t\topts.listen, opts.tcpListen, opts.tcpCert != "", dev.Name(), opts.gateway)\n\t\treturn relay.RunDualTunServer(ctx, udpConn, tcpLn, dev, cfg)\n\t}\n',
-     '\t\t}\n\t\tdefer tcpLn.Close()\n\t\tlog.Printf("tsubasa-tun dual server: UDP %s + TCP %s (tls=%v masquerade=%q) | %s -> kernel | gateway=%v",\n\t\t\topts.listen, opts.tcpListen, opts.tcpCert != "", cfg.TCPMasquerade, dev.Name(), opts.gateway)\n\t\treturn relay.RunDualTunServer(ctx, udpConn, tcpLn, dev, cfg)\n\t}\n'),
+    ('\tif err := cfg.Validate(); err != nil {\n\t\tlog.Fatalf("tsubasa-tun: %v", err)\n\t}\n',
+     '\tif err := cfg.Validate(); err != nil {\n\t\tlog.Fatalf("tsubasa-tun: %v", err)\n\t}\n\tif *mode == "server" && *faketcpListen != "" {\n\t\tftCfg := cfg\n\t\tftCfg.Transport = "faketcp"\n\t\tif err := ftCfg.Validate(); err != nil {\n\t\t\tlog.Fatalf("tsubasa-tun: -faketcp-listen: %v", err)\n\t\t}\n\t}\n'),
+    ('\t\terr := runTunServer(ctx, dev, cfg, tunServerOptions{\n\t\t\tlisten: *listen, transport: *transport, idle: *idle, gateway: *gateway,\n\t\t\ttunSubnet: tunSubnet, multi: *multi, tcpListen: *tcpListen,\n\t\t\ttcpCert: *tcpCert, tcpKey: *tcpKey,\n\t\t})\n',
+     '\t\terr := runTunServer(ctx, dev, cfg, tunServerOptions{\n\t\t\tlisten: *listen, transport: *transport, idle: *idle, gateway: *gateway,\n\t\t\ttunSubnet: tunSubnet, multi: *multi, tcpListen: *tcpListen,\n\t\t\ttcpCert: *tcpCert, tcpKey: *tcpKey, faketcpListen: *faketcpListen,\n\t\t})\n'),
+    ('\ttcpListen, tcpCert, tcpKey   string\n}\n\nfunc runTunServer(ctx context.Context, dev *tun.Device, cfg relay.Config, opts tunServerOptions) error {\n\tcfg.Idle = opts.idle\n\tif opts.gateway {\n\t\trevert, err := netcfg.SetupGateway(opts.tunSubnet)\n\t\tif err != nil {\n\t\t\treturn fmt.Errorf("gateway setup: %w", err)\n\t\t}\n\t\tdefer revert() // runs before main reports any later listener/runtime error\n\t}\n\tif !cfg.ClientToClient && (opts.multi || opts.tcpListen != "" || opts.transport == "auto") {\n\t\tlog.Print("tsubasa-tun: clients of this server are kept apart; -client-to-client lets them reach each other")\n\t}\n\tif opts.tcpListen != "" {\n\t\tudpConn, err := relay.ListenPorts(opts.listen, false)\n\t\tif err != nil {\n\t\t\treturn fmt.Errorf("UDP listen: %w", err)\n\t\t}\n\t\tdefer udpConn.Close()\n\t\tvar tcpLn net.Listener\n\t\tif opts.tcpCert != "" {\n\t\t\tcertPEM, readErr := os.ReadFile(opts.tcpCert)\n\t\t\tif readErr != nil {\n\t\t\t\treturn fmt.Errorf("read TCP certificate: %w", readErr)\n\t\t\t}\n\t\t\tkeyPEM, readErr := os.ReadFile(opts.tcpKey)\n\t\t\tif readErr != nil {\n\t\t\t\treturn fmt.Errorf("read TCP key: %w", readErr)\n\t\t\t}\n\t\t\ttlsConf, tlsErr := streamconn.ServerTLSConfig(certPEM, keyPEM)\n\t\t\tif tlsErr != nil {\n\t\t\t\treturn fmt.Errorf("TCP TLS: %w", tlsErr)\n\t\t\t}\n\t\t\ttcpLn, err = tls.Listen("tcp", opts.tcpListen, tlsConf)\n\t\t} else {\n\t\t\ttcpLn, err = net.Listen("tcp", opts.tcpListen)\n\t\t}\n\t\tif err != nil {\n\t\t\treturn fmt.Errorf("TCP listen: %w", err)\n\t\t}\n\t\tdefer tcpLn.Close()\n\t\tlog.Printf("tsubasa-tun dual server: UDP %s + TCP %s (tls=%v) | %s -> kernel | gateway=%v",\n\t\t\topts.listen, opts.tcpListen, opts.tcpCert != "", dev.Name(), opts.gateway)\n\t\treturn relay.RunDualTunServer(ctx, udpConn, tcpLn, dev, cfg)\n\t}\n',
+     '\ttcpListen, tcpCert, tcpKey   string\n\tfaketcpListen                string\n}\n\nfunc runTunServer(ctx context.Context, dev *tun.Device, cfg relay.Config, opts tunServerOptions) error {\n\tcfg.Idle = opts.idle\n\tif opts.gateway {\n\t\trevert, err := netcfg.SetupGateway(opts.tunSubnet)\n\t\tif err != nil {\n\t\t\treturn fmt.Errorf("gateway setup: %w", err)\n\t\t}\n\t\tdefer revert() // runs before main reports any later listener/runtime error\n\t}\n\tif !cfg.ClientToClient && (opts.multi || opts.tcpListen != "" || opts.faketcpListen != "" || opts.transport == "auto") {\n\t\tlog.Print("tsubasa-tun: clients of this server are kept apart; -client-to-client lets them reach each other")\n\t}\n\tif opts.tcpListen != "" {\n\t\tudpConn, err := relay.ListenPorts(opts.listen, false)\n\t\tif err != nil {\n\t\t\treturn fmt.Errorf("UDP listen: %w", err)\n\t\t}\n\t\tdefer udpConn.Close()\n\t\tvar tcpLn net.Listener\n\t\tif opts.tcpCert != "" {\n\t\t\ttlsConf, tlsErr := streamconn.ServerTLSConfigFiles(opts.tcpCert, opts.tcpKey)\n\t\t\tif tlsErr != nil {\n\t\t\t\treturn fmt.Errorf("TCP TLS: %w", tlsErr)\n\t\t\t}\n\t\t\ttcpLn, err = tls.Listen("tcp", opts.tcpListen, tlsConf)\n\t\t} else {\n\t\t\ttcpLn, err = net.Listen("tcp", opts.tcpListen)\n\t\t}\n\t\tif err != nil {\n\t\t\treturn fmt.Errorf("TCP listen: %w", err)\n\t\t}\n\t\tdefer tcpLn.Close()\n\t\tif opts.faketcpListen != "" {\n\t\t\tftConn, err := relay.ListenFakeTCP(opts.faketcpListen)\n\t\t\tif err != nil {\n\t\t\t\treturn fmt.Errorf("fake-TCP listen: %w", err)\n\t\t\t}\n\t\t\tdefer ftConn.Close()\n\t\t\tlog.Printf("tsubasa-tun triple server: UDP %s + TCP %s (tls=%v masquerade=%q) + fake-TCP %s | %s -> kernel | gateway=%v",\n\t\t\t\topts.listen, opts.tcpListen, opts.tcpCert != "", cfg.TCPMasquerade, opts.faketcpListen, dev.Name(), opts.gateway)\n\t\t\treturn relay.RunTripleTunServer(ctx, udpConn, tcpLn, ftConn, dev, cfg)\n\t\t}\n\t\tlog.Printf("tsubasa-tun dual server: UDP %s + TCP %s (tls=%v masquerade=%q) | %s -> kernel | gateway=%v",\n\t\t\topts.listen, opts.tcpListen, opts.tcpCert != "", cfg.TCPMasquerade, dev.Name(), opts.gateway)\n\t\treturn relay.RunDualTunServer(ctx, udpConn, tcpLn, dev, cfg)\n\t}\n\tif opts.faketcpListen != "" {\n\t\tudpConn, err := relay.ListenPorts(opts.listen, false)\n\t\tif err != nil {\n\t\t\treturn fmt.Errorf("UDP listen: %w", err)\n\t\t}\n\t\tdefer udpConn.Close()\n\t\tftConn, err := relay.ListenFakeTCP(opts.faketcpListen)\n\t\tif err != nil {\n\t\t\treturn fmt.Errorf("fake-TCP listen: %w", err)\n\t\t}\n\t\tdefer ftConn.Close()\n\t\tlog.Printf("tsubasa-tun dual UDP+faketcp server: UDP %s + fake-TCP %s | %s -> kernel | gateway=%v",\n\t\t\topts.listen, opts.faketcpListen, dev.Name(), opts.gateway)\n\t\treturn relay.RunDualUDPFakeTCPServer(ctx, udpConn, ftConn, dev, cfg)\n\t}\n'),
+    ('\tif mode == "server" && tcpListen != "" && transport != "udp" {\n\t\treturn fmt.Errorf("-transport %s cannot be combined with -tcp-listen (use -transport udp for UDP+TCP stream, or -transport auto for UDP+fake-TCP)", transport)\n\t}\n\treturn nil\n}\n',
+     '\tif mode == "server" && tcpListen != "" && transport != "udp" {\n\t\treturn fmt.Errorf("-transport %s cannot be combined with -tcp-listen (use -transport udp for UDP+TCP stream, or -transport auto for UDP+fake-TCP)", transport)\n\t}\n\treturn nil\n}\n\nfunc parseFakeTCPPortRange(addr string) (first, last int, err error) {\n\thost, ports, err := net.SplitHostPort(addr)\n\tif err != nil {\n\t\treturn 0, 0, fmt.Errorf("invalid -faketcp-listen %q: %w", addr, err)\n\t}\n\tif host != "" {\n\t\tip, perr := netip.ParseAddr(host)\n\t\tif perr != nil {\n\t\t\treturn 0, 0, fmt.Errorf("invalid -faketcp-listen %q: %w", addr, perr)\n\t\t}\n\t\tif !ip.Is4() {\n\t\t\treturn 0, 0, fmt.Errorf("invalid -faketcp-listen %q: IPv4 only", addr)\n\t\t}\n\t}\n\tif a, b, ranged := strings.Cut(ports, "-"); ranged {\n\t\tfirst, err1 := strconv.Atoi(a)\n\t\tlast, err2 := strconv.Atoi(b)\n\t\tif err1 != nil || err2 != nil || first < 1 || last > 65535 || first > last {\n\t\t\treturn 0, 0, fmt.Errorf("invalid -faketcp-listen %q: port range must be FIRST-LAST within 1..65535", addr)\n\t\t}\n\t\tif last-first+1 > 64 {\n\t\t\treturn 0, 0, fmt.Errorf("invalid -faketcp-listen %q: %d ports exceeds maximum of 64", addr, last-first+1)\n\t\t}\n\t\treturn first, last, nil\n\t}\n\tp, err := strconv.Atoi(ports)\n\tif err != nil || p < 1 || p > 65535 {\n\t\treturn 0, 0, fmt.Errorf("invalid -faketcp-listen %q: port must be in 1..65535", addr)\n\t}\n\treturn p, p, nil\n}\n\nfunc validateFakeTCPListenFlags(mode, transport, tcpListen, faketcpListen string) error {\n\tif mode != "server" || faketcpListen == "" {\n\t\treturn nil\n\t}\n\tif transport != "udp" {\n\t\treturn fmt.Errorf("-transport %s cannot be combined with -faketcp-listen (use -transport udp with -faketcp-listen, or omit -faketcp-listen for -transport %s)", transport, transport)\n\t}\n\tftFirst, ftLast, err := parseFakeTCPPortRange(faketcpListen)\n\tif err != nil {\n\t\treturn err\n\t}\n\tif tcpListen != "" {\n\t\t_, tcpPortStr, err := net.SplitHostPort(tcpListen)\n\t\tif err == nil {\n\t\t\tif tcpPort, perr := net.LookupPort("tcp", tcpPortStr); perr == nil && tcpPort >= ftFirst && tcpPort <= ftLast {\n\t\t\t\treturn fmt.Errorf("-faketcp-listen %q overlaps -tcp-listen %q (fake-TCP raw sockets and RST-drop rules must use distinct TCP port(s))", faketcpListen, tcpListen)\n\t\t\t}\n\t\t}\n\t}\n\treturn nil\n}\n'),
 ])
 
 patch('cmd/tsubasa-tun/modeflags.go', [
     ('var (\n\tclientOnlyFlags = []string{"server", "calibrate", "pmtu", "paths", "keepalive", "hop", "metrics", "routes", "look-name", "via", "via-password"}\n\tserverOnlyFlags = []string{"listen", "streams", "tail-repair", "gateway", "multi", "tcp-listen", "tcp-cert", "tcp-key", "idle", "look-site", "carry-listen", "carry-password", "max-rate", "client-to-client", "link"}\n',
-     'var (\n\tclientOnlyFlags = []string{"server", "calibrate", "pmtu", "paths", "keepalive", "hop", "metrics", "routes", "look-name", "via", "via-password"}\n\tserverOnlyFlags = []string{"listen", "streams", "tail-repair", "gateway", "multi", "tcp-listen", "tcp-cert", "tcp-key", "tcp-masquerade", "idle", "look-site", "carry-listen", "carry-password", "max-rate", "client-to-client", "link"}\n'),
+     'var (\n\tclientOnlyFlags = []string{"server", "calibrate", "pmtu", "paths", "keepalive", "hop", "metrics", "routes", "look-name", "via", "via-password"}\n\tserverOnlyFlags = []string{"listen", "streams", "tail-repair", "gateway", "multi", "tcp-listen", "tcp-cert", "tcp-key", "tcp-masquerade", "faketcp-listen", "idle", "look-site", "carry-listen", "carry-password", "max-rate", "client-to-client", "link"}\n'),
 ])
 
 patch('link/paths.go', [
@@ -1218,6 +1312,14 @@ configure_sysctl() {
 
 # ---------- 5. 配置 TLS 证书 (自定义证书 / Let's Encrypt / 默认自签 ECDSA P-256) ----------
 setup_tls_cert() {
+    if [[ "${LOOK}" == "quic" ]]; then
+        SELF_SIGNED_CERT="0"
+        CERT_PATH=""
+        KEY_PATH=""
+        ok "已启用 --look quic (${LOOK_SITE})，跳过本地 TLS 证书生成（TCP 回落直接模拟 ${LOOK_SITE} TLS 1.3 握手）"
+        return
+    fi
+
     if [[ -n "${CERT_PATH}" && -n "${KEY_PATH}" ]]; then
         SELF_SIGNED_CERT="0"
         ok "复用已有 TLS 证书: ${CERT_PATH}"
@@ -1289,6 +1391,15 @@ check_port_conflicts() {
     fi
     if ss -H -tlnp 2>/dev/null | grep -E "(:|\])${TCP_PORT}[[:space:]]" | grep -vq "tsubasa-tun"; then
         warn "TCP :${TCP_PORT} 似乎已被其他进程监听，请确认是否存在冲突 (可用 --tcp-port 修改)"
+    fi
+    if [[ -n "${FAKETCP_PORT}" ]]; then
+        local ft_lo="${FAKETCP_PORT%-*}" ft_hi="${FAKETCP_PORT#*-}" ft_p
+        for (( ft_p = 10#${ft_lo}; ft_p <= 10#${ft_hi}; ft_p++ )); do
+            if ss -H -tlnp 2>/dev/null | grep -E "(:|\])${ft_p}[[:space:]]" | grep -vq "tsubasa-tun"; then
+                warn "Fake-TCP 端口 TCP :${ft_p} 似乎已被其他进程监听，请确认是否存在冲突 (可用 --faketcp-port 修改)"
+                break
+            fi
+        done
     fi
 }
 
@@ -1408,27 +1519,41 @@ configure_services() {
         -mode server
         -listen ":${PORT}"
         -tcp-listen ":${TCP_PORT}"
-        -tcp-cert "${CERT_PATH}"
-        -tcp-key "${KEY_PATH}"
     )
-    if [[ -n "${TCP_MASQUERADE}" ]] && printf '%s' "${bin_help}" | grep -q -- '-tcp-masquerade'; then
-        flag_args+=(-tcp-masquerade "${TCP_MASQUERADE}")
-    fi
-    flag_args+=(-tun-addr "${TUN_ADDR}" -gateway -multi -streams -fec -obfs -obfs-prefix quic)
-    if printf '%s' "${bin_help}" | grep -q -- '-control'; then
-        flag_args+=(-control "unix:${CONTROL_SOCK}")
+    if [[ -n "${FAKETCP_PORT}" ]]; then
+        if printf '%s' "${bin_help}" | grep -q -- '-faketcp-listen'; then
+            flag_args+=(-faketcp-listen ":${FAKETCP_PORT}")
+        else
+            die "当前 tsubasa-tun 二进制不支持 -faketcp-listen，请升级或重新编译"
+        fi
     fi
 
-    # 自签证书保持 SNI 为空，仅使用 --domain 或自定义 --cert 时写入真实 SNI
     local sni_val=""
-    if [[ "${SELF_SIGNED_CERT}" != "1" ]]; then
-        sni_val="${DOMAIN}"
-        if [[ -z "${sni_val}" && -n "${CERT_PATH}" ]]; then
-            sni_val="$(openssl x509 -in "${CERT_PATH}" -noout -subject 2>/dev/null | sed -n 's/.*CN[[:space:]]*=[[:space:]]*\([^,/]*\).*/\1/p' | tr -d '[:space:]' || true)"
+    if [[ "${LOOK}" == "quic" ]]; then
+        if ! printf '%s' "${bin_help}" | grep -q -- '-look-site'; then
+            die "当前 tsubasa-tun 二进制不支持 -look / -look-site，请升级或重新编译"
         fi
-        if [[ -n "${sni_val}" ]] && ! validate_domain "${sni_val}"; then
-            sni_val=""
+        flag_args+=(-tun-addr "${TUN_ADDR}" -gateway -multi -streams -fec -look quic -look-site "${LOOK_SITE}")
+        sni_val="${LOOK_SITE%:*}"
+    else
+        flag_args+=(-tcp-cert "${CERT_PATH}" -tcp-key "${KEY_PATH}")
+        if [[ -n "${TCP_MASQUERADE}" ]] && printf '%s' "${bin_help}" | grep -q -- '-tcp-masquerade'; then
+            flag_args+=(-tcp-masquerade "${TCP_MASQUERADE}")
         fi
+        flag_args+=(-tun-addr "${TUN_ADDR}" -gateway -multi -streams -fec -obfs -obfs-prefix quic)
+        # 自签证书保持 SNI 为空，仅使用 --domain 或自定义 --cert 时写入真实 SNI
+        if [[ "${SELF_SIGNED_CERT}" != "1" ]]; then
+            sni_val="${DOMAIN}"
+            if [[ -z "${sni_val}" && -n "${CERT_PATH}" ]]; then
+                sni_val="$(openssl x509 -in "${CERT_PATH}" -noout -subject 2>/dev/null | sed -n 's/.*CN[[:space:]]*=[[:space:]]*\([^,/]*\).*/\1/p' | tr -d '[:space:]' || true)"
+            fi
+            if [[ -n "${sni_val}" ]] && ! validate_domain "${sni_val}"; then
+                sni_val=""
+            fi
+        fi
+    fi
+    if printf '%s' "${bin_help}" | grep -q -- '-control'; then
+        flag_args+=(-control "unix:${CONTROL_SOCK}")
     fi
 
     # 按主机内存自动配置 GOMEMLIMIT + GOGC + -conn-window
@@ -1459,7 +1584,10 @@ GOGC=${gogc}
 TSUBASA_FLAGS=${flags_str}
 YAMABIKO_PORT=${PORT}
 YAMABIKO_TCP_PORT=${TCP_PORT}
+YAMABIKO_FAKETCP_PORT=${FAKETCP_PORT}
 YAMABIKO_HOP=${hop_meta}
+YAMABIKO_LOOK=${LOOK}
+YAMABIKO_LOOK_SITE=${LOOK_SITE}
 YAMABIKO_TUN_ADDR=${TUN_ADDR}
 YAMABIKO_SNI=${sni_val}
 YAMABIKO_NODE_NAME=${final_name}
@@ -1568,10 +1696,13 @@ configure_firewall() {
         fi
         ufw allow "${PORT}/udp" comment "Yamabiko Tsubasa UDP" >/dev/null 2>&1 || true
         ufw allow "${TCP_PORT}/tcp" comment "Yamabiko Tsubasa TLS" >/dev/null 2>&1 || true
+        if [[ -n "${FAKETCP_PORT}" ]]; then
+            ufw allow "${FAKETCP_PORT/-/:}/tcp" comment "Yamabiko Tsubasa FakeTCP" >/dev/null 2>&1 || true
+        fi
         if [[ -n "${WAN_IF}" ]]; then
             ufw route allow in on tsub0 out on "${WAN_IF}" comment "Yamabiko Tsubasa Forward" >/dev/null 2>&1 || true
         fi
-        ok "UFW 规则已放行 (UDP ${PORT}, TCP ${TCP_PORT}, route tsub0 -> ${WAN_IF:-auto})"
+        ok "UFW 规则已放行 (UDP ${PORT}, TCP ${TCP_PORT}${FAKETCP_PORT:+, Fake-TCP TCP ${FAKETCP_PORT}}, route tsub0 -> ${WAN_IF:-auto})"
     elif command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld 2>/dev/null; then
         info "检测到 firewalld 已启用，放行节点 UDP/TCP 端口..."
         if [[ "${ENABLE_HOP}" == "1" ]]; then
@@ -1579,8 +1710,11 @@ configure_firewall() {
         fi
         firewall-cmd --permanent --add-port="${PORT}/udp" >/dev/null 2>&1 || true
         firewall-cmd --permanent --add-port="${TCP_PORT}/tcp" >/dev/null 2>&1 || true
+        if [[ -n "${FAKETCP_PORT}" ]]; then
+            firewall-cmd --permanent --add-port="${FAKETCP_PORT}/tcp" >/dev/null 2>&1 || true
+        fi
         firewall-cmd --reload >/dev/null 2>&1 || true
-        ok "firewalld 规则已放行 (UDP ${PORT}, TCP ${TCP_PORT})"
+        ok "firewalld 规则已放行 (UDP ${PORT}, TCP ${TCP_PORT}${FAKETCP_PORT:+, Fake-TCP TCP ${FAKETCP_PORT}})"
     elif command -v iptables >/dev/null 2>&1; then
         local ipt_rules
         ipt_rules="$(iptables -S INPUT 2>/dev/null || true)"
@@ -1591,6 +1725,9 @@ configure_firewall() {
             fi
             iptables_allow_rule iptables -p udp --dport "${PORT}" -j ACCEPT
             iptables_allow_rule iptables -p tcp --dport "${TCP_PORT}" -j ACCEPT
+            if [[ -n "${FAKETCP_PORT}" ]]; then
+                iptables_allow_rule iptables -p tcp --dport "${FAKETCP_PORT/-/:}" -j ACCEPT
+            fi
             if command -v ip6tables >/dev/null 2>&1 && ip6tables -S INPUT 2>/dev/null | grep -qE '^(-P INPUT (DROP|REJECT)|.*-j (DROP|REJECT))'; then
                 if [[ "${ENABLE_HOP}" == "1" ]]; then
                     iptables_allow_rule ip6tables -p udp --dport "${HOP_RANGE/-/:}" -j ACCEPT
@@ -1603,7 +1740,7 @@ configure_firewall() {
             elif command -v service >/dev/null 2>&1 && [[ -x /etc/init.d/iptables ]]; then
                 service iptables save >/dev/null 2>&1 || true
             fi
-            ok "iptables 规则已放行 (UDP ${PORT}, TCP ${TCP_PORT})"
+            ok "iptables 规则已放行 (UDP ${PORT}, TCP ${TCP_PORT}${FAKETCP_PORT:+, Fake-TCP TCP ${FAKETCP_PORT}})"
         fi
     fi
 }
@@ -1634,23 +1771,27 @@ verify_deployment() {
         journalctl -u tsubasa-porthop.service -n 20 --no-pager >&2 || true
         exit 1
     fi
-    local udp_ok="no" tcp_ok="no" ctl_info="" ctl_sock
+    local udp_ok="no" tcp_ok="no" ft_info="" ctl_info="" ctl_sock
     if ss -H -ulnp 2>/dev/null | grep -qE "(:|\])${PORT}[[:space:]]"; then udp_ok="yes"; fi
     if ss -H -tlnp 2>/dev/null | grep -qE "(:|\])${TCP_PORT}[[:space:]]"; then tcp_ok="yes"; fi
+    if [[ -n "${FAKETCP_PORT}" ]]; then ft_info=", FakeTCP:${FAKETCP_PORT}=raw"; fi
     ctl_sock="$(extract_control_sock "$(read_env_var TSUBASA_FLAGS)")"
     if [[ -S "${ctl_sock}" ]]; then ctl_info=", control=${ctl_sock}"; fi
-    ok "服务验收通过: tsubasa-tun=active, tsub0=$(ip -4 -o addr show dev tsub0 | awk '{print $4; exit}'), UDP:${PORT}=${udp_ok}, TCP:${TCP_PORT}=${tcp_ok}${ctl_info}"
+    ok "服务验收通过: tsubasa-tun=active, tsub0=$(ip -4 -o addr show dev tsub0 | awk '{print $4; exit}'), UDP:${PORT}=${udp_ok}, TCP:${TCP_PORT}=${tcp_ok}${ft_info}${ctl_info}"
 }
 
 # ---------- 10. 输出 tsubasa:// 分享链接 ----------
 print_share_link() {
     [[ -f "${ENV_FILE}" ]] || die "未找到配置文件 ${ENV_FILE}，请先执行安装"
 
-    local psk port tcp_port hop sni name pub_ip query link flags="" has_tcp="0" masq=""
+    local psk port tcp_port faketcp_port hop sni name pub_ip query link flags="" has_tcp="0" masq="" look="" look_site="" look_host="" faketcp_link=""
     psk="$(read_env_var TSUBASA_PASSWORD)"
     port="$(read_env_var YAMABIKO_PORT)"
     tcp_port="$(read_env_var YAMABIKO_TCP_PORT)"
+    faketcp_port="$(read_env_var YAMABIKO_FAKETCP_PORT)"
     hop="$(read_env_var YAMABIKO_HOP)"
+    look="$(read_env_var YAMABIKO_LOOK)"
+    look_site="$(read_env_var YAMABIKO_LOOK_SITE)"
     sni="$(read_env_var YAMABIKO_SNI)"
     name="${NODE_NAME:-$(read_env_var YAMABIKO_NODE_NAME)}"
     flags="$(read_env_var TSUBASA_FLAGS)"
@@ -1665,6 +1806,16 @@ print_share_link() {
     if [[ -z "${tcp_port}" ]]; then
         tcp_port="$(printf '%s' "${flags}" | sed -nE 's/.*-tcp-listen[[:space:]]+[^[:space:]]*:([0-9]+).*/\1/p')"
         tcp_port="${tcp_port:-${port}}"
+    fi
+    if [[ -z "${faketcp_port}" ]]; then
+        faketcp_port="$(printf '%s' "${flags}" | sed -nE 's/.*-faketcp-listen[[:space:]]+[^[:space:]]*:([0-9]+(-[0-9]+)?).*/\1/p')"
+    fi
+    if [[ -z "${look}" ]]; then
+        look="$(printf '%s' "${flags}" | sed -nE 's/.*-look[[:space:]]+([^[:space:]]+).*/\1/p')"
+        look="${look:-none}"
+    fi
+    if [[ -z "${look_site}" ]]; then
+        look_site="$(printf '%s' "${flags}" | sed -nE 's/.*-look-site[[:space:]]+([^[:space:]]+).*/\1/p')"
     fi
     masq="$(printf '%s' "${flags}" | sed -nE 's/.*-tcp-masquerade[[:space:]]+([^[:space:]]+).*/\1/p')"
     if [[ -z "${sni}" ]]; then
@@ -1684,9 +1835,24 @@ print_share_link() {
     detect_wan_if 2>/dev/null || true
     pub_ip="$(detect_public_ip)"
 
-    query="obfs=quic&hop=${hop}"
-    if [[ -n "${sni}" ]]; then
-        query="${query}&sni=${sni}"
+    if [[ "${look}" == "quic" ]]; then
+        look_host="${look_site%:*}"
+        look_host="${look_host:-${sni:-www.cloudflare.com}}"
+        query="look=quic&sni=${look_host}&hop=${hop}"
+    else
+        query="obfs=quic&hop=${hop}"
+        if [[ -n "${sni}" ]]; then
+            query="${query}&sni=${sni}"
+        fi
+    fi
+    if [[ -n "${faketcp_port}" ]]; then
+        query="${query}&faketcp=${faketcp_port}"
+        local ft_first="${faketcp_port%-*}"
+        if [[ "${look}" == "quic" ]]; then
+            faketcp_link="tsubasa://${psk}@${pub_ip}:${ft_first}?transport=faketcp&look=quic&sni=${look_host}#${name}-FakeTCP"
+        else
+            faketcp_link="tsubasa://${psk}@${pub_ip}:${ft_first}?transport=faketcp&obfs=quic#${name}-FakeTCP"
+        fi
     fi
     link="tsubasa://${psk}@${pub_ip}:${port}?${query}#${name}"
 
@@ -1697,14 +1863,28 @@ print_share_link() {
     printf "  服务端版本 : %s\n" "$("${BIN_PATH}" -version 2>&1 || echo "unknown")"
     printf "  公网地址   : %s:%s (网卡: %s)\n" "${pub_ip}" "${port}" "${WAN_IF:-auto}"
     printf "  端口跳跃   : %s\n" "${hop}"
+    if [[ "${look}" == "quic" ]]; then
+        printf "  拟态模式   : Chrome 158 QUIC/TLS 1.3 (-look quic, 伪装站点: %s)\n" "${look_site:-${look_host}:443}"
+    else
+        printf "  混淆模式   : PSK-QUIC (-obfs -obfs-prefix quic)\n"
+    fi
     if [[ "${has_tcp}" == "1" ]]; then
-        if [[ -n "${sni}" ]]; then
+        if [[ "${look}" == "quic" ]]; then
+            printf "  TCP/TLS    : 已开启 (TCP :%s, Chrome TLS 1.3 拟态 -> %s，免本地证书)\n" "${tcp_port}" "${look_site:-${look_host}:443}"
+        elif [[ -n "${sni}" ]]; then
             printf "  TCP/TLS    : 已开启 (TCP :%s, SNI: %s%s)\n" "${tcp_port}" "${sni}" "${masq:+, 伪装: ${masq}}"
         else
             printf "  TCP/TLS    : 已开启 (TCP :%s, 自签 ECDSA P-256 证书，UDP/TLS 双栈自动回落%s)\n" "${tcp_port}" "${masq:+, 伪装: ${masq}}"
         fi
     else
         printf "  TCP/TLS    : 未开启 (纯 UDP 模式)\n"
+    fi
+    if [[ -n "${faketcp_port}" ]]; then
+        if [[ "${look}" == "quic" ]]; then
+            printf "  Fake-TCP   : 已开启 (TCP :%s, SYN-ISN 令牌 + Chrome TLS 分段拟态 + gVisor 主动探测转接，与 UDP/TLS 三栈共享 TUN)\n" "${faketcp_port}"
+        else
+            printf "  Fake-TCP   : 已开启 (TCP :%s, raw socket + obfs，与 UDP/TLS 三栈共享 TUN)\n" "${faketcp_port}"
+        fi
     fi
     if printf '%s' "${flags}" | grep -qE '(^|[[:space:]])-control([[:space:]]|$)'; then
         printf "  控制接口   : unix:%s (--status 可查 /v1/users 与 /v1/flows)\n" "$(extract_control_sock "${flags}")"
@@ -1713,10 +1893,19 @@ print_share_link() {
     printf '\n'
     printf "${C_CYAN}  一键导入链接 (iOS / macOS / Android / Windows 通用):${C_RESET}\n"
     printf "  %s\n" "${link}"
+    if [[ -n "${faketcp_link}" ]]; then
+        printf '\n'
+        printf "${C_CYAN}  Fake-TCP 专用直连链接 (Windows 管理员/WinDivert、macOS Root 守护进程、Linux Root):${C_RESET}\n"
+        printf "  %s\n" "${faketcp_link}"
+        printf "  说明: 主链接已附带 faketcp=%s，桌面端开启 Fake-TCP 时自动使用该端口；iOS 与非 Root Android 自动走 UDP/TCP-TLS。\n" "${faketcp_port}"
+    fi
     printf '\n'
     printf "${C_YELLOW}  提示:${C_RESET} 请确认云厂商安全组已放行 UDP %s" "$([[ "${hop}" != "off" ]] && echo "${hop}" || echo "${port}")"
     if [[ "${has_tcp}" == "1" ]]; then
-        printf " 与 TCP %s" "${tcp_port}"
+        printf "、TCP %s" "${tcp_port}"
+    fi
+    if [[ -n "${faketcp_port}" ]]; then
+        printf " 与 TCP %s (Fake-TCP)" "${faketcp_port}"
     fi
     printf "。\n"
     printf "  常用管理: --status (查状态) | --show-link (查链接) | --upgrade (无损升级) | --uninstall (卸载)\n"
@@ -1742,7 +1931,7 @@ do_upgrade() {
     install -d -m 0700 "${CONF_DIR}"
     [[ -d "${TLS_DIR}" ]] && chmod 0700 "${TLS_DIR}" 2>/dev/null || true
 
-    local cur_flags existing_port existing_tcp_port existing_hop existing_tun_addr need_fw="0" bin_help="" ram_mb
+    local cur_flags existing_port existing_tcp_port existing_faketcp_port existing_hop existing_tun_addr existing_look existing_look_site is_look="0" need_fw="0" bin_help="" ram_mb
     cur_flags="$(read_env_var TSUBASA_FLAGS)"
     bin_help="$("${BIN_PATH}" -h 2>&1 || true)"
     existing_port="$(read_env_var YAMABIKO_PORT)"
@@ -1756,6 +1945,42 @@ do_upgrade() {
         existing_tcp_port="$(printf '%s' "${cur_flags}" | sed -nE 's/.*-tcp-listen[[:space:]]+[^[:space:]]*:([0-9]+).*/\1/p')"
     fi
     TCP_PORT="${TCP_PORT:-${existing_tcp_port:-${PORT}}}"
+
+    existing_faketcp_port="$(read_env_var YAMABIKO_FAKETCP_PORT)"
+    if [[ -z "${existing_faketcp_port}" ]]; then
+        existing_faketcp_port="$(printf '%s' "${cur_flags}" | sed -nE 's/.*-faketcp-listen[[:space:]]+[^[:space:]]*:([0-9]+(-[0-9]+)?).*/\1/p')"
+    fi
+    if [[ -n "${FAKETCP_PORT}" ]]; then
+        if port_overlaps_spec "${PORT}" "${FAKETCP_PORT}" || port_overlaps_spec "${TCP_PORT}" "${FAKETCP_PORT}"; then
+            die "--faketcp-port (${FAKETCP_PORT}) 不能与 --port (${PORT}) 或 --tcp-port (${TCP_PORT}) 重叠"
+        fi
+        if ! printf '%s' "${bin_help}" | grep -q -- '-faketcp-listen'; then
+            die "当前 tsubasa-tun 二进制不支持 -faketcp-listen"
+        fi
+        if printf '%s' "${cur_flags}" | grep -qE '(^|[[:space:]])-faketcp-listen([[:space:]]|$)'; then
+            cur_flags="$(printf '%s' "${cur_flags}" | sed -E "s/((^|[[:space:]])-faketcp-listen[[:space:]]+)[^[:space:]]+/\\1:${FAKETCP_PORT}/g")"
+        elif [[ -n "${cur_flags}" ]]; then
+            cur_flags="${cur_flags} -faketcp-listen :${FAKETCP_PORT}"
+        fi
+        need_fw="1"
+    else
+        FAKETCP_PORT="${existing_faketcp_port}"
+    fi
+
+    existing_look="$(read_env_var YAMABIKO_LOOK)"
+    existing_look_site="$(read_env_var YAMABIKO_LOOK_SITE)"
+    if [[ "${existing_look}" == "quic" ]] || printf '%s' "${cur_flags}" | grep -qE '(^|[[:space:]])-look([[:space:]]|$)'; then
+        is_look="1"
+        if [[ -z "${existing_look}" || "${existing_look}" == "none" ]]; then
+            existing_look="$(printf '%s' "${cur_flags}" | sed -nE 's/.*-look[[:space:]]+([^[:space:]]+).*/\1/p')"
+            existing_look="${existing_look:-quic}"
+        fi
+        if [[ -z "${existing_look_site}" ]]; then
+            existing_look_site="$(printf '%s' "${cur_flags}" | sed -nE 's/.*-look-site[[:space:]]+([^[:space:]]+).*/\1/p')"
+        fi
+    else
+        existing_look="none"
+    fi
 
     existing_tun_addr="$(read_env_var YAMABIKO_TUN_ADDR)"
     if [[ -z "${existing_tun_addr}" ]]; then
@@ -1778,17 +2003,22 @@ do_upgrade() {
         cur_flags="${cur_flags} -streams"
     fi
 
-    if [[ -n "${cur_flags}" ]] && printf '%s' "${cur_flags}" | grep -qE '(^|[[:space:]])-obfs-prefix[[:space:]]+none([[:space:]]|$)'; then
+    if [[ "${is_look}" != "1" && -n "${cur_flags}" ]] && printf '%s' "${cur_flags}" | grep -qE '(^|[[:space:]])-obfs-prefix[[:space:]]+none([[:space:]]|$)'; then
         info "检测到旧版配置使用 -obfs-prefix none，自动升级为双向对称 -obfs-prefix quic 混淆..."
         cur_flags="$(printf '%s' "${cur_flags}" | sed -E 's/((^|[[:space:]])-obfs-prefix[[:space:]]+)none(([[:space:]]|$))/\1quic\3/g')"
     fi
 
     if [[ -n "${cur_flags}" ]] && ! printf '%s' "${cur_flags}" | grep -qE '(^|[[:space:]])-tcp-listen([[:space:]]|$)'; then
-        info "检测到旧版配置未开启 TCP/TLS 双栈，自动配置自签 ECDSA P-256 证书并启用双栈回落..."
-        setup_tls_cert
-        cur_flags="${cur_flags} -tcp-listen :${TCP_PORT} -tcp-cert ${CERT_PATH} -tcp-key ${KEY_PATH}"
-        if [[ -n "${TCP_MASQUERADE}" ]] && printf '%s' "${bin_help}" | grep -q -- '-tcp-masquerade'; then
-            cur_flags="${cur_flags} -tcp-masquerade ${TCP_MASQUERADE}"
+        if [[ "${is_look}" == "1" ]]; then
+            info "检测到 -look 节点未开启 TCP 回落，自动追加 -tcp-listen :${TCP_PORT}（Chrome TLS 1.3 拟态，不写入 -tcp-cert）..."
+            cur_flags="${cur_flags} -tcp-listen :${TCP_PORT}"
+        else
+            info "检测到旧版配置未开启 TCP/TLS 双栈，自动配置自签 ECDSA P-256 证书并启用双栈回落..."
+            setup_tls_cert
+            cur_flags="${cur_flags} -tcp-listen :${TCP_PORT} -tcp-cert ${CERT_PATH} -tcp-key ${KEY_PATH}"
+            if [[ -n "${TCP_MASQUERADE}" ]] && printf '%s' "${bin_help}" | grep -q -- '-tcp-masquerade'; then
+                cur_flags="${cur_flags} -tcp-masquerade ${TCP_MASQUERADE}"
+            fi
         fi
         need_fw="1"
     fi
@@ -1833,7 +2063,7 @@ MEOF
         done
         cur_flags="${upgrade_args[*]}"
 
-        python3 - "${ENV_FILE}" "${cur_flags}" "${TCP_PORT}" "${existing_tun_addr}" "${low_ram_flag}" "${WAN_IF}" <<'PY'
+        python3 - "${ENV_FILE}" "${cur_flags}" "${TCP_PORT}" "${existing_tun_addr}" "${low_ram_flag}" "${WAN_IF}" "${existing_look}" "${existing_look_site}" "${FAKETCP_PORT}" <<'PY'
 import os, sys, tempfile
 from pathlib import Path
 
@@ -1843,12 +2073,18 @@ tcp_port = sys.argv[3]
 tun_addr = sys.argv[4]
 low_ram = sys.argv[5] == "1"
 wan_if = sys.argv[6]
+look = sys.argv[7]
+look_site = sys.argv[8]
+faketcp_port = sys.argv[9]
 
 lines = p.read_text().splitlines()
 out = []
 has_tcp_port = False
 has_tun_addr = False
 has_wan_if = False
+has_look = False
+has_look_site = False
+has_faketcp = False
 has_gomem = False
 has_gogc = False
 for line in lines:
@@ -1863,6 +2099,15 @@ for line in lines:
     elif wan_if and line.startswith("YAMABIKO_WAN_IF="):
         out.append("YAMABIKO_WAN_IF=" + wan_if)
         has_wan_if = True
+    elif line.startswith("YAMABIKO_LOOK="):
+        out.append("YAMABIKO_LOOK=" + look)
+        has_look = True
+    elif line.startswith("YAMABIKO_LOOK_SITE="):
+        out.append("YAMABIKO_LOOK_SITE=" + look_site)
+        has_look_site = True
+    elif line.startswith("YAMABIKO_FAKETCP_PORT="):
+        out.append("YAMABIKO_FAKETCP_PORT=" + faketcp_port)
+        has_faketcp = True
     elif low_ram and line.startswith("GOMEMLIMIT="):
         out.append("GOMEMLIMIT=140MiB")
         has_gomem = True
@@ -1877,6 +2122,12 @@ if not has_tun_addr:
     out.append("YAMABIKO_TUN_ADDR=" + tun_addr)
 if wan_if and not has_wan_if:
     out.append("YAMABIKO_WAN_IF=" + wan_if)
+if not has_look:
+    out.append("YAMABIKO_LOOK=" + look)
+if not has_look_site:
+    out.append("YAMABIKO_LOOK_SITE=" + look_site)
+if not has_faketcp:
+    out.append("YAMABIKO_FAKETCP_PORT=" + faketcp_port)
 if low_ram and not has_gomem:
     out.append("GOMEMLIMIT=140MiB")
 if low_ram and not has_gogc:
@@ -1930,6 +2181,16 @@ do_status() {
     tcp_listen="$(ss -H -tlnp 2>/dev/null | awk '/tsubasa-tun/ {print $4}' | paste -sd, - || true)"
     printf "UDP 监听  : %s\n" "${udp_listen:-无}"
     printf "TCP 监听  : %s\n" "${tcp_listen:-无}"
+    local st_look st_look_site st_faketcp
+    st_look="$(read_env_var YAMABIKO_LOOK)"
+    st_look_site="$(read_env_var YAMABIKO_LOOK_SITE)"
+    st_faketcp="$(read_env_var YAMABIKO_FAKETCP_PORT)"
+    if [[ "${st_look}" == "quic" ]]; then
+        printf "拟态模式  : -look quic (%s)\n" "${st_look_site:-default}"
+    fi
+    if [[ -n "${st_faketcp}" ]]; then
+        printf "Fake-TCP  : TCP :%s (raw socket)\n" "${st_faketcp}"
+    fi
     if [[ -S "${ctl_sock}" ]]; then
         printf "控制接口  : %s (已就绪)\n" "${ctl_sock}"
     else
