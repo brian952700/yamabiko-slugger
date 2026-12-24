@@ -1,0 +1,105 @@
+name: Bug Report
+description: Report a bug in a Yamabiko native client (iOS, macOS, Android, Windows) or deployment script
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for filing a bug report!
+        - **Security vulnerabilities**: Please do **not** report security issues publicly; see `SECURITY.md`.
+        - **Core protocol bugs** in `tsubasa` itself should be verified against [AFK-in-RL/tsubasa](https://github.com/AFK-in-RL/tsubasa).
+        - **Never paste PSKs, passwords, private keys, or real VPS IPs** into public issue logs.
+
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      options:
+        - iOS
+        - macOS
+        - Android
+        - Windows
+        - Linux Server (install-node.sh / third_party/tsubasa)
+        - Cross-platform
+    validations:
+      required: true
+
+  - type: input
+    id: app_version
+    attributes:
+      label: Client Version & OS Version
+      description: e.g., Yamabiko v3.1.0 on macOS 15.2 (arm64) / Android 14 / Windows 11 24H2
+      placeholder: "v3.1.0 / OS ..."
+    validations:
+      required: true
+
+  - type: input
+    id: server_version
+    attributes:
+      label: Server Version
+      description: Output of `/usr/local/bin/tsubasa-tun -version`
+      placeholder: "tsubasa-tun 310.34-yamabiko (wire protocol 2)"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: routing_mode
+    attributes:
+      label: Routing & Tunnel Mode
+      options:
+        - Rule Mode (TUN)
+        - Global Mode (TUN)
+        - Rule Mode (Desktop Proxy)
+        - Global Mode (Desktop Proxy)
+        - Not applicable
+    validations:
+      required: true
+
+  - type: dropdown
+    id: transport
+    attributes:
+      label: Active Transport Mode
+      options:
+        - UDP+BBR (Streams)
+        - UDP (Classic FEC)
+        - TCP/TLS Fallback
+        - Unknown / Fails before connect
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and what you expected to happen.
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. ...
+        2. ...
+        3. ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Redacted Logs
+      description: Paste relevant client or server logs with PSKs, hostnames, and personal IPs redacted.
+      render: text
+
+  - type: checkboxes
+    id: hygiene
+    attributes:
+      label: Pre-submission Checklist
+      options:
+        - label: I have removed all PSKs, passwords, tokens, and private IP addresses from the report above.
+          required: true
+        - label: I understand this is an unofficial client for AFK-in-RL/tsubasa under PolyForm Noncommercial License 1.0.0.
+          required: true

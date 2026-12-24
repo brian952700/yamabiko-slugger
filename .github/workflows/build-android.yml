@@ -1,17 +1,21 @@
-name: Build Android APK (Pure Kotlin v2)
+name: Build Android APK
 
 on:
   workflow_dispatch:
     inputs:
       build_number:
-        description: "可选 versionCode（正整数；留空则自动按 run_number 递增）"
+        description: "Optional versionCode (positive integer; defaults to run_number)"
         required: false
         default: ""
   push:
-    branches: ["main", "master"]
+    branches: ["main"]
     paths:
       - "android/**"
+      - "third_party/tsubasa/**"
       - ".github/workflows/build-android.yml"
+
+permissions:
+  contents: read
 
 concurrency:
   group: build-android-${{ github.ref }}
@@ -31,24 +35,25 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Set up Go (for live Kotlin <-> Go tsubasa-stealth interop test)
+      - name: Set up Go (for live Kotlin <-> Go interop test)
         uses: actions/setup-go@v5
         with:
-          go-version: "1.24"
-          cache: false
+          go-version-file: third_party/tsubasa/go.mod
+          cache: ${{ runner.environment != 'self-hosted' }}
+          cache-dependency-path: third_party/tsubasa/go.sum
 
       - name: Set up Gradle cache
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-home-cache-cleanup: true
 
-      - name: Run TsubasaCore Kotlin golden-vector unit tests
+      - name: Run TsubasaCore Kotlin unit & interop tests
         working-directory: android
         run: |
           chmod +x gradlew
           ./gradlew :tsubasa-core:test --no-daemon --console=plain
 
-      - name: Build Android Release APK
+      - name: Build Android APK
         working-directory: android
         env:
           INPUT_BUILD_NUM: ${{ github.event.inputs.build_number }}
@@ -60,18 +65,46 @@ jobs:
         run: |
           set -euo pipefail
           BUILD_NUM="${INPUT_BUILD_NUM:-$RUN_NUMBER}"
-          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
-            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/yamabiko-release.jks"
-            export ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/yamabiko-release.jks"
+          if [[ ! "$BUILD_NUM" =~ ^[1-9][0-9]*$ ]]; then
+            echo "ERROR: build_number must be a positive integer." >&2
+            exit 1
           fi
-          YAMABIKO_BUILD="$BUILD_NUM" ./gradlew :app:assembleRelease --no-daemon --console=plain
+
+          APP_VERSION="$(python3 - <<'PY'
+          import re, pathlib, sys
+          text = pathlib.Path("app/build.gradle.kts").read_text(encoding="utf-8")
+          m = re.search(r'versionName\s*=.*?"([0-9]+\.[0-9]+(?:\.[0-9]+)?)"', text)
+          if not m:
+              sys.exit("ERROR: Failed to parse versionName from android/app/build.gradle.kts")
+          print(m.group(1))
+          PY
+          )"
+
           mkdir -p dist
-          cp app/build/outputs/apk/release/app-release.apk "dist/Yamabiko-Android-v2.0.0-b${BUILD_NUM}.apk"
+          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
+            (
+              umask 077
+              echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/yamabiko-release.jks"
+            )
+            chmod 600 "$RUNNER_TEMP/yamabiko-release.jks"
+            export ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/yamabiko-release.jks"
+            export ANDROID_REQUIRE_RELEASE_SIGNING=true
+            YAMABIKO_BUILD="$BUILD_NUM" ./gradlew :app:assembleRelease --no-daemon --console=plain
+            cp app/build/outputs/apk/release/app-release.apk "dist/Yamabiko-Android-v${APP_VERSION}-b${BUILD_NUM}.apk"
+          else
+            echo "INFO: ANDROID_KEYSTORE_BASE64 not configured; building Debug APK (release builds require signing secrets)."
+            YAMABIKO_BUILD="$BUILD_NUM" ./gradlew :app:assembleDebug --no-daemon --console=plain
+            cp app/build/outputs/apk/debug/app-debug.apk "dist/Yamabiko-Android-v${APP_VERSION}-debug-b${BUILD_NUM}.apk"
+          fi
           ls -lh dist/
+
+      - name: Clean up temporary Android keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/yamabiko-release.jks"
 
       - name: Upload Android APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Yamabiko-Android-v2-Kotlin
+          name: Yamabiko-Android
           path: android/dist/Yamabiko-Android-*.apk
           retention-days: 30

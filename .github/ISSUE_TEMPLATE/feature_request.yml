@@ -1,0 +1,46 @@
+name: Feature Request
+description: Suggest an enhancement for the Yamabiko native clients or documentation
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Note: Core `tsubasa` transport protocol changes belong upstream at [AFK-in-RL/tsubasa](https://github.com/AFK-in-RL/tsubasa).
+        This repository focuses on the unofficial native iOS, macOS, Android, and Windows clients and deployment tooling.
+
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Target Platform(s)
+      options:
+        - All clients
+        - iOS
+        - macOS
+        - Android
+        - Windows
+        - Server installer / Docs
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / Use Case
+      description: What limitation or workflow problem does this feature solve?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the behavior, UI, or CLI change you have in mind.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered
+      description: Any workarounds or alternative designs you considered.

@@ -1,18 +1,22 @@
-name: Build macOS App (Pure Swift v2)
+name: Build macOS App
 
 on:
   workflow_dispatch:
     inputs:
       build_number:
-        description: "可选 Build 号（正整数；留空则自动按 run_number 递增）"
+        description: "Optional CFBundleVersion (positive integer; defaults to run_number)"
         required: false
         default: ""
   push:
-    branches: ["main", "master", "v2-swift"]
+    branches: ["main"]
     paths:
       - "macos/**"
       - "packages/**"
+      - "third_party/tsubasa/**"
       - ".github/workflows/build-macos.yml"
+
+permissions:
+  contents: read
 
 concurrency:
   group: build-macos-${{ github.ref }}
@@ -20,17 +24,18 @@ concurrency:
 
 jobs:
   build-macos:
-    runs-on: ${{ vars.MACOS_RUNNER || 'yamabiko-macos-arm64' }}
+    runs-on: ${{ vars.MACOS_RUNNER || 'macos-15' }}
     timeout-minutes: 45
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Go (for live Swift <-> Go tsubasa-stealth interop test only)
+      - name: Set up Go (for live Swift <-> Go interop test)
         uses: actions/setup-go@v5
         with:
           go-version-file: third_party/tsubasa/go.mod
           cache: ${{ runner.environment != 'self-hosted' }}
+          cache-dependency-path: third_party/tsubasa/go.sum
 
       - name: Verify Swift & macOS SDK
         run: |
@@ -51,14 +56,18 @@ jobs:
           cd packages/YamabikoShared
           swift build -c release
 
-      - name: Build Pure Swift macOS Yamabiko.app & YamabikoDaemon
+      - name: Build macOS Yamabiko.app & YamabikoDaemon
         env:
           INPUT_BUILD_NUM: ${{ github.event.inputs.build_number }}
           RUN_NUMBER: ${{ github.run_number }}
         run: |
           set -euo pipefail
           BUILD_NUM="${INPUT_BUILD_NUM:-$RUN_NUMBER}"
-          if [ "$BUILD_NUM" -lt 10 ] 2>/dev/null; then
+          if [[ ! "$BUILD_NUM" =~ ^[1-9][0-9]*$ ]]; then
+            echo "ERROR: build_number must be a positive integer." >&2
+            exit 1
+          fi
+          if [ "$BUILD_NUM" -lt 10 ]; then
             BUILD_NUM=10
           fi
           rm -rf macos/dist
@@ -75,6 +84,6 @@ jobs:
       - name: Upload macOS App Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Yamabiko-macOS-v2-Swift
+          name: Yamabiko-macOS
           path: macos/dist/Yamabiko-macOS-*.dmg
           retention-days: 30

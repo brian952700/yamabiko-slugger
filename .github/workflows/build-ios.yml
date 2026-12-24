@@ -1,37 +1,41 @@
-name: Build iOS IPA (Pure Swift v2)
+name: Build iOS IPA
 
 on:
   workflow_dispatch:
     inputs:
       bundle_id:
-        description: "主 App Bundle ID（扩展自动为 <bundle_id>.tunnel），留空则使用默认值"
+        description: "Primary App Bundle ID (extension uses <bundle_id>.tunnel); required for signed builds unless IOS_BUNDLE_ID secret is set"
         required: false
         default: ""
       distribution:
-        description: "打包模式：unsigned / development / ad-hoc / app-store（TestFlight）"
+        description: "Packaging mode: unsigned / development / ad-hoc / app-store (TestFlight)"
         required: false
-        default: "ad-hoc"
+        default: "unsigned"
         type: choice
         options:
+          - unsigned
           - ad-hoc
           - app-store
           - development
-          - unsigned
       build_number:
-        description: "可选 Build 号（CFBundleVersion，正整数；留空则自动按 run_number 递增）"
+        description: "Optional CFBundleVersion (positive integer; defaults to run_number)"
         required: false
         default: ""
       upload_testflight:
-        description: "distribution=app-store 且配置了 ASC API Key Secrets 时自动上传 TestFlight"
+        description: "Upload to TestFlight when distribution=app-store and ASC API secrets are configured"
         required: false
-        default: true
+        default: false
         type: boolean
   push:
-    branches: ["main", "master", "v2-swift"]
+    branches: ["main"]
     paths:
       - "ios/**"
       - "packages/**"
+      - "third_party/tsubasa/**"
       - ".github/workflows/build-ios.yml"
+
+permissions:
+  contents: read
 
 concurrency:
   group: build-ios-${{ github.ref }}
@@ -39,23 +43,23 @@ concurrency:
 
 jobs:
   build-ios:
-    runs-on: ${{ vars.MACOS_RUNNER || 'yamabiko-macos-arm64' }}
+    runs-on: ${{ vars.MACOS_RUNNER || 'macos-15' }}
     timeout-minutes: 45
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Go (for live Swift <-> Go tsubasa-stealth interop test only)
+      - name: Set up Go (for live Swift <-> Go interop test)
         uses: actions/setup-go@v5
         with:
           go-version-file: third_party/tsubasa/go.mod
           cache: ${{ runner.environment != 'self-hosted' }}
+          cache-dependency-path: third_party/tsubasa/go.sum
 
       - name: Verify Xcode & iOS SDK
         run: |
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
-          xcrun --sdk iphoneos --show-sdk-build-version
           swift --version
 
       - name: Run TsubasaCore Swift tests & live Swift <-> Go interop suite
@@ -72,7 +76,7 @@ jobs:
           fi
           xcodegen --version
 
-      - name: Resolve build configuration
+      - name: Validate & resolve build configuration
         id: cfg
         env:
           INPUT_BUNDLE_ID: ${{ github.event.inputs.bundle_id }}
@@ -88,9 +92,19 @@ jobs:
           HAS_ASC_KEY: ${{ secrets.ASC_KEY_ID != '' && secrets.ASC_ISSUER_ID != '' && secrets.ASC_API_KEY_P8 != '' }}
         run: |
           python3 - <<'PY'
-          import os, sys
+          import os, pathlib, re, sys
 
-          bid = (os.environ.get("INPUT_BUNDLE_ID") or os.environ.get("SECRET_BUNDLE_ID") or "com.theslugger.yamabiko").strip()
+          ALLOWED_DISTS = {"unsigned", "development", "ad-hoc", "app-store"}
+          BUNDLE_ID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9-]*(\.[A-Za-z0-9-]+)+$")
+          BUILD_NUM_RE = re.compile(r"^[1-9][0-9]{0,8}$")
+          TEAM_ID_RE = re.compile(r"^[A-Z0-9]{10}$")
+
+          proj = pathlib.Path("ios/project.yml").read_text(encoding="utf-8")
+          ver_match = re.search(r'MARKETING_VERSION:\s*"?([0-9]+\.[0-9]+(?:\.[0-9]+)?)"?', proj)
+          if not ver_match:
+              sys.exit("ERROR: Failed to parse MARKETING_VERSION from ios/project.yml")
+          app_version = ver_match.group(1)
+
           has_cert = os.environ.get("HAS_CERT") == "true"
           has_adhoc = os.environ.get("HAS_ADHOC_PROFILES") == "true"
           has_appstore = os.environ.get("HAS_APPSTORE_PROFILES") == "true"
@@ -98,9 +112,22 @@ jobs:
 
           input_dist = (os.environ.get("INPUT_DIST") or "").strip()
           if input_dist:
+              if input_dist not in ALLOWED_DISTS:
+                  sys.exit(f"ERROR: Invalid distribution value: {input_dist!r}")
               dist = input_dist
           else:
-              dist = "ad-hoc" if (has_cert and has_adhoc) else "unsigned"
+              dist = "ad-hoc" if (has_cert and has_adhoc and os.environ.get("SECRET_BUNDLE_ID")) else "unsigned"
+
+          raw_bid = (os.environ.get("INPUT_BUNDLE_ID") or os.environ.get("SECRET_BUNDLE_ID") or "").strip()
+          if not raw_bid:
+              if dist == "unsigned":
+                  bid = "org.yamabiko.client"
+              else:
+                  sys.exit("ERROR: Signed iOS builds require bundle_id input or IOS_BUNDLE_ID secret.")
+          else:
+              if not BUNDLE_ID_RE.fullmatch(raw_bid) or len(raw_bid) > 120:
+                  sys.exit("ERROR: Invalid bundle_id format (expected reverse-DNS identifier without whitespace or special characters).")
+              bid = raw_bid
 
           if dist != "unsigned" and not has_cert:
               sys.exit("ERROR: IOS_CERT_P12 secret not set for signed build.")
@@ -110,12 +137,23 @@ jobs:
               sys.exit("ERROR: IOS_APP_PROFILE / IOS_EXT_PROFILE required for ad-hoc/development builds.")
 
           raw_bn = (os.environ.get("INPUT_BUILD_NUM") or "").strip()
-          run_bn = int(os.environ.get("RUN_NUMBER") or "1")
-          build_num = raw_bn if raw_bn else str(max(10, run_bn))
-          team = (os.environ.get("APPLE_TEAM_ID") or "").strip()
-          upload_tf = (dist == "app-store" and has_asc and (os.environ.get("INPUT_UPLOAD_TF", "true").lower() == "true"))
+          if raw_bn:
+              if not BUILD_NUM_RE.fullmatch(raw_bn):
+                  sys.exit("ERROR: build_number must be a positive integer.")
+              build_num = raw_bn
+          else:
+              run_bn = int(os.environ.get("RUN_NUMBER") or "1")
+              build_num = str(max(10, run_bn))
 
-          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+          team = (os.environ.get("APPLE_TEAM_ID") or "").strip()
+          if dist != "unsigned":
+              if not TEAM_ID_RE.fullmatch(team):
+                  sys.exit("ERROR: APPLE_TEAM_ID secret must be a valid 10-character Apple Team ID for signed builds.")
+
+          upload_tf = (dist == "app-store" and has_asc and (os.environ.get("INPUT_UPLOAD_TF", "false").lower() == "true"))
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"app_version={app_version}\n")
               out.write(f"bundle_id={bid}\n")
               out.write(f"ext_bundle_id={bid}.tunnel\n")
               out.write(f"signed={'true' if dist != 'unsigned' else 'false'}\n")
@@ -125,7 +163,7 @@ jobs:
               out.write(f"validate_asc={'true' if (dist == 'app-store' and has_asc) else 'false'}\n")
               out.write(f"upload_testflight={'true' if upload_tf else 'false'}\n")
 
-          print(f"BundleID={bid} Dist={dist} Build={build_num} Team={team} UploadTF={upload_tf}")
+          print(f"Resolved iOS build: version={app_version} dist={dist} build={build_num} signed={dist != 'unsigned'} upload_tf={upload_tf}")
           PY
 
       - name: Import Apple Signing Certificate & Provisioning Profiles
@@ -141,6 +179,12 @@ jobs:
           IOS_APPSTORE_EXT_PROFILE: ${{ secrets.IOS_APPSTORE_EXT_PROFILE }}
         run: |
           set -euo pipefail
+          umask 077
+
+          # Record original keychain configuration so cleanup restores runner state faithfully
+          security default-keychain -d user | tr -d ' "' > "$RUNNER_TEMP/orig-default-keychain.txt" || true
+          security list-keychains -d user | tr -d ' "' > "$RUNNER_TEMP/orig-keychains.txt" || true
+
           KEYCHAIN="$RUNNER_TEMP/ios-signing.keychain-db"
           KC_PASS="$(openssl rand -base64 24)"
           security create-keychain -p "$KC_PASS" "$KEYCHAIN"
@@ -148,14 +192,33 @@ jobs:
           security unlock-keychain -p "$KC_PASS" "$KEYCHAIN"
 
           echo "$IOS_CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          chmod 600 "$RUNNER_TEMP/cert.p12"
           security import "$RUNNER_TEMP/cert.p12" -P "$IOS_CERT_PASSWORD" -f pkcs12 -k "$KEYCHAIN" -T /usr/bin/codesign -T /usr/bin/security
+
+          # Download and verify Apple WWDR G3 intermediate certificate SHA-256 (fail-closed)
+          EXPECTED_WWDR_SHA256="dcf21878c77f4198e4b4614f03d696d89c66c66008d4244e1b99161aac91601f"
           WWDR_DIR="$RUNNER_TOOL_CACHE/apple-certs"
           mkdir -p "$WWDR_DIR"
           WWDR_G3="$WWDR_DIR/AppleWWDRCAG3.cer"
-          if [ ! -f "$WWDR_G3" ]; then
-            curl -fsSL https://www.apple.com/certificateauthority/AppleWWDRCAG3.cer -o "$WWDR_G3"
+          ACTUAL_SHA=""
+          if [ -f "$WWDR_G3" ]; then
+            ACTUAL_SHA="$(shasum -a 256 "$WWDR_G3" | awk '{print $1}')"
+          fi
+          if [ "$ACTUAL_SHA" != "$EXPECTED_WWDR_SHA256" ]; then
+            TMP_WWDR="$RUNNER_TEMP/AppleWWDRCAG3.cer"
+            curl --fail --silent --show-error --location \
+              https://www.apple.com/certificateauthority/AppleWWDRCAG3.cer \
+              -o "$TMP_WWDR"
+            DL_SHA="$(shasum -a 256 "$TMP_WWDR" | awk '{print $1}')"
+            if [ "$DL_SHA" != "$EXPECTED_WWDR_SHA256" ]; then
+              echo "ERROR: AppleWWDRCAG3.cer SHA-256 mismatch (got $DL_SHA)" >&2
+              rm -f "$TMP_WWDR"
+              exit 1
+            fi
+            mv -f "$TMP_WWDR" "$WWDR_G3"
           fi
           security import "$WWDR_G3" -k "$KEYCHAIN" -T /usr/bin/codesign || true
+
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KC_PASS" "$KEYCHAIN"
           if [ -f "$HOME/Library/Keychains/login.keychain-db" ]; then
             security list-keychain -d user -s "$KEYCHAIN" login.keychain-db
@@ -167,10 +230,10 @@ jobs:
 
           SIGN_ID="$(security find-identity -v -p codesigning "$KEYCHAIN" | awk -F'"' '/Apple Distribution|iPhone Distribution|Apple Development/{print $2; exit}')"
           if [ -z "$SIGN_ID" ]; then
-            echo "ERROR: No codesigning identity found" >&2
+            echo "ERROR: No codesigning identity found in temporary keychain." >&2
             exit 1
           fi
-          echo "Signing identity: $SIGN_ID"
+          echo "::add-mask::$SIGN_ID"
 
           PROF_DIR="$HOME/Library/MobileDevice/Provisioning Profiles"
           mkdir -p "$PROF_DIR"
@@ -183,34 +246,39 @@ jobs:
             echo "$IOS_APP_PROFILE" | base64 --decode > "$TMP_APP"
             echo "$IOS_EXT_PROFILE" | base64 --decode > "$TMP_EXT"
           fi
+          chmod 600 "$TMP_APP" "$TMP_EXT"
 
           python3 - "$PROF_DIR" "$DIST_MODE" "$TMP_APP" "$TMP_EXT" "$SIGN_ID" <<'PY'
-          import os, plistlib, shutil, subprocess, sys
+          import os, plistlib, re, shutil, subprocess, sys
+
+          UUID_RE = re.compile(r"^[0-9A-Fa-f-]{36}$")
           prof_dir, dist, app_src, ext_src, sign_id = sys.argv[1:6]
           meta = {}
           for label, src in [("app", app_src), ("ext", ext_src)]:
               raw = subprocess.check_output(["security", "cms", "-D", "-i", src])
               pl = plistlib.loads(raw)
-              uuid = pl["UUID"]
-              name = pl["Name"]
+              uuid = str(pl["UUID"]).strip()
+              if not UUID_RE.fullmatch(uuid):
+                  sys.exit(f"ERROR: Invalid provisioning profile UUID for {label}")
               ent = pl.get("Entitlements", {})
               has_devs = bool(pl.get("ProvisionedDevices"))
               beta = bool(ent.get("beta-reports-active"))
-              print(f"[{label}] UUID={uuid} Name={name} AppID={ent.get('application-identifier')} Devices={len(pl.get('ProvisionedDevices', []))} beta={beta}")
+              # Never log Team IDs, application-identifier, profile UUIDs, or device UDIDs to public logs
+              print(f"[{label}] provisioning profile validated (devices_present={has_devs}, beta={beta})")
               if dist == "app-store":
                   if has_devs:
                       sys.exit(f"ERROR: {label} profile contains ProvisionedDevices (not App Store)!")
                   if not beta:
                       sys.exit(f"ERROR: {label} profile missing beta-reports-active!")
-              shutil.copyfile(src, os.path.join(prof_dir, f"{uuid}.mobileprovision"))
-              meta[label] = (uuid, name)
+              dst = os.path.join(prof_dir, f"{uuid}.mobileprovision")
+              shutil.copyfile(src, dst)
+              os.chmod(dst, 0o600)
+              meta[label] = uuid
 
-          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               out.write(f"sign_id={sign_id}\n")
-              out.write(f"app_uuid={meta['app'][0]}\n")
-              out.write(f"app_name={meta['app'][1]}\n")
-              out.write(f"ext_uuid={meta['ext'][0]}\n")
-              out.write(f"ext_name={meta['ext'][1]}\n")
+              out.write(f"app_uuid={meta['app']}\n")
+              out.write(f"ext_uuid={meta['ext']}\n")
           PY
 
       - name: Generate Xcode project via XcodeGen
@@ -218,8 +286,9 @@ jobs:
           cd ios
           xcodegen generate --spec project.yml
 
-      - name: Archive & Export Pure Swift iOS IPA
+      - name: Archive & Export iOS IPA
         env:
+          APP_VERSION: ${{ steps.cfg.outputs.app_version }}
           SIGNED: ${{ steps.cfg.outputs.signed }}
           DIST_MODE: ${{ steps.cfg.outputs.dist }}
           BUNDLE_ID: ${{ steps.cfg.outputs.bundle_id }}
@@ -256,45 +325,33 @@ jobs:
               OTHER_CODE_SIGN_FLAGS="--keychain $KEYCHAIN" \
               | tee "$RUNNER_TEMP/archive.log" | tail -n 80
 
-            EXPORT_METHOD="$DIST_MODE"
-            if [ "$DIST_MODE" = "app-store" ]; then
-              EXPORT_METHOD="app-store-connect"
-            fi
-
-            cat > "$RUNNER_TEMP/ExportOptions.plist" <<EOF
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0">
-          <dict>
-              <key>method</key>
-              <string>${EXPORT_METHOD}</string>
-              <key>signingStyle</key>
-              <string>manual</string>
-              <key>teamID</key>
-              <string>${TEAM_ID}</string>
-              <key>signingCertificate</key>
-              <string>${SIGN_ID}</string>
-              <key>stripSwiftSymbols</key>
-              <true/>
-              <key>compileBitcode</key>
-              <false/>
-              <key>provisioningProfiles</key>
-              <dict>
-                  <key>${BUNDLE_ID}</key>
-                  <string>${APP_UUID}</string>
-                  <key>${EXT_BUNDLE_ID}</key>
-                  <string>${EXT_UUID}</string>
-              </dict>
-          </dict>
-          </plist>
-          EOF
+            python3 - <<'PY'
+          import os, plistlib
+          dist_mode = os.environ["DIST_MODE"]
+          export_method = "app-store-connect" if dist_mode == "app-store" else dist_mode
+          opts = {
+              "method": export_method,
+              "signingStyle": "manual",
+              "teamID": os.environ["TEAM_ID"],
+              "signingCertificate": os.environ["SIGN_ID"],
+              "stripSwiftSymbols": True,
+              "compileBitcode": False,
+              "provisioningProfiles": {
+                  os.environ["BUNDLE_ID"]: os.environ["APP_UUID"],
+                  os.environ["EXT_BUNDLE_ID"]: os.environ["EXT_UUID"],
+              },
+          }
+          out_path = os.path.join(os.environ["RUNNER_TEMP"], "ExportOptions.plist")
+          with open(out_path, "wb") as f:
+              plistlib.dump(opts, f, fmt=plistlib.FMT_XML)
+          PY
 
             xcodebuild -exportArchive \
               -archivePath "$ARCHIVE_PATH" \
               -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" \
               -exportPath "$EXPORT_DIR"
 
-            cp "$EXPORT_DIR"/*.ipa "$OUT_DIR/Yamabiko-2.0.0-${DIST_MODE}-b${BUILD_NUM}.ipa"
+            cp "$EXPORT_DIR"/*.ipa "$OUT_DIR/Yamabiko-iOS-v${APP_VERSION}-${DIST_MODE}-b${BUILD_NUM}.ipa"
           else
             xcodebuild archive \
               -project ios/Yamabiko.xcodeproj \
@@ -312,10 +369,12 @@ jobs:
             WORK="$RUNNER_TEMP/unsigned-ipa"
             mkdir -p "$WORK/Payload"
             cp -R "$ARCHIVE_PATH/Products/Applications/Yamabiko.app" "$WORK/Payload/"
-            (cd "$WORK" && ditto -c -k --sequesterRsrc --keepParent Payload "$(cd "$GITHUB_WORKSPACE/$OUT_DIR" && pwd)/Yamabiko-2.0.0-unsigned-b${BUILD_NUM}.ipa")
+            (cd "$WORK" && ditto -c -k --sequesterRsrc --keepParent Payload "$(cd "$GITHUB_WORKSPACE/$OUT_DIR" && pwd)/Yamabiko-iOS-v${APP_VERSION}-unsigned-b${BUILD_NUM}.ipa")
           fi
 
-      - name: Inspect built Pure Swift IPA metadata, size & signatures
+      - name: Verify built iOS IPA sizes & signature status
+        env:
+          SIGNED: ${{ steps.cfg.outputs.signed }}
         run: |
           set -euo pipefail
           ls -lh dist/ios-arm64/
@@ -327,22 +386,19 @@ jobs:
           EXT="$APP/PlugIns/PacketTunnel.appex"
           echo "=== Binary sizes ==="
           du -sh "$APP" "$APP/Yamabiko" "$EXT" "$EXT/PacketTunnel"
-          echo "=== Yamabiko.app Info.plist ==="
-          plutil -p "$APP/Info.plist"
-          echo "=== PacketTunnel.appex Info.plist ==="
-          plutil -p "$EXT/Info.plist"
-          echo "=== Yamabiko.app Entitlements ==="
-          codesign -d --entitlements - "$APP" || true
-          echo "=== PacketTunnel.appex Entitlements ==="
-          codesign -d --entitlements - "$EXT" || true
-          if [ "${{ steps.cfg.outputs.signed }}" = "true" ]; then
-            codesign --verify --deep --strict -vv "$APP"
+          echo "=== Bundle version metadata ==="
+          /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$APP/Info.plist"
+          if [ "$SIGNED" = "true" ]; then
+            codesign --verify --deep --strict "$APP"
+            echo "Code signature verified."
           fi
+          rm -rf "$TMP"
 
       - name: Upload IPA Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Yamabiko-iOS-v2-Swift-${{ steps.cfg.outputs.dist }}
+          name: Yamabiko-iOS-${{ steps.cfg.outputs.dist }}
           path: dist/ios-arm64/*.ipa
           retention-days: 30
 
@@ -360,10 +416,13 @@ jobs:
           mkdir -p "$KEY_DIR"
           KEY_FILE="$KEY_DIR/AuthKey_${ASC_KEY_ID}.p8"
           trap 'rm -f "$KEY_FILE"' EXIT
-          echo "$ASC_API_KEY_P8" | base64 --decode > "$KEY_FILE"
+          (
+            umask 077
+            echo "$ASC_API_KEY_P8" | base64 --decode > "$KEY_FILE"
+          )
           chmod 600 "$KEY_FILE"
 
-          echo "=== Validating $IPA with App Store Connect ==="
+          echo "=== Validating IPA with App Store Connect ==="
           xcrun altool --validate-app \
             -f "$IPA" \
             -t ios \
@@ -371,7 +430,7 @@ jobs:
             --apiIssuer "$ASC_ISSUER_ID"
 
           if [ "$DO_UPLOAD" = "true" ]; then
-            echo "=== Uploading $IPA to TestFlight ==="
+            echo "=== Uploading IPA to TestFlight ==="
             xcrun altool --upload-app \
               -f "$IPA" \
               -t ios \
@@ -379,11 +438,49 @@ jobs:
               --apiIssuer "$ASC_ISSUER_ID"
           fi
 
-      - name: Clean up temporary signing keychain and credentials
+      - name: Restore runner keychain & clean up signing credentials
         if: always() && steps.cfg.outputs.signed == 'true'
+        env:
+          APP_UUID: ${{ steps.sign.outputs.app_uuid }}
+          EXT_UUID: ${{ steps.sign.outputs.ext_uuid }}
         run: |
           KEYCHAIN="$RUNNER_TEMP/ios-signing.keychain-db"
+          PROF_DIR="$HOME/Library/MobileDevice/Provisioning Profiles"
+
+          if [ -n "${APP_UUID:-}" ]; then
+            rm -f "$PROF_DIR/${APP_UUID}.mobileprovision"
+          fi
+          if [ -n "${EXT_UUID:-}" ]; then
+            rm -f "$PROF_DIR/${EXT_UUID}.mobileprovision"
+          fi
+
+          if [ -s "$RUNNER_TEMP/orig-keychains.txt" ]; then
+            ORIG_KCS=()
+            while IFS= read -r kc; do
+              [ -n "$kc" ] && ORIG_KCS+=("$kc")
+            done < "$RUNNER_TEMP/orig-keychains.txt"
+            if [ "${#ORIG_KCS[@]}" -gt 0 ]; then
+              security list-keychains -d user -s "${ORIG_KCS[@]}" || true
+            fi
+          elif [ -f "$HOME/Library/Keychains/login.keychain-db" ]; then
+            security list-keychains -d user -s "$HOME/Library/Keychains/login.keychain-db" || true
+          fi
+
+          if [ -s "$RUNNER_TEMP/orig-default-keychain.txt" ]; then
+            ORIG_DEF="$(head -n 1 "$RUNNER_TEMP/orig-default-keychain.txt")"
+            [ -n "$ORIG_DEF" ] && security default-keychain -d user -s "$ORIG_DEF" || true
+          elif [ -f "$HOME/Library/Keychains/login.keychain-db" ]; then
+            security default-keychain -d user -s "$HOME/Library/Keychains/login.keychain-db" || true
+          fi
+
           if [ -f "$KEYCHAIN" ]; then
             security delete-keychain "$KEYCHAIN" || true
           fi
-          rm -f "$RUNNER_TEMP/cert.p12" "$RUNNER_TEMP/app.mobileprovision" "$RUNNER_TEMP/ext.mobileprovision"
+
+          rm -f \
+            "$RUNNER_TEMP/cert.p12" \
+            "$RUNNER_TEMP/app.mobileprovision" \
+            "$RUNNER_TEMP/ext.mobileprovision" \
+            "$RUNNER_TEMP/ExportOptions.plist" \
+            "$RUNNER_TEMP/orig-default-keychain.txt" \
+            "$RUNNER_TEMP/orig-keychains.txt"

@@ -7,22 +7,22 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build & publish (e.g. v2.0.0)"
+        description: "Release tag to build & publish (e.g. v3.1.0)"
         required: true
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   meta:
-    runs-on: ${{ vars.LINUX_RUNNER || 'yamabiko-macos-arm64' }}
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     outputs:
       tag: ${{ steps.resolve.outputs.tag }}
       version: ${{ steps.resolve.outputs.version }}
       build_num: ${{ steps.resolve.outputs.build_num }}
     steps:
-      - name: Resolve release metadata
+      - name: Validate & resolve release metadata
         id: resolve
         env:
           INPUT_TAG: ${{ github.event.inputs.tag }}
@@ -31,15 +31,49 @@ jobs:
         run: |
           set -euo pipefail
           TAG="${INPUT_TAG:-$REF_NAME}"
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.-]+)?$ ]]; then
+            echo "ERROR: Invalid release tag format: '$TAG' (expected vMAJOR.MINOR.PATCH[-prerelease])" >&2
+            exit 1
+          fi
           VERSION="${TAG#v}"
           BUILD_NUM=$((14 + RUN_NUM))
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "build_num=$BUILD_NUM" >> "$GITHUB_OUTPUT"
 
+  verify-go-server:
+    needs: meta
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.meta.outputs.tag }}
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: third_party/tsubasa/go.mod
+          cache: ${{ runner.environment != 'self-hosted' }}
+          cache-dependency-path: third_party/tsubasa/go.sum
+
+      - name: Run Go server tests
+        working-directory: third_party/tsubasa
+        run: go test -count=1 ./...
+
+      - name: Verify installer script & PolyForm legal files
+        run: |
+          set -euo pipefail
+          bash -n scripts/install-node.sh
+          python3 -m py_compile scripts/update-rules.py
+          grep -Fq "PolyForm Noncommercial License 1.0.0" LICENSE
+          grep -Fq "Required Notice: Copyright 2026 AFK-in-RL (https://github.com/AFK-in-RL)" NOTICE
+          test -s THIRD_PARTY_NOTICES.md
+
   build-macos:
     needs: meta
-    runs-on: ${{ vars.MACOS_RUNNER || 'yamabiko-macos-arm64' }}
+    runs-on: ${{ vars.MACOS_RUNNER || 'macos-15' }}
     timeout-minutes: 45
     steps:
       - name: Checkout repository
@@ -47,11 +81,12 @@ jobs:
         with:
           ref: ${{ needs.meta.outputs.tag }}
 
-      - name: Set up Go (for live Swift <-> Go tsubasa-stealth interop test)
+      - name: Set up Go (for live Swift <-> Go interop test)
         uses: actions/setup-go@v5
         with:
           go-version-file: third_party/tsubasa/go.mod
           cache: ${{ runner.environment != 'self-hosted' }}
+          cache-dependency-path: third_party/tsubasa/go.sum
 
       - name: Run TsubasaCore Swift tests & Swift <-> Go interop suite
         run: |
@@ -66,7 +101,7 @@ jobs:
           cd packages/YamabikoShared
           swift build -c release
 
-      - name: Build macOS DMG (Apple Silicon arm64)
+      - name: Build macOS DMG
         env:
           YAMABIKO_VERSION: ${{ needs.meta.outputs.version }}
           YAMABIKO_BUILD: ${{ needs.meta.outputs.build_num }}
@@ -88,6 +123,7 @@ jobs:
   build-android:
     needs: meta
     runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 45
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -105,12 +141,14 @@ jobs:
         with:
           gradle-home-cache-cleanup: true
 
-      - name: Set up Go (for live Kotlin <-> Go Streams interop test)
+      - name: Set up Go (for live Kotlin <-> Go interop test)
         uses: actions/setup-go@v5
         with:
           go-version-file: third_party/tsubasa/go.mod
+          cache: ${{ runner.environment != 'self-hosted' }}
+          cache-dependency-path: third_party/tsubasa/go.sum
 
-      - name: Run TsubasaCore Kotlin unit tests
+      - name: Run TsubasaCore Kotlin unit & interop tests
         working-directory: android
         run: |
           chmod +x gradlew
@@ -128,14 +166,26 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
-            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/yamabiko-release.jks"
-            export ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/yamabiko-release.jks"
+          if [ -z "${ANDROID_KEYSTORE_BASE64:-}" ]; then
+            echo "ERROR: ANDROID_KEYSTORE_BASE64 secret is required for release builds (fail-closed)." >&2
+            exit 1
           fi
+          (
+            umask 077
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/yamabiko-release.jks"
+          )
+          chmod 600 "$RUNNER_TEMP/yamabiko-release.jks"
+          export ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/yamabiko-release.jks"
+          export ANDROID_REQUIRE_RELEASE_SIGNING=true
+
           ./gradlew :app:assembleRelease --no-daemon --console=plain
           mkdir -p dist
           cp app/build/outputs/apk/release/app-release.apk "dist/Yamabiko-Android-${TAG}.apk"
           ls -lh dist/
+
+      - name: Clean up temporary Android keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/yamabiko-release.jks"
 
       - name: Upload Android APK artifact
         uses: actions/upload-artifact@v4
@@ -146,7 +196,7 @@ jobs:
 
   build-windows:
     needs: meta
-    runs-on: ${{ vars.WINDOWS_RUNNER || 'yamabiko-windows-x64' }}
+    runs-on: ${{ vars.WINDOWS_RUNNER || 'windows-latest' }}
     timeout-minutes: 45
     steps:
       - name: Checkout repository
@@ -163,19 +213,22 @@ jobs:
         with:
           workspaces: windows
 
-      - name: Set up Go (for live Rust <-> Go tsubasa-stealth interop test)
+      - name: Set up Go (for live Rust <-> Go interop test)
         uses: actions/setup-go@v5
         with:
           go-version-file: third_party/tsubasa/go.mod
           cache: ${{ runner.environment != 'self-hosted' }}
+          cache-dependency-path: third_party/tsubasa/go.sum
 
-      - name: Run TsubasaCore Rust tests & live Go interop suite
+      - name: Run TsubasaCore & daemon Rust tests (including live Go interop)
         working-directory: windows
         shell: pwsh
         env:
           CARGO_TARGET_DIR: ${{ runner.environment == 'self-hosted' && format('{0}\yamabiko-cargo-target', runner.tool_cache) || '' }}
         run: |
-          cargo test --release -p tsubasa-core
+          $ErrorActionPreference = "Stop"
+          cargo test --locked --release -p tsubasa-core
+          cargo test --locked --release -p yamabiko-daemon
 
       - name: Build Windows x64 binaries, Portable ZIP, and Setup Installer
         shell: pwsh
@@ -186,8 +239,16 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           Push-Location windows
-          cargo build --release --workspace
+          cargo build --locked --release --workspace
           Pop-Location
+
+          $cargoToml = Get-Content -Raw -Path "windows\Cargo.toml"
+          $m = [regex]::Match($cargoToml, '(?ms)\[workspace\.package\].*?^\s*version\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+(?:-[a-zA-Z0-9.-]+)?)"')
+          if (-not $m.Success) {
+            throw "Failed to parse [workspace.package].version from windows/Cargo.toml"
+          }
+          $appVersion = $m.Groups[1].Value
+          Write-Host "Windows Cargo.toml version: $appVersion (release tag version: $($env:YAMABIKO_VERSION))"
 
           $expectedHash = "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51"
           $cacheDir = Join-Path $env:RUNNER_TOOL_CACHE "yamabiko-wintun"
@@ -202,6 +263,7 @@ jobs:
             }
             Move-Item -Force -Path $tmpZip -Destination $zipPath
           }
+
           $wintunDir = Join-Path $env:RUNNER_TEMP "wintun"
           if (Test-Path $wintunDir) { Remove-Item -Recurse -Force $wintunDir }
           Expand-Archive -Path $zipPath -DestinationPath $wintunDir -Force
@@ -212,12 +274,16 @@ jobs:
           Copy-Item "$targetDir\release\Yamabiko.exe" "windows\dist\portable\"
           Copy-Item "$targetDir\release\yamabiko-daemon.exe" "windows\dist\portable\"
           Copy-Item "$wintunDir\wintun\bin\amd64\wintun.dll" "windows\dist\portable\"
+          Copy-Item "$wintunDir\wintun\LICENSE.txt" "windows\dist\portable\WINTUN-LICENSE.txt"
+          Copy-Item "LICENSE" "windows\dist\portable\LICENSE"
+          Copy-Item "NOTICE" "windows\dist\portable\NOTICE"
+          Copy-Item "THIRD_PARTY_NOTICES.md" "windows\dist\portable\THIRD_PARTY_NOTICES.md"
 
           Compress-Archive -Path "windows\dist\portable\*" -DestinationPath "windows\dist\Yamabiko-Windows-$($env:TAG)-x64-Portable.zip" -Force
 
           $isccCmd = Get-Command iscc -ErrorAction SilentlyContinue
           $isccPath = if ($isccCmd) { $isccCmd.Source } else { (Get-Item "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" -ErrorAction Stop).FullName }
-          & $isccPath "/DMyAppVersion=$($env:YAMABIKO_VERSION)" "/DOutputName=Yamabiko-Windows-$($env:TAG)-x64-Setup" "windows\installer\yamabiko.iss"
+          & $isccPath "/DMyAppVersion=$appVersion" "/DOutputName=Yamabiko-Windows-$($env:TAG)-x64-Setup" "windows\installer\yamabiko.iss"
           Get-ChildItem "windows\dist\Yamabiko-Windows-*" | Format-Table Name, Length
 
       - name: Upload Windows x64 artifacts
@@ -230,8 +296,10 @@ jobs:
           retention-days: 7
 
   publish-release:
-    needs: [meta, build-macos, build-android, build-windows]
-    runs-on: ${{ vars.LINUX_RUNNER || 'yamabiko-macos-arm64' }}
+    needs: [meta, verify-go-server, build-macos, build-android, build-windows]
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
+    permissions:
+      contents: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -265,41 +333,77 @@ jobs:
         run: |
           set -euo pipefail
           python3 - <<'PY'
-          import os, textwrap
+          import os, pathlib, re, textwrap
+
           tag = os.environ["TAG"]
+          version = os.environ["VERSION"]
+
+          def extract_changelog_section(path: pathlib.Path, ver: str) -> str:
+              if not path.is_file():
+                  return ""
+              lines = path.read_text(encoding="utf-8").splitlines()
+              pattern = re.compile(rf"^##\s+\[?v?{re.escape(ver)}\]?(?:\s|$|—|-)")
+              start = None
+              for idx, line in enumerate(lines):
+                  if pattern.match(line.strip()):
+                      start = idx + 1
+                      break
+              if start is None:
+                  return ""
+              body = []
+              for line in lines[start:]:
+                  if line.startswith("## "):
+                      break
+                  body.append(line)
+              while body and body[0].strip() in ("", "---"):
+                  body.pop(0)
+              while body and body[-1].strip() in ("", "---"):
+                  body.pop()
+              return "\n".join(body).strip()
+
+          changelog_body = extract_changelog_section(pathlib.Path("CHANGELOG.md"), version)
+          if not changelog_body:
+              changelog_body = textwrap.dedent("""\
+              - Native **Wire Protocol v2 (`min=2, max=2`)** clients across iOS, macOS, Android, and Windows, aligned with vendored server **`310.34-yamabiko`** (`AFK-in-RL/tsubasa v310.34`).
+              - End-to-end BBR + Stripe-FEC streams (`-streams`), multi-path UDP with port hopping (`inet tsubasa_hop`), automatic TCP/TLS fallback, and MIT-licensed `gaoyifan/china-operator-ip` split-routing baseline.
+              - See `CHANGELOG.md` for full version history.""")
+
           notes = textwrap.dedent(f"""\
-          ## Yamabiko {tag} — Pure Native Multi-Platform Release
+          ## Yamabiko {tag}
 
-          面向 `tsubasa-stealth` 抗丢包多路径伪装协议的四端纯原生客户端：**iOS + macOS（100% Pure Swift）**、**Windows（100% Pure Rust + GPUI）** 与 **Android（100% Pure Kotlin）**，零 Go 运行时、零 Electron / WebView、零内置节点。
-
-          ---
-
-          ### 本版本核心更新
-          - **全端同步 `tsubasa v1.0.0-rc.2.5` 传输协议核**：iOS / macOS（Pure Swift）、Android（Pure Kotlin）、Windows（Pure Rust）与服务端（`1.2.5-yamabiko`）全面同步 BBR ProbeRTT / Policer 限速修正、Tail-FEC 尾部补发与流控信用、Laplace 金丝雀包长校准、O(1) 懒分配路径估算与空闲零轮询降耗。
-          - **三端 BBR ProbeRTT 对齐 & PQ+HARQ 握手期修复**：修复高 RTT 场景下 ProbeRTT 计时刷新顺序缺陷（Swift / Kotlin / Rust 三端统一）；修复服务端 PQ 握手阶段提前下发 HARQ 配置导致的突发丢包竞态。
-          - **Apple 端性能与稳定性加固**：`Obfuscator` 启用 AES-256-CTR `CCCryptorReset` 复用池、`Estimator` 懒分配大幅降低 iOS 内存峰值、修复单路径探针误切换与 TCP/TLS 取消透传问题。
-          - **Windows 本地端口自动回落**：代理端口与守护进程控制端口遇到 `WSAEACCES (10013)` 占用/保留时自动切换至可用端口，避免启动失败。
-          - **服务端一键脚本升级（`yamabiko-node-install.sh`）**：默认基于 `v1.0.0-rc.2.5` 编译 `1.2.5-yamabiko`，自动签发 ECDSA P-256 证书开启 UDP + TCP/TLS 双栈伪装与移动端空闲降耗补丁。
+          > **Unofficial Native Multi-Platform Client** for [`AFK-in-RL/tsubasa`](https://github.com/AFK-in-RL/tsubasa) **Wire Protocol v2 (`310.34-yamabiko`)**, inspired by [`AFK-in-RL/yamabiko`](https://github.com/AFK-in-RL/yamabiko). Not affiliated with, maintained by, or endorsed by `AFK-in-RL`.
 
           ---
 
-          ### 附件说明
-          - **macOS（Apple Silicon `arm64`，macOS 14+）**：下载 `Yamabiko-macOS-{tag}-arm64.dmg`，双击挂载后把 `Yamabiko.app` 拖入 `Applications`。
-            - 支持 **代理模式**（点击连接自动托管系统代理、断开自动还原，轻量化免改路由）与 **TUN 模式**（虚拟网卡 + `PF_ROUTE` 毫秒级批量直连路由 + Smart-DNS，接管终端与全机流量）。
-            - 首次打开若 macOS 提示未公证，终端执行一次 `xattr -cr /Applications/Yamabiko.app` 即可。
-          - **Windows（Windows 10 / 11 / Server 2025 `x64`）**：下载安装版 `Yamabiko-Windows-{tag}-x64-Setup.exe` 或绿色便携版 `Yamabiko-Windows-{tag}-x64-Portable.zip`。
-            - **100% 纯 Rust + GPUI GPU 加速桌面端**：代理模式免管理员权限即开即用（自动托管并还原 Windows 系统代理）；TUN 模式按需一键安装 `YamabikoService` 后台服务 + 官方 WHQL 签名 `wintun.dll` 虚拟网卡，支持智能分流与切网无感重连。
-          - **Android（Android 8.0+ / API 26–35，全架构通用）**：下载 `Yamabiko-Android-{tag}.apk` 直接安装（纯 Kotlin + Jetpack Compose Material 3 + 原生 `VpnService` + 分应用直连 + 快捷开关磁贴，正式 Release Keystore 签名支持无缝覆盖升级）。
-          - **iOS（iOS 17+）**：为避免暴露个人签名配置，不在 Release 附带 Ad-Hoc `.ipa`；请通过 **TestFlight** 安装，或使用本仓库 `.github/workflows/build-ios.yml` 配合自己的开发者账号自签构建。
-          - **校验文件**：`SHA256SUMS.txt`
+          ### Breaking Compatibility Notice (Wire Protocol v2)
+          - All `v3.1.0+` clients strictly require **Wire Protocol v2 (`min=2, max=2`)** and refuse legacy Wire v1 servers.
+          - Fresh Linux VPS installs: run `sudo bash yamabiko-node-install.sh` (deploys `310.34-yamabiko` with UDP + TCP/TLS dual-stack, bounded HTTP masquerade, `inet tsubasa_hop`, and `-control` Unix socket).
+          - Upgrading an existing Wire v1 server: run `sudo bash yamabiko-node-install.sh --upgrade --allow-protocol-upgrade` after updating your clients. See [docs/server-setup.md](docs/server-setup.md) ([中文指南](docs/server-setup-guide.md)).
 
           ---
 
-          ### 核心特性
-          - **全端统一 `tsubasa-stealth` 协议核**：1-RTT X25519 + PSK（Argon2id）握手、AES-256-GCM、QUIC / DTLS / TLS 流量伪装、4 路并发 + 后台无断流端口跳跃、GF(256) 自适应 FEC + HARQ NACK 补包、TCP/TLS 自动回落。
-          - **服务端自建指南**：见 [docs/server-setup-guide.md](docs/server-setup-guide.md)。
-          - **纯净无内置节点**：安装后导入 `tsubasa://` 分享链接或手动添加自建节点即可使用。
-          """)
+          ### What's Changed
+          __CHANGELOG_BODY__
+
+          ---
+
+          ### Release Artifacts
+          - **macOS (`macOS 14.0+`)**: `Yamabiko-macOS-{tag}-*.dmg` (includes `Yamabiko.app`, `YamabikoDaemon`, `LICENSE`, `NOTICE`, and `THIRD_PARTY_NOTICES.md`). For ad-hoc signed builds, run `xattr -cr /Applications/Yamabiko.app` on first launch if macOS Gatekeeper warns.
+          - **Windows (`Windows 10 / 11 / Server x64`)**: `Yamabiko-Windows-{tag}-x64-Setup.exe` (Admin Inno Setup installer) or `Yamabiko-Windows-{tag}-x64-Portable.zip` (both include WHQL-signed `wintun.dll` 0.14.1, Wintun `WINTUN-LICENSE.txt`, `LICENSE`, `NOTICE`, and `THIRD_PARTY_NOTICES.md`).
+          - **Android (`Android 8.0+ / API 26–35`)**: `Yamabiko-Android-{tag}.apk` (signed with the Release Keystore; bundles `LICENSE`, `NOTICE`, and `THIRD_PARTY_NOTICES.md`).
+          - **iOS (`iOS 17.0+`)**: Public releases do not ship personally signed `.ipa` archives; build from source with Xcode + XcodeGen or use `.github/workflows/build-ios.yml` with your own Apple Developer credentials.
+          - **Linux Server Installer**: `yamabiko-node-install.sh` (`scripts/install-node.sh`).
+          - **Checksums**: `SHA256SUMS.txt`.
+
+          ---
+
+          ### License & Required Notice
+          This release is **source-available** under the **[PolyForm Noncommercial License 1.0.0](https://polyformproject.org/licenses/noncommercial/1.0.0)** (`PolyForm-Noncommercial-1.0.0`) — **not** an OSI-approved open-source license. Commercial use requires a separate commercial license from `AFK-in-RL` via [AFK-in-RL/tsubasa](https://github.com/AFK-in-RL/tsubasa).
+
+          > `Required Notice: Copyright 2026 AFK-in-RL (https://github.com/AFK-in-RL)`
+
+          Third-party libraries, drivers (including WireGuard LLC's prebuilt `wintun.dll` under the Wintun Prebuilt Binaries License), and datasets (`gaoyifan/china-operator-ip`, MIT) remain under their respective licenses; see `THIRD_PARTY_NOTICES.md`.
+          """).replace("__CHANGELOG_BODY__", changelog_body)
           with open("release-notes.md", "w", encoding="utf-8") as f:
               f.write(notes)
           PY

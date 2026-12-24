@@ -1,83 +1,219 @@
-# Yamabiko (`v2.2.0` Pure Native Monorepo)
+# Yamabiko (`v3.1.0`)
 
-Native **iOS (17+)**, **macOS (14+)**, **Windows (10/11/Server x64)**, and **Android (8.0+ / API 26–35)** clients for the `tsubasa-stealth` wire protocol (`v1.0.0-rc.2.1` Streams BBR + Tail-FEC + 0 Hz idle quiescence) — **100% Pure Swift (Apple) + 100% Pure Rust & GPUI (Windows) + 100% Pure Kotlin (Android)**, zero Go runtime, zero Electron / WebView, zero hardcoded nodes.
+> **Languages**: English | [简体中文](README.zh-CN.md)
+
+Unofficial native multi-platform clients (**iOS**, **macOS**, **Android**, **Windows**) and deployment tooling for the **[`tsubasa`](https://github.com/AFK-in-RL/tsubasa) Wire Protocol v2 (`310.34-yamabiko`)** — built with **Swift + C NEON SIMD (Apple)**, **Kotlin/JVM (Android)**, and **Rust + GPUI (Windows)**, with no Go runtime on clients, no Electron/WebView, and no bundled nodes.
+
+---
+
+## Upstream Attribution & Disclaimer
+
+This repository (`theslugger/yamabiko`) is an **independent, unofficial native multi-platform client** implementing the [`AFK-in-RL/tsubasa`](https://github.com/AFK-in-RL/tsubasa) transport protocol, inspired by [`AFK-in-RL/yamabiko`](https://github.com/AFK-in-RL/yamabiko). It is **not affiliated with, maintained by, or endorsed by `AFK-in-RL`**.
+
+- **Protocol & reference Go server**: The core protocol design, wire format, congestion control, FEC/HARQ algorithms, and vendored Go server under `third_party/tsubasa/` are Copyright 2026 [AFK-in-RL](https://github.com/AFK-in-RL).
+- **Native client protocol engines**: `packages/TsubasaCore/` (Swift + C SIMD), `android/tsubasa-core/` (Kotlin), and `windows/crates/tsubasa-core/` (Rust) are derivative ports of `AFK-in-RL/tsubasa`.
+- **Reused icon & logo artwork**: The Apple icon/logo assets in `macos/Assets/{logo.png,logo-night.png,mark.png}` and `ios/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon.png` are reused from [`AFK-in-RL/yamabiko`](https://github.com/AFK-in-RL/yamabiko) (Copyright 2026 AFK-in-RL) under the PolyForm Noncommercial License 1.0.0. Their inclusion does not imply affiliation with, sponsorship by, or endorsement from `AFK-in-RL`.
+
+---
+
+## License
+
+This repository is **source-available** under the **[PolyForm Noncommercial License 1.0.0](LICENSE)** (`PolyForm-Noncommercial-1.0.0`) — **not** an OSI-approved open-source license.
+
+- **Permitted**: Noncommercial use, modification, and redistribution (personal use, research, hobby projects, educational institutions, charities, public research organizations, and government entities as defined by the license).
+- **Commercial use prohibited without a separate license**: Any commercial use (including internal business operations or paid VPN/proxy services) requires a separate commercial license from the upstream copyright holder via [AFK-in-RL/tsubasa](https://github.com/AFK-in-RL/tsubasa).
+- **Mandatory notice**: All source and binary redistributions must preserve the [LICENSE](LICENSE) (or its URL) and the verbatim `Required Notice:` line in [NOTICE](NOTICE):
+  > `Required Notice: Copyright 2026 AFK-in-RL (https://github.com/AFK-in-RL)`
+
+Third-party libraries, drivers (including WireGuard LLC's prebuilt `wintun.dll` under the Wintun Prebuilt Binaries License), and datasets (including `gaoyifan/china-operator-ip` under the MIT License) remain governed by their respective licenses; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+---
+
+## Protocol & Platform Matrix
+
+> [!IMPORTANT]
+> **Wire Protocol v2 required (`v3.1.0+`)**: All clients enforce **Wire Protocol v2 (`min=2, max=2`)** and refuse legacy Wire v1 servers (`v1.0.0-rc.*` / `1.2.x`). Deploy or upgrade your Linux node to **`310.34-yamabiko`** using [docs/server-setup.md](docs/server-setup.md) ([中文指南](docs/server-setup-guide.md)).
+
+| Platform | Minimum OS / Arch | Implementation & Key Dependencies | Tunnel / Routing Modes | UI Language |
+|---|---|---|---|---|
+| **iOS** | iOS `17.0+` (`arm64`) | SwiftUI + Swift Charts + `NEPacketTunnelProvider` + `packages/TsubasaCore` (Swift + C ARM64 NEON/EOR3 `CTsubasaGF` GF(256) SIMD + `CryptoKit`/`CommonCrypto`/`Network.framework`) | System VPN (Rule Mode / Global Mode) | Simplified Chinese (`zh_CN`)* |
+| **macOS** | macOS `14.0+` (`arm64` / `x86_64`) | SwiftUI + `MenuBarExtra` + `YamabikoDaemon` (`utun`, authenticated loopback IPC with per-boot Bearer token) + `packages/TsubasaCore` | **Proxy Mode** (local SOCKS5/HTTP; opens native `TsubasaStream` directly when `-streams` is negotiated, `utun` fallback otherwise) & **TUN Mode** (`utun`, Rule/Global) | Simplified Chinese (`zh_CN`)* |
+| **Android** | Android `8.0+` (`API 26–35`, ABI-independent JVM/Kotlin) | Kotlin + Jetpack Compose Material 3 + `VpnService` + Quick Settings Tile + `android/tsubasa-core` (Kotlin/JVM, zero NDK/CGO) + confirmation dialog on `tsubasa://` deep links + optional Root helper | System VPN (Rule Mode / Global Mode + per-app bypass) | Simplified Chinese (`zh_CN`)* |
+| **Windows** | Windows `10 / 11 / Server` (`x64`) | Rust + `gpui` (Apache-2.0 GPU-accelerated UI) + `yamabiko-daemon` (authenticated loopback IPC with per-boot Bearer token) + `tsubasa-core` (`rustls` + `ring` C/asm) + `smoltcp` fallback + `YamabikoService` (`%ProgramFiles%\Yamabiko\Service\`) + official WHQL-signed `wintun.dll` 0.14.1 (SHA-256 verified) | **Proxy Mode** (no admin required; native `TsubasaStream` directly when `-streams` is negotiated, `smoltcp` fallback) & **TUN Mode** (`wintun.dll` + Windows Service, Rule/Global) | Simplified Chinese (`zh_CN`)* |
+| **Linux Server** | Debian 12/13, Ubuntu 22.04/24.04, Rocky/Alma 9 (`amd64` / `arm64`) | Go `1.27.3+`, vendored `third_party/tsubasa/` (`310.34-yamabiko`, Wire Protocol v2), `nftables` (`inet tsubasa_hop`), `systemd`, `-control` Unix socket | UDP + TCP/TLS dual-stack + bounded HTTP masquerade + UDP port hopping | CLI (Chinese/English docs) |
+
+\* *Client UI strings are currently in Simplified Chinese; localization PRs are welcome (see [CONTRIBUTING.md](CONTRIBUTING.md)).*
+
+### Protocol Highlights (`tsubasa` Wire v2 / `310.34-yamabiko`)
+- **1-RTT Authenticated Handshake**: X25519 + Argon2id-derived PSK (64 MiB, 4 lanes; derived asynchronously in the UI process so mobile VPN extensions stay within strict memory caps), HKDF-SHA256, AES-256-GCM, and an 8,128-slot anti-replay window.
+- **End-to-End BBR + Stripe-FEC Streams (`-streams` / `CapStream`)**: TCP traffic runs over end-to-end BBR reliable streams with Stripe-FEC, avoiding TCP-over-TCP congestion collapse; UDP/DNS datagrams use multi-path GF(256) Random Linear FEC + HARQ NACK recovery.
+- **Multi-Path UDP, Port Hopping & Obfuscation**: Concurrent multi-path UDP sockets (default 4) with make-before-break port hopping (`inet tsubasa_hop`) and AES-256-CTR obfuscation prefixes (`quic`, `dtls`, `tls`, `none`).
+- **Automatic TCP/TLS Fallback**: Falls back to TCP/TLS when UDP is blocked or severely degraded, and automatically recovers to UDP when available.
+- **Shinkansen-Inspired Themes & Telemetry**: Real-time throughput charts, multi-path health tracks, and 60-second FEC scorecards across clients.
+
+---
 
 ## Monorepo Layout
 
 ```text
 yamabiko/
 ├── packages/
-│   ├── TsubasaCore/        # Shared 100% Pure Swift tsubasa-stealth wire & Streams engine (iOS + macOS)
-│   └── YamabikoShared/     # Shared NodeConfig, lossless tsubasa:// URI codec, Shinkansen themes, Scorecard
-├── ios/                    # Pure SwiftUI iOS App + Pure Swift NEPacketTunnelProvider (~1.1 MB IPA)
-├── macos/                  # Pure SwiftUI macOS App + MenuBarExtra + Pure Swift YamabikoDaemon (utun + Proxy/TUN)
-├── windows/                # Pure Rust + GPUI Desktop App + YamabikoDaemon (Proxy + WinTun TUN + Service)
+│   ├── TsubasaCore/          # Swift + C ARM64 NEON (CTsubasaGF) Wire v2 engine (iOS + macOS)
+│   └── YamabikoShared/       # Shared NodeConfig, tsubasa:// URI parser/exporter, Shinkansen-inspired themes, Scorecard
+├── ios/                      # SwiftUI iOS App + NEPacketTunnelProvider (XcodeGen project.yml)
+├── macos/                    # SwiftUI macOS App + MenuBarExtra + YamabikoDaemon + build.sh
 ├── android/
-│   ├── tsubasa-core/       # 100% Pure Kotlin/JVM tsubasa-stealth wire & Streams engine
-│   └── app/                # Jetpack Compose Material 3 Android App + VpnService + Quick Settings Tile
+│   ├── tsubasa-core/         # Kotlin/JVM Wire v2 engine + live Go interop tests
+│   └── app/                  # Jetpack Compose Material 3 Android App + VpnService + Quick Settings Tile
+├── windows/
+│   ├── crates/tsubasa-core/  # Rust Wire v2 engine (ring/rustls) + live Go interop tests
+│   ├── crates/yamabiko-daemon/ # Windows Proxy/WinTun TUN daemon + Windows Service (--install-service)
+│   ├── crates/yamabiko-app/  # Rust + GPUI native Windows desktop UI
+│   └── installer/yamabiko.iss  # Inno Setup 6 x64 installer definition
+├── third_party/tsubasa/      # Vendored AFK-in-RL/tsubasa (310.34-yamabiko) + Go interopserver
 ├── scripts/
-│   ├── install-node.sh     # One-click Linux VPS deployment script (v1.2.0-idle-quiesce + Streams + port-hop)
-│   └── update-rules.py     # Weekly China IPv4/domain split-routing ruleset generator
+│   ├── install-node.sh       # Hardened one-command Linux VPS deployment script (v310.34 / Wire v2)
+│   └── update-rules.py       # China IPv4 split-routing generator (gaoyifan/china-operator-ip, MIT)
 ├── docs/
-│   └── server-setup-guide.md   # Self-hosted VPS tsubasa-stealth server deployment guide
-├── third_party/tsubasa/    # Reference Go server (v1.2.0-yamabiko) for VPS deployment & CI interop tests
-└── .github/workflows/
-    ├── build-ios.yml       # Path-filtered iOS CI (Ad Hoc + App Store / TestFlight)
-    ├── build-macos.yml     # Path-filtered macOS CI (Yamabiko.app + YamabikoDaemon)
-    ├── build-windows.yml   # Path-filtered Windows x64 MSVC CI (Setup.exe + Portable.zip)
-    ├── build-android.yml   # Path-filtered Android CI (TsubasaCore Kotlin tests + Release APK)
-    └── release.yml         # Multi-platform GitHub Release workflow
+│   ├── server-setup.md       # Self-hosted Linux VPS deployment guide (English)
+│   └── server-setup-guide.md # Self-hosted Linux VPS deployment guide (简体中文)
+├── .github/
+│   ├── workflows/
+│   │   ├── ci.yml            # Public-safe PR & main CI on GitHub-hosted runners
+│   │   ├── build-ios.yml     # iOS IPA build & optional TestFlight workflow
+│   │   ├── build-macos.yml   # macOS DMG build workflow
+│   │   ├── build-android.yml # Android APK build workflow
+│   │   ├── build-windows.yml # Windows x64 Portable ZIP + Inno Setup workflow
+│   │   ├── release.yml       # Multi-platform GitHub Release workflow
+│   │   └── update-rules.yml  # Weekly MIT GeoIP baseline sync PR workflow
+│   ├── ISSUE_TEMPLATE/
+│   └── PULL_REQUEST_TEMPLATE.md
+├── LICENSE                   # PolyForm Noncommercial License 1.0.0
+├── NOTICE                    # Mandatory upstream Required Notice & attribution
+├── THIRD_PARTY_NOTICES.md    # Third-party library, Wintun PBL & dataset notices
+├── CHANGELOG.md
+├── CONTRIBUTING.md
+├── CODE_OF_CONDUCT.md
+└── SECURITY.md
 ```
 
-## Core Architecture
+---
 
-### `packages/TsubasaCore` (Shared Protocol Engine)
-- **Apple hardware-accelerated `CryptoKit`**: 1-RTT X25519 + PSK handshake, HKDF-SHA256, AES-256-GCM, RFC 6479 8128-slot anti-replay window.
-- **`CommonCrypto` AES-256-CTR Obfuscator**: `quic`, `dtls`, `tls`, `none`.
-- **Pure Swift RFC 9106 Argon2id**: 64 MiB, 4 lanes — derived asynchronously off-MainActor in the UI process (never inside the 50 MiB iOS extension ceiling).
-- **GF(256) Random Linear FEC + HARQ NACK**: `FECDATAR` piggybacking + adaptive repair rate + receive-side `ReorderBuffer`.
-- **Multi-path POSIX UDP + Port Hopping**: Event-driven `DispatchSourceRead` + make-before-break port rotation.
-- **Native `Network.framework` (`NWConnection`) TCP/TLS Fallback**: Strict SNI validation with automatic UDP recovery.
+## Scope, Trade-offs & Known Limitations
 
-### `ios/` (iOS 17–27)
-- Pure Swift `NEPacketTunnelProvider` (~6–10 MiB steady-state RSS, Wi-Fi ↔ 5G `defaultPath` handoff, `sleep()`/`wake()` hooks, split `status`/`logs` IPC).
-- Native SwiftUI + Swift Charts Liquid Glass UI with 6 JR East Shinkansen themes.
+We prefer transparent engineering trade-offs over marketing claims:
 
-### `macos/` (macOS 14–27)
-- **`YamabikoDaemon`** (Pure Swift privileged network helper):
-  - Native macOS `utun` (`PF_SYSTEM` / `com.apple.net.utun_control`) powered by Apple's XNU kernel TCP/IP stack.
-  - **Proxy Mode (代理模式)**: Scoped `-ifscope utunX` route + local mixed SOCKS5/HTTP (`127.0.0.1:1080`) & HTTP (`127.0.0.1:1081`) proxy with outbound `IP_BOUND_IF -> utunX` and zero-leak RFC 1035 tunnel DNS.
-  - **Global TUN Mode (全局 TUN)**: Instant live switch to split-default routes (`0.0.0.0/1` + `128.0.0.0/1`) with automatic physical gateway bypass for the VPS endpoint and LAN subnets, plus automatic DNS save/restore.
-- **`Yamabiko.app`**: Native SwiftUI `NavigationSplitView` + `MenuBarExtra` + Swift Charts + one-click helper authorization & macOS System Proxy toggle.
+1. **Single-Node L3/Stream VPN Client (Not Clash / sing-box / Surge)**:
+   - Yamabiko is a focused single-node client for `tsubasa`. It does **not** support multi-protocol backends (VMess/VLESS/Trojan/Shadowsocks), policy groups, proxy chaining, or arbitrary user-scripted rule engines.
+2. **China IPv4 Split-Routing Baseline & Mobile Route Ceilings**:
+   - Embedded baseline generated from [`gaoyifan/china-operator-ip`](https://github.com/gaoyifan/china-operator-ip) (`china.txt`, **MIT License**, `2026-12-24` snapshot): **4,111** collapsed IPv4 CIDRs covering **285,107,711** IPv4 addresses.
+   - Because mobile OS VPN APIs enforce practical routing-table limits, Rule Mode bypass coverage differs by platform:
+     - **macOS TUN & Windows WinTun (`<= /32`)**: **4,111 / 4,111 CIDRs (100%)** bypassed at the OS routing table.
+     - **iOS (`<= /18`)**: **1,102 / 4,111 CIDRs (26.8%)**, covering **279,871,488 IPs (98.16%)** directly; the remaining 3,009 smaller `/19`–`/24` prefixes (1.84%) still traverse the TUN interface.
+     - **Android 13+ / API 33+ (`<= /19`)**: **1,355 / 4,111 CIDRs (33.0%)**, covering **281,944,064 IPs (98.89%)** via `excludeRoute`; the remaining 2,756 prefixes (1.11%) traverse TUN (mitigated for bypassed apps via `addDisallowedApplication`).
+     - **Android 8–12 / API 26–32 (`<= /17` complement)**: **932 / 4,111 CIDRs (22.7%)**, covering **277,086,208 IPs (97.19%)**; the remaining 3,179 prefixes (2.81%) traverse TUN.
+   - Runtime auto-updates fetch `china.txt` from `gaoyifan/china-operator-ip` (MIT) and enforce prefix bounds (rejecting prefixes `< /8`, default routes, and RFC 1918/loopback/link-local/CGNAT ranges).
+3. **Stateful User-Space TCP Bridge & DNS Caches**:
+   - Clients are **stateful**, not zero-memory forwarders: `LocalTCPBridge` terminates TUN TCP flows into native `TsubasaStream`s (capped at 512 concurrent flows on iOS/Android and 1,024 on macOS/Windows), alongside `PacketDNSInterceptor` (512-entry DNS cache), macOS `TunnelDNSResolver` (1,024-entry cache), and `smoltcp` on Windows when `-streams` is off. Memory usage scales with active concurrent flows.
+4. **Unified `AAAA` / `SVCB` / `HTTPS` Suppression on IPv4-Only Tunnels**:
+   - All four clients consistently synthesize empty `NOERROR` responses for **`AAAA` (28)**, **`SVCB` (64)**, and **`HTTPS` (65)** DNS queries by default (`suppressHTTPSSVCB = true`). This prevents IPv6 connection stalls (`ipv6hint`) and keeps HTTP traffic on end-to-end BBR `TsubasaStream` (TCP) instead of shifting to HTTP/3 (QUIC over UDP/FEC). Trade-off: ECH and `alpn=h3` discovery via HTTPS records are suppressed while enabled.
+5. **Rule Mode DNS Privacy, LAN/Intranet & TCP:53 Behavior**:
+   - **Fast-path lists**: **261 direct China domain suffixes** resolve via domestic DNS (`223.5.5.5` / `119.29.29.29`), while **61 curated proxy fast-path domain suffixes** bypass domestic DNS entirely and resolve exclusively through the encrypted tunnel (`1.1.1.1` / server-side stream `OPEN`).
+   - **Unlisted domains & Strict Privacy DNS**: By default in Rule Mode, unknown `A` domains not in either list race domestic UDP:53 against encrypted tunnel DNS for split-routing classification. If you require zero domestic DNS queries for unlisted overseas domains, enable **Strict Privacy DNS** (only the 261 direct suffixes query domestic DNS; all unknown domains go exclusively through the encrypted tunnel) or use **Global Mode**.
+   - **LAN / Corporate Intranet caveat**: TUN Rule Mode uses hardcoded public domestic resolvers (`223.5.5.5`/`119.29.29.29`) and rejects RFC 1918 replies in `isDirectPublicIPv4`, so private dotted intranet domains (e.g. `*.corp.internal`) will not resolve via your router's DHCP DNS in TUN Rule Mode (Proxy Mode falls back to OS resolution for `.local`, `.lan`, and single-label names).
+   - **TCP:53**: `PacketDNSInterceptor` intercepts UDP:53 only (never caching truncated `TC=1` replies); TCP:53 queries to `virtualDNSIP` are forwarded by `LocalTCPBridge` directly to remote tunnel DNS.
+6. **Outer TLS SNI vs. Self-Signed Certificates**:
+   - When `sni` is set (deployed with `--domain` or a CA-signed certificate), all clients enforce strict outer TLS certificate chain and hostname verification (`&insecure=1` never overrides `sni`).
+   - When `sni` is empty (the default self-signed certificate mode of `scripts/install-node.sh`), outer TLS skips CA verification and may fall back to plaintext outer TCP; tunnel confidentiality and authentication still rely on the inner X25519 + PSK handshake, but outer TLS is not protected against active MITM. Use `--domain` for strict outer TLS verification.
+7. **IPv4-Only Exit (`Refuser6`)**:
+   - Tunnels intentionally operate IPv4-only and immediately refuse IPv6 packets via `Refuser6` so dual-stack applications fall back to IPv4 without Happy Eyeballs timeouts.
+8. **Upstream Features Not Yet Ported to Clients**:
+   - Upstream `AFK-in-RL/tsubasa` features **`CapPQ` (ML-KEM-768 post-quantum hybrid)**, **`-look quic` browser ClientHello mimicry**, and **`Fake-TCP`** are not yet implemented in the native Swift/Kotlin/Rust clients.
+9. **`tsubasa://` URI Scope**:
+   - Share URIs exchange core connection parameters (`user`/PSK, `host:port`, `obfs`, `hop`, `sni`, `transport`, plus `tun` and `paths` on import). Advanced per-node tuning parameters (`tunMTU`, `portHopInterval`, `fec*`, `reorder`, `keepalive`, `dns`) are intentionally kept client-local rather than serialized into share links.
 
-### `android/` (Android 8.0+ / API 26–35)
-- **`android/tsubasa-core`** (100% Pure Kotlin/JVM library, zero NDK/CGO):
-  - Exact 1:1 port of `packages/TsubasaCore`: pure Kotlin RFC 9106 Argon2id + RFC 7748 X25519, hardware-accelerated `AES/GCM/NoPadding` & `AES/CTR/NoPadding`, GF(256) Random Linear FEC + HARQ NACK, `SizeWindowCalibrator`, mobile 5G-hardened multi-path UDP + port hopping, and strict-SNI TCP/TLS fallback.
-- **`android/app`** (Jetpack Compose Material 3):
-  - `YamabikoVpnService`: Standard Android `VpnService` (works on both non-rooted and rooted devices) with `protect()` + `addDisallowedApplication`, Android 13+ private LAN/VPS `excludeRoute`, Wi-Fi ↔ 5G `ConnectivityManager.NetworkCallback` seamless handoff, and Quick Settings Tile.
-  - Optional Root helper (`su`): automatically detects root and supports silent `appops set ACTIVATE_VPN allow` so rooted devices start the tunnel with zero system dialog friction.
-  - Native Material 3 Compose UI with the same 6 JR East Shinkansen themes, 60s FEC Scorecard, real-time Bezier Throughput Chart, Multi-Path Tracks, and cross-platform `tsubasa://` URI import/export & deep linking.
+---
 
-## Local Build & Verification
+## Build from Source
 
-### 1. Run Pure Swift Wire Verification & Live Swift ↔ Go Interop
+Clone the repository first:
+
 ```bash
-cd packages/TsubasaCore
-swift run -c release TsubasaVerify
+git clone https://github.com/theslugger/yamabiko.git
+cd yamabiko
 ```
 
-### 2. Build Pure Swift macOS App
+### 1. Linux Server (`third_party/tsubasa` — Go `1.27.3+`)
+
 ```bash
-./macos/build.sh            # Produces macos/dist/Yamabiko.app & macos/dist/Yamabiko-macOS-2.0.0.zip
-./macos/build.sh --install  # Also installs into /Applications/Yamabiko.app
+cd third_party/tsubasa
+go test -count=1 ./...
+
+# Cross-compile Linux amd64 server binary (use GOARCH=arm64 for ARM64 VPS)
+GOOS=linux GOARCH=amd64 CGO_ENABLED=0 GOTOOLCHAIN=local \
+  go build -trimpath -ldflags "-s -w" -o tsubasa-tun ./cmd/tsubasa-tun
 ```
 
-### 3. Test & Build Pure Kotlin Android APK
+For full VPS deployment (systemd, dual-stack UDP + TCP/TLS, `inet tsubasa_hop`, UFW/nftables, and Wire v2 upgrade steps), see [docs/server-setup.md](docs/server-setup.md) ([中文部署指南](docs/server-setup-guide.md)).
+
+### 2. macOS (`macos/` — macOS `14.0+`, Swift `5.10+`, Go `1.27.3+` for live interop tests)
+
+```bash
+# Run Swift wire verification & live Swift <-> Go interop suite
+(cd packages/TsubasaCore && swift run -c release TsubasaVerify)
+
+# Build Yamabiko.app, YamabikoDaemon, and macos/dist/Yamabiko-macOS-v3.1.0-<arch>.dmg
+./macos/build.sh
+
+# Optional: also copy Yamabiko.app into /Applications/
+./macos/build.sh --install
+```
+
+### 3. iOS (`ios/` — macOS + Xcode `16+` + XcodeGen)
+
+```bash
+brew install xcodegen
+
+# Run TsubasaCore verification & live Go interop suite
+(cd packages/TsubasaCore && swift run -c release TsubasaVerify)
+
+# Generate ios/Yamabiko.xcodeproj (create ios/Local.xcconfig to override Bundle ID / Team ID for signing)
+(cd ios && xcodegen generate --spec project.yml)
+open ios/Yamabiko.xcodeproj
+```
+
+For automated Ad-Hoc or TestFlight builds using your own Apple Developer account secrets, see [.github/workflows/build-ios.yml](.github/workflows/build-ios.yml).
+
+### 4. Android (`android/` — JDK `17` + Android SDK `API 35` + Go `1.27.3+` for live interop tests)
+
 ```bash
 cd android
-./gradlew :tsubasa-core:test          # Runs Go/Swift golden-vector unit tests on JVM
-./gradlew :app:assembleRelease        # Produces app/build/outputs/apk/release/app-release.apk
+./gradlew :tsubasa-core:test          # Runs Kotlin unit tests & live Kotlin <-> Go interop tests
+./gradlew :app:assembleDebug          # Builds local debug APK (no release keystore needed)
+
+# Signed release APK (CI sets ANDROID_REQUIRE_RELEASE_SIGNING=true to fail-closed if keystore is missing):
+ANDROID_KEYSTORE_PATH=/path/to/release.jks \
+ANDROID_KEYSTORE_PASSWORD=... \
+ANDROID_KEY_ALIAS=... \
+ANDROID_KEY_PASSWORD=... \
+./gradlew :app:assembleRelease
 ```
 
-### 4. Deploy Your Own Server Node
-See [docs/server-setup-guide.md](docs/server-setup-guide.md) for a step-by-step VPS setup guide and `tsubasa://` share URI format.
+### 5. Windows (`windows/` — Windows `10/11 x64`, Rust stable MSVC, Go `1.27.3+` for live interop tests)
+
+```powershell
+cd windows
+cargo test --locked -p tsubasa-core
+cargo test --locked -p yamabiko-daemon
+cargo build --release --workspace
+```
+
+Place the official WHQL-signed `wintun.dll` (0.14.1 `amd64`) and `WINTUN-LICENSE.txt` (renamed from `wintun/LICENSE.txt` in `wintun-0.14.1.zip` from [wintun.net](https://www.wintun.net/)), along with root `LICENSE`, `NOTICE`, and `THIRD_PARTY_NOTICES.md`, next to `Yamabiko.exe` and `yamabiko-daemon.exe` for portable use, or compile `windows/installer/yamabiko.iss` with Inno Setup 6 (see [.github/workflows/build-windows.yml](.github/workflows/build-windows.yml) for the exact SHA-256-verified packaging steps).
+
+---
+
+## Security & Contributing
+
+- **Security disclosures**: Please review [SECURITY.md](SECURITY.md) before reporting vulnerabilities.
+- **Contributing**: See [CONTRIBUTING.md](CONTRIBUTING.md) and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md). Core transport protocol changes belong upstream at [AFK-in-RL/tsubasa](https://github.com/AFK-in-RL/tsubasa).
+- **Release history**: See [CHANGELOG.md](CHANGELOG.md).

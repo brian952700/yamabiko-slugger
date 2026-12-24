@@ -1,0 +1,219 @@
+# Yamabiko (`v3.1.0`)
+
+> **语言 / Languages**: [English](README.md) | 简体中文
+
+面向 **[`tsubasa`](https://github.com/AFK-in-RL/tsubasa) Wire Protocol v2（`310.34-yamabiko`）** 的非官方独立多平台原生客户端（**iOS**、**macOS**、**Android**、**Windows**）与服务端部署工具集 —— 分别采用 **Swift + C NEON SIMD（Apple）**、**Kotlin/JVM（Android）** 与 **Rust + GPUI（Windows）** 构建，客户端零 Go 运行时、零 Electron / WebView、零内置节点。
+
+---
+
+## 上游致谢与免责声明
+
+本仓库（`theslugger/yamabiko`）是实现 [`AFK-in-RL/tsubasa`](https://github.com/AFK-in-RL/tsubasa) 传输协议的**独立、非官方多平台原生客户端**，灵感来自 [`AFK-in-RL/yamabiko`](https://github.com/AFK-in-RL/yamabiko)。本项目**与 `AFK-in-RL` 无任何隶属、维护或背书关系**。
+
+- **核心协议与参考 Go 服务端**：核心协议设计、线协议格式、拥塞控制、FEC/HARQ 算法及 `third_party/tsubasa/` 下的参考 Go 服务端，版权均归 [AFK-in-RL](https://github.com/AFK-in-RL)（Copyright 2026）所有。
+- **原生客户端协议引擎**：`packages/TsubasaCore/`（Swift + C SIMD）、`android/tsubasa-core/`（Kotlin）与 `windows/crates/tsubasa-core/`（Rust）均为 `AFK-in-RL/tsubasa` 的衍生移植实现。
+- **复用图标与标志素材**：`macos/Assets/{logo.png,logo-night.png,mark.png}` 及 `ios/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon.png` 复用了 [`AFK-in-RL/yamabiko`](https://github.com/AFK-in-RL/yamabiko) 的图标素材（Copyright 2026 AFK-in-RL，基于 PolyForm Noncommercial License 1.0.0），其收录仅基于上游许可条款，不代表获得 `AFK-in-RL` 的背书或赞助。
+
+---
+
+## 许可证（非商业源码可用）
+
+本仓库采用 **[PolyForm Noncommercial License 1.0.0](LICENSE)**（`PolyForm-Noncommercial-1.0.0`）发布 —— 这是**源码可用（source-available）非商业许可**，**并非** OSI 认证的开源（Open Source）许可证。
+
+- **允许范围**：任何非商业用途的使用、修改与再分发（包括个人学习、研究、业余项目以及许可证界定的教育机构、慈善机构、公共研究机构与政府机构）。
+- **商业用途需另行授权**：任何商业用途（包括企业内部商用或收费 VPN/代理服务）均须向原版权方 [AFK-in-RL/tsubasa](https://github.com/AFK-in-RL/tsubasa) 单独申请商业授权。
+- **强制保留声明**：所有源码与二进制再分发均必须保留 [LICENSE](LICENSE)（或其 URL）以及 [NOTICE](NOTICE) 中的逐字声明：
+  > `Required Notice: Copyright 2026 AFK-in-RL (https://github.com/AFK-in-RL)`
+
+第三方库、驱动（含 WireGuard LLC 基于 Wintun Prebuilt Binaries License 发布的官方预编译 `wintun.dll`）与路由数据集（含 MIT 许可的 `gaoyifan/china-operator-ip`）仍受其各自许可证约束，详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+
+---
+
+## 协议版本与平台支持矩阵
+
+> [!IMPORTANT]
+> **`v3.1.0+` 强制要求 Wire Protocol v2**：所有客户端均严格校验 **Wire Protocol v2（`min=2, max=2`）**，拒绝连接旧版 Wire v1 服务端（`v1.0.0-rc.*` / `1.2.x`）。请参考 [docs/server-setup-guide.md](docs/server-setup-guide.md)（[English Guide](docs/server-setup.md)）部署或升级至 **`310.34-yamabiko`**。
+
+| 平台 | 最低系统 / 架构 | 技术栈与关键依赖 | 隧道 / 路由模式 | 界面语言 |
+|---|---|---|---|---|
+| **iOS** | iOS `17.0+`（`arm64`） | SwiftUI + Swift Charts + `NEPacketTunnelProvider` + `packages/TsubasaCore`（Swift + C ARM64 NEON/EOR3 `CTsubasaGF` GF(256) 向量加速 + `CryptoKit`/`CommonCrypto`/`Network.framework`） | 系统 VPN（规则分流 / 全局模式） | 简体中文（`zh_CN`）* |
+| **macOS** | macOS `14.0+`（`arm64` / `x86_64`） | SwiftUI + `MenuBarExtra` + `YamabikoDaemon`（`utun` + 启动随机 Bearer Token 鉴权的本地 IPC）+ `packages/TsubasaCore` | **代理模式**（本地 SOCKS5/HTTP；协商 `-streams` 后直连原生 `TsubasaStream`，否则回落 `utun`）与 **TUN 模式**（`utun`，规则/全局） | 简体中文（`zh_CN`）* |
+| **Android** | Android `8.0+`（`API 26–35`，架构无关 JVM/Kotlin） | Kotlin + Jetpack Compose Material 3 + `VpnService` + 快捷开关磁贴 + `android/tsubasa-core`（Kotlin/JVM，零 NDK/CGO）+ `tsubasa://` 深度链接导入确认弹窗 + 可选 Root 辅助 | 系统 VPN（规则分流 / 全局模式 + 分应用绕过） | 简体中文（`zh_CN`）* |
+| **Windows** | Windows `10 / 11 / Server`（`x64`） | Rust + `gpui`（Apache-2.0 GPU 加速原生界面）+ `yamabiko-daemon`（启动随机 Bearer Token 鉴权的本地 IPC）+ `tsubasa-core`（`rustls` + `ring` C/汇编密码学）+ `smoltcp` 回落 + `YamabikoService`（安装至 `%ProgramFiles%\Yamabiko\Service\`）+ 官方 WHQL 签名 `wintun.dll` 0.14.1（SHA-256 校验） | **代理模式**（免管理员权限；协商 `-streams` 后直连 `TsubasaStream`，否则回落 `smoltcp`）与 **TUN 模式**（`wintun.dll` + 系统服务，规则/全局） | 简体中文（`zh_CN`）* |
+| **Linux 服务端** | Debian 12/13、Ubuntu 22.04/24.04、Rocky/Alma 9（`amd64` / `arm64`） | Go `1.27.3+`，内置 `third_party/tsubasa/`（`310.34-yamabiko` / Wire Protocol v2），`nftables`（`inet tsubasa_hop`）、`systemd`、`-control` Unix Socket | UDP + TCP/TLS 双栈 + 有界 HTTP 伪装 + UDP 端口跳跃 | 命令行（中英双语文档） |
+
+\* *当前四端客户端界面均为简体中文；欢迎提交多语言本地化 PR（见 [CONTRIBUTING.md](CONTRIBUTING.md)）。*
+
+### 核心协议特性（`tsubasa` Wire v2 / `310.34-yamabiko`）
+- **1-RTT 认证握手**：X25519 + Argon2id 派生 PSK（64 MiB / 4 并发道，在 UI 进程异步派生，确保移动端 VPN 扩展不触发内存上限）、HKDF-SHA256、AES-256-GCM 与 8,128 槽位抗重放窗口。
+- **端到端 BBR + Stripe-FEC 可靠流（`-streams` / `CapStream`）**：TCP 流量经端到端 BBR 可靠流与尾部纠错传输，避免 TCP-over-TCP 拥塞崩溃；UDP/DNS 数据报走多路径 GF(256) 随机线性 FEC + HARQ NACK 补包。
+- **多路径 UDP、端口跳跃与流混淆**：默认 4 路并发 UDP 路径 + 先建后断后台端口跳跃（`inet tsubasa_hop`）+ AES-256-CTR 外层混淆前缀（`quic`、`dtls`、`tls`、`none`）。
+- **TCP/TLS 自动回落**：在封锁或严重劣化 UDP 的网络下自动切换至 TCP/TLS，UDP 恢复后自动切回。
+- **新干线风格主题与实时诊断**：内置新干线灵感配色方案、实时吞吐曲线、多路径健康轨道与 60 秒 FEC 评分卡。
+
+---
+
+## 仓库目录结构
+
+```text
+yamabiko/
+├── packages/
+│   ├── TsubasaCore/          # Swift + C ARM64 NEON (CTsubasaGF) Wire v2 引擎（iOS + macOS）
+│   └── YamabikoShared/       # 共享 NodeConfig、tsubasa:// URI 解析/导出、新干线灵感配色与评分卡
+├── ios/                      # SwiftUI iOS App + NEPacketTunnelProvider（XcodeGen project.yml）
+├── macos/                    # SwiftUI macOS App + MenuBarExtra + YamabikoDaemon + build.sh
+├── android/
+│   ├── tsubasa-core/         # Kotlin/JVM Wire v2 引擎与 Go 实测互通测试
+│   └── app/                  # Jetpack Compose Material 3 Android App + VpnService + 快捷磁贴
+├── windows/
+│   ├── crates/tsubasa-core/  # Rust Wire v2 引擎（ring/rustls）与 Go 实测互通测试
+│   ├── crates/yamabiko-daemon/ # Windows 代理 / WinTun TUN 守护进程与系统服务
+│   ├── crates/yamabiko-app/  # Rust + GPUI 原生桌面端界面
+│   └── installer/yamabiko.iss  # Inno Setup 6 x64 安装包脚本
+├── third_party/tsubasa/      # 附带的 AFK-in-RL/tsubasa（310.34-yamabiko）与 Go interopserver
+├── scripts/
+│   ├── install-node.sh       # 加固版一键 Linux VPS 部署脚本（v310.34 / Wire v2）
+│   └── update-rules.py       # 中国 IPv4 分流基线生成脚本（gaoyifan/china-operator-ip, MIT）
+├── docs/
+│   ├── server-setup-guide.md # 自建 Linux VPS 服务端部署指南（简体中文）
+│   └── server-setup.md       # 自建 Linux VPS 服务端部署指南（English）
+├── .github/
+│   ├── workflows/
+│   │   ├── ci.yml            # 仅运行于 GitHub 托管 Runner 的公开 PR/主干 CI
+│   │   ├── build-ios.yml     # iOS IPA 构建与可选 TestFlight 工作流
+│   │   ├── build-macos.yml   # macOS DMG 构建工作流
+│   │   ├── build-android.yml # Android APK 构建工作流
+│   │   ├── build-windows.yml # Windows x64 便携包 + Inno Setup 安装包工作流
+│   │   ├── release.yml       # 多平台 GitHub Release 发布工作流
+│   │   └── update-rules.yml  # 每周同步 MIT GeoIP 基线并自动提 PR 的工作流
+│   ├── ISSUE_TEMPLATE/
+│   └── PULL_REQUEST_TEMPLATE.md
+├── LICENSE                   # PolyForm Noncommercial License 1.0.0
+├── NOTICE                    # 上游强制声明与归属说明
+├── THIRD_PARTY_NOTICES.md    # 第三方库、Wintun PBL 与数据集许可声明
+├── CHANGELOG.md
+├── CONTRIBUTING.md
+├── CODE_OF_CONDUCT.md
+└── SECURITY.md
+```
+
+---
+
+## 定位边界、工程权衡与已知限制
+
+以下内容如实说明本项目的架构边界与权衡：
+
+1. **单节点 L3/Stream VPN 客户端（非 Clash / sing-box / Surge）**：
+   - Yamabiko 定位为轻量级 `tsubasa` 专用单节点原生客户端，**不支持**多协议后端（VMess/VLESS/Trojan/Shadowsocks）、策略组、链式代理或用户自定义规则脚本引擎。
+2. **中国 IPv4 分流基线与移动端路由表上限**：
+   - 内置分流基线取自 [`gaoyifan/china-operator-ip`](https://github.com/gaoyifan/china-operator-ip)（`china.txt`，**MIT 许可**，`2026-12-24` 快照），共 **4,111** 条聚合 IPv4 CIDR，覆盖 **285,107,711** 个 IPv4 地址。
+   - 受移动端系统 VPN 路由表容量限制，各端规则模式的内核直连绕过比例不同：
+     - **macOS TUN 与 Windows WinTun（`<= /32`）**：**4,111 / 4,111 条 CIDR（100%）** 全部在系统路由表层直连绕过。
+     - **iOS（`<= /18`）**：**1,102 / 4,111 条 CIDR（26.8%）**，覆盖 **279,871,488 个 IP（98.16%）** 直连绕过；其余 3,009 条 `/19`–`/24` 细碎网段（1.84%）仍会进入 TUN。
+     - **Android 13+ / API 33+（`<= /19`）**：**1,355 / 4,111 条 CIDR（33.0%）**，覆盖 **281,944,064 个 IP（98.89%）** 通过 `excludeRoute` 绕过；其余 2,756 条网段（1.11%）进入 TUN（配合分应用 `addDisallowedApplication` 进一步缓解）。
+     - **Android 8–12 / API 26–32（`<= /17` 补集）**：**932 / 4,111 条 CIDR（22.7%）**，覆盖 **277,086,208 个 IP（97.19%）**；其余 3,179 条网段（2.81%）进入 TUN。
+   - 运行期自动更新同样拉取 `gaoyifan/china-operator-ip`（MIT）的 `china.txt`，并强制校验前缀长度（拒绝 `< /8`、默认路由及 RFC 1918/回环/链路本地/CGNAT 网段）。
+3. **有状态用户态 TCP 桥接与 DNS 缓存**：
+   - 客户端并非无状态包转发器：各端维护有状态的 `LocalTCPBridge`（iOS/Android 上限 512 并发流，macOS/Windows 上限 1,024 并发流）、`PacketDNSInterceptor`（512 条 DNS 缓存）、macOS `TunnelDNSResolver`（1,024 条缓存）以及 Windows 非流回落下的 `smoltcp`。运行内存会随活跃 TCP 并发流数动态变化。
+4. **IPv4 单栈隧道统一抑制 `AAAA` / `SVCB` / `HTTPS` 记录**：
+   - 四端默认统一对 **`AAAA`（28）**、**`SVCB`（64）** 与 **`HTTPS`（65）** DNS 查询返回合成空 `NOERROR`（`suppressHTTPSSVCB = true`），避免 IPv6 连接卡顿（`ipv6hint`）并让 HTTP 流量优先走端到端 BBR `TsubasaStream`（TCP）而非切到 UDP 上的 HTTP/3（QUIC）。权衡：开启期间会抑制 ECH 与基于 HTTPS 记录的 `alpn=h3` 发现。
+5. **规则模式 DNS 隐私、局域网/内网域名与 TCP:53 说明**：
+   - **快速通道列表**：**261 个中国直连域名后缀**直发国内 DNS（`223.5.5.5` / `119.29.29.29`）；**61 个精选海外代理快通后缀**完全跳过国内 DNS 探测，直走加密隧道 DNS（`1.1.1.1` / 服务端流 `OPEN`）。
+   - **未命中域名与严格隐私 DNS**：规则模式默认下，未命中上述两张后缀表的未知 `A` 域名会并行竞速国内明文 UDP:53 与隧道 DNS 以实现自动分流。如希望未知海外域名**零国内 DNS 暴露**，请开启**严格隐私 DNS（Strict Privacy DNS）**（仅 261 个直连后缀查国内 DNS，其余未知域名全部走加密隧道）或切换至**全局模式**。
+   - **企业内网 / 局域网域名限制**：TUN 规则模式使用固定公共国内 DNS（`223.5.5.5`/`119.29.29.29`），且 `isDirectPublicIPv4` 会过滤 RFC 1918 私网地址，因此多级企业内网域名（如 `*.corp.internal`）在 TUN 规则模式下不会由本地路由器 DHCP DNS 解析（桌面代理模式对 `.local`、`.lan` 与单标签主机名仍回退系统解析）。
+   - **TCP:53**：`PacketDNSInterceptor` 仅拦截 UDP:53（且不缓存截断标志 `TC=1` 的应答）；发往 `virtualDNSIP` 的 TCP:53 查询会经由 `LocalTCPBridge` 直接转发至隧道远端 DNS。
+6. **外层 TLS SNI 与自签证书行为**：
+   - 配置了 `sni`（使用 `--domain` 或 CA 签名证书部署）时，所有客户端均严格校验外层 TLS 证书链与主机名（且 `&insecure=1` 不会覆盖 `sni`）。
+   - `sni` 为空（`scripts/install-node.sh` 默认自签证书模式）时，外层 TCP/TLS 会跳过 CA 证书校验，并在外层 TLS 失败时可能回退至外层明文 TCP；隧道载荷仍由内层 X25519 + PSK 握手保证机密性与身份认证，但外层无法防御主动 TLS 中间人。生产环境建议使用 `--domain` 部署真实证书。
+7. **仅 IPv4 出口（`Refuser6`）**：
+   - 隧道刻意采用 IPv4 单栈出口，通过 `Refuser6` 主动拒绝 IPv6 包以让双栈应用瞬间回退到 IPv4，避免 Happy Eyeballs 卡顿。
+8. **尚未移植至客户端的上游特性**：
+   - 上游 `AFK-in-RL/tsubasa` 中的 **`CapPQ`（ML-KEM-768 后量子混合握手）**、**`-look quic` 浏览器 ClientHello 拟态**与 **`Fake-TCP`** 尚未在原生 Swift/Kotlin/Rust 客户端中实现。
+9. **`tsubasa://` 链接字段范围**：
+   - 分享链接用于交换核心连接字段（密钥、主机端口、`obfs`、`hop`、`sni`、`transport`，导入时额外识别 `tun` 与 `paths`），不包含 `tunMTU`、`portHopInterval`、`fec*`、`reorder`、`keepalive`、`dns` 等高级本地调优项。
+
+---
+
+## 从源码构建
+
+首先克隆本仓库：
+
+```bash
+git clone https://github.com/theslugger/yamabiko.git
+cd yamabiko
+```
+
+### 1. Linux 服务端（`third_party/tsubasa` — 需要 Go `1.27.3+`）
+
+```bash
+cd third_party/tsubasa
+go test -count=1 ./...
+
+# 交叉编译 Linux amd64 服务端（ARM64 服务器改为 GOARCH=arm64）
+GOOS=linux GOARCH=amd64 CGO_ENABLED=0 GOTOOLCHAIN=local \
+  go build -trimpath -ldflags "-s -w" -o tsubasa-tun ./cmd/tsubasa-tun
+```
+
+完整 VPS 部署流程（systemd、UDP+TCP/TLS 双栈、`inet tsubasa_hop`、UFW/nftables 与 Wire v2 升级门禁）详见 [docs/server-setup-guide.md](docs/server-setup-guide.md)（[English Guide](docs/server-setup.md)）。
+
+### 2. macOS（`macos/` — macOS `14.0+`、Swift `5.10+`，互通测试需 Go `1.27.3+`）
+
+```bash
+# 运行 Swift 线协议校验与 Swift <-> Go 实测互通套件
+(cd packages/TsubasaCore && swift run -c release TsubasaVerify)
+
+# 构建 Yamabiko.app、YamabikoDaemon 与 macos/dist/Yamabiko-macOS-v3.1.0-<arch>.dmg
+./macos/build.sh
+
+# 可选：同时安装至 /Applications/Yamabiko.app
+./macos/build.sh --install
+```
+
+### 3. iOS（`ios/` — macOS + Xcode `16+` + XcodeGen）
+
+```bash
+brew install xcodegen
+
+# 运行 TsubasaCore 校验与 Go 实测互通套件
+(cd packages/TsubasaCore && swift run -c release TsubasaVerify)
+
+# 生成 ios/Yamabiko.xcodeproj（可新建 ios/Local.xcconfig 覆盖个人 Bundle ID 与 Team ID）
+(cd ios && xcodegen generate --spec project.yml)
+open ios/Yamabiko.xcodeproj
+```
+
+如需通过 GitHub Actions 使用自己的 Apple 开发者凭据自动打包 Ad-Hoc 或上传 TestFlight，请参考 [.github/workflows/build-ios.yml](.github/workflows/build-ios.yml)。
+
+### 4. Android（`android/` — JDK `17` + Android SDK `API 35` + Go `1.27.3+`）
+
+```bash
+cd android
+./gradlew :tsubasa-core:test          # 运行 Kotlin 单元测试与 Kotlin <-> Go 实测互通测试
+./gradlew :app:assembleDebug          # 本地构建 Debug APK（无需正式签名密钥）
+
+# 正式 Release 签名构建（CI 会设置 ANDROID_REQUIRE_RELEASE_SIGNING=true 防止静默回退 Debug 签名）：
+ANDROID_KEYSTORE_PATH=/path/to/release.jks \
+ANDROID_KEYSTORE_PASSWORD=... \
+ANDROID_KEY_ALIAS=... \
+ANDROID_KEY_PASSWORD=... \
+./gradlew :app:assembleRelease
+```
+
+### 5. Windows（`windows/` — Windows `10/11 x64`、Rust stable MSVC、Go `1.27.3+`）
+
+```powershell
+cd windows
+cargo test --locked -p tsubasa-core
+cargo test --locked -p yamabiko-daemon
+cargo build --release --workspace
+```
+
+便携运行时，请从 [wintun.net](https://www.wintun.net/) 获取官方 WHQL 签名 `wintun.dll`（0.14.1 `amd64`）与 `WINTUN-LICENSE.txt`（由 `wintun-0.14.1.zip` 中的 `wintun/LICENSE.txt` 重命名），并与仓库根目录的 `LICENSE`、`NOTICE`、`THIRD_PARTY_NOTICES.md` 一同放置于 `Yamabiko.exe` / `yamabiko-daemon.exe` 同目录；安装包构建请使用 Inno Setup 6 编译 `windows/installer/yamabiko.iss`（完整 SHA-256 校验打包步骤见 [.github/workflows/build-windows.yml](.github/workflows/build-windows.yml)）。
+
+---
+
+## 安全报告与参与贡献
+
+- **安全漏洞披露**：请勿公开提交安全漏洞 Issue，详见 [SECURITY.md](SECURITY.md)。
+- **参与贡献**：请阅读 [CONTRIBUTING.md](CONTRIBUTING.md) 与 [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)。核心传输协议相关改动请提交至上游 [AFK-in-RL/tsubasa](https://github.com/AFK-in-RL/tsubasa)。
+- **版本变更记录**：见 [CHANGELOG.md](CHANGELOG.md)。

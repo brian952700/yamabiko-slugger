@@ -1,12 +1,16 @@
-name: Build Windows (Pure Rust + GPUI)
+name: Build Windows x64
 
 on:
   push:
     branches: [main]
     paths:
       - "windows/**"
+      - "third_party/tsubasa/**"
       - ".github/workflows/build-windows.yml"
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 concurrency:
   group: build-windows-${{ github.ref }}
@@ -14,7 +18,7 @@ concurrency:
 
 jobs:
   build-windows:
-    runs-on: ${{ vars.WINDOWS_RUNNER || 'yamabiko-windows-x64' }}
+    runs-on: ${{ vars.WINDOWS_RUNNER || 'windows-latest' }}
     timeout-minutes: 45
     steps:
       - name: Checkout repository
@@ -29,19 +33,22 @@ jobs:
         with:
           workspaces: windows
 
-      - name: Set up Go (for live Rust <-> Go tsubasa-stealth interop test)
+      - name: Set up Go (for live Rust <-> Go interop test)
         uses: actions/setup-go@v5
         with:
           go-version-file: third_party/tsubasa/go.mod
           cache: ${{ runner.environment != 'self-hosted' }}
+          cache-dependency-path: third_party/tsubasa/go.sum
 
-      - name: Run Pure Rust TsubasaCore unit & live Go interop tests
+      - name: Run Rust TsubasaCore & daemon tests (including live Go interop)
         working-directory: windows
         shell: pwsh
         env:
           CARGO_TARGET_DIR: ${{ runner.environment == 'self-hosted' && format('{0}\yamabiko-cargo-target', runner.tool_cache) || '' }}
         run: |
-          cargo test --release -p tsubasa-core -- --nocapture
+          $ErrorActionPreference = "Stop"
+          cargo test --locked --release -p tsubasa-core -- --nocapture
+          cargo test --locked --release -p yamabiko-daemon
 
       - name: Build Yamabiko.exe and yamabiko-daemon.exe (x86_64 MSVC)
         working-directory: windows
@@ -50,11 +57,11 @@ jobs:
           CARGO_TARGET_DIR: ${{ runner.environment == 'self-hosted' && format('{0}\yamabiko-cargo-target', runner.tool_cache) || '' }}
         run: |
           $ErrorActionPreference = "Stop"
-          cargo build --release --workspace
+          cargo build --locked --release --workspace
           $targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { "target" }
           Get-Item "$targetDir\release\Yamabiko.exe", "$targetDir\release\yamabiko-daemon.exe" | Format-Table Name, Length
 
-      - name: Download official WHQL-signed WinTun driver (0.14.1 amd64)
+      - name: Download official WHQL-signed WinTun driver (0.14.1 amd64) & stage legal notices
         shell: pwsh
         env:
           CARGO_TARGET_DIR: ${{ runner.environment == 'self-hosted' && format('{0}\yamabiko-cargo-target', runner.tool_cache) || '' }}
@@ -73,32 +80,49 @@ jobs:
             }
             Move-Item -Force -Path $tmpZip -Destination $zipPath
           }
+
           $wintunDir = Join-Path $env:RUNNER_TEMP "wintun"
           if (Test-Path $wintunDir) { Remove-Item -Recurse -Force $wintunDir }
           Expand-Archive -Path $zipPath -DestinationPath $wintunDir -Force
+
           if (Test-Path "windows\dist") { Remove-Item -Recurse -Force "windows\dist" }
           New-Item -ItemType Directory -Force -Path "windows\dist\portable" | Out-Null
+
           $targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { "windows\target" }
           Copy-Item "$targetDir\release\Yamabiko.exe" "windows\dist\portable\"
           Copy-Item "$targetDir\release\yamabiko-daemon.exe" "windows\dist\portable\"
           Copy-Item "$wintunDir\wintun\bin\amd64\wintun.dll" "windows\dist\portable\"
+          Copy-Item "$wintunDir\wintun\LICENSE.txt" "windows\dist\portable\WINTUN-LICENSE.txt"
+          Copy-Item "LICENSE" "windows\dist\portable\LICENSE"
+          Copy-Item "NOTICE" "windows\dist\portable\NOTICE"
+          Copy-Item "THIRD_PARTY_NOTICES.md" "windows\dist\portable\THIRD_PARTY_NOTICES.md"
+
           Get-ChildItem "windows\dist\portable" | Format-Table Name, Length
 
       - name: Package Portable ZIP and Inno Setup Installer
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          Compress-Archive -Path "windows\dist\portable\*" -DestinationPath "windows\dist\Yamabiko-Windows-x64-Portable.zip" -Force
+          $cargoToml = Get-Content -Raw -Path "windows\Cargo.toml"
+          $m = [regex]::Match($cargoToml, '(?ms)\[workspace\.package\].*?^\s*version\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+(?:-[a-zA-Z0-9.-]+)?)"')
+          if (-not $m.Success) {
+            throw "Failed to parse [workspace.package].version from windows/Cargo.toml"
+          }
+          $appVersion = $m.Groups[1].Value
+          Write-Host "Resolved Windows version from windows/Cargo.toml: $appVersion"
+
+          Compress-Archive -Path "windows\dist\portable\*" -DestinationPath "windows\dist\Yamabiko-Windows-v$appVersion-x64-Portable.zip" -Force
+
           $isccCmd = Get-Command iscc -ErrorAction SilentlyContinue
           $isccPath = if ($isccCmd) { $isccCmd.Source } else { (Get-Item "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" -ErrorAction Stop).FullName }
-          & $isccPath /DMyAppVersion=3.1.0 /DOutputName=Yamabiko-Windows-x64-Setup "windows\installer\yamabiko.iss"
+          & $isccPath "/DMyAppVersion=$appVersion" "/DOutputName=Yamabiko-Windows-v$appVersion-x64-Setup" "windows\installer\yamabiko.iss"
           Get-ChildItem "windows\dist\Yamabiko-Windows-*" | Format-Table Name, Length
 
       - name: Upload Windows x64 artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: yamabiko-windows-x64
+          name: Yamabiko-Windows-x64
           path: |
-            windows/dist/Yamabiko-Windows-x64-Portable.zip
-            windows/dist/Yamabiko-Windows-x64-Setup.exe
+            windows/dist/Yamabiko-Windows-*-x64-Portable.zip
+            windows/dist/Yamabiko-Windows-*-x64-Setup.exe
           retention-days: 14

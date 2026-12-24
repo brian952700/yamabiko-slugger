@@ -1,0 +1,154 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  go-server-test:
+    name: Go Server Tests (third_party/tsubasa)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: third_party/tsubasa/go.mod
+          cache: true
+          cache-dependency-path: third_party/tsubasa/go.sum
+
+      - name: Run Go server & interop tests
+        working-directory: third_party/tsubasa
+        run: go test -count=1 ./...
+
+  apple-test:
+    name: Apple Swift Tests & macOS Build
+    runs-on: macos-15
+    timeout-minutes: 35
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go (for live Swift <-> Go interop tests)
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: third_party/tsubasa/go.mod
+          cache: true
+          cache-dependency-path: third_party/tsubasa/go.sum
+
+      - name: Run TsubasaCore Swift verification & live Go interop
+        working-directory: packages/TsubasaCore
+        run: swift run -c release TsubasaVerify
+
+      - name: Build macOS targets (Yamabiko & YamabikoDaemon)
+        working-directory: macos
+        run: swift build
+
+  android-test:
+    name: Android Kotlin Tests & Compile Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Go (for live Kotlin <-> Go interop tests)
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: third_party/tsubasa/go.mod
+          cache: true
+          cache-dependency-path: third_party/tsubasa/go.sum
+
+      - name: Set up Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-home-cache-cleanup: true
+
+      - name: Run Kotlin unit tests & compile Debug app
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew :tsubasa-core:test :app:compileDebugKotlin --no-daemon --console=plain
+
+  windows-rust-test:
+    name: Windows Rust Tests & Workspace Check
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: windows
+
+      - name: Set up Go (for live Rust <-> Go interop tests)
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: third_party/tsubasa/go.mod
+          cache: true
+          cache-dependency-path: third_party/tsubasa/go.sum
+
+      - name: Run Rust core & daemon tests and workspace check
+        working-directory: windows
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo test --locked -p tsubasa-core
+          cargo test --locked -p yamabiko-daemon
+          cargo check --locked --workspace
+
+  hygiene-and-license:
+    name: Script Hygiene & License Compliance
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate shell and Python scripts
+        run: |
+          set -euo pipefail
+          bash -n scripts/install-node.sh
+          python3 -m py_compile scripts/update-rules.py
+
+      - name: Verify PolyForm Noncommercial 1.0.0 license, notices, and dataset compliance
+        run: |
+          set -euo pipefail
+          test -s LICENSE
+          grep -Fq "PolyForm Noncommercial License 1.0.0" LICENSE
+
+          test -s NOTICE
+          grep -Fq "Required Notice: Copyright 2026 AFK-in-RL (https://github.com/AFK-in-RL)" NOTICE
+
+          test -s THIRD_PARTY_NOTICES.md
+
+          # Block incompatible CC-BY-SA-4.0 / GPL-3.0 geoip dataset references in code & scripts
+          FORBIDDEN_GEOIP="Loyal""soldier/geoip"
+          if git grep -n -I -- "$FORBIDDEN_GEOIP" -- packages android windows ios macos scripts .github; then
+            echo "ERROR: Forbidden legacy geoip dataset reference found; use gaoyifan/china-operator-ip (MIT) instead." >&2
+            exit 1
+          fi
+          echo "License, notice, and dataset hygiene checks passed."
