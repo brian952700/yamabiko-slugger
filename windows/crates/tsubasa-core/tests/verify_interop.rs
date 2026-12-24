@@ -1506,11 +1506,37 @@ async fn live_end_to_end_rust_vs_real_go_interopserver() {
     }
 
     // G. Live Full-Stack 8-Second Strict 0 Hz Idle Redline (`tx = 0, rx = 0` over 8.0s!)
-    // Uses `paths = 1` against pure upstream Go `v1.0.0-rc.3` (whose multipath `probeIdle` is 5s)
+    // Uses `paths = 1` against pure upstream Go `310.34-yamabiko` (whose multipath `probeIdle` is 5s)
     // to verify StreamConn + keepalive + FEC-adapt emit zero idle packets for 8 full seconds.
+    // Note: Bind a deterministic `read_to_end -> write_all -> drained_rx -> shutdown` echo listener
+    // (same pattern as E-2 / E-3) rather than `ports.tcp_echo_addr` (`io.Copy(conn, conn)`), because
+    // Darwin XNU's `lo0`-routed non-loopback host IP exhibits a kernel TCP half-close race where a
+    // concurrent 2-chunk echo + immediate `CloseWrite()` can deliver premature EOF after chunk 1.
     if !ports.tcp_echo_addr.is_empty() {
         let target: SocketAddr = format!("127.0.0.1:{}", ports.udp_port).parse().unwrap();
         let (tap_port, tx_pkts, rx_pkts, tap_stop) = spawn_udp_counter_tap(target).await;
+
+        let echo_ip = ports.tcp_echo_addr.split(':').next().unwrap();
+        let idle_echo_ln = tokio::net::TcpListener::bind(format!("{echo_ip}:0"))
+            .await
+            .expect("bind idle-check echo listener");
+        let idle_echo_addr = idle_echo_ln.local_addr().unwrap().to_string();
+        let data = vec![0x42u8; 2048];
+        let expected_idle = data.clone();
+        let (drained_tx, drained_rx) = tokio::sync::oneshot::channel::<()>();
+        let idle_echo_srv = tokio::spawn(async move {
+            let (mut sock, _) = idle_echo_ln.accept().await.expect("accept idle-check echo");
+            let mut uploaded = Vec::with_capacity(expected_idle.len());
+            tokio::io::AsyncReadExt::read_to_end(&mut sock, &mut uploaded)
+                .await
+                .expect("read uploaded idle-check bytes");
+            assert_eq!(uploaded, expected_idle);
+            tokio::io::AsyncWriteExt::write_all(&mut sock, &uploaded)
+                .await
+                .expect("write echoed idle-check bytes");
+            let _ = drained_rx.await;
+            let _ = tokio::io::AsyncWriteExt::shutdown(&mut sock).await;
+        });
 
         let engine = TsubasaEngine::new(handle.clone());
         engine
@@ -1522,19 +1548,22 @@ async fn live_end_to_end_rust_vs_real_go_interopserver() {
             .expect("ZeroHz tap start");
 
         let s = engine
-            .open_stream(&ports.tcp_echo_addr)
+            .open_stream(&idle_echo_addr)
             .expect("open idle-check stream");
-        let data = vec![0x42u8; 2048];
         s.write(&data).await.unwrap();
         s.close_write();
         let mut echoed = Vec::with_capacity(data.len());
-        loop {
+        while echoed.len() < data.len() {
             let chunk = s.read(32768, Some(Duration::from_secs(5))).await.unwrap();
             if chunk.is_empty() {
                 break;
             }
             echoed.extend_from_slice(&chunk);
         }
+        let _ = drained_tx.send(());
+        let eof_chunk = s.read(4096, Some(Duration::from_secs(5))).await.unwrap();
+        assert!(eof_chunk.is_empty());
+        idle_echo_srv.await.unwrap();
         assert_eq!(echoed, data);
         s.close();
 

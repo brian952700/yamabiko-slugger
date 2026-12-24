@@ -1,6 +1,9 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 use crate::transport::{ServerEndpoint, TelemetrySnapshot, TunnelConfig};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
+use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -140,7 +143,7 @@ impl Default for LookConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 pub struct NodeConfig {
     pub id: String,
     #[serde(default)]
@@ -199,6 +202,35 @@ fn default_fec_min() -> usize { 1 }
 fn default_fec_target() -> f64 { 0.001 }
 fn default_keepalive() -> String { "15s".into() }
 fn default_dns() -> Vec<String> { vec!["1.1.1.1".into(), "8.8.8.8".into()] }
+
+impl fmt::Debug for NodeConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NodeConfig")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("server", &self.server)
+            .field("password", &"[REDACTED]")
+            .field("tun_addr", &self.tun_addr)
+            .field("tun_mtu", &self.tun_mtu)
+            .field("transport", &self.transport)
+            .field("tcp_sni", &self.tcp_sni)
+            .field("tcp_insecure", &self.tcp_insecure)
+            .field("port_hop", &self.port_hop)
+            .field("port_hop_interval", &self.port_hop_interval)
+            .field("paths", &self.paths)
+            .field("obfs_enabled", &self.obfs_enabled)
+            .field("obfs_prefix", &self.obfs_prefix)
+            .field("fec_enabled", &self.fec_enabled)
+            .field("fec_gen", &self.fec_gen)
+            .field("fec_min", &self.fec_min)
+            .field("fec_target", &self.fec_target)
+            .field("fec_harq", &self.fec_harq)
+            .field("reorder", &self.reorder)
+            .field("keepalive", &self.keepalive)
+            .field("dns", &self.dns)
+            .finish()
+    }
+}
 
 impl NodeConfig {
     pub fn empty_template() -> Self {
@@ -317,15 +349,29 @@ impl NodeConfig {
                         n.tcp_sni = val.to_string();
                         n.tcp_insecure = false;
                     }
-                    "hop" => n.port_hop = val.to_string(),
+                    "hop" => {
+                        if val.eq_ignore_ascii_case("off") || val.eq_ignore_ascii_case("none") {
+                            n.port_hop.clear();
+                        } else {
+                            n.port_hop = val.to_string();
+                        }
+                    }
+                    "tun" if !val.is_empty() => {
+                        n.tun_addr = val.to_string();
+                    }
                     "paths" => {
                         if let Ok(p) = val.parse::<usize>() {
                             n.paths = p.clamp(1, 8);
                         }
                     }
-                    "insecure" => n.tcp_insecure = matches!(val, "1" | "true" | "yes"),
+                    "insecure" => n.tcp_insecure = matches!(val.to_ascii_lowercase().as_str(), "1" | "true" | "yes"),
                     _ => {}
                 }
+            }
+            // Never let `&insecure=1` override strict TLS verification when `sni` is set,
+            // regardless of query parameter ordering.
+            if !n.tcp_sni.trim().is_empty() {
+                n.tcp_insecure = false;
             }
             if !custom_name.trim().is_empty() {
                 n.name = custom_name.trim().to_string();
@@ -498,33 +544,57 @@ impl ScorecardEvaluator {
         let dd = last.delivered.saturating_sub(first.delivered);
         let dr = last.recovered.saturating_sub(first.recovered);
 
-        let mut jitters: Vec<f64> = self
+        // Align formula & A..F grade scale with Apple (NodeConfig.swift) & Android (ScorecardSummary).
+        let avg_loss_ratio = self
             .ring
             .iter()
-            .filter(|s| s.rtt_ms > 0.0 && s.min_rtt_ms > 0.0)
-            .map(|s| (s.rtt_ms - s.min_rtt_ms).max(0.0))
-            .collect();
-        jitters.sort_by(|a, b| a.total_cmp(b));
-        let p95 = if jitters.is_empty() {
-            0
-        } else {
-            let idx = ((jitters.len() - 1) as f64 * 0.95).round() as usize;
-            jitters[idx.min(jitters.len() - 1)].round() as i32
-        };
+            .map(|s| (s.loss_pct / 100.0).clamp(0.0, 1.0))
+            .sum::<f64>()
+            / (self.ring.len() as f64);
 
-        let raw_loss = last.loss_pct.clamp(0.0, 100.0);
-        let rec_pct = if dd > 0 {
-            ((dr as f64) * 100.0 / (dd as f64)).clamp(0.0, 100.0)
+        let masked_ratio = if dd >= 10 {
+            ((dr as f64) / (dd as f64)).clamp(0.0, 1.0)
+        } else if last.delivered > 0 {
+            ((last.recovered as f64) / (last.delivered as f64)).clamp(0.0, 1.0)
         } else {
             0.0
         };
-        let residual = (raw_loss - rec_pct).max(0.0);
-        let score = (100.0 - residual * 4.5 - (p95 as f64) * 0.25).round().clamp(0.0, 100.0) as i32;
+        let residual_ratio = (avg_loss_ratio - masked_ratio).max(0.0);
+
+        let mut rtts: Vec<f64> = self
+            .ring
+            .iter()
+            .map(|s| s.rtt_ms)
+            .filter(|&r| r > 0.0)
+            .collect();
+        rtts.sort_by(|a, b| a.total_cmp(b));
+        let p95_rtt = if rtts.is_empty() {
+            last.rtt_ms
+        } else {
+            let idx = ((rtts.len() as f64) * 0.95) as usize;
+            rtts[idx.min(rtts.len() - 1)]
+        };
+
+        let mut win_min = last.min_rtt_ms;
+        for s in &self.ring {
+            if s.min_rtt_ms > 0.0 && (win_min <= 0.0 || s.min_rtt_ms < win_min) {
+                win_min = s.min_rtt_ms;
+            }
+        }
+
+        let mut score_f = 100.0 - (residual_ratio * 100.0 * 12.0).min(60.0);
+        let mut jitter_ms = 0.0;
+        if win_min > 0.0 && p95_rtt > win_min {
+            jitter_ms = p95_rtt - win_min;
+            score_f -= ((jitter_ms / win_min) * 100.0 * 0.5).min(25.0);
+        }
+        let score = score_f.round().clamp(0.0, 100.0) as i32;
         let (grade, summary) = match score {
-            90..=100 => ("A", "健康"),
-            75..=89 => ("B", "良好"),
-            55..=74 => ("C", "一般"),
-            _ => ("D", "较差"),
+            90..=100 => ("A", "链路健康"),
+            75..=89 => ("B", "链路良好"),
+            60..=74 => ("C", "链路可用"),
+            40..=59 => ("D", "链路降级"),
+            _ => ("F", "链路较差"),
         };
 
         Scorecard {
@@ -532,12 +602,12 @@ impl ScorecardEvaluator {
             grade,
             score,
             summary,
-            raw_loss_pct: raw_loss,
-            residual_loss_pct: residual,
-            fec_recovery_pct: rec_pct,
+            raw_loss_pct: avg_loss_ratio * 100.0,
+            residual_loss_pct: residual_ratio * 100.0,
+            fec_recovery_pct: masked_ratio * 100.0,
             delta_recovered: dr,
             delta_delivered: dd,
-            p95_jitter_ms: p95,
+            p95_jitter_ms: jitter_ms.round() as i32,
         }
     }
 }
@@ -570,4 +640,75 @@ fn url_decode_component(s: &str) -> String {
         i += 1;
     }
     String::from_utf8(out).unwrap_or_else(|_| s.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transport::{parse_port_range, TunnelStatsSnapshot};
+
+    #[test]
+    fn parse_import_normalizes_hop_tun_and_protects_sni_from_insecure() {
+        let n1 = NodeConfig::parse_import(
+            "tsubasa://my-top-secret@example.com:15300?obfs=quic&hop=off&tun=10.9.0.77/24&sni=tls.example.com&insecure=1#Tokyo",
+            "",
+        )
+        .expect("parse import");
+        assert_eq!(n1.port_hop, "");
+        assert_eq!(n1.tun_addr, "10.9.0.77/24");
+        assert_eq!(n1.tcp_sni, "tls.example.com");
+        assert!(!n1.tcp_insecure, "insecure=1 must not override strict SNI verification");
+        assert_eq!(parse_port_range(&n1.port_hop).unwrap(), None);
+
+        let n2 = NodeConfig::parse_import(
+            "tsubasa://secret2@example.com:15300?hop=NONE&insecure=1&sni=tls.example.com",
+            "",
+        )
+        .expect("parse import none");
+        assert_eq!(n2.port_hop, "");
+        assert!(!n2.tcp_insecure);
+
+        // Redacted Debug must never expose passwords or PSKs.
+        let dbg_node = format!("{n1:?}");
+        assert!(!dbg_node.contains("my-top-secret"));
+        assert!(dbg_node.contains("[REDACTED]"));
+
+        let tc = n1.to_tunnel_config("deadbeef".repeat(8), "10.9.0.42/24", RoutingPolicy::Rule);
+        let dbg_tc = format!("{tc:?}");
+        assert!(!dbg_tc.contains("deadbeef"));
+        assert!(dbg_tc.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn scorecard_evaluator_matches_swift_kotlin_a_to_f_grades() {
+        let mut ev = ScorecardEvaluator::default();
+        let make_snap = |loss_pct: f64, rtt_ms: f64, min_rtt_ms: f64, delivered: u64, recovered: u64| {
+            TelemetrySnapshot {
+                running: true,
+                stats: TunnelStatsSnapshot {
+                    loss_pct,
+                    rtt_ms,
+                    min_rtt_ms,
+                    delivered,
+                    recovered,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+        };
+
+        // Healthy link -> A
+        ev.push(&make_snap(0.2, 42.0, 40.0, 100, 0));
+        let sc_a = ev.push(&make_snap(0.2, 43.0, 40.0, 200, 1));
+        assert!(sc_a.has_samples);
+        assert_eq!(sc_a.grade, "A");
+        assert!(sc_a.score >= 90);
+
+        // Severely degraded link (10% unrecovered residual loss + high jitter) -> F
+        ev.reset();
+        ev.push(&make_snap(10.0, 150.0, 50.0, 100, 0));
+        let sc_f = ev.push(&make_snap(10.0, 160.0, 50.0, 200, 0));
+        assert_eq!(sc_f.grade, "F");
+        assert!(sc_f.score < 40);
+    }
 }

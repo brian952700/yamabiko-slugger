@@ -181,7 +181,8 @@ final class VPNManager {
         let tunnelCfg = node.toTunnelConfig(
             pskHex: pskHex,
             deviceTunAddr: config.deviceTunAddr,
-            routingPolicy: config.routingPolicy
+            routingPolicy: config.routingPolicy,
+            strictPrivacyDNS: config.strictPrivacyDNS
         )
         guard let payloadData = try? JSONEncoder().encode(tunnelCfg),
               let payloadJSON = String(data: payloadData, encoding: .utf8) else {

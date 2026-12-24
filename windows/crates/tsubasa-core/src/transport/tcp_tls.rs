@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 use crate::crypto::{TsubasaCryptoError, TsubasaInitiator, TsubasaSession};
 use crate::link::{jittered_duration, TsubasaLink};
 use crate::transport::{ServerEndpoint, TsubasaEngineError};

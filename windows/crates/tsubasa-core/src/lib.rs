@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 pub mod crypto;
 pub mod fec;
 pub mod link;
@@ -9,9 +11,9 @@ pub mod transport;
 pub mod wire;
 
 pub use crypto::{
-    derive_psk, derive_psk_hex, ReplayVerdict, ReplayWindow, TsubasaCryptoError, TsubasaInitiator,
-    TsubasaPacketHeader, TsubasaResponder, TsubasaSession, CAP_CARRY, CAP_DATAGRAM, CAP_HOPS,
-    CAP_PQ, CAP_STREAM, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, PSK_SIZE,
+    derive_psk, derive_psk_hex, sha256_hex, ReplayVerdict, ReplayWindow, TsubasaCryptoError,
+    TsubasaInitiator, TsubasaPacketHeader, TsubasaResponder, TsubasaSession, CAP_CARRY,
+    CAP_DATAGRAM, CAP_HOPS, CAP_PQ, CAP_STREAM, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, PSK_SIZE,
 };
 pub use fec::{
     fec_rebuild, gf_add_mul_scalar, gf_coeffs_for, gf_gen_coeffs, gf_gen_coeffs_mixed,

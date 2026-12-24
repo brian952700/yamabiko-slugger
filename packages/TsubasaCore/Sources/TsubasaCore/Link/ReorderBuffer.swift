@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 import Foundation
 
 /// Fixed power-of-2 ring receive-side resequencing buffer for inner DATA/FRAG frames,

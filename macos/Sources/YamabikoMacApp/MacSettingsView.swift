@@ -6,7 +6,7 @@ struct MacSettingsView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     private var appVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.0.1"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.1.0"
     }
 
     var body: some View {
@@ -15,6 +15,7 @@ struct MacSettingsView: View {
                 appearanceCard
                 proxyAndServiceCard
                 diagnosticsLogsCard
+                legalAttributionCard
 
                 Text("Yamabiko v\(appVersion)")
                     .font(.footnote)
@@ -173,6 +174,50 @@ struct MacSettingsView: View {
             .frame(height: 180)
             .background(RoundedRectangle(cornerRadius: 10).fill(Color(nsColor: .textBackgroundColor)))
             .overlay(RoundedRectangle(cornerRadius: 10).stroke(.separator.opacity(0.5)))
+        }
+        .macCard()
+    }
+
+    private var legalAttributionCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("许可与致谢").font(.subheadline.weight(.semibold))
+
+            Text("Yamabiko（theslugger/yamabiko）是基于 tsubasa 协议构建的非官方独立原生客户端，受 AFK-in-RL/yamabiko 启发，与 AFK-in-RL 无任何隶属或背书关系。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack(spacing: 6) {
+                Text("许可证：")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                Link(
+                    "PolyForm Noncommercial License 1.0.0",
+                    destination: URL(string: "https://polyformproject.org/licenses/noncommercial/1.0.0")!
+                )
+                .font(.caption)
+            }
+
+            Text("Required Notice: Copyright 2026 AFK-in-RL (https://github.com/AFK-in-RL)")
+                .font(.caption2.monospaced())
+                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(colorScheme == .dark ? 0.06 : 0.04)))
+
+            HStack(spacing: 12) {
+                Text("中国 IPv4 路由规则：gaoyifan/china-operator-ip (MIT)")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+                Link(
+                    "THIRD_PARTY_NOTICES.md",
+                    destination: URL(string: "https://github.com/theslugger/yamabiko/blob/main/THIRD_PARTY_NOTICES.md")!
+                )
+                .font(.caption2)
+            }
         }
         .macCard()
     }

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 #include "CTsubasaGF.h"
 #include <pthread.h>
 #include <stdlib.h>

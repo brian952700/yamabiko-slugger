@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Official JR East Shinkansen line color palettes shared by Yamabiko iOS & macOS.
+/// Shinkansen-inspired color palettes shared by Yamabiko iOS & macOS.
 public struct ShinkansenLine: Identifiable, Equatable, Sendable {
     public let id: Int
     public let name: String

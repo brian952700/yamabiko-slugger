@@ -12,12 +12,14 @@ packages:
   YamabikoShared:
     path: ../packages/YamabikoShared
 
+configFiles:
+  Debug: Base.xcconfig
+  Release: Base.xcconfig
+
 settings:
   base:
-    MARKETING_VERSION: "2.0.0"
+    MARKETING_VERSION: "3.1.0"
     CURRENT_PROJECT_VERSION: "32"
-    APP_BUNDLE_ID: com.theslugger.yamabiko
-    EXT_BUNDLE_ID: com.theslugger.yamabiko.tunnel
     SWIFT_VERSION: "5.10"
     IPHONEOS_DEPLOYMENT_TARGET: "17.0"
     TARGETED_DEVICE_FAMILY: "1,2"

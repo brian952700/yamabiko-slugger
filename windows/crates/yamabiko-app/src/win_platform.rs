@@ -52,6 +52,17 @@ mod imp {
         dir
     }
 
+    pub fn control_token_path(is_service: bool) -> PathBuf {
+        if is_service {
+            let base = std::env::var_os("ProgramData")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+            base.join("Yamabiko").join("control.token")
+        } else {
+            app_data_dir().join("control.token")
+        }
+    }
+
     fn marker_path() -> PathBuf {
         app_data_dir().join("sysproxy.active")
     }
@@ -144,21 +155,17 @@ mod imp {
             .map_err(|e| format!("启动后台代理引擎失败: {e}"))
     }
 
-    /// Triggers one-time Windows UAC prompt to install & start `YamabikoService` (for TUN mode).
+    /// Triggers one-time Windows UAC prompt to install & start `YamabikoService` (for TUN mode)
+    /// by directly invoking `yamabiko-daemon.exe --install-service` (zero `cmd.exe` shell
+    /// interpolation; the elevated daemon stages binaries into Admin-only `%ProgramFiles%\Yamabiko\Service\`
+    /// and registers the service via Win32 SCM APIs).
     pub fn install_windows_service_uac() -> Result<(), String> {
         let daemon = daemon_binary_path()
             .ok_or_else(|| "未找到 yamabiko-daemon.exe，无法安装 TUN 系统服务".to_string())?;
-        let bin_str = daemon.to_string_lossy().to_string();
-        let script = format!(
-            "sc stop YamabikoService >nul 2>&1 & \
-             timeout /t 1 /nobreak >nul & \
-             sc delete YamabikoService >nul 2>&1 & \
-             sc create YamabikoService binPath= \"\\\"{bin_str}\\\" --service\" start= auto DisplayName= \"Yamabiko Tunnel Service\" & \
-             sc start YamabikoService"
-        );
+        let bin_str = daemon.to_string_lossy();
         let verb = wide("runas");
-        let file = wide("cmd.exe");
-        let params = wide(&format!("/C {script}"));
+        let file = wide(&bin_str);
+        let params = wide("--install-service");
         let hinst = unsafe {
             ShellExecuteW(
                 None,
@@ -293,6 +300,15 @@ mod imp {
         base
     }
 
+    pub fn control_token_path(is_service: bool) -> PathBuf {
+        let name = if is_service {
+            "service-control.token"
+        } else {
+            "control.token"
+        };
+        app_data_dir().join(name)
+    }
+
     pub fn set_system_proxy(_enabled: bool, _http_port: u16) -> Result<(), String> {
         Ok(())
     }
@@ -327,6 +343,6 @@ mod imp {
 }
 
 pub use imp::{
-    acquire_single_instance, app_data_dir, install_windows_service_uac,
+    acquire_single_instance, app_data_dir, control_token_path, install_windows_service_uac,
     recover_system_proxy_if_dirty, set_system_proxy, spawn_user_daemon, start_tray_thread,
 };

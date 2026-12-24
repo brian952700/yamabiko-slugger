@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 use crate::wire::{
     FrameCodec, HopStatus, FIELD_DECL_HI, FIELD_DECL_LO, FIELD_HOPS, FIELD_SEEN, FIELD_WANT_HOPS,
 };

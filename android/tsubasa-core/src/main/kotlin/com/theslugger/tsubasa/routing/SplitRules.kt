@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 package com.theslugger.tsubasa.routing
 
 import java.net.HttpURLConnection
@@ -32,14 +34,98 @@ data class IPv4CIDR(
 }
 
 /**
- * Pure Kotlin rule-mode IPv4 CIDR (Loyalsoldier/geoip IPIP + operator merged)
- * and direct-domain matcher with hot-reload & remote refresh support, 1:1 parity with Swift `SplitRules`.
+ * Pure Kotlin rule-mode IPv4 CIDR (gaoyifan/china-operator-ip, MIT License)
+ * and direct/proxy domain matcher with hot-reload & remote refresh support,
+ * 1:1 parity with Swift `SplitRules` and Rust `tsubasa-core::routing`.
  */
 object SplitRules {
     val domesticDNSServers: List<String> = listOf("223.5.5.5", "119.29.29.29")
     val ruleUpdateURLs: List<String> = listOf(
-        "https://cdn.jsdelivr.net/gh/Loyalsoldier/geoip@release/text/cn.txt",
-        "https://raw.githubusercontent.com/Loyalsoldier/geoip/release/text/cn.txt"
+        "https://raw.githubusercontent.com/gaoyifan/china-operator-ip/ip-lists/china.txt",
+        "https://cdn.jsdelivr.net/gh/gaoyifan/china-operator-ip@ip-lists/china.txt"
+    )
+
+    /**
+     * Canonical 61-domain overseas/proxy suffix fast-path (shared across Apple, Android, and Windows).
+     * Queries matching these suffixes go directly through encrypted tunnel DNS with zero plaintext
+     * domestic UDP:53 probing.
+     */
+    val proxyDomainSuffixes: List<String> = listOf(
+        "anthropic.com",
+        "arxiv.org",
+        "aws.amazon.com",
+        "bbc.co.uk",
+        "bbc.com",
+        "bloomberg.com",
+        "chatgpt.com",
+        "claude.ai",
+        "cloudflare.com",
+        "discord.com",
+        "discordapp.com",
+        "docker.io",
+        "dropbox.com",
+        "duckduckgo.com",
+        "economist.com",
+        "facebook.com",
+        "fbcdn.net",
+        "figma.com",
+        "ft.com",
+        "gemini.google.com",
+        "github.com",
+        "githubusercontent.com",
+        "gmail.com",
+        "google.com",
+        "googleapis.com",
+        "googlevideo.com",
+        "gstatic.com",
+        "huggingface.co",
+        "instagram.com",
+        "line.me",
+        "medium.com",
+        "netflix.com",
+        "nflxvideo.net",
+        "nicovideo.jp",
+        "notion.so",
+        "npmjs.org",
+        "nytimes.com",
+        "openai.com",
+        "pixiv.net",
+        "proton.me",
+        "pypi.org",
+        "reddit.com",
+        "reuters.com",
+        "slack.com",
+        "spotify.com",
+        "stackoverflow.com",
+        "supabase.co",
+        "t.me",
+        "telegram.org",
+        "twimg.com",
+        "twitch.tv",
+        "twitter.com",
+        "v2ex.com",
+        "vercel.com",
+        "whatsapp.net",
+        "wikimedia.org",
+        "wikipedia.org",
+        "wsj.com",
+        "x.com",
+        "youtu.be",
+        "youtube.com"
+    )
+
+    // Reserved / non-public IPv4 blocks that must never appear in a downloaded direct-route table.
+    private val reservedIPv4Ranges: List<IPv4CIDR> = listOf(
+        IPv4CIDR(0x0000_0000L, 8),  // 0.0.0.0/8     ("this network" / default)
+        IPv4CIDR(0x0A00_0000L, 8),  // 10.0.0.0/8    (RFC 1918)
+        IPv4CIDR(0x6440_0000L, 10), // 100.64.0.0/10 (RFC 6598 CGNAT)
+        IPv4CIDR(0x7F00_0000L, 8),  // 127.0.0.0/8   (loopback)
+        IPv4CIDR(0xA9FE_0000L, 16), // 169.254.0.0/16 (RFC 3927 link-local)
+        IPv4CIDR(0xAC10_0000L, 12), // 172.16.0.0/12 (RFC 1918)
+        IPv4CIDR(0xC0A8_0000L, 16), // 192.168.0.0/16 (RFC 1918)
+        IPv4CIDR(0xC612_0000L, 15), // 198.18.0.0/15 (RFC 2544 benchmark)
+        IPv4CIDR(0xE000_0000L, 4),  // 224.0.0.0/4   (multicast)
+        IPv4CIDR(0xF000_0000L, 4)   // 240.0.0.0/4   (reserved / broadcast)
     )
 
     private class TableSnapshot(
@@ -57,6 +143,12 @@ object SplitRules {
     private val directDomains: HashSet<String> by lazy {
         HashSet<String>(SplitRuleData.directDomainSuffixes.size * 2).apply {
             for (d in SplitRuleData.directDomainSuffixes) add(d.lowercase())
+        }
+    }
+
+    private val proxyDomains: HashSet<String> by lazy {
+        HashSet<String>(proxyDomainSuffixes.size * 2).apply {
+            for (d in proxyDomainSuffixes) add(d.lowercase())
         }
     }
 
@@ -95,11 +187,30 @@ object SplitRules {
         return list
     }
 
+    /**
+     * Validates a CIDR for inclusion in the remote direct-route table:
+     * rejects default routes, overly broad prefixes (< /8), and any range overlapping
+     * RFC 1918 / loopback / link-local / CGNAT / multicast / reserved blocks.
+     */
+    fun isSafeRemoteCIDR(cidr: IPv4CIDR): Boolean {
+        if (cidr.prefixLen !in 8..32) return false
+        return !overlapsReservedIPv4(cidr)
+    }
+
+    private fun overlapsReservedIPv4(cidr: IPv4CIDR): Boolean {
+        for (res in reservedIPv4Ranges) {
+            if (cidr.start <= res.end && res.start <= cidr.end) return true
+        }
+        return false
+    }
+
     /** Hot-reloads the IPv4 CIDR table from a verified packed Base64 blob. */
     fun applyPackedBase64(b64: String, version: String): Int? {
-        val cidrs = decodePackedBase64(b64)
-        if (cidrs.size < 2000 || cidrs.size > 25000) return null
-        val sorted = cidrs.sortedBy { it.start }
+        val decoded = decodePackedBase64(b64)
+        if (decoded.any { it.prefixLen !in 8..32 }) return null
+        val safe = decoded.filter { isSafeRemoteCIDR(it) }
+        if (safe.size < 2000 || safe.size > 25000) return null
+        val sorted = safe.sortedBy { it.start }
         val ver = version.ifBlank { todayISO() }
         val next = TableSnapshot(
             allCIDRs = sorted,
@@ -121,8 +232,11 @@ object SplitRules {
             if (slash <= 0) continue
             val ip = parseIPv4HostOrder(line.substring(0, slash)) ?: continue
             val pref = line.substring(slash + 1).toIntOrNull() ?: continue
-            if (pref !in 1..32) continue
-            cidrs.add(IPv4CIDR(ip, pref))
+            // Fail-closed: reject entire downloaded rule list if it contains default routes or prefixes < /8.
+            if (pref !in 8..32) return null
+            val cidr = IPv4CIDR(ip, pref)
+            if (overlapsReservedIPv4(cidr)) continue
+            cidrs.add(cidr)
         }
         if (cidrs.size < 2000 || cidrs.size > 25000) return null
         cidrs.sortBy { it.start }
@@ -141,7 +255,7 @@ object SplitRules {
 
     data class RefreshResult(val version: String, val count: Int, val packedBase64: String)
 
-    /** Blocking remote fetch from CDN mirror / GitHub Raw; call off main thread. */
+    /** Blocking remote fetch from GitHub Raw / jsDelivr CDN mirror; call off main thread. */
     fun refreshFromRemoteBlocking(): RefreshResult {
         var lastErr: Exception? = null
         for (urlStr in ruleUpdateURLs) {
@@ -150,7 +264,7 @@ object SplitRules {
                 conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
                     connectTimeout = 10_000
                     readTimeout = 15_000
-                    setRequestProperty("User-Agent", "Yamabiko/2.0")
+                    setRequestProperty("User-Agent", "Yamabiko/3.1")
                 }
                 if (conn.responseCode != 200) continue
                 val text = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
@@ -187,11 +301,15 @@ object SplitRules {
         return false
     }
 
-    fun isDirectDomain(rawHost: String): Boolean {
+    fun isDirectDomain(rawHost: String): Boolean = matchesDomainSet(rawHost, directDomains)
+
+    /** Returns `true` if `host` matches the canonical overseas/proxy suffix list (label-boundary safe). */
+    fun matchesProxyDomain(host: String): Boolean = matchesDomainSet(host, proxyDomains)
+
+    private fun matchesDomainSet(rawHost: String, set: HashSet<String>): Boolean {
         var s = rawHost.trim().lowercase()
         while (s.endsWith('.')) s = s.dropLast(1)
         if (s.isEmpty()) return false
-        val set = directDomains
         if (set.contains(s)) return true
         var idx = 0
         while (true) {

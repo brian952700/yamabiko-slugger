@@ -16,6 +16,15 @@ if let idx = args.firstIndex(of: "--port"), idx + 1 < args.count, let p = UInt16
 // Ignore SIGPIPE globally so closed proxy sockets never kill the daemon.
 signal(SIGPIPE, SIG_IGN)
 
+// Tighten LaunchDaemon log file permissions if running as root (prevent world-readable logs).
+if geteuid() == 0 {
+    let logPath = "/var/log/yamabiko-daemon.log"
+    var st = stat()
+    if Darwin.lstat(logPath, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG {
+        _ = Darwin.chmod(logPath, mode_t(0o640))
+    }
+}
+
 // Raise file descriptor limit from macOS LaunchDaemon's default 256 so parallel
 // browser & speed-test streams never hit EMFILE (errno=24).
 var nofileLimit = rlimit()

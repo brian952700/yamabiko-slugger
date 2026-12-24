@@ -495,6 +495,35 @@ impl Backend {
         });
     }
 
+    fn read_control_token(port: u16) -> Option<String> {
+        let path = win_platform::control_token_path(port == SERVICE_PORT);
+        let raw = std::fs::read_to_string(path).ok()?;
+        let tok = raw.trim();
+        if tok.is_empty() {
+            None
+        } else {
+            Some(tok.to_string())
+        }
+    }
+
+    fn authed_get(&self, port: u16, path: &str) -> reqwest::RequestBuilder {
+        let rb = self.http.get(format!("http://127.0.0.1:{port}{path}"));
+        if let Some(tok) = Self::read_control_token(port) {
+            rb.bearer_auth(tok)
+        } else {
+            rb
+        }
+    }
+
+    fn authed_post(&self, port: u16, path: &str) -> reqwest::RequestBuilder {
+        let rb = self.http.post(format!("http://127.0.0.1:{port}{path}"));
+        if let Some(tok) = Self::read_control_token(port) {
+            rb.bearer_auth(tok)
+        } else {
+            rb
+        }
+    }
+
     pub fn trigger_switch_routing_policy(self: &Arc<Self>, policy: RoutingPolicy) {
         let connected = {
             let mut st = self.state.lock();
@@ -512,9 +541,8 @@ impl Backend {
         let me = Arc::clone(self);
         self.rt.spawn(async move {
             let port = me.state.lock().active_daemon_port;
-            let url = format!("http://127.0.0.1:{port}/policy");
             let body = serde_json::json!({ "policy": policy.as_str() });
-            match me.http.post(url).json(&body).send().await {
+            match me.authed_post(port, "/policy").json(&body).send().await {
                 Ok(resp) if resp.status().is_success() => {
                     if let Ok(st_dto) = resp.json::<DaemonStatusDTO>().await {
                         me.apply_status(st_dto);
@@ -568,18 +596,19 @@ impl Backend {
             (st.active_daemon_port, st.child_daemon.take())
         };
         let http = self.http.clone();
+        let token = Self::read_control_token(port);
         self.rt.block_on(async move {
-            let _ = tokio::time::timeout(
-                Duration::from_secs(2),
-                http.post(format!("http://127.0.0.1:{port}/disconnect")).send(),
-            )
-            .await;
+            let mut req_disc = http.post(format!("http://127.0.0.1:{port}/disconnect"));
+            if let Some(ref tok) = token {
+                req_disc = req_disc.bearer_auth(tok);
+            }
+            let _ = tokio::time::timeout(Duration::from_secs(2), req_disc.send()).await;
             if port != SERVICE_PORT {
-                let _ = tokio::time::timeout(
-                    Duration::from_secs(1),
-                    http.post(format!("http://127.0.0.1:{port}/shutdown")).send(),
-                )
-                .await;
+                let mut req_shut = http.post(format!("http://127.0.0.1:{port}/shutdown"));
+                if let Some(ref tok) = token {
+                    req_shut = req_shut.bearer_auth(tok);
+                }
+                let _ = tokio::time::timeout(Duration::from_secs(1), req_shut.send()).await;
             }
         });
         if let Some(ref mut c) = child {
@@ -590,8 +619,7 @@ impl Backend {
 
     async fn ping_port(&self, port: u16) -> bool {
         let Ok(resp) = self
-            .http
-            .get(format!("http://127.0.0.1:{port}/health"))
+            .authed_get(port, "/health")
             .timeout(Duration::from_millis(600))
             .send()
             .await
@@ -659,10 +687,10 @@ impl Backend {
 
     async fn send_connect_request(
         &self,
-        url: &str,
+        port: u16,
         req_body: &DaemonConnectDTO,
     ) -> Result<DaemonStatusDTO, String> {
-        match self.http.post(url).json(req_body).send().await {
+        match self.authed_post(port, "/connect").json(req_body).send().await {
             Ok(resp) if resp.status().is_success() => resp
                 .json::<DaemonStatusDTO>()
                 .await
@@ -724,8 +752,7 @@ impl Backend {
         };
         if was_connected && prev_port != target_port {
             let _ = self
-                .http
-                .post(format!("http://127.0.0.1:{prev_port}/disconnect"))
+                .authed_post(prev_port, "/disconnect")
                 .timeout(Duration::from_secs(2))
                 .send()
                 .await;
@@ -756,8 +783,7 @@ impl Backend {
             http_port: HTTP_PORT,
         };
 
-        let url = format!("http://127.0.0.1:{target_port}/connect");
-        let mut connect_res = self.send_connect_request(&url, &req_body).await;
+        let mut connect_res = self.send_connect_request(target_port, &req_body).await;
 
         // Defensive fallback for an older already-installed YamabikoService whose proxy
         // listener does not auto-fallback when 1080/1081 is blocked by Windows (os error 10013/10048).
@@ -770,7 +796,7 @@ impl Backend {
             ) {
                 req_body.socks_port = fallback_port;
                 req_body.http_port = fallback_port;
-                connect_res = self.send_connect_request(&url, &req_body).await;
+                connect_res = self.send_connect_request(target_port, &req_body).await;
             }
         }
 
@@ -821,11 +847,7 @@ impl Backend {
         }
         let _ = win_platform::set_system_proxy(false, HTTP_PORT);
         let port = self.state.lock().active_daemon_port;
-        let _ = self
-            .http
-            .post(format!("http://127.0.0.1:{port}/disconnect"))
-            .send()
-            .await;
+        let _ = self.authed_post(port, "/disconnect").send().await;
         {
             let mut st = self.state.lock();
             st.is_connected = false;
@@ -852,10 +874,8 @@ impl Backend {
             }
             st.active_daemon_port
         };
-        let url = format!("http://127.0.0.1:{port}/status");
         match self
-            .http
-            .get(url)
+            .authed_get(port, "/status")
             .timeout(Duration::from_millis(2000))
             .send()
             .await
@@ -965,8 +985,7 @@ impl Backend {
 
     async fn refresh_logs_async(&self) {
         let port = self.state.lock().active_daemon_port;
-        let url = format!("http://127.0.0.1:{port}/logs");
-        if let Ok(resp) = self.http.get(url).send().await {
+        if let Ok(resp) = self.authed_get(port, "/logs").send().await {
             if let Ok(snap) = resp.json::<LogsSnapshot>().await {
                 let mut st = self.state.lock();
                 st.logs = snap.logs;
@@ -1046,8 +1065,7 @@ impl Backend {
             "packedBase64": SplitRules::shared().current_packed_base64(),
         });
         let _ = self
-            .http
-            .post(format!("http://127.0.0.1:{port}/rules"))
+            .authed_post(port, "/rules")
             .json(&body)
             .send()
             .await;

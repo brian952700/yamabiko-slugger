@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 use crate::fec::{fec_rebuild, BlockRepair, FECBlock};
 use crate::stream::bbr::{PathEstimator, PathView, StreamResume, FIRST_WINDOW};
 use crate::stream::stripe::{
@@ -4565,6 +4567,137 @@ mod tests {
             }
 
             conn.close();
+        });
+    }
+
+    #[test]
+    fn concurrent_two_packet_echo_half_close_never_premature_eof() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            let epoch = Instant::now();
+            let cl_end = LoopbackEnd::new(epoch);
+            let sv_end = LoopbackEnd::new(epoch);
+            let (c2s_tx, mut c2s_rx) = tokio::sync::mpsc::unbounded_channel::<(u64, Vec<u8>)>();
+            let (s2c_tx, mut s2c_rx) = tokio::sync::mpsc::unbounded_channel::<(u64, Vec<u8>)>();
+
+            let cl_e_send = Arc::clone(&cl_end);
+            let mut cl_cfg = StreamConfig::new(
+                Arc::new(move |pkt: &[u8], filler: bool| {
+                    let ctr = cl_e_send.record_send(pkt.len(), filler);
+                    c2s_tx.send((ctr, pkt.to_vec())).is_ok()
+                }),
+                Arc::new(|| 1300),
+            );
+            let cl_est = Arc::clone(&cl_end.est);
+            cl_cfg.path = Arc::new(move || Arc::clone(&cl_est));
+            cl_cfg.initial_rtt_s = 0.005;
+            cl_cfg.keepalive_s = 20.0;
+
+            let sv_e_send = Arc::clone(&sv_end);
+            let mut sv_cfg = StreamConfig::new(
+                Arc::new(move |pkt: &[u8], filler: bool| {
+                    let ctr = sv_e_send.record_send(pkt.len(), filler);
+                    s2c_tx.send((ctr, pkt.to_vec())).is_ok()
+                }),
+                Arc::new(|| 1300),
+            );
+            let sv_est = Arc::clone(&sv_end.est);
+            sv_cfg.path = Arc::new(move || Arc::clone(&sv_est));
+            sv_cfg.client = false;
+            sv_cfg.initial_rtt_s = 0.005;
+            sv_cfg.keepalive_s = 20.0;
+
+            let cl = StreamConn::new(cl_cfg, &tokio::runtime::Handle::current());
+            let sv = StreamConn::new(sv_cfg, &tokio::runtime::Handle::current());
+
+            let sv_in = Arc::clone(&sv);
+            let cl_ref = Arc::clone(&cl);
+            let cl_end_ack = Arc::clone(&cl_end);
+            let sv_end_rx = Arc::clone(&sv_end);
+            let fwd1 = tokio::spawn(async move {
+                while let Some((ctr, pkt)) = c2s_rx.recv().await {
+                    let len = pkt.len();
+                    sv_in.receive(pkt);
+                    sv_end_rx.record_deliver(ctr, len, &cl_end_ack.est, &cl_ref);
+                }
+            });
+
+            let cl_in = Arc::clone(&cl);
+            let sv_ref = Arc::clone(&sv);
+            let sv_end_ack = Arc::clone(&sv_end);
+            let cl_end_rx = Arc::clone(&cl_end);
+            let fwd2 = tokio::spawn(async move {
+                while let Some((ctr, pkt)) = s2c_rx.recv().await {
+                    let len = pkt.len();
+                    cl_in.receive(pkt);
+                    cl_end_rx.record_deliver(ctr, len, &sv_end_ack.est, &sv_ref);
+                }
+            });
+
+            // Chunk-by-chunk echo server over pure StreamConn.
+            let sv_acc = Arc::clone(&sv);
+            let acc_task = tokio::spawn(async move {
+                while let Ok(s) = sv_acc.accept(Some(Duration::from_secs(5))).await {
+                    tokio::spawn(async move {
+                        loop {
+                            match s.read(32768, Some(Duration::from_secs(5))).await {
+                                Ok(chunk) if chunk.is_empty() => {
+                                    s.close_write();
+                                    break;
+                                }
+                                Ok(chunk) => {
+                                    if s.write(&chunk).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        s.close();
+                    });
+                }
+            });
+
+            // 8 concurrent workers x 15 iterations = 120 two-packet 2048B echo+half-close streams.
+            let mut tasks = Vec::new();
+            for w in 0..8u8 {
+                let cl_w = Arc::clone(&cl);
+                tasks.push(tokio::spawn(async move {
+                    for iter in 0..15u8 {
+                        let s = cl_w.open("echo.local:443").expect("open");
+                        let mut data = vec![0x42u8; 2048];
+                        data[0] = w;
+                        data[1] = iter;
+                        s.write(&data).await.unwrap();
+                        s.close_write();
+                        let mut echoed = Vec::with_capacity(2048);
+                        loop {
+                            let chunk = s.read(32768, Some(Duration::from_secs(5))).await.unwrap();
+                            if chunk.is_empty() {
+                                break;
+                            }
+                            echoed.extend_from_slice(&chunk);
+                        }
+                        s.close();
+                        assert_eq!(echoed.len(), 2048, "w={w} iter={iter} truncated");
+                        assert_eq!(echoed, data);
+                    }
+                }));
+            }
+            for t in tasks {
+                t.await.unwrap();
+            }
+
+            cl.close();
+            sv.close();
+            acc_task.abort();
+            fwd1.abort();
+            fwd2.abort();
         });
     }
 }

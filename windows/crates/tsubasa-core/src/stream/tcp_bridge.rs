@@ -1,9 +1,11 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 use crate::stream::conn::{NonBlockingReadResult, StreamError, TsubasaStream};
 use crate::stream::wire::StreamByteQueue;
 use parking_lot::Mutex;
 use rand::Rng;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -141,6 +143,7 @@ type ByteCountFn = Arc<dyn Fn(u64, u64) + Send + Sync>;
 /// OS TCP sockets directly into `TsubasaStream` (BBR + Tail-FEC) over UDP `CAP_STREAM`.
 pub struct LocalTCPBridge {
     active_keys: Arc<Mutex<HashSet<FlowKey>>>,
+    virtual_dns_ip: Arc<AtomicU32>,
     cmd_tx: mpsc::UnboundedSender<BridgeCmd>,
     stopped: Arc<AtomicBool>,
 }
@@ -158,12 +161,13 @@ impl LocalTCPBridge {
         let clamped_mtu = tun_mtu.clamp(576, 1500);
         let our_mss = clamped_mtu.saturating_sub(40).max(536);
         let active_keys = Arc::new(Mutex::new(HashSet::new()));
+        let vdns = Arc::new(AtomicU32::new(virtual_dns_ip));
         let stopped = Arc::new(AtomicBool::new(false));
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
 
         let driver = BridgeDriver {
             our_mss,
-            virtual_dns_ip,
+            virtual_dns_ip: Arc::clone(&vdns),
             remote_dns_ip,
             open_stream,
             deliver_to_tun,
@@ -180,9 +184,19 @@ impl LocalTCPBridge {
 
         Arc::new(Self {
             active_keys,
+            virtual_dns_ip: vdns,
             cmd_tx,
             stopped,
         })
+    }
+
+    /// Live-updates the intercepted virtual DNS IPv4 address (0 disables TCP:53 DNAT in Global Mode).
+    pub fn set_virtual_dns_ip(&self, ip: u32) {
+        self.virtual_dns_ip.store(ip, Ordering::Release);
+    }
+
+    pub fn virtual_dns_ip(&self) -> u32 {
+        self.virtual_dns_ip.load(Ordering::Acquire)
     }
 
     pub fn stop(&self) {
@@ -252,7 +266,7 @@ impl LocalTCPBridge {
 
 struct BridgeDriver {
     our_mss: usize,
-    virtual_dns_ip: u32,
+    virtual_dns_ip: Arc<AtomicU32>,
     remote_dns_ip: u32,
     open_stream: OpenStreamFn,
     deliver_to_tun: DeliverTunFn,
@@ -388,12 +402,12 @@ impl BridgeDriver {
             self.tear_down(key, true);
         }
 
-        let target_ip =
-            if self.virtual_dns_ip != 0 && key.dst_ip == self.virtual_dns_ip && key.dst_port == 53 {
-                self.remote_dns_ip
-            } else {
-                key.dst_ip
-            };
+        let vdns = self.virtual_dns_ip.load(Ordering::Acquire);
+        let target_ip = if vdns != 0 && key.dst_ip == vdns && key.dst_port == 53 {
+            self.remote_dns_ip
+        } else {
+            key.dst_ip
+        };
         let target_addr = format!("{}:{}", ipv4_string(target_ip), key.dst_port);
         let stream = match (self.open_stream)(&target_addr) {
             Ok(s) => s,

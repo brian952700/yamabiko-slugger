@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 pub mod dns_interceptor;
 pub mod refuse6;
 pub mod split_rule_data;
@@ -9,6 +11,7 @@ use base64::Engine as _;
 use parking_lot::RwLock;
 use std::collections::HashSet;
 use std::net::Ipv4Addr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -49,18 +52,105 @@ struct TableSnapshot {
     packed_base64: String,
 }
 
-/// Pure Rust rule-mode IPv4 CIDR (Loyalsoldier/geoip IPIP + operator merged)
-/// and direct-domain matcher with hot-reload & 7-day CDN refresh.
+/// Non-public / reserved IPv4 ranges that must NEVER appear in downloaded direct-bypass rules.
+const DISALLOWED_PUBLIC_CIDRS: &[(u32, u8)] = &[
+    (0x0000_0000, 8),  // 0.0.0.0/8 default / "this network"
+    (0x0A00_0000, 8),  // 10.0.0.0/8 RFC 1918
+    (0x6440_0000, 10), // 100.64.0.0/10 CGNAT
+    (0x7F00_0000, 8),  // 127.0.0.0/8 loopback
+    (0xA9FE_0000, 16), // 169.254.0.0/16 link-local
+    (0xAC10_0000, 12), // 172.16.0.0/12 RFC 1918
+    (0xC000_0000, 24), // 192.0.0.0/24 IETF protocol assignments
+    (0xC000_0200, 24), // 192.0.2.0/24 TEST-NET-1
+    (0xC0A8_0000, 16), // 192.168.0.0/16 RFC 1918
+    (0xC612_0000, 15), // 198.18.0.0/15 benchmarking / fake-IP
+    (0xC633_6400, 24), // 198.51.100.0/24 TEST-NET-2
+    (0xCB00_7100, 24), // 203.0.113.0/24 TEST-NET-3
+    (0xE000_0000, 4),  // 224.0.0.0/4 multicast
+    (0xF000_0000, 4),  // 240.0.0.0/4 reserved / broadcast
+];
+
+/// Pure Rust rule-mode IPv4 CIDR (`gaoyifan/china-operator-ip`, MIT License)
+/// and direct/proxy domain matcher with hot-reload & 7-day CDN refresh.
 pub struct SplitRules {
     table: RwLock<TableSnapshot>,
     direct_domains: HashSet<String>,
+    proxy_domains: HashSet<String>,
+    strict_privacy_dns: AtomicBool,
 }
 
 impl SplitRules {
     pub const DOMESTIC_DNS_SERVERS: &'static [&'static str] = &["223.5.5.5", "119.29.29.29"];
     pub const RULE_UPDATE_URLS: &'static [&'static str] = &[
-        "https://cdn.jsdelivr.net/gh/Loyalsoldier/geoip@release/text/cn.txt",
-        "https://raw.githubusercontent.com/Loyalsoldier/geoip/release/text/cn.txt",
+        "https://raw.githubusercontent.com/gaoyifan/china-operator-ip/ip-lists/china.txt",
+        "https://cdn.jsdelivr.net/gh/gaoyifan/china-operator-ip@ip-lists/china.txt",
+    ];
+    pub const MIN_PUBLIC_PREFIX_LEN: u8 = 8;
+
+    /// Canonical 61-domain overseas fast-path suffix list (100% parity across Apple, Android & Windows).
+    /// Matched domains skip plaintext domestic DNS probing completely and resolve solely through the encrypted tunnel.
+    pub const PROXY_DOMAIN_SUFFIXES: &'static [&'static str] = &[
+        "anthropic.com",
+        "arxiv.org",
+        "aws.amazon.com",
+        "bbc.co.uk",
+        "bbc.com",
+        "bloomberg.com",
+        "chatgpt.com",
+        "claude.ai",
+        "cloudflare.com",
+        "discord.com",
+        "discordapp.com",
+        "docker.io",
+        "dropbox.com",
+        "duckduckgo.com",
+        "economist.com",
+        "facebook.com",
+        "fbcdn.net",
+        "figma.com",
+        "ft.com",
+        "gemini.google.com",
+        "github.com",
+        "githubusercontent.com",
+        "gmail.com",
+        "google.com",
+        "googleapis.com",
+        "googlevideo.com",
+        "gstatic.com",
+        "huggingface.co",
+        "instagram.com",
+        "line.me",
+        "medium.com",
+        "netflix.com",
+        "nflxvideo.net",
+        "nicovideo.jp",
+        "notion.so",
+        "npmjs.org",
+        "nytimes.com",
+        "openai.com",
+        "pixiv.net",
+        "proton.me",
+        "pypi.org",
+        "reddit.com",
+        "reuters.com",
+        "slack.com",
+        "spotify.com",
+        "stackoverflow.com",
+        "supabase.co",
+        "t.me",
+        "telegram.org",
+        "twimg.com",
+        "twitch.tv",
+        "twitter.com",
+        "v2ex.com",
+        "vercel.com",
+        "whatsapp.net",
+        "wikimedia.org",
+        "wikipedia.org",
+        "wsj.com",
+        "x.com",
+        "youtu.be",
+        "youtube.com",
     ];
 
     pub fn shared() -> &'static SplitRules {
@@ -83,10 +173,43 @@ impl SplitRules {
             .iter()
             .map(|s| s.to_ascii_lowercase())
             .collect();
+        let proxy_domains = Self::PROXY_DOMAIN_SUFFIXES
+            .iter()
+            .map(|s| s.to_ascii_lowercase())
+            .collect();
         Self {
             table: RwLock::new(snap),
             direct_domains,
+            proxy_domains,
+            strict_privacy_dns: AtomicBool::new(false),
         }
+    }
+
+    pub fn strict_privacy_dns(&self) -> bool {
+        self.strict_privacy_dns.load(Ordering::Acquire)
+    }
+
+    pub fn set_strict_privacy_dns(&self, enabled: bool) {
+        self.strict_privacy_dns.store(enabled, Ordering::Release);
+    }
+
+    /// Returns `true` iff `cidr` is a safe public unicast route (`prefix_len >= 8` and does NOT
+    /// overlap default routes, RFC 1918, loopback, link-local, CGNAT, test-nets, or multicast/reserved).
+    pub fn is_safe_public_route_cidr(cidr: IPv4CIDR) -> bool {
+        if cidr.prefix_len < Self::MIN_PUBLIC_PREFIX_LEN || cidr.prefix_len > 32 {
+            return false;
+        }
+        if Self::is_local_or_private_ipv4(cidr.network) || Self::is_local_or_private_ipv4(cidr.end)
+        {
+            return false;
+        }
+        for &(net, pref) in DISALLOWED_PUBLIC_CIDRS {
+            let blocked = IPv4CIDR::new(net, pref);
+            if cidr.network <= blocked.end && cidr.end >= blocked.network {
+                return false;
+            }
+        }
+        true
     }
 
     pub fn rule_version(&self) -> String {
@@ -104,6 +227,9 @@ impl SplitRules {
     pub fn apply_packed_base64(&self, b64: &str, version: &str) -> Option<usize> {
         let mut cidrs = Self::decode_packed_base64(b64);
         if cidrs.len() < 2000 || cidrs.len() > 25000 {
+            return None;
+        }
+        if !cidrs.iter().all(|&c| Self::is_safe_public_route_cidr(c)) {
             return None;
         }
         cidrs.sort_by_key(|c| c.network);
@@ -141,10 +267,15 @@ impl SplitRules {
             let Ok(pref) = pref_str.parse::<u8>() else {
                 continue;
             };
-            if pref == 0 || pref > 32 {
-                continue;
+            // Fail closed on default routes or over-broad hijack prefixes (< /8).
+            if pref < Self::MIN_PUBLIC_PREFIX_LEN || pref > 32 {
+                return None;
             }
-            cidrs.push(IPv4CIDR::new(u32::from(ip), pref));
+            let cidr = IPv4CIDR::new(u32::from(ip), pref);
+            if !Self::is_safe_public_route_cidr(cidr) {
+                return None;
+            }
+            cidrs.push(cidr);
         }
         if cidrs.len() < 2000 || cidrs.len() > 25000 {
             return None;
@@ -164,7 +295,7 @@ impl SplitRules {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(18))
-            .user_agent("Yamabiko/2.1")
+            .user_agent("Yamabiko/3.1")
             .build()
             .map_err(|e| format!("HTTP 客户端初始化失败: {e}"))?;
 
@@ -222,6 +353,14 @@ impl SplitRules {
     }
 
     pub fn is_direct_domain(&self, raw_host: &str) -> bool {
+        Self::matches_suffix_set(&self.direct_domains, raw_host)
+    }
+
+    pub fn is_proxy_domain(&self, raw_host: &str) -> bool {
+        Self::matches_suffix_set(&self.proxy_domains, raw_host)
+    }
+
+    fn matches_suffix_set(set: &HashSet<String>, raw_host: &str) -> bool {
         let mut s = raw_host.trim().to_ascii_lowercase();
         while s.ends_with('.') {
             s.pop();
@@ -229,7 +368,7 @@ impl SplitRules {
         if s.is_empty() {
             return false;
         }
-        if self.direct_domains.contains(&s) {
+        if set.contains(&s) {
             return true;
         }
         let mut rest = s.as_str();
@@ -237,7 +376,7 @@ impl SplitRules {
             if tail.is_empty() {
                 break;
             }
-            if self.direct_domains.contains(tail) {
+            if set.contains(tail) {
                 return true;
             }
             rest = tail;
@@ -328,5 +467,58 @@ impl SplitRules {
 
     fn today_iso() -> String {
         chrono::Local::now().format("%Y-%m-%d").to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_rules_proxy_suffixes_and_prefix_guards() {
+        assert_eq!(SplitRules::PROXY_DOMAIN_SUFFIXES.len(), 61);
+        let rules = SplitRules::shared();
+        assert!(rules.is_proxy_domain("openai.com"));
+        assert!(rules.is_proxy_domain("api.openai.com."));
+        assert!(rules.is_proxy_domain("sub.github.com"));
+        assert!(!rules.is_proxy_domain("baidu.com"));
+        assert!(rules.is_direct_domain("www.baidu.com"));
+
+        // Verify gaoyifan china.txt URLs (no Loyalsoldier)
+        for &u in SplitRules::RULE_UPDATE_URLS {
+            assert!(u.contains("gaoyifan/china-operator-ip"));
+            assert!(u.ends_with("china.txt"));
+            assert!(!u.contains("Loyalsoldier"));
+        }
+
+        // Security guards reject < /8, default, RFC1918, loopback, link-local, CGNAT
+        assert!(!SplitRules::is_safe_public_route_cidr(IPv4CIDR::new(0, 0)));
+        assert!(!SplitRules::is_safe_public_route_cidr(IPv4CIDR::new(0, 1)));
+        assert!(!SplitRules::is_safe_public_route_cidr(IPv4CIDR::new(0x8000_0000, 1)));
+        assert!(!SplitRules::is_safe_public_route_cidr(IPv4CIDR::new(0x0100_0000, 7)));
+        assert!(!SplitRules::is_safe_public_route_cidr(IPv4CIDR::new(0x0A00_0000, 8)));
+        assert!(!SplitRules::is_safe_public_route_cidr(IPv4CIDR::new(0xAC10_0000, 12)));
+        assert!(!SplitRules::is_safe_public_route_cidr(IPv4CIDR::new(0xC0A8_0000, 16)));
+        assert!(!SplitRules::is_safe_public_route_cidr(IPv4CIDR::new(0x7F00_0000, 8)));
+        assert!(!SplitRules::is_safe_public_route_cidr(IPv4CIDR::new(0xA9FE_0000, 16)));
+        assert!(!SplitRules::is_safe_public_route_cidr(IPv4CIDR::new(0x6440_0000, 10)));
+        // A /8 that contains CGNAT (100.0.0.0/8) must also be rejected
+        assert!(!SplitRules::is_safe_public_route_cidr(IPv4CIDR::new(0x6400_0000, 8)));
+        // Valid public China CIDR passes
+        assert!(SplitRules::is_safe_public_route_cidr(IPv4CIDR::new(
+            u32::from(Ipv4Addr::new(1, 2, 4, 0)),
+            24
+        )));
+
+        // Poisoned cn.txt with 0.0.0.0/1 must be rejected even with 2500 valid lines
+        let mut poisoned = String::new();
+        for i in 0..2500u32 {
+            let a = 11 + ((i >> 8) as u8);
+            let b = (i & 0xFF) as u8;
+            poisoned.push_str(&format!("{a}.{b}.0.0/16\n"));
+        }
+        assert!(SplitRules::parse_and_pack_cidr_text(&poisoned).is_some());
+        poisoned.push_str("0.0.0.0/1\n");
+        assert!(SplitRules::parse_and_pack_cidr_text(&poisoned).is_none());
     }
 }

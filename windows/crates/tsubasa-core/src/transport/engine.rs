@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 use crate::crypto::{CAP_STREAM, PSK_SIZE};
 use crate::link::{
     jittered_duration, HARQConfig, LinkEvent, ReorderBuffer, SizeWindowCalibrator, TsubasaLink,
@@ -302,6 +304,30 @@ impl TsubasaEngine {
 
     pub fn log(&self, msg: impl AsRef<str>) {
         self.logger.log(msg);
+    }
+
+    /// Synchronizes live Rule <-> Global policy changes into `LocalTCPBridge` (TCP:53 virtual DNS DNAT)
+    /// and cached `TunnelConfig` so reconnects preserve the latest policy.
+    pub fn set_routing_policy(&self, rule_mode: bool) {
+        let mut st = self.state.lock();
+        let tun_addr = if let Some(ref mut cfg) = st.config {
+            cfg.routing_policy = if rule_mode {
+                "rule".to_string()
+            } else {
+                "global".to_string()
+            };
+            cfg.tun_addr.clone()
+        } else {
+            String::new()
+        };
+        if let Some(ref br) = st.tcp_bridge {
+            let vdns = if rule_mode && !tun_addr.is_empty() {
+                u32::from(SplitRules::virtual_dns_ip(&tun_addr))
+            } else {
+                0
+            };
+            br.set_virtual_dns_ip(vdns);
+        }
     }
 
     pub async fn start(
@@ -974,27 +1000,31 @@ impl TsubasaEngine {
             st.last_fec_symbols = 0;
             st.calm_fec = CalmFecState::default();
 
-            if has_streams && st.tcp_bridge.is_none() {
-                let weak_open = self.self_weak.clone();
-                let weak_del = self.self_weak.clone();
-                st.tcp_bridge = Some(LocalTCPBridge::new(
-                    cfg.tun_mtu,
-                    vdns_ip,
-                    remote_dns_ip,
-                    Arc::new(move |addr: &str| {
-                        weak_open
-                            .upgrade()
-                            .ok_or(StreamError::Closed)?
-                            .open_stream(addr)
-                    }),
-                    Arc::new(move |pkts: Vec<Vec<u8>>| {
-                        if let Some(eng) = weak_del.upgrade() {
-                            eng.deliver_from_bridge(pkts);
-                        }
-                    }),
-                    None,
-                    &self.rt,
-                ));
+            if has_streams {
+                if let Some(ref br) = st.tcp_bridge {
+                    br.set_virtual_dns_ip(vdns_ip);
+                } else {
+                    let weak_open = self.self_weak.clone();
+                    let weak_del = self.self_weak.clone();
+                    st.tcp_bridge = Some(LocalTCPBridge::new(
+                        cfg.tun_mtu,
+                        vdns_ip,
+                        remote_dns_ip,
+                        Arc::new(move |addr: &str| {
+                            weak_open
+                                .upgrade()
+                                .ok_or(StreamError::Closed)?
+                                .open_stream(addr)
+                        }),
+                        Arc::new(move |pkts: Vec<Vec<u8>>| {
+                            if let Some(eng) = weak_del.upgrade() {
+                                eng.deliver_from_bridge(pkts);
+                            }
+                        }),
+                        None,
+                        &self.rt,
+                    ));
+                }
             }
 
             let (to_ping, to_close) = if has_streams && st.stream_server == cfg.server {

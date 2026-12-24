@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 use aes_gcm::{
     aead::{Aead, KeyInit, Payload},
     Aes256Gcm, Nonce,
@@ -6,7 +8,7 @@ use argon2::{Algorithm, Argon2, Params, Version};
 use hkdf::Hkdf;
 use parking_lot::Mutex;
 use rand::{Rng, RngCore};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use x25519_dalek::{PublicKey, StaticSecret};
@@ -83,6 +85,12 @@ pub fn derive_psk(password: &str) -> [u8; PSK_SIZE] {
 pub fn derive_psk_hex(password: &str) -> String {
     let raw = derive_psk(password);
     crate::transport::encode_hex(&raw)
+}
+
+/// Computes the lowercase hex-encoded SHA-256 digest of `data`.
+pub fn sha256_hex(data: &[u8]) -> String {
+    let digest = Sha256::digest(data);
+    crate::transport::encode_hex(&digest)
 }
 
 /// Matches Go `hkdf.Expand(sha256.New, psk, "tsubasa-handshake-v1|" + bind, 32)` directly

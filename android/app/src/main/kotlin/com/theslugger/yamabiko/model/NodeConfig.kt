@@ -54,6 +54,14 @@ data class NodeConfig(
             else -> "QUIC"
         }
 
+    override fun toString(): String =
+        "NodeConfig(id=$id, name=$name, server=$server, password=***, tunAddr=$tunAddr, " +
+            "tunMTU=$tunMTU, transport=$transport, tcpSNI=$tcpSNI, tcpInsecure=$tcpInsecure, " +
+            "portHop=$portHop, portHopInterval=$portHopInterval, paths=$paths, " +
+            "obfsEnabled=$obfsEnabled, obfsPrefix=$obfsPrefix, fecEnabled=$fecEnabled, " +
+            "fecGen=$fecGen, fecMin=$fecMin, fecTarget=$fecTarget, fecHARQ=$fecHARQ, " +
+            "reorder=$reorder, keepalive=$keepalive, dns=$dns)"
+
     /** Lossless `tsubasa://` share URI interoperable across iOS, macOS, and Android Yamabiko clients. */
     val shareURI: String
         get() {

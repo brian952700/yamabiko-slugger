@@ -1,0 +1,7 @@
+// Default iOS signing and bundle identifier settings.
+// Contributors: copy Local.xcconfig.example to Local.xcconfig (gitignored)
+// to override APP_BUNDLE_ID, EXT_BUNDLE_ID, and DEVELOPMENT_TEAM locally.
+APP_BUNDLE_ID = com.theslugger.yamabiko
+EXT_BUNDLE_ID = com.theslugger.yamabiko.tunnel
+
+#include? "Local.xcconfig"

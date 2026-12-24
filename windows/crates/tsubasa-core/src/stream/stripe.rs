@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 use crate::fec::FECBlock;
 pub use crate::stream::bbr::binom_row;
 use crate::stream::bbr::{too_few, too_many};

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 package com.theslugger.tsubasa.stream
 
 // MARK: - v310.29 Stream Wire Framing & Data Structures (bit-exact with `tsubasa/internal/stream/wire.go`)

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 use crate::crypto::{
     TsubasaCryptoError, TsubasaInitiator, TsubasaPacketHeader, TsubasaSession, CAP_DATAGRAM,
     CAP_STREAM,

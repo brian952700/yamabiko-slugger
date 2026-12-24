@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 package com.theslugger.tsubasa.transport
 
 import com.theslugger.tsubasa.link.PathStat
@@ -37,6 +39,15 @@ data class TunnelConfig(
     @SerialName("routing_policy") val routingPolicy: String = "rule"
 ) {
     val isRuleMode: Boolean get() = !routingPolicy.equals("global", ignoreCase = true)
+
+    override fun toString(): String =
+        "TunnelConfig(name=$name, server=$server, pskHex=***, tunAddr=$tunAddr, " +
+            "tunMTU=$tunMTU, transport=$transport, tcpSNI=$tcpSNI, tcpInsecure=$tcpInsecure, " +
+            "portHop=$portHop, portHopInterval=$portHopInterval, paths=$paths, " +
+            "obfsEnabled=$obfsEnabled, obfsPrefix=$obfsPrefix, fecEnabled=$fecEnabled, " +
+            "fecGen=$fecGen, fecMin=$fecMin, fecMax=$fecMax, fecTarget=$fecTarget, " +
+            "fecHARQ=$fecHARQ, reorder=$reorder, keepalive=$keepalive, dns=$dns, " +
+            "maxWire=$maxWire, routingPolicy=$routingPolicy)"
 }
 
 data class ServerEndpoint(val host: String, val port: Int) {

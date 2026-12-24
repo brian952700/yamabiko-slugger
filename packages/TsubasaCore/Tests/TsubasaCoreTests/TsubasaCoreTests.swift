@@ -726,4 +726,26 @@ final class TsubasaCoreTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(dataPkts.count, 80)
         XCTAssertLessThanOrEqual(maxBatch, 32)
     }
+
+    func testPhase2SplitRulesPrivacyDNSAndRedaction() {
+        XCTAssertEqual(SplitRules.proxyDomainSuffixes.count, 61)
+        XCTAssertTrue(SplitRules.shared.matchesProxyDomain("api.openai.com"))
+        XCTAssertTrue(SplitRules.shared.matchesProxyDomain("github.com"))
+        XCTAssertFalse(SplitRules.shared.matchesProxyDomain("taobao.com"))
+        XCTAssertTrue(SplitRules.ruleUpdateURLs.allSatisfy { $0.absoluteString.contains("gaoyifan/china-operator-ip") && $0.absoluteString.hasSuffix("/china.txt") })
+
+        XCTAssertFalse(SplitRules.isValidPublicBypassCIDR(IPv4CIDR(network: 0x0000_0000, prefixLen: 1)))
+        XCTAssertFalse(SplitRules.isValidPublicBypassCIDR(IPv4CIDR(network: 0x0A00_0000, prefixLen: 8)))
+        XCTAssertFalse(SplitRules.isValidPublicBypassCIDR(IPv4CIDR(network: 0xAC00_0000, prefixLen: 8)))
+        XCTAssertFalse(SplitRules.isValidPublicBypassCIDR(IPv4CIDR(network: 0xC0A8_0100, prefixLen: 24)))
+        XCTAssertFalse(SplitRules.isValidPublicBypassCIDR(IPv4CIDR(network: 0x7F00_0000, prefixLen: 8)))
+        XCTAssertFalse(SplitRules.isValidPublicBypassCIDR(IPv4CIDR(network: 0xA9FE_0000, prefixLen: 16)))
+        XCTAssertFalse(SplitRules.isValidPublicBypassCIDR(IPv4CIDR(network: 0x6440_0000, prefixLen: 10)))
+        XCTAssertTrue(SplitRules.shared.allCIDRs.allSatisfy { SplitRules.isValidPublicBypassCIDR($0) })
+
+        let secret = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
+        let cfg = TunnelConfig(name: "n", server: "198.51.100.1:443", pskHex: secret)
+        XCTAssertFalse(String(reflecting: cfg).contains(secret))
+        XCTAssertFalse(String(describing: cfg).contains(secret))
+    }
 }

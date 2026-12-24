@@ -2,6 +2,8 @@
 name = "yamabiko-daemon"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
 
 [dependencies]
 parking_lot = "0.12"

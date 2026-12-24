@@ -1,4 +1,6 @@
-#define MyAppVersion "3.1.0"
+#ifndef MyAppVersion
+  #define MyAppVersion "3.1.0"
+#endif
 
 #ifndef DistDir
   #define DistDir "..\dist\portable"
@@ -9,20 +11,20 @@
 #endif
 
 #ifndef OutputName
-  #define OutputName "Yamabiko-Windows-v3.1.0-x64-Setup"
+  #define OutputName "Yamabiko-Windows-v" + MyAppVersion + "-x64-Setup"
 #endif
 
 [Setup]
 AppId={{B6E2A914-7D4C-48E1-9E23-6A0E1B9C5F42}
 AppName=Yamabiko
 AppVersion={#MyAppVersion}
-AppPublisher=theslugger
+AppPublisher=theslugger (Unofficial Native Client for tsubasa)
 AppPublisherURL=https://github.com/theslugger/yamabiko
 DefaultDirName={autopf}\Yamabiko
 DefaultGroupName=Yamabiko
 AllowNoIcons=yes
-PrivilegesRequired=lowest
-PrivilegesRequiredOverridesAllowed=dialog
+LicenseFile=..\..\LICENSE
+PrivilegesRequired=admin
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 Compression=lzma2/max
@@ -44,6 +46,10 @@ Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription
 Source: "{#DistDir}\Yamabiko.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#DistDir}\yamabiko-daemon.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#DistDir}\wintun.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#DistDir}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#DistDir}\NOTICE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#DistDir}\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#DistDir}\WINTUN-LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\Yamabiko"; Filename: "{app}\Yamabiko.exe"
@@ -54,5 +60,8 @@ Name: "{autodesktop}\Yamabiko"; Filename: "{app}\Yamabiko.exe"; Tasks: desktopic
 Filename: "{app}\Yamabiko.exe"; Description: "Launch Yamabiko"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
-Filename: "{sys}\sc.exe"; Parameters: "stop YamabikoService"; Flags: runhidden; RunOnceId: "StopYamabikoSvc"
-Filename: "{sys}\sc.exe"; Parameters: "delete YamabikoService"; Flags: runhidden; RunOnceId: "DeleteYamabikoSvc"
+Filename: "{app}\yamabiko-daemon.exe"; Parameters: "--uninstall-service"; Flags: runhidden; RunOnceId: "UninstallYamabikoSvc"
+
+[UninstallDelete]
+Type: filesandordirs; Name: "{app}\Service"
+Type: filesandordirs; Name: "{commonappdata}\Yamabiko"

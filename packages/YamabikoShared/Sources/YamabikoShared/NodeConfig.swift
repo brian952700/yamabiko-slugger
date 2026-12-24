@@ -290,7 +290,8 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
     public func toTunnelConfig(
         pskHex: String,
         deviceTunAddr: String,
-        routingPolicy: RoutingPolicy = .rule
+        routingPolicy: RoutingPolicy = .rule,
+        strictPrivacyDNS: Bool = false
     ) -> TunnelConfig {
         let effectiveTun = tunAddr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? deviceTunAddr
@@ -319,8 +320,18 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
             keepalive: keepalive,
             dns: dns,
             maxWire: 1360,
-            routingPolicy: routingPolicy.rawValue
+            routingPolicy: routingPolicy.rawValue,
+            strictPrivacyDNS: strictPrivacyDNS
         )
+    }
+}
+
+extension NodeConfig: CustomStringConvertible, CustomDebugStringConvertible {
+    public var description: String { debugDescription }
+
+    public var debugDescription: String {
+        let pwState = password.isEmpty ? "<empty>" : "<redacted>"
+        return "NodeConfig(id: \(id), name: \(name), server: \(server), password: \(pwState), tunAddr: \(tunAddr), tunMTU: \(tunMTU), transport: \(transport), tcpSNI: \(tcpSNI), tcpInsecure: \(tcpInsecure), portHop: \(portHop), paths: \(paths), obfs: \(obfsEnabled ? obfsPrefix : "off"))"
     }
 }
 
@@ -385,6 +396,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
     public var activeID: String = ""
     public var deviceTunAddr: String = AppConfig.generateDeviceTunAddr()
     public var routingPolicy: RoutingPolicy = .rule
+    public var strictPrivacyDNS: Bool = false
     public var nodes: [NodeConfig] = []
     public var look: LookTheme = LookTheme()
 
@@ -392,6 +404,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         case activeID = "active_id"
         case deviceTunAddr = "device_tun_addr"
         case routingPolicy = "routing_policy"
+        case strictPrivacyDNS = "strict_privacy_dns"
         case nodes
         case look
     }
@@ -400,12 +413,14 @@ public struct AppConfig: Codable, Equatable, Sendable {
         activeID: String = "",
         deviceTunAddr: String = AppConfig.generateDeviceTunAddr(),
         routingPolicy: RoutingPolicy = .rule,
+        strictPrivacyDNS: Bool = false,
         nodes: [NodeConfig] = [],
         look: LookTheme = LookTheme()
     ) {
         self.activeID = activeID
         self.deviceTunAddr = deviceTunAddr
         self.routingPolicy = routingPolicy
+        self.strictPrivacyDNS = strictPrivacyDNS
         self.nodes = nodes
         self.look = look
     }
@@ -415,6 +430,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         activeID = try c.decodeIfPresent(String.self, forKey: .activeID) ?? ""
         deviceTunAddr = try c.decodeIfPresent(String.self, forKey: .deviceTunAddr) ?? AppConfig.generateDeviceTunAddr()
         routingPolicy = try c.decodeIfPresent(RoutingPolicy.self, forKey: .routingPolicy) ?? .rule
+        strictPrivacyDNS = try c.decodeIfPresent(Bool.self, forKey: .strictPrivacyDNS) ?? false
         nodes = try c.decodeIfPresent([NodeConfig].self, forKey: .nodes) ?? []
         look = try c.decodeIfPresent(LookTheme.self, forKey: .look) ?? LookTheme()
     }

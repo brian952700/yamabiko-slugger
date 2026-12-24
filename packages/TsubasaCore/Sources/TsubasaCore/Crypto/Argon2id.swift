@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 import Foundation
 
 /// Pure Swift RFC 9106 Argon2id + BLAKE2b implementation, bit-for-bit compatible

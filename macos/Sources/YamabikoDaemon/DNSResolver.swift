@@ -15,6 +15,7 @@ final class TunnelDNSResolver: @unchecked Sendable {
     private struct CacheKey: Hashable {
         let host: String
         let ruleMode: Bool
+        let strictPrivacyDNS: Bool
     }
 
     private struct CacheEntry {
@@ -34,7 +35,7 @@ final class TunnelDNSResolver: @unchecked Sendable {
     /// Fast Rule/Global routing decision when `TsubasaStream` (server-side DNS) is active.
     /// Returns a direct IPv4 if the host should connect directly on the Mac; returns `nil` if
     /// the proxy should open a `TsubasaStream` directly to `host:port` (0-RTT remote DNS!).
-    func tryResolveDirectForStream(host rawHost: String, ruleMode: Bool) -> in_addr? {
+    func tryResolveDirectForStream(host rawHost: String, ruleMode: Bool, strictPrivacyDNS: Bool = false) -> in_addr? {
         let host = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !host.isEmpty else { return nil }
 
@@ -53,7 +54,12 @@ final class TunnelDNSResolver: @unchecked Sendable {
         // Global mode: send domain straight to server in 1-RTT OPEN without any local DNS query!
         guard ruleMode else { return nil }
 
-        let cKey = CacheKey(host: host, ruleMode: true)
+        // Curated overseas/proxy domains: bypass domestic DNS completely (zero plaintext leak, zero 300ms stall!).
+        if SplitRules.shared.matchesProxyDomain(host) {
+            return nil
+        }
+
+        let cKey = CacheKey(host: host, ruleMode: true, strictPrivacyDNS: strictPrivacyDNS)
         let now: ContinuousClock.Instant = .now
         if let cached = directCacheLock.withLock({ $0[cKey] }), cached.expiresAt > now {
             return cached.ip
@@ -61,8 +67,10 @@ final class TunnelDNSResolver: @unchecked Sendable {
 
         if SplitRules.shared.isDirectDomain(host) {
             for domDNS in SplitRules.domesticDNSServers {
-                if let (ip, ttl) = queryADirect(host: host, dnsServer: domDNS, timeoutMs: 800) {
-                    storeDirectCache(key: cKey, ip: ip, ttl: ttl, now: now)
+                if let (ip, ttl, truncated) = queryADirect(host: host, dnsServer: domDNS, timeoutMs: 800) {
+                    if !truncated {
+                        storeDirectCache(key: cKey, ip: ip, ttl: ttl, now: now)
+                    }
                     return ip
                 }
             }
@@ -73,11 +81,19 @@ final class TunnelDNSResolver: @unchecked Sendable {
             return nil
         }
 
+        // Strict Privacy DNS mode: ONLY directDomainSuffixes query domestic DNS;
+        // all unknown domains go exclusively through remote TsubasaStream.
+        if strictPrivacyDNS {
+            return nil
+        }
+
         // Unknown domain in Rule Mode: fast domestic Smart-DNS probe (~15ms).
         // ONLY direct if domestic returns a strict public CN IPv4; otherwise open remote stream immediately!
-        if let (domIP, domTTL) = queryADirect(host: host, dnsServer: SplitRules.domesticDNSServers[0], timeoutMs: 300),
+        if let (domIP, domTTL, truncated) = queryADirect(host: host, dnsServer: SplitRules.domesticDNSServers[0], timeoutMs: 300),
            SplitRules.shared.isDirectPublicIPv4(networkOrder: domIP) {
-            storeDirectCache(key: cKey, ip: domIP, ttl: domTTL, now: now)
+            if !truncated {
+                storeDirectCache(key: cKey, ip: domIP, ttl: domTTL, now: now)
+            }
             return domIP
         }
         storeDirectCache(key: cKey, ip: nil, ttl: 120, now: now)
@@ -97,7 +113,8 @@ final class TunnelDNSResolver: @unchecked Sendable {
         ifIndex: UInt32,
         bindIP: String,
         dnsServers: [String],
-        ruleMode: Bool
+        ruleMode: Bool,
+        strictPrivacyDNS: Bool = false
     ) -> ResolvedRoute? {
         let host = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !host.isEmpty else { return nil }
@@ -124,18 +141,20 @@ final class TunnelDNSResolver: @unchecked Sendable {
         }
 
         // Cache hit?
-        let cKey = CacheKey(host: host, ruleMode: ruleMode)
+        let cKey = CacheKey(host: host, ruleMode: ruleMode, strictPrivacyDNS: strictPrivacyDNS)
         let now: ContinuousClock.Instant = .now
         if let cached = cacheLock.withLock({ $0[cKey] }), cached.expiresAt > now {
             return ResolvedRoute(ip: cached.ip, direct: cached.direct)
         }
 
-        if ruleMode {
+        if ruleMode && !SplitRules.shared.matchesProxyDomain(host) {
             // Fast-path: known direct domain -> query domestic DNS directly on host (zero tunnel RTT).
             if SplitRules.shared.isDirectDomain(host) {
                 for domDNS in SplitRules.domesticDNSServers {
-                    if let (ip, ttl) = queryADirect(host: host, dnsServer: domDNS, timeoutMs: 800) {
-                        storeCache(key: cKey, ip: ip, direct: true, ttl: ttl, now: now)
+                    if let (ip, ttl, truncated) = queryADirect(host: host, dnsServer: domDNS, timeoutMs: 800) {
+                        if !truncated {
+                            storeCache(key: cKey, ip: ip, direct: true, ttl: ttl, now: now)
+                        }
                         return ResolvedRoute(ip: ip, direct: true)
                     }
                 }
@@ -143,12 +162,14 @@ final class TunnelDNSResolver: @unchecked Sendable {
                     storeCache(key: cKey, ip: sysIP, direct: true, ttl: 60, now: now)
                     return ResolvedRoute(ip: sysIP, direct: true)
                 }
-            } else {
+            } else if !strictPrivacyDNS {
                 // Unknown domain Smart-DNS: probe domestic DNS first (fast ~15ms);
                 // ONLY accept if returned IP is a strict public CN IPv4 (GFW never poisons into CN IP space).
-                if let (domIP, domTTL) = queryADirect(host: host, dnsServer: SplitRules.domesticDNSServers[0], timeoutMs: 350),
+                if let (domIP, domTTL, truncated) = queryADirect(host: host, dnsServer: SplitRules.domesticDNSServers[0], timeoutMs: 350),
                    SplitRules.shared.isDirectPublicIPv4(networkOrder: domIP) {
-                    storeCache(key: cKey, ip: domIP, direct: true, ttl: domTTL, now: now)
+                    if !truncated {
+                        storeCache(key: cKey, ip: domIP, direct: true, ttl: domTTL, now: now)
+                    }
                     return ResolvedRoute(ip: domIP, direct: true)
                 }
             }
@@ -157,10 +178,12 @@ final class TunnelDNSResolver: @unchecked Sendable {
         // Clean unpoisoned lookup via tunnel DNS (`1.1.1.1` / `8.8.8.8` over `utun`).
         let servers = dnsServers.isEmpty ? ["1.1.1.1", "8.8.8.8"] : dnsServers
         for server in servers {
-            if let (ip, ttl) = queryA(host: host, dnsServer: server, ifIndex: ifIndex, bindIP: bindIP) {
+            if let (ip, ttl, truncated) = queryA(host: host, dnsServer: server, ifIndex: ifIndex, bindIP: bindIP) {
                 let isDirect = Self.isLocalOrPrivateIPv4(ip)
                     || (ruleMode && SplitRules.shared.isDirectPublicIPv4(networkOrder: ip))
-                storeCache(key: cKey, ip: ip, direct: isDirect, ttl: ttl, now: now)
+                if !truncated {
+                    storeCache(key: cKey, ip: ip, direct: isDirect, ttl: ttl, now: now)
+                }
                 return ResolvedRoute(ip: ip, direct: isDirect)
             }
         }
@@ -242,7 +265,7 @@ final class TunnelDNSResolver: @unchecked Sendable {
         directCacheLock.withLock { $0.removeAll() }
     }
 
-    private func queryA(host: String, dnsServer: String, ifIndex: UInt32, bindIP: String) -> (in_addr, Int)? {
+    private func queryA(host: String, dnsServer: String, ifIndex: UInt32, bindIP: String) -> (in_addr, Int, Bool)? {
         let txID = UInt16.random(in: 1...UInt16.max)
         guard let query = buildQuery(txID: txID, host: host) else { return nil }
 
@@ -294,7 +317,7 @@ final class TunnelDNSResolver: @unchecked Sendable {
     }
 
     /// Direct host UDP DNS query (no `IP_BOUND_IF -> utun`) used for domestic DNS in Rule Mode.
-    private func queryADirect(host: String, dnsServer: String, timeoutMs: Int32) -> (in_addr, Int)? {
+    private func queryADirect(host: String, dnsServer: String, timeoutMs: Int32) -> (in_addr, Int, Bool)? {
         let txID = UInt16.random(in: 1...UInt16.max)
         guard let query = buildQuery(txID: txID, host: host) else { return nil }
 
@@ -349,9 +372,10 @@ final class TunnelDNSResolver: @unchecked Sendable {
         return msg
     }
 
-    private func parseFirstARecord(resp: [UInt8], expectedTxID: UInt16) -> (in_addr, Int)? {
+    private func parseFirstARecord(resp: [UInt8], expectedTxID: UInt16) -> (in_addr, Int, Bool)? {
         let tx = (UInt16(resp[0]) << 8) | UInt16(resp[1])
         guard tx == expectedTxID else { return nil }
+        let truncated = (resp[2] & 0x02) != 0
         let qdCount = Int((UInt16(resp[4]) << 8) | UInt16(resp[5]))
         let anCount = Int((UInt16(resp[6]) << 8) | UInt16(resp[7]))
         guard anCount > 0 else { return nil }
@@ -377,7 +401,7 @@ final class TunnelDNSResolver: @unchecked Sendable {
                     | (UInt32(resp[rdStart + 1]) << 16)
                     | (UInt32(resp[rdStart + 2]) << 8)
                     | UInt32(resp[rdStart + 3])
-                return (in_addr(s_addr: raw.bigEndian), ttl)
+                return (in_addr(s_addr: raw.bigEndian), ttl, truncated)
             }
             off = rdStart + rdLen
         }

@@ -30,7 +30,6 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.FileInputStream
 import java.io.FileOutputStream
-import java.net.Inet4Address
 import java.net.InetAddress
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.Executors
@@ -375,12 +374,7 @@ class YamabikoVpnService : VpnService() {
             IPv4CIDR(SplitRules.parseIPv4HostOrder("100.64.0.0")!!, 10),
             IPv4CIDR(SplitRules.parseIPv4HostOrder("224.0.0.0")!!, 4)
         )
-        try {
-            val parsed = InetAddress.getByName(serverHost)
-            if (parsed is Inet4Address && parsed.hostAddress == serverHost) {
-                SplitRules.parseIPv4HostOrder(serverHost)?.let { baseExcludes.add(IPv4CIDR(it, 32)) }
-            }
-        } catch (_: Exception) {}
+        SplitRules.parseIPv4HostOrder(serverHost)?.let { baseExcludes.add(IPv4CIDR(it, 32)) }
 
         val tunNetAddr = computeNetworkAddress(tunIP, prefixLen)
 
@@ -391,7 +385,7 @@ class YamabikoVpnService : VpnService() {
                 try { b.excludeRoute(IpPrefix(c.toInetAddress(), c.prefixLen)) } catch (_: Exception) {}
             }
             if (ruleMode) {
-                // Zero-false-positive <= /19 subset (~1,362 routes, 98.9% coverage, ~110 KB Binder parcel).
+                // Zero-false-positive <= /19 subset (~1,355 routes, 98.9% coverage, ~110 KB Binder parcel).
                 val bypass = SplitRules.bypassCIDRs(maxPrefixLen = 19)
                 for (c in bypass) {
                     try { b.excludeRoute(IpPrefix(c.toInetAddress(), c.prefixLen)) } catch (_: Exception) {}
@@ -415,24 +409,24 @@ class YamabikoVpnService : VpnService() {
             }
             Log.i(TAG, "Rule mode established (API<33): included=${included.size} complement cidrs, bypassedApps=$appliedApps")
         } else {
-            b.addRoute("0.0.0.0", 0)
+            // Android 8–12 (API 26–32) Global Mode: exclude RFC 1918 / loopback / link-local / CGNAT / multicast
+            // via exact IPv4 CIDR complement, then re-add the TUN subnet.
+            val included = SplitRules.complementCIDRs(baseExcludes)
+            for (c in included) {
+                try { b.addRoute(c.toInetAddress(), c.prefixLen) } catch (_: Exception) {}
+            }
+            if (tunNetAddr != null) {
+                try { b.addRoute(tunNetAddr, prefixLen) } catch (_: Exception) {}
+            }
+            Log.i(TAG, "Global mode established (API<33): included=${included.size} complement cidrs (LAN excluded)")
         }
 
         return b.establish()
     }
 
-    private fun computeNetworkAddress(ipStr: String, prefixLen: Int): InetAddress? = try {
-        val ipBytes = InetAddress.getByName(ipStr).address
-        val mask = if (prefixLen == 0) 0 else (-1 shl (32 - prefixLen))
-        val netBytes = byteArrayOf(
-            (ipBytes[0].toInt() and (mask ushr 24)).toByte(),
-            (ipBytes[1].toInt() and (mask ushr 16)).toByte(),
-            (ipBytes[2].toInt() and (mask ushr 8)).toByte(),
-            (ipBytes[3].toInt() and mask).toByte()
-        )
-        InetAddress.getByAddress(netBytes)
-    } catch (_: Exception) {
-        null
+    private fun computeNetworkAddress(ipStr: String, prefixLen: Int): InetAddress? {
+        val ip = SplitRules.parseIPv4HostOrder(ipStr) ?: return null
+        return IPv4CIDR(ip, prefixLen).toInetAddress()
     }
 
     private fun registerNetworkObserver() {

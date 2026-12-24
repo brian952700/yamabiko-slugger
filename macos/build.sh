@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Portable Pure Swift macOS Yamabiko.app builder.
+# Portable macOS Yamabiko.app builder.
 # Usage:
-#   ./build.sh            -> builds dist/Yamabiko.app (and dist/Yamabiko-macOS-2.0.0.zip)
+#   ./build.sh            -> builds dist/Yamabiko.app and dist/Yamabiko-macOS-v3.1.0-<arch>.dmg
 #   ./build.sh --install  -> also installs into /Applications/Yamabiko.app
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 OUT_DIR="$SCRIPT_DIR/dist"
 APP_BUNDLE="$OUT_DIR/Yamabiko.app"
 VERSION="${YAMABIKO_VERSION:-3.1.0}"
@@ -47,6 +48,13 @@ install -m 755 "$BIN_DIR/Yamabiko" "$APP_BUNDLE/Contents/MacOS/Yamabiko"
 install -m 755 "$BIN_DIR/YamabikoDaemon" "$APP_BUNDLE/Contents/MacOS/YamabikoDaemon"
 cp "$TMP/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
 cp "$SCRIPT_DIR/Assets/logo.png" "$SCRIPT_DIR/Assets/logo-night.png" "$SCRIPT_DIR/Assets/mark.png" "$APP_BUNDLE/Contents/Resources/"
+for doc in LICENSE NOTICE THIRD_PARTY_NOTICES.md; do
+  if [ ! -f "$REPO_ROOT/$doc" ]; then
+    echo "ERROR: Missing mandatory legal file: $REPO_ROOT/$doc" >&2
+    exit 1
+  fi
+  cp "$REPO_ROOT/$doc" "$APP_BUNDLE/Contents/Resources/$doc"
+done
 
 cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -97,6 +105,9 @@ DMG_STAGE="$TMP/dmg-stage"
 mkdir -p "$DMG_STAGE"
 cp -R "$APP_BUNDLE" "$DMG_STAGE/Yamabiko.app"
 ln -s /Applications "$DMG_STAGE/Applications"
+for doc in LICENSE NOTICE THIRD_PARTY_NOTICES.md; do
+  cp "$REPO_ROOT/$doc" "$DMG_STAGE/$doc"
+done
 rm -f "$DMG_PATH"
 hdiutil create \
   -volname "Yamabiko ${VERSION}" \

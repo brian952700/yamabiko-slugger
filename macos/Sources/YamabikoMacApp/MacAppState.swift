@@ -1,4 +1,6 @@
 import AppKit
+import CryptoKit
+import Darwin
 import Foundation
 import Observation
 import os
@@ -89,6 +91,7 @@ final class MacAppState {
     static let daemonLabel = "com.yamabiko.daemon"
     static let daemonInstallPath = "/Library/PrivilegedHelperTools/com.yamabiko.daemon"
     static let daemonPlistPath = "/Library/LaunchDaemons/com.yamabiko.daemon.plist"
+    static let rootDaemonTokenPath = "/var/run/yamabiko-daemon.token"
 
     var config: AppConfig = AppConfig()
     var prefs: MacPreferences = MacPreferences()
@@ -128,16 +131,20 @@ final class MacAppState {
     @ObservationIgnored private let configURL: URL
     @ObservationIgnored private let prefsURL: URL
     @ObservationIgnored private let rulesCacheURL: URL
+    @ObservationIgnored private let localDaemonTokenURL: URL
+    @ObservationIgnored private var cachedDaemonToken: String?
     @ObservationIgnored private let session: URLSession
 
     init() {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
         let dir = appSupport.appendingPathComponent("Yamabiko", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        _ = Darwin.chmod(dir.path, mode_t(0o700))
         self.configURL = dir.appendingPathComponent("config.json")
         self.prefsURL = dir.appendingPathComponent("mac-prefs.json")
         self.rulesCacheURL = dir.appendingPathComponent("rules-cache.json")
+        self.localDaemonTokenURL = dir.appendingPathComponent("daemon-local.token")
 
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 25
@@ -226,7 +233,8 @@ final class MacAppState {
         let tunnelCfg = node.toTunnelConfig(
             pskHex: pskHex,
             deviceTunAddr: config.deviceTunAddr,
-            routingPolicy: config.routingPolicy
+            routingPolicy: config.routingPolicy,
+            strictPrivacyDNS: config.strictPrivacyDNS
         )
         let reqBody = DaemonConnectDTO(
             tunnel: tunnelCfg,
@@ -380,6 +388,39 @@ final class MacAppState {
             return false
         }
 
+        // Verify bundled YamabikoDaemon integrity (SHA-256 + codesign --verify when signed) before requesting elevation.
+        let bundlePath = Bundle.main.bundlePath
+        let preflight: (ok: Bool, sha256: String, error: String?) = await Task.detached(priority: .userInitiated) {
+            var st = stat()
+            guard Darwin.lstat(daemonSrc, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+                return (false, "", "后台服务文件无效或为符号链接，已中止安装")
+            }
+            guard let daemonBytes = try? Data(contentsOf: URL(fileURLWithPath: daemonSrc)) else {
+                return (false, "", "无法读取内置后台服务文件")
+            }
+            let digestHex = SHA256.hash(data: daemonBytes).map { String(format: "%02x", $0) }.joined()
+
+            let signInfo = runShell("/usr/bin/codesign", ["-dv", daemonSrc])
+            if signInfo.code == 0 {
+                let verify = runShell("/usr/bin/codesign", ["--verify", "--strict", daemonSrc])
+                if verify.code != 0 {
+                    return (false, "", "后台服务代码签名校验失败，已中止安装")
+                }
+            } else if bundlePath.hasSuffix(".app") {
+                // If the enclosing .app bundle is signed, refuse an unsigned helper binary.
+                let appSigned = runShell("/usr/bin/codesign", ["-dv", bundlePath])
+                if appSigned.code == 0 {
+                    return (false, "", "内置后台服务缺少有效代码签名，已中止安装")
+                }
+            }
+            return (true, digestHex, nil)
+        }.value
+
+        guard preflight.ok, preflight.sha256.count == 64 else {
+            showToast(preflight.error ?? "后台服务完整性校验失败")
+            return false
+        }
+
         let plistContent = """
         <?xml version="1.0" encoding="UTF-8"?>
         <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -409,22 +450,47 @@ final class MacAppState {
         </dict>
         </plist>
         """
-
-        let tmpPlist = FileManager.default.temporaryDirectory.appendingPathComponent("com.yamabiko.daemon.plist")
-        try? plistContent.write(to: tmpPlist, atomically: true, encoding: .utf8)
+        let plistData = Data(plistContent.utf8)
+        let plistSHA256 = SHA256.hash(data: plistData).map { String(format: "%02x", $0) }.joined()
+        let tmpPlist = FileManager.default.temporaryDirectory
+            .appendingPathComponent("com.yamabiko.daemon.\(UUID().uuidString).plist")
+        guard Self.writeRestrictedFile(plistData, to: tmpPlist, mode: 0o600) else {
+            showToast("无法生成服务配置文件")
+            return false
+        }
+        defer { try? FileManager.default.removeItem(at: tmpPlist) }
 
         let escapedSrc = daemonSrc.replacingOccurrences(of: "'", with: "'\\''")
         let escapedTmp = tmpPlist.path.replacingOccurrences(of: "'", with: "'\\''")
+        let stageBin = "/Library/PrivilegedHelperTools/.com.yamabiko.daemon.new"
+        let stagePlist = "/Library/LaunchDaemons/.com.yamabiko.daemon.plist.new"
+        let daemonLog = "/var/log/yamabiko-daemon.log"
+
         let shellCmd = """
+        set -e; \
         mkdir -p /Library/PrivilegedHelperTools && \
-        cp '\(escapedSrc)' '\(Self.daemonInstallPath)' && \
-        chmod 755 '\(Self.daemonInstallPath)' && \
-        chown root:wheel '\(Self.daemonInstallPath)' && \
-        cp '\(escapedTmp)' '\(Self.daemonPlistPath)' && \
-        chmod 644 '\(Self.daemonPlistPath)' && \
-        chown root:wheel '\(Self.daemonPlistPath)' && \
+        cp '\(escapedSrc)' '\(stageBin)' && \
+        chown root:wheel '\(stageBin)' && \
+        chmod 755 '\(stageBin)' && \
+        ACTUAL_BIN="$(/usr/bin/shasum -a 256 '\(stageBin)' | awk '{print $1}')" && \
+        if [ "$ACTUAL_BIN" != "\(preflight.sha256)" ]; then rm -f '\(stageBin)'; exit 11; fi && \
+        mv -f '\(stageBin)' '\(Self.daemonInstallPath)' && \
+        cp '\(escapedTmp)' '\(stagePlist)' && \
+        chown root:wheel '\(stagePlist)' && \
+        chmod 644 '\(stagePlist)' && \
+        ACTUAL_PL="$(/usr/bin/shasum -a 256 '\(stagePlist)' | awk '{print $1}')" && \
+        if [ "$ACTUAL_PL" != "\(plistSHA256)" ]; then rm -f '\(stagePlist)'; exit 12; fi && \
+        mv -f '\(stagePlist)' '\(Self.daemonPlistPath)' && \
+        if [ -L '\(daemonLog)' ]; then rm -f '\(daemonLog)'; fi && \
+        touch '\(daemonLog)' && \
+        chown root:admin '\(daemonLog)' && \
+        chmod 640 '\(daemonLog)' && \
         (launchctl bootout system/\(Self.daemonLabel) 2>/dev/null || true) && \
-        (pkill -9 -f '/Library/PrivilegedHelperTools/com.yamabiko.daemon' 2>/dev/null || true) && \
+        i=0; while /usr/bin/pgrep -f '^/Library/PrivilegedHelperTools/com\\.yamabiko\\.daemon' >/dev/null 2>&1 && [ $i -lt 10 ]; do sleep 0.2; i=$((i + 1)); done; \
+        if /usr/bin/pgrep -f '^/Library/PrivilegedHelperTools/com\\.yamabiko\\.daemon' >/dev/null 2>&1; then \
+          /usr/bin/pkill -TERM -f '^/Library/PrivilegedHelperTools/com\\.yamabiko\\.daemon' 2>/dev/null || true; \
+          i=0; while /usr/bin/pgrep -f '^/Library/PrivilegedHelperTools/com\\.yamabiko\\.daemon' >/dev/null 2>&1 && [ $i -lt 15 ]; do sleep 0.2; i=$((i + 1)); done; \
+        fi && \
         launchctl bootstrap system '\(Self.daemonPlistPath)'
         """
         let appleScript = "do shell script \"\(shellCmd.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\""))\" with administrator privileges with prompt \"Yamabiko 需要安装本地网络服务以支持代理与全局 TUN 模式\""
@@ -442,8 +508,11 @@ final class MacAppState {
             return false
         }
 
-        // Wait up to 3s for daemon HTTP endpoint to come online.
+        cachedDaemonToken = nil
+
+        // Wait up to 3s for daemon HTTP endpoint & token file to come online.
         for _ in 0..<15 {
+            cachedDaemonToken = nil
             if await pingDaemon() {
                 daemonOnline = true
                 showToast("后台网络服务已就绪")
@@ -836,25 +905,66 @@ final class MacAppState {
         lastSampleDate = nil
     }
 
-    // MARK: - HTTP Helpers
+    // MARK: - HTTP Helpers (Authenticated Bearer Token)
+
+    private func loadDaemonToken(forceReload: Bool = false) -> String? {
+        if !forceReload, let cached = cachedDaemonToken, !cached.isEmpty {
+            return cached
+        }
+        let candidates = [Self.rootDaemonTokenPath, localDaemonTokenURL.path]
+        for path in candidates {
+            if let raw = try? String(contentsOfFile: path, encoding: .utf8) {
+                let tok = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !tok.isEmpty {
+                    cachedDaemonToken = tok
+                    return tok
+                }
+            }
+        }
+        cachedDaemonToken = nil
+        return nil
+    }
+
+    private func performDaemonRequest(_ build: (String?) -> URLRequest) async throws -> (Data, HTTPURLResponse) {
+        let firstToken = loadDaemonToken(forceReload: false)
+        let (data, resp) = try await session.data(for: build(firstToken))
+        guard let http = resp as? HTTPURLResponse else {
+            throw NSError(domain: "Daemon", code: 1, userInfo: [NSLocalizedDescriptionKey: "后台服务响应异常"])
+        }
+        if http.statusCode == 401 {
+            // Daemon may have restarted with a new per-boot token or updated console-user token ownership.
+            if let refreshed = loadDaemonToken(forceReload: true), refreshed != firstToken {
+                let (retryData, retryResp) = try await session.data(for: build(refreshed))
+                if let retryHTTP = retryResp as? HTTPURLResponse {
+                    return (retryData, retryHTTP)
+                }
+            }
+        }
+        return (data, http)
+    }
 
     private func pingDaemon() async -> Bool {
         let url = Self.daemonControlURL.appendingPathComponent("status")
-        var req = URLRequest(url: url)
-        req.timeoutInterval = 2.0
-        guard let (_, resp) = try? await session.data(for: req),
-              let http = resp as? HTTPURLResponse else { return false }
+        guard let (_, http) = try? await performDaemonRequest({ tok in
+            var req = URLRequest(url: url)
+            req.timeoutInterval = 2.0
+            if let tok { req.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization") }
+            return req
+        }) else { return false }
         return http.statusCode == 200
     }
 
     private func getJSON<T: Decodable>(path: String, timeout: TimeInterval = 5) async throws -> T {
         let clean = path.hasPrefix("/") ? String(path.dropFirst()) : path
         let url = Self.daemonControlURL.appendingPathComponent(clean)
-        var req = URLRequest(url: url)
-        req.timeoutInterval = timeout
-        let (data, resp) = try await session.data(for: req)
-        guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
-            throw NSError(domain: "Daemon", code: 1, userInfo: [NSLocalizedDescriptionKey: "后台服务响应异常"])
+        let (data, http) = try await performDaemonRequest { tok in
+            var req = URLRequest(url: url)
+            req.timeoutInterval = timeout
+            if let tok { req.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization") }
+            return req
+        }
+        guard http.statusCode == 200 else {
+            throw NSError(domain: "Daemon", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: "后台服务响应异常 (\(http.statusCode))"])
         }
         return try JSONDecoder().decode(T.self, from: data)
     }
@@ -862,12 +972,16 @@ final class MacAppState {
     private func postJSON<B: Encodable, T: Decodable>(path: String, body: B) async throws -> T {
         let clean = path.hasPrefix("/") ? String(path.dropFirst()) : path
         let url = Self.daemonControlURL.appendingPathComponent(clean)
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = try JSONEncoder().encode(body)
-        let (data, resp) = try await session.data(for: req)
-        if let http = resp as? HTTPURLResponse, http.statusCode != 200 {
+        let encoded = try JSONEncoder().encode(body)
+        let (data, http) = try await performDaemonRequest { tok in
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            if let tok { req.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization") }
+            req.httpBody = encoded
+            return req
+        }
+        if http.statusCode != 200 {
             let errObj = try? JSONDecoder().decode(DaemonErrorDTO.self, from: data)
             throw NSError(domain: "Daemon", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: errObj?.error ?? "请求失败 (\(http.statusCode))"])
         }
@@ -877,9 +991,12 @@ final class MacAppState {
     private func postEmpty(path: String) async throws -> Data {
         let clean = path.hasPrefix("/") ? String(path.dropFirst()) : path
         let url = Self.daemonControlURL.appendingPathComponent(clean)
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        let (data, _) = try await session.data(for: req)
+        let (data, _) = try await performDaemonRequest { tok in
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            if let tok { req.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization") }
+            return req
+        }
         return data
     }
 
@@ -897,6 +1014,8 @@ final class MacAppState {
                 loaded.activeID = loaded.nodes[0].id
             }
             config = loaded
+            // Ensure legacy config.json created by older versions is tightened to 0600.
+            _ = Darwin.chmod(configURL.path, mode_t(0o600))
             return
         }
 
@@ -978,8 +1097,38 @@ final class MacAppState {
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
         if let raw = try? enc.encode(config) {
-            try? raw.write(to: configURL, options: [.atomic])
+            _ = Self.writeRestrictedFile(raw, to: configURL, mode: 0o600)
         }
+    }
+
+    @discardableResult
+    private nonisolated static func writeRestrictedFile(_ data: Data, to url: URL, mode: mode_t) -> Bool {
+        let tmpPath = "\(url.path).tmp.\(getpid()).\(UInt32.random(in: 1...UInt32.max))"
+        let fd = Darwin.open(tmpPath, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode)
+        guard fd >= 0 else { return false }
+        var ok = false
+        defer {
+            Darwin.close(fd)
+            if !ok { _ = Darwin.unlink(tmpPath) }
+        }
+        guard Darwin.fchmod(fd, mode) == 0 else { return false }
+        let wroteAll = data.withUnsafeBytes { raw -> Bool in
+            guard let base = raw.baseAddress else { return true }
+            var sent = 0
+            while sent < raw.count {
+                let n = Darwin.write(fd, base.advanced(by: sent), raw.count - sent)
+                if n <= 0 {
+                    if n < 0 && errno == EINTR { continue }
+                    return false
+                }
+                sent += n
+            }
+            return true
+        }
+        guard wroteAll else { return false }
+        guard Darwin.rename(tmpPath, url.path) == 0 else { return false }
+        ok = true
+        return true
     }
 
     private func loadPrefs() {

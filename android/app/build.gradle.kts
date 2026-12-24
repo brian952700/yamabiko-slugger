@@ -23,6 +23,8 @@ android {
 
     val releaseKeystorePath = System.getenv("ANDROID_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }
     val hasReleaseKeystore = releaseKeystorePath != null && file(releaseKeystorePath).exists()
+    val requireReleaseSigning = System.getenv("CI").equals("true", ignoreCase = true) ||
+        System.getenv("ANDROID_REQUIRE_RELEASE_SIGNING").equals("true", ignoreCase = true)
 
     signingConfigs {
         if (hasReleaseKeystore) {
@@ -43,15 +45,64 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            signingConfig = if (hasReleaseKeystore) {
-                signingConfigs.getByName("release")
-            } else {
-                // Fallback for local/unsigned sideloadable dev builds when no release keystore is provided.
-                signingConfigs.getByName("debug")
+            signingConfig = when {
+                hasReleaseKeystore -> signingConfigs.getByName("release")
+                requireReleaseSigning -> null // Fail-closed in CI / release-signing mode; never fall back to debug key.
+                else -> signingConfigs.getByName("debug") // Fallback for local unsigned sideloadable dev builds.
             }
         }
         debug {
             isMinifyEnabled = false
+        }
+    }
+
+    // Fail-closed: refuse release packaging if CI=true or ANDROID_REQUIRE_RELEASE_SIGNING=true without a valid keystore.
+    gradle.taskGraph.whenReady {
+        val executingReleasePackaging = allTasks.any { task ->
+            task.project == project && (
+                task.name.equals("assembleRelease", ignoreCase = true) ||
+                    task.name.equals("bundleRelease", ignoreCase = true) ||
+                    task.name.equals("packageRelease", ignoreCase = true) ||
+                    task.name.equals("validateSigningRelease", ignoreCase = true) ||
+                    task.name.equals("signReleaseBundle", ignoreCase = true)
+                )
+        }
+        if (executingReleasePackaging && requireReleaseSigning && !hasReleaseKeystore) {
+            throw GradleException(
+                "Release signing is required (CI=true or ANDROID_REQUIRE_RELEASE_SIGNING=true), " +
+                    "but ANDROID_KEYSTORE_PATH is missing or does not exist. " +
+                    "Refusing to fall back to the debug keystore for a release build."
+            )
+        }
+    }
+
+    val generatedLegalAssetsDir = layout.buildDirectory.dir("generated/assets/legal")
+    val repoRootDir = rootProject.projectDir.parentFile
+    val legalNoticeFiles = listOf("LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md")
+        .map { repoRootDir.resolve(it) }
+
+    val copyLegalNoticesToAssets = tasks.register<Sync>("copyLegalNoticesToAssets") {
+        description = "Copies root LICENSE, NOTICE, and THIRD_PARTY_NOTICES.md into generated APK assets."
+        group = "legal"
+        from(legalNoticeFiles)
+        into(generatedLegalAssetsDir)
+    }
+
+    sourceSets {
+        getByName("main") {
+            assets.srcDir(copyLegalNoticesToAssets)
+        }
+    }
+
+    tasks.configureEach {
+        if (name == "preBuild") {
+            dependsOn(copyLegalNoticesToAssets)
+        }
+    }
+
+    testOptions {
+        unitTests.all {
+            it.useJUnitPlatform()
         }
     }
 
@@ -96,4 +147,7 @@ dependencies {
     implementation("androidx.compose.material:material-icons-extended")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
+
+    testImplementation(kotlin("test"))
+    testImplementation("org.junit.jupiter:junit-jupiter:5.11.3")
 }

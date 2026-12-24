@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 pub mod fields;
 
 pub use crate::stream::bbr::{AckReport, LossTally, PathEstimator, PathView, StreamResume};
@@ -2332,7 +2334,10 @@ impl TsubasaLink {
                 if n == 0 {
                     break;
                 }
-                let (metas, coded) = st.enc.as_mut().unwrap().more_repairs(e.gen, n);
+                let Some(enc) = st.enc.as_mut() else {
+                    continue;
+                };
+                let (metas, coded) = enc.more_repairs(e.gen, n);
                 if metas.is_empty() {
                     continue;
                 }
@@ -2351,14 +2356,17 @@ impl TsubasaLink {
                 }
             }
             if st.answered.len() > Self::HARQ_KEEP_GENS {
-                let enc = st.enc.as_ref().unwrap();
-                let keep_keys: HashSet<u32> = st
-                    .answered
-                    .keys()
-                    .copied()
-                    .filter(|&g| enc.kept_source_count(g).is_some())
-                    .collect();
-                st.answered.retain(|k, _| keep_keys.contains(k));
+                if let Some(enc) = st.enc.as_ref() {
+                    let keep_keys: HashSet<u32> = st
+                        .answered
+                        .keys()
+                        .copied()
+                        .filter(|&g| enc.kept_source_count(g).is_some())
+                        .collect();
+                    st.answered.retain(|k, _| keep_keys.contains(k));
+                } else {
+                    st.answered.clear();
+                }
             }
             out
         };

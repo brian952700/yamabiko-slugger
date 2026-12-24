@@ -1,10 +1,13 @@
 use crate::netstack::UserspaceNetStack;
 use crate::proxy::LocalProxyServer;
 use crate::sysproxy;
-use crate::tun_win::WindowsTunDevice;
+use crate::tun_win::{parse_strict_ipv4_dns, parse_strict_tun_cidr, WindowsTunDevice};
 use parking_lot::Mutex;
+use rand::rngs::OsRng;
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use std::net::{Ipv4Addr, SocketAddrV4};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -12,6 +15,188 @@ use tokio::sync::Notify;
 use tsubasa_core::{ServerEndpoint, SplitRules, TelemetrySnapshot, TsubasaEngine, TunnelConfig};
 
 pub const DAEMON_VERSION: &str = "3.1.0-rust";
+const MAX_HEADER_BYTES: usize = 16 * 1024;
+const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+
+/// Returns the platform-appropriate control authentication token file path:
+/// - Windows Service mode: `%ProgramData%\Yamabiko\control.token`
+/// - Windows User mode: `%LOCALAPPDATA%\Yamabiko\control.token`
+/// - Non-Windows preview: `$HOME/.yamabiko-preview/{service-,}control.token`
+pub fn control_token_path(is_service: bool) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if is_service {
+            let base = std::env::var_os("ProgramData")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+            base.join("Yamabiko").join("control.token")
+        } else {
+            let base = std::env::var_os("LOCALAPPDATA")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("."));
+            base.join("Yamabiko").join("control.token")
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let base = std::env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join(".yamabiko-preview"))
+            .unwrap_or_else(|| PathBuf::from("/tmp/yamabiko-preview"));
+        let name = if is_service {
+            "service-control.token"
+        } else {
+            "control.token"
+        };
+        base.join(name)
+    }
+}
+
+/// Generates a 256-bit cryptographically random hex Bearer token using OS CSPRNG.
+pub fn generate_control_token() -> String {
+    let mut raw = [0u8; 32];
+    OsRng.fill_bytes(&mut raw);
+    let mut hex = String::with_capacity(64);
+    for b in raw {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+/// Constant-time byte-slice equality check (resistant to timing side-channels).
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = a.len() ^ b.len();
+    let max_len = a.len().max(b.len());
+    for i in 0..max_len {
+        let ba = a.get(i).copied().unwrap_or(0);
+        let bb = b.get(i).copied().unwrap_or(0);
+        diff |= (ba ^ bb) as usize;
+    }
+    diff == 0
+}
+
+fn reject_symlink_path(path: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!("拒绝符号链接路径: {}", path.display()));
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+                if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                    return Err(format!("拒绝重解析点路径: {}", path.display()));
+                }
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("检查路径失败 ({}): {e}", path.display())),
+    }
+}
+
+fn write_control_token_file(path: &Path, token: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        reject_symlink_path(parent)?;
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("创建控制令牌目录失败 ({}): {e}", parent.display()))?;
+        reject_symlink_path(parent)?;
+    }
+    reject_symlink_path(path)?;
+
+    let tmp_name = format!(
+        "{}.tmp.{}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("control.token"),
+        std::process::id()
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+    let _ = std::fs::remove_file(&tmp_path);
+
+    {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts
+            .open(&tmp_path)
+            .map_err(|e| format!("创建临时控制令牌文件失败 ({}): {e}", tmp_path.display()))?;
+        f.write_all(token.as_bytes())
+            .and_then(|_| f.flush())
+            .map_err(|e| format!("写入控制令牌失败: {e}"))?;
+    }
+
+    #[cfg(windows)]
+    {
+        // On Windows `std::fs::rename` fails if the destination already exists.
+        let _ = std::fs::remove_file(path);
+    }
+    std::fs::rename(&tmp_path, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
+        format!("原子更新控制令牌失败 ({}): {e}", path.display())
+    })?;
+    Ok(())
+}
+
+fn remove_control_token_if_owned(path: &Path, expected_token: &str) {
+    if let Ok(existing) = std::fs::read_to_string(path) {
+        if constant_time_eq(existing.trim().as_bytes(), expected_token.as_bytes()) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Validates a `/connect` payload before touching WinTun, `netsh.exe`, or local listeners.
+pub fn validate_connect_request(req: &DaemonConnectRequest) -> Result<(), String> {
+    if !req.mode.eq_ignore_ascii_case("proxy") && !req.mode.eq_ignore_ascii_case("tun") {
+        return Err(format!("无效的流量模式: {}", req.mode));
+    }
+    if req.socks_port != 0 && req.socks_port < 1024 {
+        return Err(format!("SOCKS5 端口必须为 0 或 >= 1024: {}", req.socks_port));
+    }
+    if req.http_port != 0 && req.http_port < 1024 {
+        return Err(format!("HTTP 端口必须为 0 或 >= 1024: {}", req.http_port));
+    }
+    let rp = req.tunnel.routing_policy.trim();
+    if !rp.is_empty() && !rp.eq_ignore_ascii_case("rule") && !rp.eq_ignore_ascii_case("global") {
+        return Err(format!("无效的分流策略: {}", req.tunnel.routing_policy));
+    }
+    let ep = ServerEndpoint::parse(&req.tunnel.server)
+        .ok_or_else(|| "服务器地址格式无效（需要 主机:端口）".to_string())?;
+    if ep.host.is_empty()
+        || ep.host.len() > 255
+        || !ep
+            .host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':'))
+    {
+        return Err(format!("服务器主机名包含非法字符: {}", ep.host));
+    }
+    if ep.port == 0 {
+        return Err("服务器端口无效".into());
+    }
+    parse_strict_tun_cidr(&req.tunnel.tun_addr)?;
+    parse_strict_ipv4_dns(&req.tunnel.dns)?;
+    if req.tunnel.tun_mtu != 0 && !(576..=1500).contains(&req.tunnel.tun_mtu) {
+        return Err(format!("TUN MTU 必须在 576..=1500 之间: {}", req.tunnel.tun_mtu));
+    }
+    let sni = req.tunnel.tcp_sni.trim();
+    if !sni.is_empty()
+        && (sni.len() > 255
+            || !sni
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-')))
+    {
+        return Err(format!("TLS SNI 包含非法字符: {sni}"));
+    }
+    Ok(())
+}
 
 #[derive(Debug, Deserialize)]
 pub struct DaemonConnectRequest {
@@ -114,6 +299,7 @@ impl DaemonController {
     }
 
     pub async fn connect(&self, req: DaemonConnectRequest) -> Result<(), String> {
+        validate_connect_request(&req)?;
         let _guard = self.op_lock.lock().await;
         self.disconnect_locked().await;
 
@@ -281,8 +467,11 @@ impl DaemonController {
             (st.running, st.mode.clone(), st.tun_dev.clone(), st.active_tunnel.clone())
         };
         if !running {
+            self.engine.set_routing_policy(rule_mode);
             return Ok(());
         }
+        // Keep LocalTCPBridge's virtual DNS IP synchronized with the active policy.
+        self.engine.set_routing_policy(rule_mode);
         if mode == "proxy" {
             self.proxy.set_rule_mode(rule_mode);
         } else if let (Some(tun), Some(cfg)) = (tun_dev, active_tunnel) {
@@ -355,7 +544,31 @@ pub async fn run_control_server(
     let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))
         .await
         .map_err(|e| format!("控制面端口 127.0.0.1:{port} 绑定失败: {e}"))?;
+    let actual_port = listener.local_addr().map(|a| a.port()).unwrap_or(port);
 
+    let token_path = control_token_path(is_service);
+    let auth_token = Arc::new(generate_control_token());
+    write_control_token_file(&token_path, &auth_token)?;
+
+    let res = run_control_server_on_listener(
+        listener,
+        actual_port,
+        is_service,
+        Arc::clone(&auth_token),
+        stop_notify,
+    )
+    .await;
+    remove_control_token_if_owned(&token_path, &auth_token);
+    res
+}
+
+async fn run_control_server_on_listener(
+    listener: TcpListener,
+    expected_port: u16,
+    is_service: bool,
+    auth_token: Arc<String>,
+    stop_notify: Arc<Notify>,
+) -> Result<(), String> {
     let rt = tokio::runtime::Handle::current();
     let controller = DaemonController::new(rt.clone(), is_service);
 
@@ -366,8 +579,9 @@ pub async fn run_control_server(
                     Ok((stream, _)) => {
                         let ctrl = Arc::clone(&controller);
                         let stop = Arc::clone(&stop_notify);
+                        let tok = Arc::clone(&auth_token);
                         rt.spawn(async move {
-                            handle_http_conn(stream, ctrl, stop).await;
+                            handle_http_conn(stream, expected_port, tok, ctrl, stop).await;
                         });
                     }
                     Err(_) => break,
@@ -381,8 +595,17 @@ pub async fn run_control_server(
     Ok(())
 }
 
+fn is_allowed_host_header(host: &str, expected_port: u16) -> bool {
+    let h = host.trim();
+    let expected_ip = format!("127.0.0.1:{expected_port}");
+    let expected_local = format!("localhost:{expected_port}");
+    h.eq_ignore_ascii_case(&expected_ip) || h.eq_ignore_ascii_case(&expected_local)
+}
+
 async fn handle_http_conn(
     mut stream: TcpStream,
+    expected_port: u16,
+    auth_token: Arc<String>,
     ctrl: Arc<DaemonController>,
     stop_notify: Arc<Notify>,
 ) {
@@ -392,7 +615,16 @@ async fn handle_http_conn(
         if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
             break p + 4;
         }
-        if buf.len() > 65536 {
+        if buf.len() > MAX_HEADER_BYTES {
+            write_json(
+                &mut stream,
+                413,
+                &SimpleError {
+                    ok: false,
+                    error: "headers too large".into(),
+                },
+            )
+            .await;
             return;
         }
         match tokio::time::timeout(std::time::Duration::from_secs(10), stream.read(&mut tmp)).await {
@@ -401,38 +633,252 @@ async fn handle_http_conn(
         }
     };
 
-    let (method, path, content_len) = {
-        let header_str = String::from_utf8_lossy(&buf[..header_end]);
-        let mut lines = header_str.split("\r\n");
-        let Some(req_line) = lines.next() else { return };
-        let mut parts = req_line.split_whitespace();
-        let (Some(m), Some(p)) = (parts.next(), parts.next()) else {
+    let Ok(header_str) = std::str::from_utf8(&buf[..header_end - 4]) else {
+        write_json(
+            &mut stream,
+            400,
+            &SimpleError {
+                ok: false,
+                error: "invalid header encoding".into(),
+            },
+        )
+        .await;
+        return;
+    };
+
+    let mut lines = header_str.split("\r\n");
+    let Some(req_line) = lines.next() else {
+        return;
+    };
+    let mut parts = req_line.split_whitespace();
+    let (Some(method), Some(path), Some(_ver)) = (parts.next(), parts.next(), parts.next()) else {
+        write_json(
+            &mut stream,
+            400,
+            &SimpleError {
+                ok: false,
+                error: "malformed request line".into(),
+            },
+        )
+        .await;
+        return;
+    };
+    let method = method.to_string();
+    let path = path.to_string();
+
+    let mut host_hdr: Option<&str> = None;
+    let mut auth_hdr: Option<&str> = None;
+    let mut content_len_hdr: Option<usize> = None;
+
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let Some((k, v)) = line.split_once(':') else {
+            write_json(
+                &mut stream,
+                400,
+                &SimpleError {
+                    ok: false,
+                    error: "malformed header".into(),
+                },
+            )
+            .await;
             return;
         };
-        let cl: usize = lines
-            .find_map(|l| {
-                let (k, v) = l.split_once(':')?;
-                if k.eq_ignore_ascii_case("content-length") {
-                    v.trim().parse().ok()
-                } else {
-                    None
-                }
-            })
-            .unwrap_or(0);
-        (m.to_string(), p.to_string(), cl)
-    };
+        let key = k.trim();
+        let val = v.trim();
 
-    if content_len > 2 * 1024 * 1024 {
-        write_json(&mut stream, 413, &SimpleError { ok: false, error: "payload too large".into() }).await;
+        // Reject browser-originated cross-origin / fetch requests immediately (blocks CSRF & DNS rebinding).
+        if key.eq_ignore_ascii_case("origin")
+            || key.eq_ignore_ascii_case("sec-fetch-site")
+            || key.eq_ignore_ascii_case("sec-fetch-mode")
+            || key.eq_ignore_ascii_case("sec-fetch-dest")
+        {
+            write_json(
+                &mut stream,
+                403,
+                &SimpleError {
+                    ok: false,
+                    error: "browser cross-origin requests are forbidden".into(),
+                },
+            )
+            .await;
+            return;
+        }
+
+        if key.eq_ignore_ascii_case("transfer-encoding") {
+            write_json(
+                &mut stream,
+                400,
+                &SimpleError {
+                    ok: false,
+                    error: "transfer-encoding is not supported".into(),
+                },
+            )
+            .await;
+            return;
+        }
+
+        if key.eq_ignore_ascii_case("host") {
+            if host_hdr.is_some() {
+                write_json(
+                    &mut stream,
+                    400,
+                    &SimpleError {
+                        ok: false,
+                        error: "duplicate host header".into(),
+                    },
+                )
+                .await;
+                return;
+            }
+            host_hdr = Some(val);
+        } else if key.eq_ignore_ascii_case("authorization") {
+            if auth_hdr.is_some() {
+                write_json(
+                    &mut stream,
+                    400,
+                    &SimpleError {
+                        ok: false,
+                        error: "duplicate authorization header".into(),
+                    },
+                )
+                .await;
+                return;
+            }
+            auth_hdr = Some(val);
+        } else if key.eq_ignore_ascii_case("content-length") {
+            if content_len_hdr.is_some() {
+                write_json(
+                    &mut stream,
+                    400,
+                    &SimpleError {
+                        ok: false,
+                        error: "duplicate content-length header".into(),
+                    },
+                )
+                .await;
+                return;
+            }
+            if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                write_json(
+                    &mut stream,
+                    400,
+                    &SimpleError {
+                        ok: false,
+                        error: "invalid content-length".into(),
+                    },
+                )
+                .await;
+                return;
+            }
+            let Ok(cl) = val.parse::<usize>() else {
+                write_json(
+                    &mut stream,
+                    413,
+                    &SimpleError {
+                        ok: false,
+                        error: "payload too large".into(),
+                    },
+                )
+                .await;
+                return;
+            };
+            content_len_hdr = Some(cl);
+        }
+    }
+
+    // Strict Host validation (blocks DNS rebinding).
+    let Some(host_val) = host_hdr else {
+        write_json(
+            &mut stream,
+            403,
+            &SimpleError {
+                ok: false,
+                error: "missing host header".into(),
+            },
+        )
+        .await;
+        return;
+    };
+    if !is_allowed_host_header(host_val, expected_port) {
+        write_json(
+            &mut stream,
+            403,
+            &SimpleError {
+                ok: false,
+                error: "forbidden host header".into(),
+            },
+        )
+        .await;
         return;
     }
-    while buf.len() < header_end + content_len {
+
+    // Constant-time Bearer authentication required on ALL endpoints (including /health).
+    let authorized = auth_hdr
+        .and_then(|v| v.split_once(' '))
+        .is_some_and(|(scheme, tok)| {
+            scheme.eq_ignore_ascii_case("bearer")
+                && constant_time_eq(tok.trim().as_bytes(), auth_token.as_bytes())
+        });
+    if !authorized {
+        write_json(
+            &mut stream,
+            401,
+            &SimpleError {
+                ok: false,
+                error: "unauthorized".into(),
+            },
+        )
+        .await;
+        return;
+    }
+
+    let content_len = content_len_hdr.unwrap_or(0);
+    if content_len > MAX_BODY_BYTES {
+        write_json(
+            &mut stream,
+            413,
+            &SimpleError {
+                ok: false,
+                error: "payload too large".into(),
+            },
+        )
+        .await;
+        return;
+    }
+    let Some(total_needed) = header_end.checked_add(content_len) else {
+        write_json(
+            &mut stream,
+            413,
+            &SimpleError {
+                ok: false,
+                error: "payload too large".into(),
+            },
+        )
+        .await;
+        return;
+    };
+    while buf.len() < total_needed {
+        if buf.len() > header_end + MAX_BODY_BYTES {
+            write_json(
+                &mut stream,
+                413,
+                &SimpleError {
+                    ok: false,
+                    error: "payload too large".into(),
+                },
+            )
+            .await;
+            return;
+        }
         match tokio::time::timeout(std::time::Duration::from_secs(10), stream.read(&mut tmp)).await {
             Ok(Ok(n)) if n > 0 => buf.extend_from_slice(&tmp[..n]),
             _ => return,
         }
     }
-    let body = &buf[header_end..header_end + content_len];
+    let body = &buf[header_end..total_needed];
 
     match (method.as_str(), path.as_str()) {
         ("GET", "/health") => {
@@ -461,10 +907,18 @@ async fn handle_http_conn(
             write_json(&mut stream, 200, &ctrl.engine.logs_snapshot()).await;
         }
         ("POST", "/connect") => match serde_json::from_slice::<DaemonConnectRequest>(body) {
-            Ok(req) => match ctrl.connect(req).await {
-                Ok(()) => write_json(&mut stream, 200, &ctrl.status()).await,
-                Err(e) => write_json(&mut stream, 500, &SimpleError { ok: false, error: e }).await,
-            },
+            Ok(req) => {
+                if let Err(e) = validate_connect_request(&req) {
+                    write_json(&mut stream, 400, &SimpleError { ok: false, error: e }).await;
+                } else {
+                    match ctrl.connect(req).await {
+                        Ok(()) => write_json(&mut stream, 200, &ctrl.status()).await,
+                        Err(e) => {
+                            write_json(&mut stream, 500, &SimpleError { ok: false, error: e }).await
+                        }
+                    }
+                }
+            }
             Err(e) => {
                 write_json(
                     &mut stream,
@@ -482,10 +936,28 @@ async fn handle_http_conn(
             write_json(&mut stream, 200, &ctrl.status()).await;
         }
         ("POST", "/mode") => match serde_json::from_slice::<DaemonModeRequest>(body) {
-            Ok(req) => match ctrl.set_mode(req.mode).await {
-                Ok(()) => write_json(&mut stream, 200, &ctrl.status()).await,
-                Err(e) => write_json(&mut stream, 500, &SimpleError { ok: false, error: e }).await,
-            },
+            Ok(req) => {
+                if !req.mode.eq_ignore_ascii_case("proxy")
+                    && !req.mode.eq_ignore_ascii_case("tun")
+                {
+                    write_json(
+                        &mut stream,
+                        400,
+                        &SimpleError {
+                            ok: false,
+                            error: format!("invalid mode: {}", req.mode),
+                        },
+                    )
+                    .await;
+                } else {
+                    match ctrl.set_mode(req.mode).await {
+                        Ok(()) => write_json(&mut stream, 200, &ctrl.status()).await,
+                        Err(e) => {
+                            write_json(&mut stream, 500, &SimpleError { ok: false, error: e }).await
+                        }
+                    }
+                }
+            }
             Err(e) => {
                 write_json(
                     &mut stream,
@@ -499,10 +971,28 @@ async fn handle_http_conn(
             }
         },
         ("POST", "/policy") => match serde_json::from_slice::<DaemonPolicyRequest>(body) {
-            Ok(req) => match ctrl.set_policy(req.policy).await {
-                Ok(()) => write_json(&mut stream, 200, &ctrl.status()).await,
-                Err(e) => write_json(&mut stream, 500, &SimpleError { ok: false, error: e }).await,
-            },
+            Ok(req) => {
+                if !req.policy.eq_ignore_ascii_case("rule")
+                    && !req.policy.eq_ignore_ascii_case("global")
+                {
+                    write_json(
+                        &mut stream,
+                        400,
+                        &SimpleError {
+                            ok: false,
+                            error: format!("invalid policy: {}", req.policy),
+                        },
+                    )
+                    .await;
+                } else {
+                    match ctrl.set_policy(req.policy).await {
+                        Ok(()) => write_json(&mut stream, 200, &ctrl.status()).await,
+                        Err(e) => {
+                            write_json(&mut stream, 500, &SimpleError { ok: false, error: e }).await
+                        }
+                    }
+                }
+            }
             Err(e) => {
                 write_json(
                     &mut stream,
@@ -573,6 +1063,8 @@ async fn write_json<T: Serialize>(stream: &mut TcpStream, status: u16, payload: 
     let reason = match status {
         200 => "OK",
         400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         413 => "Payload Too Large",
         _ => "Internal Server Error",
@@ -584,4 +1076,130 @@ async fn write_json<T: Serialize>(stream: &mut TcpStream, status: u16, payload: 
     let _ = stream.write_all(head.as_bytes()).await;
     let _ = stream.write_all(&body).await;
     let _ = stream.flush().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn raw_http(port: u16, req: &str) -> String {
+        let mut s = TcpStream::connect(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))
+            .await
+            .expect("connect");
+        s.write_all(req.as_bytes()).await.expect("write");
+        let mut out = Vec::new();
+        let _ = s.read_to_end(&mut out).await;
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    #[tokio::test]
+    async fn control_server_enforces_auth_host_origin_sec_fetch_body_and_input_validation() {
+        let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let token = generate_control_token();
+        assert_eq!(token.len(), 64);
+        assert!(constant_time_eq(token.as_bytes(), token.as_bytes()));
+        assert!(!constant_time_eq(token.as_bytes(), b"wrong"));
+
+        let stop = Arc::new(Notify::new());
+        let stop_srv = Arc::clone(&stop);
+        let tok_srv = Arc::new(token.clone());
+        let srv = tokio::spawn(async move {
+            let _ = run_control_server_on_listener(listener, port, false, tok_srv, stop_srv).await;
+        });
+
+        // 1. Unauthenticated GET /health -> 401
+        let r = raw_http(port, &format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n")).await;
+        assert!(r.starts_with("HTTP/1.1 401"), "got: {r}");
+
+        // 2. Wrong Bearer token -> 401
+        let r = raw_http(
+            port,
+            &format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer deadbeef\r\n\r\n"),
+        )
+        .await;
+        assert!(r.starts_with("HTTP/1.1 401"), "got: {r}");
+
+        // 3. Evil Host (DNS rebinding) even with valid token -> 403
+        let r = raw_http(
+            port,
+            &format!("GET /health HTTP/1.1\r\nHost: evil.example:{port}\r\nAuthorization: Bearer {token}\r\n\r\n"),
+        )
+        .await;
+        assert!(r.starts_with("HTTP/1.1 403"), "got: {r}");
+
+        // 4. Origin header (CSRF) even with valid token -> 403
+        let r = raw_http(
+            port,
+            &format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: https://evil.example\r\nAuthorization: Bearer {token}\r\n\r\n"),
+        )
+        .await;
+        assert!(r.starts_with("HTTP/1.1 403"), "got: {r}");
+
+        // 5. Sec-Fetch-Site header even with valid token -> 403
+        let r = raw_http(
+            port,
+            &format!("GET /health HTTP/1.1\r\nHost: localhost:{port}\r\nSec-Fetch-Site: cross-site\r\nAuthorization: Bearer {token}\r\n\r\n"),
+        )
+        .await;
+        assert!(r.starts_with("HTTP/1.1 403"), "got: {r}");
+
+        // 6. Negative Content-Length -> 400
+        let r = raw_http(
+            port,
+            &format!("POST /policy HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Length: -1\r\n\r\n"),
+        )
+        .await;
+        assert!(r.starts_with("HTTP/1.1 400"), "got: {r}");
+
+        // 7. Oversized Content-Length -> 413
+        let r = raw_http(
+            port,
+            &format!("POST /rules HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Length: 99999999\r\n\r\n"),
+        )
+        .await;
+        assert!(r.starts_with("HTTP/1.1 413"), "got: {r}");
+
+        // 8. Authenticated GET /health + localhost Host -> 200
+        let r = raw_http(
+            port,
+            &format!("GET /health HTTP/1.1\r\nHost: localhost:{port}\r\nAuthorization: Bearer {token}\r\n\r\n"),
+        )
+        .await;
+        assert!(r.starts_with("HTTP/1.1 200"), "got: {r}");
+
+        // 9. Malicious /connect payloads (DNS injection, bad tunAddr, bad server, privileged port) -> 400
+        let bad_payloads = [
+            serde_json::json!({
+                "tunnel": { "server": "1.2.3.4:443", "psk_hex": "00", "tun_addr": "10.9.0.42/24", "dns": ["1.1.1.1 & calc.exe"] },
+                "mode": "tun", "socks_port": 1080, "http_port": 1081
+            }),
+            serde_json::json!({
+                "tunnel": { "server": "1.2.3.4:443", "psk_hex": "00", "tun_addr": "127.0.0.1/24", "dns": ["1.1.1.1"] },
+                "mode": "tun", "socks_port": 1080, "http_port": 1081
+            }),
+            serde_json::json!({
+                "tunnel": { "server": "evil.com;whoami:443", "psk_hex": "00", "tun_addr": "10.9.0.42/24", "dns": ["1.1.1.1"] },
+                "mode": "proxy", "socks_port": 1080, "http_port": 1081
+            }),
+            serde_json::json!({
+                "tunnel": { "server": "1.2.3.4:443", "psk_hex": "00", "tun_addr": "10.9.0.42/24", "dns": ["1.1.1.1"] },
+                "mode": "proxy", "socks_port": 80, "http_port": 1081
+            }),
+        ];
+        for p in bad_payloads {
+            let body = serde_json::to_string(&p).unwrap();
+            let req = format!(
+                "POST /connect HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let r = raw_http(port, &req).await;
+            assert!(r.starts_with("HTTP/1.1 400"), "expected 400 for {body}, got: {r}");
+        }
+
+        stop.notify_waiters();
+        let _ = srv.await;
+    }
 }

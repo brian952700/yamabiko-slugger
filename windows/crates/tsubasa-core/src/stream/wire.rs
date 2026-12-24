@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 use crate::stream::stripe::{MEMBER_ROOM, REPAIR_HEADER, STRIPE_MAX};
 use crate::stream::tally::{HeldStripe, Tally, MAX_STRIPES_NAMED};
 use std::collections::VecDeque;

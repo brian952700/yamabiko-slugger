@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 import Darwin
 import Foundation
 import os
@@ -30,6 +31,7 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
     public var dns: [String]
     public var maxWire: Int
     public var routingPolicy: String    // "rule" | "global"
+    public var strictPrivacyDNS: Bool
 
     public var isRuleMode: Bool {
         routingPolicy.lowercased() != "global"
@@ -60,6 +62,7 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         case dns
         case maxWire = "max_wire"
         case routingPolicy = "routing_policy"
+        case strictPrivacyDNS = "strict_privacy_dns"
     }
 
     public init(
@@ -86,7 +89,8 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         keepalive: String = "15s",
         dns: [String] = ["1.1.1.1", "8.8.8.8"],
         maxWire: Int = 1360,
-        routingPolicy: String = "rule"
+        routingPolicy: String = "rule",
+        strictPrivacyDNS: Bool = false
     ) {
         self.name = name
         self.server = server
@@ -112,6 +116,7 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         self.dns = dns
         self.maxWire = maxWire
         self.routingPolicy = routingPolicy
+        self.strictPrivacyDNS = strictPrivacyDNS
     }
 
     public init(from decoder: Decoder) throws {
@@ -140,6 +145,16 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         dns = try c.decodeIfPresent([String].self, forKey: .dns) ?? ["1.1.1.1", "8.8.8.8"]
         maxWire = try c.decodeIfPresent(Int.self, forKey: .maxWire) ?? 1360
         routingPolicy = try c.decodeIfPresent(String.self, forKey: .routingPolicy) ?? "rule"
+        strictPrivacyDNS = try c.decodeIfPresent(Bool.self, forKey: .strictPrivacyDNS) ?? false
+    }
+}
+
+extension TunnelConfig: CustomStringConvertible, CustomDebugStringConvertible {
+    public var description: String { debugDescription }
+
+    public var debugDescription: String {
+        let pskState = pskHex.isEmpty ? "<empty>" : "<redacted>"
+        return "TunnelConfig(name: \(name), server: \(server), pskHex: \(pskState), tunAddr: \(tunAddr), tunMTU: \(tunMTU), transport: \(transport), tcpSNI: \(tcpSNI), tcpInsecure: \(tcpInsecure), portHop: \(portHop), paths: \(paths), obfs: \(obfsEnabled ? obfsPrefix : "off"), fec: \(fecEnabled), routingPolicy: \(routingPolicy), strictPrivacyDNS: \(strictPrivacyDNS))"
     }
 }
 
@@ -333,7 +348,7 @@ public final class RingLogger: @unchecked Sendable {
     public func log(_ message: String) {
         let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        osLog.notice("\(trimmed, privacy: .public)")
+        osLog.notice("\(trimmed, privacy: .private)")
 
         let ts = formatter.string(from: Date())
         var line = "\(ts) \(trimmed)"

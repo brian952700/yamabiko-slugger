@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 import Darwin
 import Foundation
 import os
@@ -23,15 +24,94 @@ public struct IPv4CIDR: Equatable, Hashable, Sendable {
     public var cidrString: String { "\(addressString)/\(prefixLen)" }
 }
 
-/// Pure Swift rule-mode IPv4 CIDR (Loyalsoldier/geoip IPIP + operator merged)
-/// and direct-domain matcher with hot-reload support, shared by iOS and macOS.
+/// Pure Swift rule-mode IPv4 CIDR (gaoyifan/china-operator-ip, MIT)
+/// and direct/proxy domain matcher with hot-reload support, shared by iOS and macOS.
 public final class SplitRules: @unchecked Sendable {
     public static let shared = SplitRules()
 
     public static let domesticDNSServers: [String] = ["223.5.5.5", "119.29.29.29"]
     public static let ruleUpdateURLs: [URL] = [
-        URL(string: "https://cdn.jsdelivr.net/gh/Loyalsoldier/geoip@release/text/cn.txt")!,
-        URL(string: "https://raw.githubusercontent.com/Loyalsoldier/geoip/release/text/cn.txt")!,
+        URL(string: "https://raw.githubusercontent.com/gaoyifan/china-operator-ip/ip-lists/china.txt")!,
+        URL(string: "https://cdn.jsdelivr.net/gh/gaoyifan/china-operator-ip@ip-lists/china.txt")!,
+    ]
+
+    /// Canonical 61-domain overseas/proxy suffix list shared across Swift, Kotlin, and Rust.
+    /// Matching domains route directly through the encrypted tunnel with zero plaintext
+    /// domestic DNS queries and zero probe latency.
+    public static let proxyDomainSuffixes: [String] = [
+        "anthropic.com",
+        "arxiv.org",
+        "aws.amazon.com",
+        "bbc.co.uk",
+        "bbc.com",
+        "bloomberg.com",
+        "chatgpt.com",
+        "claude.ai",
+        "cloudflare.com",
+        "discord.com",
+        "discordapp.com",
+        "docker.io",
+        "dropbox.com",
+        "duckduckgo.com",
+        "economist.com",
+        "facebook.com",
+        "fbcdn.net",
+        "figma.com",
+        "ft.com",
+        "gemini.google.com",
+        "github.com",
+        "githubusercontent.com",
+        "gmail.com",
+        "google.com",
+        "googleapis.com",
+        "googlevideo.com",
+        "gstatic.com",
+        "huggingface.co",
+        "instagram.com",
+        "line.me",
+        "medium.com",
+        "netflix.com",
+        "nflxvideo.net",
+        "nicovideo.jp",
+        "notion.so",
+        "npmjs.org",
+        "nytimes.com",
+        "openai.com",
+        "pixiv.net",
+        "proton.me",
+        "pypi.org",
+        "reddit.com",
+        "reuters.com",
+        "slack.com",
+        "spotify.com",
+        "stackoverflow.com",
+        "supabase.co",
+        "t.me",
+        "telegram.org",
+        "twimg.com",
+        "twitch.tv",
+        "twitter.com",
+        "v2ex.com",
+        "vercel.com",
+        "whatsapp.net",
+        "wikimedia.org",
+        "wikipedia.org",
+        "wsj.com",
+        "x.com",
+        "youtu.be",
+        "youtube.com",
+    ]
+
+    private static let reservedBypassRanges: [(start: UInt32, end: UInt32)] = [
+        (0x0000_0000, 0x00FF_FFFF), // 0.0.0.0/8 (unspecified / default route)
+        (0x0A00_0000, 0x0AFF_FFFF), // 10.0.0.0/8 (RFC 1918)
+        (0x6440_0000, 0x647F_FFFF), // 100.64.0.0/10 (RFC 6598 CGNAT)
+        (0x7F00_0000, 0x7FFF_FFFF), // 127.0.0.0/8 (loopback)
+        (0xA9FE_0000, 0xA9FE_FFFF), // 169.254.0.0/16 (RFC 3927 link-local)
+        (0xAC10_0000, 0xAC1F_FFFF), // 172.16.0.0/12 (RFC 1918)
+        (0xC0A8_0000, 0xC0A8_FFFF), // 192.168.0.0/16 (RFC 1918)
+        (0xC612_0000, 0xC613_FFFF), // 198.18.0.0/15 (RFC 2544 benchmark / fake-ip)
+        (0xE000_0000, 0xFFFF_FFFF), // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved/broadcast
     ]
 
     private struct TableSnapshot {
@@ -44,6 +124,7 @@ public final class SplitRules: @unchecked Sendable {
 
     private let tableLock: OSAllocatedUnfairLock<TableSnapshot>
     private let directDomains: Set<String>
+    private let proxyDomains: Set<String>
 
     public var ruleVersion: String { tableLock.withLock { $0.version } }
     public var cidrCount: Int { tableLock.withLock { $0.allCIDRs.count } }
@@ -52,6 +133,7 @@ public final class SplitRules: @unchecked Sendable {
 
     private init() {
         let cidrs = Self.decodePackedBase64(SplitRuleData.packedCIDRsBase64)
+            .filter { Self.isValidPublicBypassCIDR($0) }
         let snap = TableSnapshot(
             allCIDRs: cidrs,
             starts: cidrs.map(\.network),
@@ -61,6 +143,19 @@ public final class SplitRules: @unchecked Sendable {
         )
         self.tableLock = OSAllocatedUnfairLock(initialState: snap)
         self.directDomains = Set(SplitRuleData.directDomainSuffixes.map { $0.lowercased() })
+        self.proxyDomains = Set(Self.proxyDomainSuffixes.map { $0.lowercased() })
+    }
+
+    /// Returns `true` iff `cidr` is a public routable bypass prefix (`8 <= prefixLen <= 32`)
+    /// that does not overlap default routes, RFC 1918, loopback, link-local, CGNAT, benchmark, or multicast/reserved space.
+    public static func isValidPublicBypassCIDR(_ cidr: IPv4CIDR) -> Bool {
+        guard cidr.prefixLen >= 8 && cidr.prefixLen <= 32 else { return false }
+        for range in reservedBypassRanges {
+            if cidr.network <= range.end && range.start <= cidr.end {
+                return false
+            }
+        }
+        return true
     }
 
     /// Hot-reloads the IPv4 CIDR table from a verified packed Base64 blob (used on startup cache load & live updates).
@@ -68,6 +163,7 @@ public final class SplitRules: @unchecked Sendable {
     public func applyPackedBase64(_ b64: String, version: String) -> Int? {
         let cidrs = Self.decodePackedBase64(b64)
         guard cidrs.count >= 2000 && cidrs.count <= 25000 else { return nil }
+        guard cidrs.allSatisfy(Self.isValidPublicBypassCIDR) else { return nil }
         let sorted = cidrs.sorted { $0.network < $1.network }
         let snap = TableSnapshot(
             allCIDRs: sorted,
@@ -80,7 +176,9 @@ public final class SplitRules: @unchecked Sendable {
         return sorted.count
     }
 
-    /// Parses raw CIDR text (`a.b.c.d/p` per line, ignoring comments and IPv6) and packs into compact Base64.
+    /// Parses raw CIDR text (`a.b.c.d/p` per line, ignoring comments and IPv6), rejecting
+    /// prefixes < 8, default routes, and RFC 1918/loopback/link-local/CGNAT/reserved ranges,
+    /// then packs valid public CIDRs into compact Base64.
     public static func parseAndPackCIDRText(_ text: String) -> (packedBase64: String, count: Int)? {
         var cidrs: [IPv4CIDR] = []
         cidrs.reserveCapacity(4500)
@@ -90,8 +188,10 @@ public final class SplitRules: @unchecked Sendable {
             guard let slash = line.firstIndex(of: "/") else { continue }
             let ipStr = String(line[..<slash])
             let prefStr = String(line[line.index(after: slash)...])
-            guard let ip = parseIPv4HostOrder(ipStr), let pref = UInt8(prefStr), pref >= 1 && pref <= 32 else { continue }
-            cidrs.append(IPv4CIDR(network: ip, prefixLen: pref))
+            guard let ip = parseIPv4HostOrder(ipStr), let pref = UInt8(prefStr), pref >= 8 && pref <= 32 else { continue }
+            let cidr = IPv4CIDR(network: ip, prefixLen: pref)
+            guard isValidPublicBypassCIDR(cidr) else { continue }
+            cidrs.append(cidr)
         }
         guard cidrs.count >= 2000 && cidrs.count <= 25000 else { return nil }
         cidrs.sort { $0.network < $1.network }
@@ -106,7 +206,7 @@ public final class SplitRules: @unchecked Sendable {
         return (bytes.base64EncodedString(), cidrs.count)
     }
 
-    /// Fetches the latest rule text from CDN mirror / GitHub Raw, validates & hot-reloads into `SplitRules.shared`.
+    /// Fetches the latest rule text from GitHub Raw / jsDelivr CDN, validates & hot-reloads into `SplitRules.shared`.
     public func refreshFromRemote(using session: URLSession? = nil) async throws -> (version: String, count: Int, packedBase64: String) {
         let sess: URLSession
         if let session {
@@ -121,7 +221,7 @@ public final class SplitRules: @unchecked Sendable {
         for url in Self.ruleUpdateURLs {
             do {
                 var req = URLRequest(url: url)
-                req.setValue("Yamabiko/2.0", forHTTPHeaderField: "User-Agent")
+                req.setValue("Yamabiko/3.1", forHTTPHeaderField: "User-Agent")
                 let (data, resp) = try await sess.data(for: req)
                 guard let http = resp as? HTTPURLResponse, http.statusCode == 200,
                       let text = String(data: data, encoding: .utf8),
@@ -168,16 +268,26 @@ public final class SplitRules: @unchecked Sendable {
 
     /// Matches exact domain or any parent suffix (e.g. `sub.taobao.com` -> `taobao.com`, `foo.cn` -> `cn`).
     public func isDirectDomain(_ rawHost: String) -> Bool {
+        Self.matchesDomainSuffix(rawHost, in: directDomains)
+    }
+
+    /// Matches exact domain or any parent suffix in the canonical 61-domain overseas/proxy list
+    /// (e.g. `api.openai.com` -> `openai.com`).
+    public func matchesProxyDomain(_ rawHost: String) -> Bool {
+        Self.matchesDomainSuffix(rawHost, in: proxyDomains)
+    }
+
+    private static func matchesDomainSuffix(_ rawHost: String, in set: Set<String>) -> Bool {
         var s = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         while s.hasSuffix(".") { s.removeLast() }
         guard !s.isEmpty else { return false }
-        if directDomains.contains(s) { return true }
+        if set.contains(s) { return true }
         var idx = s.startIndex
         while let dot = s[idx...].firstIndex(of: ".") {
             let next = s.index(after: dot)
             if next >= s.endIndex { break }
             let suffix = String(s[next...])
-            if directDomains.contains(suffix) { return true }
+            if set.contains(suffix) { return true }
             idx = next
         }
         return false

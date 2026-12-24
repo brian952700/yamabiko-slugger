@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 pub mod config;
 pub mod engine;
 pub mod tcp_tls;

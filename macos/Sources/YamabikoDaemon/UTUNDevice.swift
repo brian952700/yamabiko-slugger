@@ -50,9 +50,12 @@ final class UTUNDevice: @unchecked Sendable {
         queue: DispatchQueue,
         onIPv4Packet: @escaping @Sendable ([Data]) -> Void
     ) throws {
+        guard ControlInputValidator.isValidTunCIDR(tunAddrCIDR) else {
+            throw NSError(domain: "UTUN", code: 1, userInfo: [NSLocalizedDescriptionKey: "无效的 TUN 地址配置"])
+        }
         let parts = tunAddrCIDR.split(separator: "/")
-        let ip = parts.first.map(String.init) ?? "10.9.0.2"
-        let prefix = parts.count == 2 ? (Int(parts[1]) ?? 24) : 24
+        let ip = String(parts[0])
+        let prefix = Int(parts[1]) ?? 24
         let mask = Self.prefixToMask(prefix)
         let net = Self.networkAddress(ip: ip, mask: mask)
         let peerIP = Self.gatewayPeerIP(network: net, localIP: ip)
@@ -224,6 +227,14 @@ final class UTUNDevice: @unchecked Sendable {
     /// Live-switches between Proxy Mode (scoped route only) and Global TUN Mode (system-wide split default routes),
     /// and supports live-toggling Rule Mode (`ruleMode`) bypass routes + Smart-DNS without tearing down `utun`.
     func setGlobalTUN(enabled: Bool, serverHost: String, dnsServers: [String], ruleMode: Bool = true) throws {
+        if enabled {
+            guard ControlInputValidator.isValidHost(serverHost) else {
+                throw NSError(domain: "UTUN", code: 11, userInfo: [NSLocalizedDescriptionKey: "无效的服务器主机名"])
+            }
+            guard dnsServers.allSatisfy({ ControlInputValidator.isValidIPv4($0) }) else {
+                throw NSError(domain: "UTUN", code: 12, userInfo: [NSLocalizedDescriptionKey: "无效的 DNS 服务器地址"])
+            }
+        }
         let cur = stateLock.withLock { ($0.globalEnabled, $0.ruleRoutesEnabled, $0.physGateway, $0.modifiedNetworkService, $0.installedRuleCIDRs) }
         if enabled == cur.0 {
             if enabled && ruleMode != cur.1, let gw = cur.2 {

@@ -175,13 +175,162 @@ private func runGoldenVectorsAndNEON() throws {
                 }
             }
         }
+        #if DEBUG
+        let fecBudgetMs = 20.00
+        #else
+        let fecBudgetMs = 2.00
+        #endif
         check(
-            allRecoveredExact && medianMs < 2.00 && workingBytes < 100 * 1024,
+            allRecoveredExact && medianMs < fecBudgetMs && workingBytes < 100 * 1024,
             String(
-                format: "FECBlock.rebuild 256-pkt stripe (512 halves, 32 missing): exact in %.3f ms (< 2.00 ms), working=%d B (< 100 KB)",
+                format: "FECBlock.rebuild 256-pkt stripe (512 halves, 32 missing): exact in %.3f ms (< %.2f ms), working=%d B (< 100 KB)",
                 medianMs,
+                fecBudgetMs,
                 workingBytes
             )
+        )
+    }
+
+    // 1B2. Phase-2 Routing/DNS Privacy, CIDR Hardening, Live virtualDNSIP & Secret Redaction
+    do {
+        let urlsOK = SplitRules.ruleUpdateURLs.count == 2
+            && SplitRules.ruleUpdateURLs.allSatisfy { $0.absoluteString.contains("gaoyifan/china-operator-ip") && $0.absoluteString.hasSuffix("/china.txt") }
+            && !SplitRules.ruleUpdateURLs.contains { $0.absoluteString.lowercased().contains("loyalsoldier") }
+        check(urlsOK, "SplitRules remote URLs migrated to gaoyifan/china-operator-ip (china.txt, MIT)")
+
+        let proxyCountOK = SplitRules.proxyDomainSuffixes.count == 61
+            && Set(SplitRules.proxyDomainSuffixes).count == 61
+            && SplitRules.shared.matchesProxyDomain("openai.com")
+            && SplitRules.shared.matchesProxyDomain("api.openai.com.")
+            && SplitRules.shared.matchesProxyDomain("sub.github.com")
+            && !SplitRules.shared.matchesProxyDomain("notopenai.com")
+            && !SplitRules.shared.matchesProxyDomain("taobao.com")
+        check(proxyCountOK, "SplitRules canonical 61-domain proxyDomainSuffixes & matchesProxyDomain exact")
+
+        // Verify downloaded CIDR parser rejects < /8, default routes, RFC 1918, loopback, link-local, CGNAT, and supernets overlapping RFC 1918
+        var testLines = [
+            "0.0.0.0/0",
+            "0.0.0.0/1",
+            "128.0.0.0/1",
+            "1.0.0.0/7",
+            "10.0.0.0/8",
+            "10.9.0.0/24",
+            "100.64.0.0/10",
+            "127.0.0.0/8",
+            "169.254.0.0/16",
+            "172.16.0.0/12",
+            "172.0.0.0/8",
+            "192.168.1.0/24",
+            "224.0.0.0/4",
+        ]
+        // Append 2005 valid public /24 CIDRs under 1.x.x.0/24..8.x.x.0/24
+        for i in 0..<2005 {
+            let a = 1 + (i / 256)
+            let b = i % 256
+            testLines.append("\(a).\(b).0.0/24")
+        }
+        let packed = SplitRules.parseAndPackCIDRText(testLines.joined(separator: "\n"))
+        let embeddedAllValid = SplitRules.shared.allCIDRs.allSatisfy { SplitRules.isValidPublicBypassCIDR($0) }
+        check(
+            packed?.count == 2005 && embeddedAllValid,
+            "SplitRules CIDR parser rejects </8, default, RFC1918, loopback, link-local, CGNAT (kept \(packed?.count ?? -1)/2005 valid; embedded=\(SplitRules.shared.cidrCount) all valid)"
+        )
+
+        // PacketDNSInterceptor: proxy domain fast-path, strictPrivacyDNS, suppressHTTPSSVCB, TC=1 no-cache
+        func buildDNSQuery(txID: UInt16, domain: String, qtype: UInt16) -> Data {
+            var q: [UInt8] = [
+                UInt8(txID >> 8), UInt8(txID & 0xFF),
+                0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            ]
+            for label in domain.split(separator: ".") {
+                let bytes = Array(label.utf8)
+                q.append(UInt8(bytes.count))
+                q.append(contentsOf: bytes)
+            }
+            q.append(0x00)
+            q.append(contentsOf: [UInt8(qtype >> 8), UInt8(qtype & 0xFF), 0x00, 0x01])
+            return Data(q)
+        }
+        let vdns: UInt32 = 0x0A09_00FE
+        let clientIP: UInt32 = 0x0A09_002A
+        let remoteDNS: UInt32 = 0x0101_0101
+        let tunnelOut = OSAllocatedUnfairLock<[Data]>(initialState: [])
+        let tunDelivered = OSAllocatedUnfairLock<[Data]>(initialState: [])
+        let domBoundCount = OSAllocatedUnfairLock<Int>(initialState: 0)
+
+        let strictInt = PacketDNSInterceptor(
+            virtualDNS: "10.9.0.254",
+            remoteDNS: "1.1.1.1",
+            strictPrivacyDNS: true,
+            suppressHTTPSSVCB: true,
+            bindDomesticSocket: { _ in domBoundCount.withLock { $0 += 1 } },
+            sendToTunnel: { pkt in tunnelOut.withLock { $0.append(pkt) } },
+            deliverToTUN: { pkts in tunDelivered.withLock { $0.append(contentsOf: pkts) } }
+        )
+        defer { strictInt.stop() }
+
+        let qProxy = PacketDNSInterceptor.buildIPv4UDP(srcIP: clientIP, srcPort: 40001, dstIP: vdns, dstPort: 53, payload: buildDNSQuery(txID: 0x1111, domain: "api.openai.com", qtype: 1))
+        let qUnknown = PacketDNSInterceptor.buildIPv4UDP(srcIP: clientIP, srcPort: 40002, dstIP: vdns, dstPort: 53, payload: buildDNSQuery(txID: 0x2222, domain: "unknown-strict-test.example", qtype: 1))
+        let qHTTPS = PacketDNSInterceptor.buildIPv4UDP(srcIP: clientIP, srcPort: 40003, dstIP: vdns, dstPort: 53, payload: buildDNSQuery(txID: 0x3333, domain: "api.openai.com", qtype: 65))
+        _ = strictInt.interceptOutbound([qProxy, qUnknown, qHTTPS])
+        Thread.sleep(forTimeInterval: 0.03)
+        let sentCount1 = tunnelOut.withLock { $0.count }
+        let deliveredCount1 = tunDelivered.withLock { $0.count }
+        let domCount1 = domBoundCount.withLock { $0 }
+
+        // Feed a truncated (TC=1) response for qProxy (0x1111): must NOT be cached!
+        var tcResp = buildDNSQuery(txID: 0x1111, domain: "api.openai.com", qtype: 1)
+        tcResp[2] = 0x83 // QR=1, TC=1, RD=1
+        tcResp[3] = 0x80 // RA=1, NOERROR
+        let tcPkt = PacketDNSInterceptor.buildIPv4UDP(srcIP: remoteDNS, srcPort: 53, dstIP: clientIP, dstPort: 40001, payload: tcResp)
+        _ = strictInt.interceptInbound([tcPkt])
+        let qProxy2 = PacketDNSInterceptor.buildIPv4UDP(srcIP: clientIP, srcPort: 40004, dstIP: vdns, dstPort: 53, payload: buildDNSQuery(txID: 0x1112, domain: "api.openai.com", qtype: 1))
+        _ = strictInt.interceptOutbound([qProxy2])
+        let sentCount2 = tunnelOut.withLock { $0.count }
+
+        // Test suppressHTTPSSVCB = false forwards HTTPS (65) to tunnel
+        let tunnelNoSuppress = OSAllocatedUnfairLock<[Data]>(initialState: [])
+        let noSuppressInt = PacketDNSInterceptor(
+            virtualDNS: "10.9.0.254",
+            remoteDNS: "1.1.1.1",
+            strictPrivacyDNS: true,
+            suppressHTTPSSVCB: false,
+            sendToTunnel: { pkt in tunnelNoSuppress.withLock { $0.append(pkt) } },
+            deliverToTUN: { _ in }
+        )
+        defer { noSuppressInt.stop() }
+        _ = noSuppressInt.interceptOutbound([qHTTPS])
+        let httpsForwarded = tunnelNoSuppress.withLock { $0.count } == 1
+
+        check(
+            sentCount1 == 2 && deliveredCount1 == 1 && domCount1 == 0 && sentCount2 == 3 && httpsForwarded,
+            "PacketDNSInterceptor: proxy/strictPrivacy zero-domestic-leak, HTTPS/SVCB toggle, TC=1 uncached"
+        )
+
+        // TunnelConfig secret redaction + live LocalTCPBridge.setVirtualDNSIP
+        let secretHex = "9f2ee840e09cbe2d00c6f3d6982347a83ef08ecc8e975dad3e9179977099a039"
+        let tcfg = TunnelConfig(name: "test", server: "198.51.100.1:443", pskHex: secretHex)
+        let dbg = String(reflecting: tcfg)
+        let desc = String(describing: tcfg)
+        let redactedOK = !dbg.contains(secretHex) && !desc.contains(secretHex) && dbg.contains("<redacted>")
+
+        let dummyConn = StreamConn(config: StreamConfig(send: { _, _ in true }, maxPacket: { 1200 }, initialMSS: 1200))
+        defer { dummyConn.close() }
+        let bridge = LocalTCPBridge(
+            tunMTU: 1280,
+            virtualDNSIP: 0,
+            openStream: { try dummyConn.open(addr: $0) },
+            deliverToTUN: { _ in }
+        )
+        defer { bridge.stop() }
+        let liveBefore = bridge.currentVirtualDNSIP
+        bridge.setVirtualDNSIP(vdns)
+        let liveMid = bridge.currentVirtualDNSIP
+        bridge.setVirtualDNSIP(0)
+        let liveAfter = bridge.currentVirtualDNSIP
+        check(
+            redactedOK && liveBefore == 0 && liveMid == vdns && liveAfter == 0,
+            "TunnelConfig CustomDebugStringConvertible redacts pskHex & LocalTCPBridge.setVirtualDNSIP updates live"
         )
     }
 

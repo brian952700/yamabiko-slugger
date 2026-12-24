@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 use parking_lot::Mutex;
 use rand::Rng;
 use serde::{Deserialize, Serialize};

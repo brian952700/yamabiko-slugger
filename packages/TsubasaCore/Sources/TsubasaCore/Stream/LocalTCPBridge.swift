@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 import Foundation
 import os
 
@@ -157,7 +158,7 @@ public final class LocalTCPBridge: @unchecked Sendable {
 
     private let tunMTU: Int
     private let ourMSS: Int
-    private let virtualDNSIP: UInt32
+    private let virtualDNSIPLock: OSAllocatedUnfairLock<UInt32>
     private let remoteDNSIP: UInt32
     private let openStream: @Sendable (String) throws -> TsubasaStream
     private let deliverToTUN: @Sendable ([Data]) -> Void
@@ -195,7 +196,7 @@ public final class LocalTCPBridge: @unchecked Sendable {
     ) {
         self.tunMTU = max(576, min(tunMTU, 1500))
         self.ourMSS = max(536, self.tunMTU - 40)
-        self.virtualDNSIP = virtualDNSIP
+        self.virtualDNSIPLock = OSAllocatedUnfairLock(initialState: virtualDNSIP)
         self.remoteDNSIP = remoteDNSIP
         self.openStream = openStream
         self.deliverToTUN = deliverToTUN
@@ -208,6 +209,14 @@ public final class LocalTCPBridge: @unchecked Sendable {
         }
         self.timer = t
         t.resume()
+    }
+
+    public func setVirtualDNSIP(_ ip: UInt32) {
+        virtualDNSIPLock.withLock { $0 = ip }
+    }
+
+    public var currentVirtualDNSIP: UInt32 {
+        virtualDNSIPLock.withLock { $0 }
     }
 
     public func stop() {
@@ -340,7 +349,8 @@ public final class LocalTCPBridge: @unchecked Sendable {
             tearDown(conn: existing, resetStream: true)
         }
 
-        let targetIP = (virtualDNSIP != 0 && key.dstIP == virtualDNSIP && key.dstPort == 53)
+        let vdns = virtualDNSIPLock.withLock { $0 }
+        let targetIP = (vdns != 0 && key.dstIP == vdns && key.dstPort == 53)
             ? remoteDNSIP
             : key.dstIP
         let targetAddr = "\(Self.ipv4String(targetIP)):\(key.dstPort)"

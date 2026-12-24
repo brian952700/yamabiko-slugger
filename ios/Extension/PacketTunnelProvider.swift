@@ -50,7 +50,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
 
         let settings = buildNetworkSettings(config: config, serverHost: endpoint.host)
-        logger.info("startTunnel server=\(config.server, privacy: .public) tun=\(config.tunAddr, privacy: .public) mtu=\(config.tunMTU) policy=\(config.routingPolicy, privacy: .public)")
+        logger.info("startTunnel server=\(config.server, privacy: .private) tun=\(config.tunAddr, privacy: .public) mtu=\(config.tunMTU) policy=\(config.routingPolicy, privacy: .public)")
 
         setTunnelNetworkSettings(settings) { [weak self] error in
             guard let self else { return }
@@ -77,6 +77,8 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                         let interceptor = PacketDNSInterceptor(
                             virtualDNS: vdns,
                             remoteDNS: remoteDNS,
+                            strictPrivacyDNS: config.strictPrivacyDNS,
+                            suppressHTTPSSVCB: true,
                             sendToTunnel: { [weak self] pkt in
                                 self?.engine.pushPackets([pkt])
                             },

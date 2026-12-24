@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 package com.theslugger.tsubasa.routing
 
 import java.net.DatagramPacket
@@ -18,6 +20,8 @@ class PacketDNSInterceptor(
     virtualDNS: String,
     remoteDNS: String = "1.1.1.1",
     domesticDNS: List<String> = SplitRules.domesticDNSServers,
+    private val suppressHTTPSSVCB: Boolean = true,
+    private val strictPrivacyDNS: Boolean = false,
     private val udpProtector: ((DatagramSocket) -> Boolean)? = null,
     private val sendToTunnel: (ByteArray) -> Unit,
     private val deliverToTUN: (List<ByteArray>) -> Unit
@@ -125,14 +129,18 @@ class PacketDNSInterceptor(
             return
         }
 
-        // Fast synthetic empty NOERROR for AAAA on IPv4-only VPN.
-        if (question.second == 28) {
+        val qname = question.first
+        val qtype = question.second
+
+        // Fast synthetic empty NOERROR for AAAA (28), and SVCB (64) / HTTPS (65) when enabled
+        // (unified across Apple, Android, and Windows to avoid IPv6 hints & HTTP/3 bypass on IPv4-only VPN).
+        if (qtype == 28 || (suppressHTTPSSVCB && (qtype == 64 || qtype == 65))) {
             val empty = buildEmptyNoErrorResponse(dns) ?: return
             deliverToTUN(listOf(buildIPv4UDP(virtualDNSIP, 53, parsed.srcIP, parsed.srcPort, empty)))
             return
         }
 
-        val cKey = CacheKey(question.first, question.second)
+        val cKey = CacheKey(qname, qtype)
         val now = System.nanoTime()
         val hit = lock.withLock {
             val e = cache[cKey]
@@ -147,8 +155,13 @@ class PacketDNSInterceptor(
             return
         }
 
-        val qname = question.first
-        val qtype = question.second
+        // Known overseas/proxy domain fast-path: route exclusively through encrypted tunnel DNS
+        // with zero plaintext domestic UDP:53 query.
+        if (SplitRules.matchesProxyDomain(qname)) {
+            forwardInBandToRemote(parsed.srcIP, parsed.srcPort, txID, qname, qtype, dns, waitForDomestic = false)
+            return
+        }
+
         val isKnownDirect = SplitRules.isDirectDomain(qname)
         val key = PendingKey(parsed.srcIP, parsed.srcPort, txID)
 
@@ -165,6 +178,12 @@ class PacketDNSInterceptor(
                     }
                 }
             } catch (_: Exception) {}
+            return
+        }
+
+        if (strictPrivacyDNS) {
+            // Strict Privacy DNS: never send unknown domains to plaintext domestic DNS.
+            forwardInBandToRemote(parsed.srcIP, parsed.srcPort, txID, qname, qtype, dns, waitForDomestic = false)
             return
         }
 
@@ -321,6 +340,9 @@ class PacketDNSInterceptor(
     }
 
     private fun cacheResponse(qname: String, qtype: Int, resp: ByteArray) {
+        if (resp.size < 12) return
+        // Skip caching truncated UDP replies (TC=1, header byte 2 bit 0x02) so resolvers retry cleanly over TCP.
+        if ((resp[2].toInt() and 0x02) != 0) return
         val (rcode, _) = extractARecords(resp)
         if (rcode != 0) return
         val ttlSec = extractMinTTL(resp).coerceIn(30, 300)

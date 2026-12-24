@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 import Darwin
 import Foundation
 import os
@@ -5,11 +6,16 @@ import os
 /// Lightweight Layer-3 UDP:53 Smart-DNS interceptor for TUN-based Rule Mode (iOS & macOS Global TUN).
 ///
 /// - Zero impact on non-DNS packets (~5 ns header check).
+/// - Curated proxy domains (`SplitRules.matchesProxyDomain`) -> routed straight to in-band encrypted tunnel DNS (`1.1.1.1`)
+///   with zero plaintext domestic DNS query and zero dual-race delay.
 /// - Known direct domains (`*.cn` + curated direct list) -> direct UDP query to domestic DNS (`223.5.5.5` / `119.29.29.29`).
-/// - Unknown `A` domains -> concurrent race between domestic DNS and in-band tunnel DNS (`1.1.1.1`):
-///   - If domestic DNS replies with strict public CN IPv4s (`SplitRules.isDirectPublicIPv4`), accept immediately (~15 ms) for optimal local CDN.
-///   - Otherwise discard domestic reply (preventing DNS poisoning) and deliver clean tunnel DNS response.
-/// - `AAAA` queries -> instant empty `NOERROR` reply to avoid IPv6 leaks/stalls on IPv4-only tunnels.
+/// - Unknown `A` domains ->
+///   - When `strictPrivacyDNS == true`: routed exclusively through encrypted tunnel DNS (zero plaintext leak).
+///   - When `strictPrivacyDNS == false`: concurrent race between domestic DNS and in-band tunnel DNS (`1.1.1.1`):
+///     - If domestic DNS replies with strict public CN IPv4s (`SplitRules.isDirectPublicIPv4`), accept immediately (~15 ms) for optimal local CDN.
+///     - Otherwise discard domestic reply (preventing DNS poisoning) and deliver clean tunnel DNS response.
+/// - `AAAA` (28), and `SVCB` (64) / `HTTPS` (65) when `suppressHTTPSSVCB == true` (default) -> instant empty `NOERROR` reply
+///   to avoid dual-stack IPv6 leaks/stalls and keep HTTP traffic on BBR Streams.
 public final class PacketDNSInterceptor: @unchecked Sendable {
     private struct CacheKey: Hashable {
         let qname: String
@@ -52,6 +58,8 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
     private let virtualDNSIP: UInt32
     private let remoteDNSIP: UInt32
     private let domesticDNSIPs: [UInt32]
+    public let strictPrivacyDNS: Bool
+    public let suppressHTTPSSVCB: Bool
     private let sendToTunnel: @Sendable (Data) -> Void
     private let deliverToTUN: @Sendable ([Data]) -> Void
     private let bindDomesticSocket: (@Sendable (Int32) -> Void)?
@@ -63,6 +71,8 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
         virtualDNS: String,
         remoteDNS: String = "1.1.1.1",
         domesticDNS: [String] = SplitRules.domesticDNSServers,
+        strictPrivacyDNS: Bool = false,
+        suppressHTTPSSVCB: Bool = true,
         bindDomesticSocket: (@Sendable (Int32) -> Void)? = nil,
         sendToTunnel: @escaping @Sendable (Data) -> Void,
         deliverToTUN: @escaping @Sendable ([Data]) -> Void
@@ -71,6 +81,8 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
         self.remoteDNSIP = SplitRules.parseIPv4HostOrder(remoteDNS) ?? 0x0101_0101
         let parsedDom = domesticDNS.compactMap { SplitRules.parseIPv4HostOrder($0) }
         self.domesticDNSIPs = parsedDom.isEmpty ? [0xDF05_0505, 0x771D_1D1D] : parsedDom
+        self.strictPrivacyDNS = strictPrivacyDNS
+        self.suppressHTTPSSVCB = suppressHTTPSSVCB
         self.bindDomesticSocket = bindDomesticSocket
         self.sendToTunnel = sendToTunnel
         self.deliverToTUN = deliverToTUN
@@ -148,11 +160,11 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
             return
         }
 
-        // Fast synthetic empty NOERROR for AAAA (28), SVCB (64), and HTTPS (65):
+        // Fast synthetic empty NOERROR for AAAA (28), and SVCB (64) / HTTPS (65) when suppressHTTPSSVCB is enabled:
         // - Prevents iOS/macOS Safari & URLSession from following `ipv6hint` records onto blackholed
         //   dual-stack campus/CERNET IPv6 networks (`2001:da8:...`) outside our IPv4 tunnel;
         // - Prevents `alpn=h3` from pushing web traffic onto HTTP/3 UDP/FEC instead of our faster BBR Streams.
-        if question.qtype == 28 || question.qtype == 64 || question.qtype == 65 {
+        if question.qtype == 28 || (suppressHTTPSSVCB && (question.qtype == 64 || question.qtype == 65)) {
             if let emptyResp = Self.buildEmptyNoErrorResponse(for: dns) {
                 let ipPkt = Self.buildIPv4UDP(
                     srcIP: virtualDNSIP, srcPort: 53,
@@ -182,6 +194,17 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
             return
         }
 
+        // Fast-path curated overseas/proxy domains: route directly to encrypted tunnel DNS
+        // with ZERO plaintext domestic DNS query and ZERO dual-race overhead.
+        if SplitRules.shared.matchesProxyDomain(question.qname) {
+            forwardInBandToRemote(
+                srcIP: parsed.srcIP, srcPort: parsed.srcPort, txID: txID,
+                qname: question.qname, qtype: question.qtype, dnsPayload: dns,
+                waitForDomestic: false
+            )
+            return
+        }
+
         let isKnownDirect = SplitRules.shared.isDirectDomain(question.qname)
         let key = PendingKey(srcIP: parsed.srcIP, srcPort: parsed.srcPort, txID: txID)
 
@@ -205,6 +228,17 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
                     )
                 }
             }
+            return
+        }
+
+        // Strict Privacy DNS mode: ONLY directDomainSuffixes query domestic DNS;
+        // all unknown domains go exclusively through encrypted tunnel DNS.
+        if strictPrivacyDNS {
+            forwardInBandToRemote(
+                srcIP: parsed.srcIP, srcPort: parsed.srcPort, txID: txID,
+                qname: question.qname, qtype: question.qtype, dnsPayload: dns,
+                waitForDomestic: false
+            )
             return
         }
 
@@ -278,7 +312,7 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
             return
         }
 
-        // Other query types (HTTPS, TXT, SRV, etc.) for non-direct domains -> clean tunnel DNS.
+        // Other query types (TXT, SRV, MX, and HTTPS/SVCB when suppressHTTPSSVCB is false) for non-direct domains -> clean tunnel DNS.
         forwardInBandToRemote(
             srcIP: parsed.srcIP, srcPort: parsed.srcPort, txID: txID,
             qname: question.qname, qtype: question.qtype, dnsPayload: dns,
@@ -453,6 +487,8 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
     }
 
     private func cacheResponse(qname: String, qtype: UInt16, resp: Data) {
+        // Never cache truncated UDP responses (TC=1, bit 1 of byte 2); clients retry over TCP:53.
+        guard resp.count >= 12, (resp[resp.startIndex + 2] & 0x02) == 0 else { return }
         let (rcode, _) = Self.extractARecords(from: resp)
         guard rcode == 0 else { return }
         let ttl = max(30, min(300, Self.extractMinTTL(from: resp)))

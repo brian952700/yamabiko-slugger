@@ -48,6 +48,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -88,8 +89,10 @@ fun SettingsScreen(
 ) {
     val clipboard = LocalClipboardManager.current
     val context = LocalContext.current
+    val uriHandler = LocalUriHandler.current
     var showAppPicker by remember { mutableStateOf(false) }
     var installedApps by remember { mutableStateOf<List<InstalledAppEntry>>(emptyList()) }
+    var legalDialogContent by remember { mutableStateOf<Pair<String, String>?>(null) }
 
     LaunchedEffect(Unit) {
         installedApps = withContext(Dispatchers.IO) {
@@ -331,6 +334,72 @@ fun SettingsScreen(
             }
         }
 
+        // 5. License & Attribution
+        SettingsSectionCard("许可与致谢") {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "Yamabiko (theslugger/yamabiko) 是基于 tsubasa 传输协议的独立非官方原生客户端，与 AFK-in-RL 无关且未获其背书。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(
+                    text = "许可协议：PolyForm Noncommercial License 1.0.0（仅限非商业用途）",
+                    style = MaterialTheme.typography.bodySmall,
+                    fontWeight = FontWeight.Medium
+                )
+                Text(
+                    text = "https://polyformproject.org/licenses/noncommercial/1.0.0",
+                    style = MaterialTheme.typography.bodySmall,
+                    fontFamily = FontFamily.Monospace,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.clickable {
+                        runCatching {
+                            uriHandler.openUri("https://polyformproject.org/licenses/noncommercial/1.0.0")
+                        }
+                    }
+                )
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = "Required Notice: Copyright 2026 AFK-in-RL (https://github.com/AFK-in-RL)",
+                        modifier = Modifier.padding(10.dp),
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                        lineHeight = 16.sp,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                }
+                Text(
+                    text = "第三方组件与路由规则声明见随包附带的 THIRD_PARTY_NOTICES.md（含 Apache-2.0 / AndroidX / Jetpack Compose / Material3 及 gaoyifan/china-operator-ip（MIT）等）。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    TextButton(onClick = {
+                        legalDialogContent = "LICENSE" to loadBundledLegalAsset(context, "LICENSE")
+                    }) {
+                        Text("LICENSE")
+                    }
+                    TextButton(onClick = {
+                        legalDialogContent = "NOTICE" to loadBundledLegalAsset(context, "NOTICE")
+                    }) {
+                        Text("NOTICE")
+                    }
+                    TextButton(onClick = {
+                        legalDialogContent = "第三方声明" to loadBundledLegalAsset(context, "THIRD_PARTY_NOTICES.md")
+                    }) {
+                        Text("THIRD_PARTY_NOTICES")
+                    }
+                }
+            }
+        }
+
         Spacer(Modifier.height(12.dp))
     }
 
@@ -341,6 +410,38 @@ fun SettingsScreen(
             onToggleApp = onSetAppBypassed,
             onDismiss = { showAppPicker = false }
         )
+    }
+
+    legalDialogContent?.let { (title, body) ->
+        AlertDialog(
+            onDismissRequest = { legalDialogContent = null },
+            title = { Text(title, fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    text = body,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 380.dp)
+                        .verticalScroll(rememberScrollState()),
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 11.sp,
+                    lineHeight = 16.sp
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { legalDialogContent = null }) {
+                    Text("关闭")
+                }
+            }
+        )
+    }
+}
+
+private fun loadBundledLegalAsset(context: android.content.Context, fileName: String): String {
+    return try {
+        context.assets.open(fileName).bufferedReader(Charsets.UTF_8).use { it.readText() }
+    } catch (_: Exception) {
+        "当前构建未打包 $fileName，请参阅仓库根目录中的对应文件。"
     }
 }
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 package com.theslugger.tsubasa.transport
 
 import com.theslugger.tsubasa.crypto.TsubasaCryptoException

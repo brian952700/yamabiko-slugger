@@ -12,6 +12,20 @@ use tokio::sync::Notify;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--install-service") {
+        if let Err(e) = service_win::install_service() {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if args.iter().any(|a| a == "--uninstall-service") {
+        if let Err(e) = service_win::uninstall_service() {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let is_service = args.iter().any(|a| a == "--service");
     if is_service {
         if let Err(e) = service_win::run_as_service() {

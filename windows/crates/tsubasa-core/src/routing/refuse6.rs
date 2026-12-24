@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 use std::time::Instant;
 
 const IPPROTO_TCP: u8 = 6;

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 import Foundation
 
 // MARK: - Exact Binomial & Fisher Tests (third_party/tsubasa/internal/cc/chance.go)

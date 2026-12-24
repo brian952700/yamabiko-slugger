@@ -1,7 +1,138 @@
-use std::net::{Ipv6Addr, SocketAddr, UdpSocket};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 use tsubasa_core::{Refuser6, TsubasaEngine};
+
+/// Pinned SHA-256 digest of official Wintun 0.14.1 `wintun/bin/amd64/wintun.dll`
+/// (extracted from `https://www.wintun.net/builds/wintun-0.14.1.zip`, archive SHA-256
+/// `07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51`).
+pub const EXPECTED_WINTUN_AMD64_SHA256: &str =
+    "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce";
+
+/// RFC 1918, APIPA link-local, and RFC 6598 CGNAT IPv4 prefixes that always stay on the
+/// physical default gateway (both Rule Mode and Global Mode) so LAN devices, routers, SMB
+/// shares, and ISP CGNAT gateways remain reachable. WinTun's on-link interface route
+/// (e.g. `10.9.0.0/24`) still wins over `10.0.0.0/8` via longest-prefix match.
+#[allow(dead_code)]
+pub const LAN_BYPASS_CIDRS: &[(Ipv4Addr, u8)] = &[
+    (Ipv4Addr::new(10, 0, 0, 0), 8),
+    (Ipv4Addr::new(172, 16, 0, 0), 12),
+    (Ipv4Addr::new(192, 168, 0, 0), 16),
+    (Ipv4Addr::new(169, 254, 0, 0), 16),
+    (Ipv4Addr::new(100, 64, 0, 0), 10),
+];
+
+/// Verifies `wintun.dll` is a regular file (never a symlink) and matches the pinned
+/// official Wintun 0.14.1 amd64 SHA-256 digest.
+#[allow(dead_code)]
+pub fn verify_wintun_sha256(path: &Path) -> Result<(), String> {
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("无法访问 wintun.dll ({}): {e}", path.display()))?;
+    if !meta.file_type().is_file() || meta.file_type().is_symlink() {
+        return Err(format!(
+            "安全检查失败：wintun.dll 必须是常规文件（拒绝符号链接或目录）: {}",
+            path.display()
+        ));
+    }
+    let bytes = std::fs::read(path)
+        .map_err(|e| format!("读取 wintun.dll 失败 ({}): {e}", path.display()))?;
+    let actual = tsubasa_core::sha256_hex(&bytes);
+    if actual != EXPECTED_WINTUN_AMD64_SHA256 {
+        return Err(format!(
+            "wintun.dll SHA-256 校验失败（预期 {EXPECTED_WINTUN_AMD64_SHA256}，实际 {actual}）"
+        ));
+    }
+    Ok(())
+}
+
+/// Resolves the absolute `%SystemRoot%\System32\netsh.exe` path (fallback `C:\Windows`),
+/// preventing PATH / working-directory binary hijacking.
+#[allow(dead_code)]
+pub fn resolve_netsh_path_from(system_root: Option<&str>) -> PathBuf {
+    let root = system_root
+        .map(str::trim)
+        .filter(|s| {
+            let b = s.as_bytes();
+            b.len() >= 3
+                && b[0].is_ascii_alphabetic()
+                && b[1] == b':'
+                && (b[2] == b'\\' || b[2] == b'/')
+                && !s.contains("..")
+                && !s.contains('\0')
+                && !s.contains('\r')
+                && !s.contains('\n')
+        })
+        .unwrap_or(r"C:\Windows")
+        .trim_end_matches(|c| c == '\\' || c == '/');
+    let mut p = PathBuf::from(root);
+    p.push("System32");
+    p.push("netsh.exe");
+    p
+}
+
+#[allow(dead_code)]
+pub fn resolve_netsh_path() -> PathBuf {
+    let sr = std::env::var("SystemRoot").ok();
+    resolve_netsh_path_from(sr.as_deref())
+}
+
+/// Strictly validates a TUN interface IPv4 CIDR (`a.b.c.d/p`, prefix `8..=30`, canonical IPv4,
+/// non-unspecified/loopback/multicast/broadcast).
+pub fn parse_strict_tun_cidr(cidr: &str) -> Result<(Ipv4Addr, u8), String> {
+    let trimmed = cidr.trim();
+    let (ip_str, pref_str) = trimmed
+        .split_once('/')
+        .ok_or_else(|| format!("TUN 地址 CIDR 格式无效: {cidr}"))?;
+    if ip_str != ip_str.trim() || pref_str != pref_str.trim() || pref_str.contains('/') {
+        return Err(format!("TUN 地址 CIDR 包含非法字符: {cidr}"));
+    }
+    let ip: Ipv4Addr = ip_str
+        .parse()
+        .map_err(|_| format!("TUN IPv4 地址无效: {ip_str}"))?;
+    if ip.to_string() != ip_str
+        || ip.is_unspecified()
+        || ip.is_loopback()
+        || ip.is_multicast()
+        || ip.is_broadcast()
+    {
+        return Err(format!("TUN IPv4 地址不在允许范围内: {ip_str}"));
+    }
+    if pref_str.is_empty() || !pref_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("TUN CIDR 前缀长度无效: {pref_str}"));
+    }
+    let prefix: u8 = pref_str
+        .parse()
+        .map_err(|_| format!("TUN CIDR 前缀长度无效: {pref_str}"))?;
+    if !(8..=30).contains(&prefix) {
+        return Err(format!("TUN CIDR 前缀长度必须在 8..=30 之间: /{prefix}"));
+    }
+    Ok((ip, prefix))
+}
+
+/// Strictly validates IPv4 DNS server strings before passing canonical `Ipv4Addr`s to `netsh.exe`.
+pub fn parse_strict_ipv4_dns(servers: &[String]) -> Result<Vec<Ipv4Addr>, String> {
+    if servers.len() > 8 {
+        return Err("DNS 服务器数量超过上限 (8)".into());
+    }
+    let mut out = Vec::with_capacity(servers.len());
+    for raw in servers {
+        let s = raw.trim();
+        let ip: Ipv4Addr = s
+            .parse()
+            .map_err(|_| format!("DNS 服务器必须为合法 IPv4 地址: {raw}"))?;
+        if ip.to_string() != s
+            || ip.is_unspecified()
+            || ip.is_loopback()
+            || ip.is_multicast()
+            || ip.is_broadcast()
+        {
+            return Err(format!("DNS IPv4 地址不在允许范围内: {raw}"));
+        }
+        out.push(ip);
+    }
+    Ok(out)
+}
 
 /// Global IPv6 unicast prefix (`third_party/tsubasa/netcfg/hostnet.go:15`).
 /// Routing `2000::/3` into the IPv4-only WinTun adapter prevents IPv6 leaks while leaving
@@ -77,11 +208,9 @@ pub fn split_v4_and_refuse_v6(
 #[cfg(windows)]
 mod imp {
     use super::*;
-    use std::net::Ipv4Addr;
     use tsubasa_core::{PacketDNSInterceptor, SplitRules};
     use parking_lot::Mutex;
     use std::os::windows::process::CommandExt;
-    use std::path::PathBuf;
     use std::process::Command;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
@@ -132,10 +261,11 @@ mod imp {
                     .map_err(|e| format!("创建 WinTun 虚拟网卡失败（请确认以管理员或系统服务运行）: {e}"))?,
             };
             let luid_val = unsafe { adapter.get_luid().Value };
-            let (local_ip, prefix) = parse_cidr(tun_addr_cidr);
+            let (local_ip, prefix) = parse_strict_tun_cidr(tun_addr_cidr)?;
+            let parsed_dns = parse_strict_ipv4_dns(dns_servers)?;
             let mask = ipv4_mask(prefix);
 
-            // Configure interface IPv4, MTU, and DNS via silent netsh.
+            // Configure interface IPv4, MTU, and DNS via explicit System32\netsh.exe.
             run_netsh(&[
                 "interface",
                 "ip",
@@ -156,14 +286,14 @@ mod imp {
                 "store=active",
             ]);
 
-            let active_dns: Vec<String> = if rule_mode {
-                vec![SplitRules::virtual_dns_ip(tun_addr_cidr).to_string()]
-            } else if dns_servers.is_empty() {
-                vec!["1.1.1.1".into(), "8.8.8.8".into()]
+            let active_dns: Vec<Ipv4Addr> = if rule_mode {
+                vec![SplitRules::virtual_dns_ip(tun_addr_cidr)]
+            } else if parsed_dns.is_empty() {
+                vec![Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(8, 8, 8, 8)]
             } else {
-                dns_servers.to_vec()
+                parsed_dns.clone()
             };
-            apply_dns_netsh(&active_dns);
+            apply_dns_netsh(&active_dns)?;
 
             let session = Arc::new(
                 adapter
@@ -188,9 +318,9 @@ mod imp {
 
             if rule_mode {
                 let vdns = SplitRules::virtual_dns_ip(tun_addr_cidr);
-                let remote_dns = dns_servers
+                let remote_dns = parsed_dns
                     .first()
-                    .and_then(|s| s.parse::<Ipv4Addr>().ok())
+                    .copied()
                     .unwrap_or(Ipv4Addr::new(1, 1, 1, 1));
                 let eng_tx = Arc::clone(&engine);
                 let dev_rx = Arc::clone(&dev);
@@ -335,6 +465,8 @@ mod imp {
             engine: Arc<TsubasaEngine>,
             rt: &tokio::runtime::Handle,
         ) -> Result<(), String> {
+            let _ = parse_strict_tun_cidr(tun_addr_cidr)?;
+            let parsed_dns = parse_strict_ipv4_dns(dns_servers)?;
             self.rule_mode.store(rule_mode, Ordering::Release);
             let old = self.dns_interceptor.lock().take();
             if let Some(old) = old {
@@ -342,9 +474,9 @@ mod imp {
             }
             if rule_mode {
                 let vdns = SplitRules::virtual_dns_ip(tun_addr_cidr);
-                let remote_dns = dns_servers
+                let remote_dns = parsed_dns
                     .first()
-                    .and_then(|s| s.parse::<Ipv4Addr>().ok())
+                    .copied()
                     .unwrap_or(Ipv4Addr::new(1, 1, 1, 1));
                 let eng_tx = Arc::clone(&engine);
                 let dev_rx = Arc::clone(self);
@@ -356,14 +488,14 @@ mod imp {
                     Arc::new(move |pkts| dev_rx.write_packets(&pkts)),
                 );
                 *self.dns_interceptor.lock() = Some(ic);
-                apply_dns_netsh(&[vdns.to_string()]);
+                apply_dns_netsh(&[vdns])?;
             } else {
-                let list = if dns_servers.is_empty() {
-                    vec!["1.1.1.1".into(), "8.8.8.8".into()]
+                let list = if parsed_dns.is_empty() {
+                    vec![Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(8, 8, 8, 8)]
                 } else {
-                    dns_servers.to_vec()
+                    parsed_dns
                 };
-                apply_dns_netsh(&list);
+                apply_dns_netsh(&list)?;
             }
             self.install_all_routes(rule_mode)
         }
@@ -380,7 +512,15 @@ mod imp {
                         added.push(row);
                     }
                 }
-                // 2. All 4,139 bypass CIDRs in Rule Mode (in-process iphlpapi, ~50ms)
+                // 2. Always keep RFC 1918, link-local (169.254.0.0/16), and CGNAT (100.64.0.0/10)
+                //    on the physical gateway in both Rule and Global modes (WinTun's on-link /24
+                //    still wins over 10.0.0.0/8 by longest-prefix match).
+                for &(net, prefix_len) in LAN_BYPASS_CIDRS {
+                    if let Some(row) = add_ipv4_route(net, prefix_len, gw.next_hop, gw.luid_val, 5) {
+                        added.push(row);
+                    }
+                }
+                // 3. All CN bypass CIDRs in Rule Mode (in-process iphlpapi, ~50ms)
                 if rule_mode {
                     for cidr in SplitRules::shared().bypass_cidrs(32) {
                         if let Some(row) =
@@ -460,17 +600,15 @@ mod imp {
     }
 
     fn load_wintun() -> Result<wintun::Wintun, String> {
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(dir) = exe.parent() {
-                let candidate: PathBuf = dir.join("wintun.dll");
-                if candidate.exists() {
-                    if let Ok(w) = unsafe { wintun::load_from_path(&candidate) } {
-                        return Ok(w);
-                    }
-                }
-            }
-        }
-        unsafe { wintun::load() }.map_err(|e| format!("未找到 wintun.dll，无法启动 TUN 模式: {e}"))
+        let exe = std::env::current_exe()
+            .map_err(|e| format!("无法获取当前可执行文件路径: {e}"))?;
+        let dir = exe
+            .parent()
+            .ok_or_else(|| "无法解析可执行文件所在目录".to_string())?;
+        let candidate: PathBuf = dir.join("wintun.dll");
+        verify_wintun_sha256(&candidate)?;
+        unsafe { wintun::load_from_path(&candidate) }
+            .map_err(|e| format!("加载 wintun.dll 失败 ({}): {e}", candidate.display()))
     }
 
     fn find_physical_default_gateway(exclude_luid: u64) -> Option<PhysicalGateway> {
@@ -550,11 +688,12 @@ mod imp {
     }
 
     fn run_netsh(args: &[&str]) -> Result<(), String> {
-        let out = Command::new("netsh")
+        let netsh = resolve_netsh_path();
+        let out = Command::new(&netsh)
             .args(args)
             .creation_flags(CREATE_NO_WINDOW)
             .output()
-            .map_err(|e| format!("netsh 执行失败: {e}"))?;
+            .map_err(|e| format!("netsh ({}) 执行失败: {e}", netsh.display()))?;
         if !out.status.success() {
             let err = String::from_utf8_lossy(&out.stderr);
             let stdout = String::from_utf8_lossy(&out.stdout);
@@ -568,9 +707,9 @@ mod imp {
         run_netsh(&refs)
     }
 
-    fn apply_dns_netsh(servers: &[String]) {
+    fn apply_dns_netsh(servers: &[Ipv4Addr]) -> Result<(), String> {
         if let Some(first) = servers.first() {
-            let _ = run_netsh(&[
+            run_netsh(&[
                 "interface",
                 "ip",
                 "set",
@@ -580,7 +719,7 @@ mod imp {
                 &format!("addr={first}"),
                 "register=NONE",
                 "validate=no",
-            ]);
+            ])?;
             for (idx, srv) in servers.iter().enumerate().skip(1) {
                 let _ = run_netsh(&[
                     "interface",
@@ -594,20 +733,7 @@ mod imp {
                 ]);
             }
         }
-    }
-
-    fn parse_cidr(cidr: &str) -> (Ipv4Addr, u8) {
-        let mut parts = cidr.split('/');
-        let ip = parts
-            .next()
-            .and_then(|s| s.parse::<Ipv4Addr>().ok())
-            .unwrap_or(Ipv4Addr::new(10, 9, 0, 42));
-        let pref = parts
-            .next()
-            .and_then(|s| s.parse::<u8>().ok())
-            .unwrap_or(24)
-            .clamp(8, 30);
-        (ip, pref)
+        Ok(())
     }
 
     fn ipv4_mask(prefix: u8) -> Ipv4Addr {
@@ -712,5 +838,55 @@ mod tests {
 
         // ipv6_way_out runs cleanly without panicking on any host.
         let _ = ipv6_way_out(&[]);
+    }
+
+    #[test]
+    fn tun_win_hardening_helpers_validate_netsh_dns_cidr_lan_and_wintun_hash() {
+        // Explicit SystemRoot\System32\netsh.exe resolution
+        let p = resolve_netsh_path_from(Some(r"D:\Windows"));
+        assert_eq!(p.file_name().and_then(|n| n.to_str()), Some("netsh.exe"));
+        assert!(p.to_string_lossy().contains("System32"));
+        assert!(p.to_string_lossy().starts_with(r"D:\Windows"));
+
+        // Invalid SystemRoot falls back to C:\Windows\System32\netsh.exe
+        let fallback = resolve_netsh_path_from(Some(r"C:\Windows\..\evil"));
+        assert!(fallback.to_string_lossy().starts_with(r"C:\Windows"));
+
+        // Strict TUN CIDR validation
+        assert_eq!(
+            parse_strict_tun_cidr("10.9.0.42/24").unwrap(),
+            (Ipv4Addr::new(10, 9, 0, 42), 24)
+        );
+        assert!(parse_strict_tun_cidr("127.0.0.1/24").is_err());
+        assert!(parse_strict_tun_cidr("0.0.0.0/24").is_err());
+        assert!(parse_strict_tun_cidr("10.9.0.42/32").is_err());
+        assert!(parse_strict_tun_cidr("10.9.0.42/24 & calc.exe").is_err());
+
+        // Strict IPv4 DNS validation
+        let dns = parse_strict_ipv4_dns(&["1.1.1.1".into(), "10.9.0.254".into()]).unwrap();
+        assert_eq!(dns, vec![Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(10, 9, 0, 254)]);
+        assert!(parse_strict_ipv4_dns(&["1.1.1.1 & whoami".into()]).is_err());
+        assert!(parse_strict_ipv4_dns(&["127.0.0.1".into()]).is_err());
+        assert!(parse_strict_ipv4_dns(&["0.0.0.0".into()]).is_err());
+        assert!(parse_strict_ipv4_dns(&["224.0.0.1".into()]).is_err());
+
+        // LAN bypass CIDRs cover RFC 1918 + link-local + CGNAT
+        assert_eq!(LAN_BYPASS_CIDRS.len(), 5);
+        assert!(LAN_BYPASS_CIDRS.contains(&(Ipv4Addr::new(10, 0, 0, 0), 8)));
+        assert!(LAN_BYPASS_CIDRS.contains(&(Ipv4Addr::new(172, 16, 0, 0), 12)));
+        assert!(LAN_BYPASS_CIDRS.contains(&(Ipv4Addr::new(192, 168, 0, 0), 16)));
+        assert!(LAN_BYPASS_CIDRS.contains(&(Ipv4Addr::new(169, 254, 0, 0), 16)));
+        assert!(LAN_BYPASS_CIDRS.contains(&(Ipv4Addr::new(100, 64, 0, 0), 10)));
+
+        // Wintun SHA-256 verification rejects tampered file and missing file
+        let tmp_bad = std::env::temp_dir().join(format!(
+            "yamabiko-bad-wintun-{}.dll",
+            std::process::id()
+        ));
+        std::fs::write(&tmp_bad, b"not-a-real-wintun-dll").unwrap();
+        let err = verify_wintun_sha256(&tmp_bad).unwrap_err();
+        assert!(err.contains("SHA-256"));
+        let _ = std::fs::remove_file(&tmp_bad);
+        assert!(verify_wintun_sha256(&tmp_bad).is_err());
     }
 }

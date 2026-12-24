@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 #ifndef CTSUBASA_GF_H
 #define CTSUBASA_GF_H
 

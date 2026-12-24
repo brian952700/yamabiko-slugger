@@ -1,0 +1,9 @@
+// Copy this file to ios/Local.xcconfig (gitignored) to build Yamabiko iOS
+// with your own Apple Developer Team ID and bundle identifiers.
+//
+// DEVELOPMENT_TEAM = YOUR_APPLE_TEAM_ID
+// APP_BUNDLE_ID = com.example.yamabiko
+// EXT_BUNDLE_ID = com.example.yamabiko.tunnel
+// CODE_SIGN_STYLE = Automatic
+// APP_PROFILE_SPECIFIER =
+// EXT_PROFILE_SPECIFIER =

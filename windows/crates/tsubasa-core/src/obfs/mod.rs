@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 use aes::Aes256;
 use ctr::cipher::{KeyIvInit, StreamCipher};
 use parking_lot::Mutex;

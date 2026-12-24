@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 import Foundation
 import os
 
@@ -287,6 +288,20 @@ public final class TsubasaEngine: @unchecked Sendable {
         case .stream(let s): s.close()
         case .none: break
         }
+    }
+
+    /// Updates routing policy (`"rule"` vs `"global"`) live without restarting the tunnel,
+    /// keeping `LocalTCPBridge.virtualDNSIP` (for TCP:53 fallback) in sync across live toggles and reconnects.
+    public func setRoutingPolicy(_ policy: String) {
+        let isRule = policy.lowercased() != "global"
+        let normalized = isRule ? "rule" : "global"
+        let (bridge, vdnsIP) = stateLock.withLock { st -> (LocalTCPBridge?, UInt32) in
+            st.config?.routingPolicy = normalized
+            let tunAddr = st.config?.tunAddr ?? "10.9.0.42/24"
+            let ip = isRule ? (SplitRules.parseIPv4HostOrder(SplitRules.virtualDNSIP(for: tunAddr)) ?? 0) : 0
+            return (st.tcpBridge, ip)
+        }
+        bridge?.setVirtualDNSIP(vdnsIP)
     }
 
     /// Reports whether the active UDP session negotiated `CapStream` (BBR + Tail-FEC reliable streams).
@@ -748,10 +763,12 @@ public final class TsubasaEngine: @unchecked Sendable {
         )
 
         let hasStreams = link.hasCapability(TsubasaCrypto.capStream)
-        let vdnsIP = cfg.isRuleMode ? (SplitRules.parseIPv4HostOrder(SplitRules.virtualDNSIP(for: cfg.tunAddr)) ?? 0) : 0
         let remoteDNSIP = SplitRules.parseIPv4HostOrder(cfg.dns.first ?? "1.1.1.1") ?? 0x0101_0101
 
         let (oldTransport, oldUDPLink, oldCalib, survivingStream, streamToClose) = stateLock.withLock { st -> (ActiveTransport, TsubasaLink?, SizeWindowCalibrator?, ActiveStreamConn?, StreamConn?) in
+            let isRule = st.config?.isRuleMode ?? cfg.isRuleMode
+            let tunAddr = st.config?.tunAddr ?? cfg.tunAddr
+            let vdnsIP = isRule ? (SplitRules.parseIPv4HostOrder(SplitRules.virtualDNSIP(for: tunAddr)) ?? 0) : 0
             let old = st.transport
             let prevUDPLink: TsubasaLink?
             if case .udp = old {
@@ -783,19 +800,23 @@ public final class TsubasaEngine: @unchecked Sendable {
             st.lastKeepaliveProbeAt = nil
             _ = Self.wakeFastTimerLocked(&st, resumePortHop: false)
 
-            if hasStreams && st.tcpBridge == nil {
-                st.tcpBridge = LocalTCPBridge(
-                    tunMTU: cfg.tunMTU,
-                    virtualDNSIP: vdnsIP,
-                    remoteDNSIP: remoteDNSIP,
-                    openStream: { [weak self] addr in
-                        guard let self else { throw StreamError.closed }
-                        return try self.openStream(addr: addr)
-                    },
-                    deliverToTUN: { [weak self] pkts in
-                        self?.deliverFromBridge(pkts)
-                    }
-                )
+            if hasStreams {
+                if let existingBridge = st.tcpBridge {
+                    existingBridge.setVirtualDNSIP(vdnsIP)
+                } else {
+                    st.tcpBridge = LocalTCPBridge(
+                        tunMTU: cfg.tunMTU,
+                        virtualDNSIP: vdnsIP,
+                        remoteDNSIP: remoteDNSIP,
+                        openStream: { [weak self] addr in
+                            guard let self else { throw StreamError.closed }
+                            return try self.openStream(addr: addr)
+                        },
+                        deliverToTUN: { [weak self] pkts in
+                            self?.deliverFromBridge(pkts)
+                        }
+                    )
+                }
             }
 
             var keep: ActiveStreamConn? = nil

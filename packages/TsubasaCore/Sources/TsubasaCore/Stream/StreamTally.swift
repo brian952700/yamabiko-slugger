@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 import Foundation
 
 // MARK: - Receiver Cumulative Account & Tally Reports (bit-exact with `tsubasa/internal/stream/tally.go` v310.29)

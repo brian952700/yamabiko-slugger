@@ -1,9 +1,12 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 use crate::link::PathStat;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+use std::fmt;
 use thiserror::Error;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 pub struct TunnelConfig {
     #[serde(default)]
     pub name: String,
@@ -68,6 +71,37 @@ fn default_keepalive() -> String { "25s".into() }
 fn default_dns() -> Vec<String> { vec!["1.1.1.1".into(), "8.8.8.8".into()] }
 fn default_max_wire() -> usize { 1360 }
 fn default_routing_policy() -> String { "rule".into() }
+
+impl fmt::Debug for TunnelConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TunnelConfig")
+            .field("name", &self.name)
+            .field("server", &self.server)
+            .field("psk_hex", &"[REDACTED]")
+            .field("tun_addr", &self.tun_addr)
+            .field("tun_mtu", &self.tun_mtu)
+            .field("transport", &self.transport)
+            .field("tcp_sni", &self.tcp_sni)
+            .field("tcp_insecure", &self.tcp_insecure)
+            .field("port_hop", &self.port_hop)
+            .field("port_hop_interval", &self.port_hop_interval)
+            .field("paths", &self.paths)
+            .field("obfs_enabled", &self.obfs_enabled)
+            .field("obfs_prefix", &self.obfs_prefix)
+            .field("fec_enabled", &self.fec_enabled)
+            .field("fec_gen", &self.fec_gen)
+            .field("fec_min", &self.fec_min)
+            .field("fec_max", &self.fec_max)
+            .field("fec_target", &self.fec_target)
+            .field("fec_harq", &self.fec_harq)
+            .field("reorder", &self.reorder)
+            .field("keepalive", &self.keepalive)
+            .field("dns", &self.dns)
+            .field("max_wire", &self.max_wire)
+            .field("routing_policy", &self.routing_policy)
+            .finish()
+    }
+}
 
 impl TunnelConfig {
     pub fn is_rule_mode(&self) -> bool {
@@ -172,7 +206,7 @@ fn hex_nibble(b: u8) -> Option<u8> {
 
 pub fn parse_port_range(raw: &str) -> Result<Option<(u16, u16)>, TsubasaEngineError> {
     let s = raw.trim();
-    if s.is_empty() {
+    if s.is_empty() || s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("none") {
         return Ok(None);
     }
     let (a, b) = s

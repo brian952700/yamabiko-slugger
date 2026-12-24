@@ -715,6 +715,13 @@ impl LocalProxyServer {
             return None;
         }
 
+        // 5b. Curated overseas proxy domains or Strict Privacy DNS mode:
+        //     NEVER probe plaintext domestic UDP:53; open remote TsubasaStream directly!
+        if SplitRules::shared().is_proxy_domain(&lower) || SplitRules::shared().strict_privacy_dns()
+        {
+            return None;
+        }
+
         // 6. Unknown domain in Rule Mode: fast domestic Smart-DNS probe (~15ms, 300ms timeout).
         // ONLY direct if domestic returns clean public CN IPv4s; otherwise open remote stream immediately!
         if let Some(resp) = query_domestic_primary(&query, Duration::from_millis(300)).await {
@@ -748,10 +755,16 @@ impl LocalProxyServer {
             return Ok((ip, false));
         }
 
-        // 2. Localhost / .local
+        // 2. Localhost / LAN (.local, .lan, single-label)
         let lower = host.to_ascii_lowercase();
-        if lower == "localhost" || lower.ends_with(".local") || lower.ends_with(".lan") {
+        if lower == "localhost" || lower.ends_with(".localhost") {
             return Ok((Ipv4Addr::LOCALHOST, true));
+        }
+        if lower.ends_with(".local") || lower.ends_with(".lan") || !lower.contains('.') {
+            if let Some(ip) = resolve_system_ipv4(&lower).await {
+                return Ok((ip, true));
+            }
+            return Err(format!("本地主机解析失败: {host}"));
         }
 
         // 3. Cache check
@@ -776,8 +789,11 @@ impl LocalProxyServer {
             }
         }
 
-        // 5. Rule Mode Smart-DNS race (domestic vs tunnel)
-        if rule_mode {
+        // 5. Rule Mode Smart-DNS race (skipping plaintext domestic probe for curated proxy
+        //    suffixes or when Strict Privacy DNS is enabled).
+        let skip_domestic =
+            SplitRules::shared().is_proxy_domain(&lower) || SplitRules::shared().strict_privacy_dns();
+        if rule_mode && !skip_domestic {
             let ns_clone = netstack.clone();
             let q_dom = query.clone();
             let q_rem = query.clone();
@@ -791,39 +807,74 @@ impl LocalProxyServer {
                 }
                 None
             };
-            let (dom_resp, rem_resp) = tokio::join!(dom_fut, rem_fut);
-            if let Some(ref dr) = dom_resp {
-                if PacketDNSInterceptor::is_clean_direct_a_response(dr) {
-                    if let Some(ip) = extract_first_a(dr) {
-                        self.put_cache(lower, ip, true);
-                        return Ok((ip, true));
+            tokio::pin!(dom_fut);
+            tokio::pin!(rem_fut);
+            tokio::select! {
+                dom_resp = &mut dom_fut => {
+                    if let Some(ref dr) = dom_resp {
+                        if PacketDNSInterceptor::is_clean_direct_a_response(dr) {
+                            if let Some(ip) = extract_first_a(dr) {
+                                self.put_cache(lower, ip, true);
+                                return Ok((ip, true));
+                            }
+                        }
                     }
+                    if let Some(ref rr) = rem_fut.await {
+                        if let Some(ip) = extract_first_a(rr) {
+                            let is_dir = SplitRules::shared().is_direct_public_ipv4(u32::from(ip));
+                            self.put_cache(lower, ip, is_dir);
+                            return Ok((ip, is_dir));
+                        }
+                    }
+                    if let Some(ref dr) = dom_resp {
+                        if let Some(ip) = extract_first_a(dr) {
+                            let is_dir = SplitRules::shared().is_direct_public_ipv4(u32::from(ip));
+                            self.put_cache(lower, ip, is_dir);
+                            return Ok((ip, is_dir));
+                        }
+                    }
+                    return Err(format!("DNS 解析失败: {host}"));
+                }
+                rem_resp = &mut rem_fut => {
+                    // Hold briefly (60ms) matching PacketDNSInterceptor so a fast clean CN
+                    // domestic answer can still win without incurring full 700ms timeout stalls.
+                    if let Ok(Some(ref dr)) = tokio::time::timeout(Duration::from_millis(60), &mut dom_fut).await {
+                        if PacketDNSInterceptor::is_clean_direct_a_response(dr) {
+                            if let Some(ip) = extract_first_a(dr) {
+                                self.put_cache(lower, ip, true);
+                                return Ok((ip, true));
+                            }
+                        }
+                    }
+                    if let Some(ref rr) = rem_resp {
+                        if let Some(ip) = extract_first_a(rr) {
+                            let is_dir = SplitRules::shared().is_direct_public_ipv4(u32::from(ip));
+                            self.put_cache(lower, ip, is_dir);
+                            return Ok((ip, is_dir));
+                        }
+                    }
+                    if let Some(ref dr) = dom_fut.await {
+                        if let Some(ip) = extract_first_a(dr) {
+                            let is_dir = SplitRules::shared().is_direct_public_ipv4(u32::from(ip));
+                            self.put_cache(lower, ip, is_dir);
+                            return Ok((ip, is_dir));
+                        }
+                    }
+                    return Err(format!("DNS 解析失败: {host}"));
                 }
             }
-            if let Some(ref rr) = rem_resp {
-                if let Some(ip) = extract_first_a(rr) {
-                    let is_dir = SplitRules::shared().is_direct_public_ipv4(u32::from(ip));
-                    self.put_cache(lower, ip, is_dir);
-                    return Ok((ip, is_dir));
-                }
-            }
-            if let Some(ref dr) = dom_resp {
-                if let Some(ip) = extract_first_a(dr) {
-                    let is_dir = SplitRules::shared().is_direct_public_ipv4(u32::from(ip));
-                    self.put_cache(lower, ip, is_dir);
-                    return Ok((ip, is_dir));
-                }
-            }
-            return Err(format!("DNS 解析失败: {host}"));
         }
 
-        // 6. Global Mode: strictly resolve over tunnel DNS (preventing DNS leaks)
+        // 6. Global Mode (or proxy-suffix / strict-privacy fast path): strictly resolve over tunnel DNS.
         if let Some(ns) = netstack {
             for srv in remote_dns {
                 if let Some(resp) = ns.query_dns(srv, query.clone()).await {
                     if let Some(ip) = extract_first_a(&resp) {
-                        self.put_cache(lower, ip, false);
-                        return Ok((ip, false));
+                        let is_dir = rule_mode
+                            && !SplitRules::shared().is_proxy_domain(&lower)
+                            && SplitRules::shared().is_direct_public_ipv4(u32::from(ip));
+                        self.put_cache(lower, ip, is_dir);
+                        return Ok((ip, is_dir));
                     }
                 }
             }

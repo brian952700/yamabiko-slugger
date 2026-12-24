@@ -2186,6 +2186,58 @@ impl YamabikoRoot {
                     }),
             );
 
+        // License & Attribution Card
+        let legal_card = div()
+            .p(px(16.0))
+            .rounded(px(14.0))
+            .bg(pal.card_bg)
+            .border_1()
+            .border_color(pal.border)
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .text_size(px(13.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(pal.text_primary)
+                    .child("许可与致谢 / License & Attribution"),
+            )
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(pal.text_secondary)
+                    .child(
+                        "Yamabiko Windows v3.1.0 · 非官方 tsubasa 原生客户端（theslugger/yamabiko），与原作者无官方隶属关系。",
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(pal.text_secondary)
+                    .child(
+                        "核心协议与代码基于 PolyForm Noncommercial License 1.0.0 许可（仅限非商业用途）。",
+                    ),
+            )
+            .child(
+                div()
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(7.0))
+                    .bg(pal.subcard_bg)
+                    .text_size(px(11.0))
+                    .text_color(pal.text_primary)
+                    .child("Required Notice: Copyright 2026 AFK-in-RL (https://github.com/AFK-in-RL)"),
+            )
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(pal.text_tertiary)
+                    .child(
+                        "TUN 驱动使用官方 Wintun 0.14.1（WireGuard Prebuilt Binaries License）；中国 IP 分流规则基于 gaoyifan/china-operator-ip（MIT）。完整第三方声明见安装目录 LICENSE、NOTICE、THIRD_PARTY_NOTICES.md 与 WINTUN-LICENSE.txt。",
+                    ),
+            );
+
         div()
             .flex()
             .flex_col()
@@ -2193,6 +2245,7 @@ impl YamabikoRoot {
             .child(look_card)
             .child(rules_service_card)
             .child(logs_card)
+            .child(legal_card)
     }
 }
 

@@ -35,6 +35,7 @@ class MainActivity : ComponentActivity() {
     private val app by lazy { application as YamabikoApp }
     private var pendingConnectAfterConsent = false
     private val toastMessage = MutableStateFlow<String?>(null)
+    private val pendingImportNode = MutableStateFlow<NodeConfig?>(null)
 
     private val vpnConsentLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -69,6 +70,7 @@ class MainActivity : ComponentActivity() {
             val ruleStatus by app.store.ruleStatus.collectAsState()
             val runtime by TunnelRuntime.state.collectAsState()
             val toast by toastMessage.collectAsState()
+            val pendingImport by pendingImportNode.collectAsState()
 
             val darkTheme = when (appConfig.look.appearance) {
                 AppearancePreference.SYSTEM -> isSystemInDarkTheme()
@@ -101,6 +103,18 @@ class MainActivity : ComponentActivity() {
                     darkTheme = darkTheme,
                     toastMessage = toast,
                     onConsumeToast = { toastMessage.value = null },
+                    pendingImportNode = pendingImport,
+                    onConfirmPendingImport = { node, selectAsActive ->
+                        pendingImportNode.value = null
+                        app.store.upsertNode(node, selectAsActive = selectAsActive)
+                        val displayName = node.name.ifEmpty { node.server }
+                        toastMessage.value = if (selectAsActive) {
+                            "已导入并设为当前节点「$displayName」"
+                        } else {
+                            "已保存节点「$displayName」"
+                        }
+                    },
+                    onDismissPendingImport = { pendingImportNode.value = null },
                     onToggleConnection = { toggleConnection() },
                     onSelectNode = { id -> selectNode(id) },
                     onUpsertNode = { node ->
@@ -148,10 +162,11 @@ class MainActivity : ComponentActivity() {
     private fun handleIncomingIntent(intent: Intent?) {
         val data = intent?.data ?: return
         if (!data.scheme.equals("tsubasa", ignoreCase = true)) return
+        // Consume intent data so activity recreation does not re-trigger the prompt.
+        intent.data = null
         try {
             val node = NodeConfig.parseImport(data.toString())
-            app.store.upsertNode(node, selectAsActive = true)
-            toastMessage.value = "已导入节点「${node.name}」"
+            pendingImportNode.value = node
         } catch (e: Exception) {
             toastMessage.value = "导入失败: ${e.message}"
         }

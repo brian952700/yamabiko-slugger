@@ -12,6 +12,7 @@ final class LocalProxyServer: @unchecked Sendable {
         let bindIP: String
         let dnsServers: [String]
         var ruleMode: Bool
+        var strictPrivacyDNS: Bool = false
         let streamsAvailable: @Sendable () -> Bool
         let openStream: @Sendable (String) throws -> TsubasaStream
     }
@@ -239,7 +240,7 @@ final class LocalProxyServer: @unchecked Sendable {
                   let domainBytes = readExact(clientFD, count: Int(lenByte[0])),
                   let host = String(bytes: domainBytes, encoding: .utf8) else { return }
             if useStreams {
-                if let directIP = resolver.tryResolveDirectForStream(host: host, ruleMode: binding.ruleMode) {
+                if let directIP = resolver.tryResolveDirectForStream(host: host, ruleMode: binding.ruleMode, strictPrivacyDNS: binding.strictPrivacyDNS) {
                     target = .ipv4(directIP, direct: true)
                 } else {
                     target = .remoteStream(host)
@@ -250,7 +251,8 @@ final class LocalProxyServer: @unchecked Sendable {
                     ifIndex: binding.ifIndex,
                     bindIP: binding.bindIP,
                     dnsServers: binding.dnsServers,
-                    ruleMode: binding.ruleMode
+                    ruleMode: binding.ruleMode,
+                    strictPrivacyDNS: binding.strictPrivacyDNS
                 ) else {
                     _ = writeAll(clientFD, bytes: [0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
                     return
@@ -398,7 +400,7 @@ final class LocalProxyServer: @unchecked Sendable {
         }
 
         if useStreams {
-            if let directIP = resolver.tryResolveDirectForStream(host: host, ruleMode: binding.ruleMode) {
+            if let directIP = resolver.tryResolveDirectForStream(host: host, ruleMode: binding.ruleMode, strictPrivacyDNS: binding.strictPrivacyDNS) {
                 return dialTCP(target: directIP, port: port, binding: binding, forceDirect: true).map { .fd($0) }
             }
             if let s = try? binding.openStream("\(host):\(port)") {
@@ -412,7 +414,8 @@ final class LocalProxyServer: @unchecked Sendable {
             ifIndex: binding.ifIndex,
             bindIP: binding.bindIP,
             dnsServers: binding.dnsServers,
-            ruleMode: binding.ruleMode
+            ruleMode: binding.ruleMode,
+            strictPrivacyDNS: binding.strictPrivacyDNS
         ) else {
             return nil
         }
