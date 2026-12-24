@@ -745,7 +745,16 @@ class TsubasaV2Test {
                         eng.isFastTimerArmed,
                         "0 Hz REDLINE: UDP fast timer must disarm once idle >= 5.5s (${eng.fastTimerDebugState()})"
                     )
-                    Thread.sleep(2000)
+                    // Continuously sample across a full 2s idle window (catching even a single 25ms re-arm spike,
+                    // including peer 5s multipath probeIdle keepalives).
+                    val stayQuietUntil = System.nanoTime() + 2_000_000_000L
+                    while (System.nanoTime() < stayQuietUntil) {
+                        assertFalse(
+                            eng.isFastTimerArmed,
+                            "0 Hz REDLINE: UDP fast timer must STAY disarmed while idle (${eng.fastTimerDebugState()})"
+                        )
+                        Thread.sleep(25)
+                    }
                     assertFalse(
                         eng.isFastTimerArmed,
                         "0 Hz REDLINE: UDP fast timer must STAY disarmed while idle (${eng.fastTimerDebugState()})"

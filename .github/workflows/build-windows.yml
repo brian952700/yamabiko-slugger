@@ -1,12 +1,6 @@
 name: Build Windows x64
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - "windows/**"
-      - "third_party/tsubasa/**"
-      - ".github/workflows/build-windows.yml"
   workflow_dispatch:
 
 permissions:

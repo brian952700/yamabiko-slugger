@@ -7,13 +7,6 @@ on:
         description: "Optional CFBundleVersion (positive integer; defaults to run_number)"
         required: false
         default: ""
-  push:
-    branches: ["main"]
-    paths:
-      - "macos/**"
-      - "packages/**"
-      - "third_party/tsubasa/**"
-      - ".github/workflows/build-macos.yml"
 
 permissions:
   contents: read

@@ -7,12 +7,6 @@ on:
         description: "Optional versionCode (positive integer; defaults to run_number)"
         required: false
         default: ""
-  push:
-    branches: ["main"]
-    paths:
-      - "android/**"
-      - "third_party/tsubasa/**"
-      - ".github/workflows/build-android.yml"
 
 permissions:
   contents: read

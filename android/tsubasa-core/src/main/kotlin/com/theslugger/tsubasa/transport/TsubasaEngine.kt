@@ -490,10 +490,20 @@ class TsubasaEngine(
 
     private fun sendStreamPacket(token: Long, pkt: ByteArray, filler: Boolean): Boolean {
         val now = System.nanoTime()
+        val existingConn = if (filler) stateLock.withLock { streamConn } else null
+        val noOpenStreams = filler && (existingConn == null || existingConn.openStreamCount == 0)
         val snap = stateLock.withLock {
             if (!running || stopping || transport !is ActiveTransport.Udp) return@withLock null
             val lk = link ?: return@withLock null
-            val wakeWire = noteOutboundTXLocked(now, pkt.size.toLong())
+            val wakeWire = if (noOpenStreams && fastFuture == null) {
+                // Pure stream-layer housekeeping (e.g. ACK to peer's idle ACK_FREQ) while zero
+                // streams are open and the engine is in 0 Hz idle mode: transmit normally without
+                // re-arming the 40 Hz UDP fast timer or resetting idle quiet age.
+                bytesUp += pkt.size.toLong()
+                null
+            } else {
+                noteOutboundTXLocked(now, pkt.size.toLong())
+            }
             Triple(lk, transport as ActiveTransport.Udp, wakeWire)
         } ?: return false
         snap.third?.setIdle(false)
@@ -508,12 +518,23 @@ class TsubasaEngine(
     private fun sendStreamBatch(token: Long, pkts: List<ByteArray>, fillers: BooleanArray): Boolean {
         if (pkts.isEmpty()) return true
         var totalPayload = 0L
-        for (i in pkts.indices) totalPayload += pkts[i].size.toLong()
+        var allFiller = true
+        for (i in pkts.indices) {
+            totalPayload += pkts[i].size.toLong()
+            if (i >= fillers.size || !fillers[i]) allFiller = false
+        }
         val now = System.nanoTime()
+        val existingConn = if (allFiller) stateLock.withLock { streamConn } else null
+        val noOpenStreams = allFiller && (existingConn == null || existingConn.openStreamCount == 0)
         val snap = stateLock.withLock {
             if (!running || stopping || transport !is ActiveTransport.Udp) return@withLock null
             val lk = link ?: return@withLock null
-            val wakeWire = noteOutboundTXLocked(now, totalPayload)
+            val wakeWire = if (noOpenStreams && fastFuture == null) {
+                bytesUp += totalPayload
+                null
+            } else {
+                noteOutboundTXLocked(now, totalPayload)
+            }
             Triple(lk, transport as ActiveTransport.Udp, wakeWire)
         } ?: return false
         snap.third?.setIdle(false)
@@ -1025,7 +1046,6 @@ class TsubasaEngine(
                 }
                 is LinkEvent.Stream -> {
                     sawProgress = true
-                    sawData = true
                     val list = streamPackets ?: ArrayList<Pair<Long, ByteArray>>(1).also { streamPackets = it }
                     list.add(ev.token to ev.data)
                 }
@@ -1079,7 +1099,20 @@ class TsubasaEngine(
             }
         }
 
-        val needsFastWork = !isStream && (lk.isDue || lk.isAsking)
+        // Strict 0 Hz idle preservation: when the fast timer is already disarmed and a peer's
+        // background multipath keepalive (e.g. Go server 5s probeIdle without FlagWant) or idle
+        // stream control frame (e.g. ACK_FREQ after 10s minRTT window rollover) marks an owed
+        // FieldReport/FieldSeen, flush it directly on the RX thread instead of re-arming the 40 Hz
+        // fast timer just to emit a standalone TypeNone 25ms later.
+        val hasOpenStreams = if (streamPackets != null) {
+            val sc = stateLock.withLock { streamConn }
+            sc != null && sc.openStreamCount > 0
+        } else false
+        if (!isStream && !sawData && !hasOpenStreams && lk.isDue && !isFastTimerArmed) {
+            for (w in lk.tell()) sendWire(w, tr)
+        }
+
+        val stillDue = !isStream && lk.isDue
         var targetConn: StreamConn? = null
         var matchedStreamPackets: ArrayList<ByteArray>? = null
         val wakeWire: UDPMultiPath? = stateLock.withLock {
@@ -1107,12 +1140,13 @@ class TsubasaEngine(
                 txUnansweredSinceNanos = null
                 allDeadSinceNanos = null
             }
-            if (sawData) {
+            val activeStreamRx = matchedStreamPackets != null && (hasOpenStreams || fastFuture != null)
+            if (sawData || activeStreamRx) {
                 consecutiveDeadUDPs = 0
                 lastDataActivityNanos = now
                 lastDataActivityReason = "rx-stream=${streamPackets?.size ?: 0}-data=${toDeliver.size}"
                 wakeFastTimerLocked(resumePortHop = true)
-            } else if (needsFastWork) {
+            } else if (stillDue) {
                 wakeFastTimerLocked(resumePortHop = false)
                 null
             } else {

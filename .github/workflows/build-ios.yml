@@ -26,13 +26,6 @@ on:
         required: false
         default: false
         type: boolean
-  push:
-    branches: ["main"]
-    paths:
-      - "ios/**"
-      - "packages/**"
-      - "third_party/tsubasa/**"
-      - ".github/workflows/build-ios.yml"
 
 permissions:
   contents: read
