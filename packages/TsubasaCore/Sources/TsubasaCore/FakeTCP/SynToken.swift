@@ -32,15 +32,12 @@ public enum FakeTCPSynToken {
         return (UInt32(nonce) << 16) | tag
     }
 
-    public static func makeISN(psk: Data, lookEnabled: Bool, nowUnix: Int64 = Int64(Date().timeIntervalSince1970)) -> UInt32 {
-        let rb = TsubasaCrypto.randomBytes(4)
-        if !lookEnabled {
-            let b0 = UInt32(rb[0]) << 24
-            let b1 = UInt32(rb[1]) << 16
-            let b2 = UInt32(rb[2]) << 8
-            let b3 = UInt32(rb[3])
-            return b0 | b1 | b2 | b3
-        }
+    /// Always signs the Fake-TCP SYN ISN with `SynToken`, matching `tsubasa v312.25`
+    /// (`relay/syntoken.go`), so servers with `-look` or `-look-site` never misclassify
+    /// `-obfs` Fake-TCP clients as strangers. 100% backward compatible with `v310.34`.
+    public static func makeISN(psk: Data, lookEnabled: Bool = true, nowUnix: Int64 = Int64(Date().timeIntervalSince1970)) -> UInt32 {
+        _ = lookEnabled
+        let rb = TsubasaCrypto.randomBytes(2)
         let nonce = (UInt16(rb[0]) << 8) | UInt16(rb[1])
         return token(key: synKey(psk: psk), minute: nowUnix / minuteSeconds, nonce: nonce)
     }

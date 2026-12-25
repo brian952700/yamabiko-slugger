@@ -21,7 +21,8 @@ data class RepairMeta(
     val k: Int,     // UInt16
     val e: Int,     // UInt16
     val seed: Long, // UInt32
-    val mixed: Boolean = false
+    val mixed: Boolean = false,
+    val r: Int = 0
 )
 
 data class RecoveredSymbol(
@@ -79,6 +80,14 @@ class FECBlock(src: List<ByteArray>) {
                 System.arraycopy(s, 0, syms, off + FECConstants.SYM_LEN_HDR, len)
             }
         }
+    }
+
+    /** Returns a copy of source symbol `i`, used when halving an uncut stripe (`stripe.go:halve`). */
+    fun source(i: Int): ByteArray {
+        val off = i * e
+        val len = ((syms[off].toInt() and 0xFF) shl 8) or (syms[off + 1].toInt() and 0xFF)
+        if (len <= 0) return ByteArray(0)
+        return syms.copyOfRange(off + FECConstants.SYM_LEN_HDR, off + FECConstants.SYM_LEN_HDR + len)
     }
 
     /** Generates repair `r` (`repairSeed(0, r)` + `genCoeffsMixed`), matching Go `Block.Repair(r)`. */
@@ -459,7 +468,7 @@ class FECEncoder {
                 GF256.addMul(c, FECConstants.SYM_LEN_HDR, s, 0, sLen, coeff)
             }
         }
-        return RepairMeta(g, k, e, seed, mixed) to c
+        return RepairMeta(g, k, e, seed, mixed, r) to c
     }
 }
 

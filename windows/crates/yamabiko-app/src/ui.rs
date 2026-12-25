@@ -1,4 +1,4 @@
-use crate::backend::{Backend, UiSnapshot, WinRoutingMode};
+use crate::backend::{Backend, NodeProbeState, UiSnapshot, WinRoutingMode};
 use crate::text_input::TextField;
 use gpui::{
     div, prelude::*, px, rgb, rgba, ClipboardItem, Context, CursorStyle, Entity, FontWeight, Rgba,
@@ -107,6 +107,7 @@ pub struct YamabikoRoot {
     edit_server: Entity<TextField>,
     edit_password: Entity<TextField>,
     edit_port_hop: Entity<TextField>,
+    edit_also: Entity<TextField>,
     edit_sni: Entity<TextField>,
     edit_look: String,
     edit_obfs: String,
@@ -123,6 +124,9 @@ impl YamabikoRoot {
         let edit_server = cx.new(|cx| TextField::new("例如：example.com:15300", false, cx));
         let edit_password = cx.new(|cx| TextField::new("输入连接密钥", true, cx));
         let edit_port_hop = cx.new(|cx| TextField::new("15000-15999（可留空）", false, cx));
+        let edit_also = cx.new(|cx| {
+            TextField::new("可选多路附加地址（逗号分隔，如 [2001:db8::1]:15300）", false, cx)
+        });
         let edit_sni = cx.new(|cx| TextField::new("例如：www.cloudflare.com（拟态必填 / TLS 回落可选）", false, cx));
 
         Self {
@@ -136,6 +140,7 @@ impl YamabikoRoot {
             edit_server,
             edit_password,
             edit_port_hop,
+            edit_also,
             edit_sni,
             edit_look: String::new(),
             edit_obfs: "quic".into(),
@@ -157,6 +162,7 @@ impl YamabikoRoot {
             &self.edit_server,
             &self.edit_password,
             &self.edit_port_hop,
+            &self.edit_also,
             &self.edit_sni,
         ] {
             field.update(cx, |f, _| f.set_theme(pal.dark, pal.accent_hex));
@@ -171,6 +177,7 @@ impl YamabikoRoot {
         self.edit_password.update(cx, |f, cx| f.set_text("", cx));
         self.edit_port_hop
             .update(cx, |f, cx| f.set_text(tpl.port_hop.clone(), cx));
+        self.edit_also.update(cx, |f, cx| f.set_text("", cx));
         self.edit_sni.update(cx, |f, cx| f.set_text("", cx));
         self.edit_look.clear();
         self.edit_obfs = "quic".into();
@@ -191,6 +198,8 @@ impl YamabikoRoot {
             .update(cx, |f, cx| f.set_text(node.password.clone(), cx));
         self.edit_port_hop
             .update(cx, |f, cx| f.set_text(node.port_hop.clone(), cx));
+        self.edit_also
+            .update(cx, |f, cx| f.set_text(node.also.clone(), cx));
         let sni_val = if !node.look.trim().is_empty() && !node.look_name.trim().is_empty() {
             node.look_name.clone()
         } else {
@@ -231,6 +240,7 @@ impl YamabikoRoot {
         node.server = self.edit_server.read(cx).text();
         node.password = self.edit_password.read(cx).text();
         node.port_hop = self.edit_port_hop.read(cx).text();
+        node.also = self.edit_also.read(cx).text();
         let sni_text = self.edit_sni.read(cx).text();
         node.look = self.edit_look.clone();
         if !node.look.is_empty() {
@@ -1541,14 +1551,20 @@ impl YamabikoRoot {
                             .child(field_box("连接密钥", self.edit_password.clone()))
                             .child(field_box("端口跳跃范围", self.edit_port_hop.clone())),
                     )
-                    .child(field_box(
-                        if self.edit_look.is_empty() {
-                            "TLS 回落 SNI（可选）"
-                        } else {
-                            "伪装覆盖域名 SNI（必填，如 www.cloudflare.com）"
-                        },
-                        self.edit_sni.clone(),
-                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(12.0))
+                            .child(field_box(
+                                if self.edit_look.is_empty() {
+                                    "TLS 回落 SNI（可选）"
+                                } else {
+                                    "伪装覆盖域名 SNI（必填，如 www.cloudflare.com）"
+                                },
+                                self.edit_sni.clone(),
+                            ))
+                            .child(field_box("附加多路地址 also（可选）", self.edit_also.clone())),
+                    )
                     .child(
                         div()
                             .flex()
@@ -1584,6 +1600,12 @@ impl YamabikoRoot {
                                             .child(obfs_pill("obfs-dtls", "dtls", "DTLS"))
                                             .child(obfs_pill("obfs-tls", "tls", "TLS"))
                                             .child(obfs_pill("obfs-none", "none", "随机流")),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(pal.text_tertiary)
+                                            .child("v312.25+ 服务端自动识别客户端伪装，无需手动修改服务端参数。"),
                                     ),
                             )
                             .child(
@@ -1683,13 +1705,26 @@ impl YamabikoRoot {
                             el.child(
                                 div()
                                     .px(px(11.0))
-                                    .py(px(7.5))
+                                    .py(px(8.0))
                                     .rounded(px(8.0))
-                                    .bg(pal.subcard_bg)
-                                    .text_size(px(11.5))
-                                    .text_color(pal.text_secondary)
+                                    .bg(pal.danger_soft)
+                                    .border_1()
+                                    .border_color(pal.warn)
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.0))
                                     .child(
-                                        "提示：Fake-TCP 在 Windows 上需要管理员系统服务（YamabikoService）及用户自行放置于服务目录的 WinDivert.dll / WinDivert64.sys；未安装时将自动回落至 UDP / TCP-TLS。",
+                                        div()
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(pal.warn)
+                                            .child("反作弊警告：Fake-TCP 在 Windows 上需加载内核态 WinDivert 驱动，可能触发 BattlEye、Easy Anti-Cheat (EAC)、Riot Vanguard 等游戏反作弊系统拦截或风险提示；启动受保护游戏前请切回 UDP / 自动 模式。"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(pal.text_secondary)
+                                            .child("部署提示：需管理员系统服务（YamabikoService）及用户自行放置于服务目录的 WinDivert.dll / WinDivert64.sys；未安装时将自动回落至 UDP / TCP-TLS。"),
                                     ),
                             )
                         },
@@ -1742,6 +1777,8 @@ impl YamabikoRoot {
         // Saved Nodes List Card
         let active_id = self.snap.config.active_id.clone();
         let nodes = self.snap.config.nodes.clone();
+        let is_checking_nodes = self.snap.is_checking_nodes;
+        let node_probes = self.snap.node_probes.clone();
 
         let list_card = div()
             .p(px(16.0))
@@ -1766,19 +1803,48 @@ impl YamabikoRoot {
                     )
                     .child(
                         div()
-                            .id("open-add-node-btn")
-                            .cursor(CursorStyle::PointingHand)
-                            .px(px(12.0))
-                            .py(px(6.0))
-                            .rounded(px(8.0))
-                            .bg(pal.accent_soft)
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(pal.accent)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.open_new_editor(cx);
-                            }))
-                            .child("+ 手动添加"),
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id("check-nodes-btn")
+                                    .cursor(CursorStyle::PointingHand)
+                                    .px(px(12.0))
+                                    .py(px(6.0))
+                                    .rounded(px(8.0))
+                                    .bg(pal.subcard_bg)
+                                    .border_1()
+                                    .border_color(pal.border)
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(pal.text_primary)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.backend.trigger_check_nodes();
+                                        this.refresh_snapshot(cx);
+                                    }))
+                                    .child(if is_checking_nodes {
+                                        "检测中…"
+                                    } else {
+                                        "检测延迟"
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id("open-add-node-btn")
+                                    .cursor(CursorStyle::PointingHand)
+                                    .px(px(12.0))
+                                    .py(px(6.0))
+                                    .rounded(px(8.0))
+                                    .bg(pal.accent_soft)
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.accent)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_new_editor(cx);
+                                    }))
+                                    .child("+ 手动添加"),
+                            ),
                     ),
             )
             .child(if nodes.is_empty() {
@@ -1799,6 +1865,7 @@ impl YamabikoRoot {
                     .gap(px(8.0))
                     .children(nodes.into_iter().enumerate().map(|(idx, node)| {
                         let is_active = node.id == active_id;
+                        let probe_state = node_probes.get(&node.id).copied();
                         let n_switch = node.clone();
                         let n_share = node.share_uri();
                         let n_edit = node.clone();
@@ -1855,6 +1922,46 @@ impl YamabikoRoot {
                                                         .font_weight(FontWeight::SEMIBOLD)
                                                         .text_color(pal.accent)
                                                         .child("当前"),
+                                                )
+                                            })
+                                            .when_some(probe_state, |el, ps| {
+                                                let (bg, fg, txt) = match ps {
+                                                    NodeProbeState::Ok(ms) if ms <= 180 => (
+                                                        pal.ok_soft,
+                                                        pal.ok,
+                                                        format!("{ms} ms"),
+                                                    ),
+                                                    NodeProbeState::Ok(ms) => (
+                                                        pal.card_bg,
+                                                        pal.warn,
+                                                        format!("{ms} ms"),
+                                                    ),
+                                                    NodeProbeState::Checking => (
+                                                        pal.card_bg,
+                                                        pal.text_tertiary,
+                                                        "检测中…".to_string(),
+                                                    ),
+                                                    NodeProbeState::Unchecked => (
+                                                        pal.card_bg,
+                                                        pal.text_tertiary,
+                                                        "未检测".to_string(),
+                                                    ),
+                                                    NodeProbeState::Timeout => (
+                                                        pal.danger_soft,
+                                                        pal.danger,
+                                                        "超时".to_string(),
+                                                    ),
+                                                };
+                                                el.child(
+                                                    div()
+                                                        .px(px(7.0))
+                                                        .py(px(2.0))
+                                                        .rounded(px(5.0))
+                                                        .bg(bg)
+                                                        .text_size(px(10.5))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(fg)
+                                                        .child(txt),
                                                 )
                                             }),
                                     )
@@ -2226,7 +2333,58 @@ impl YamabikoRoot {
                                 "安装服务"
                             }),
                     ),
-            );
+            )
+            .child(div().h(px(1.0)).w_full().bg(pal.border))
+            .child({
+                let allow_h3 = self.snap.config.allow_http3;
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(13.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.text_primary)
+                                    .child("允许 HTTP/3 (QUIC)"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(pal.text_secondary)
+                                    .child("关闭时在 TUN 模式下引导浏览器回落 HTTP/2 走 BBR 可靠流通道（默认关闭，推荐）"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("toggle-allow-http3-btn")
+                            .cursor(CursorStyle::PointingHand)
+                            .px(px(13.0))
+                            .py(px(6.5))
+                            .rounded(px(8.0))
+                            .bg(if allow_h3 { pal.accent } else { pal.subcard_bg })
+                            .border_1()
+                            .border_color(if allow_h3 { pal.accent } else { pal.border })
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if allow_h3 {
+                                rgb(0xFFFFFF)
+                            } else {
+                                pal.text_primary
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.backend.set_allow_http3(!allow_h3);
+                                this.refresh_snapshot(cx);
+                            }))
+                            .child(if allow_h3 { "已允许" } else { "已关闭（推荐）" }),
+                    )
+            });
 
         // Diagnostic Logs Card
         let logs = self.snap.logs.clone();

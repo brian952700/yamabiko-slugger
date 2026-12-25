@@ -24,7 +24,8 @@ pub use chrome_templates::{
     SUITE_CHACHA20_POLY1305_SHA256,
 };
 pub use data_shaper::{
-    conn_id, MimicDataShaper, CONN_ID_LEN, DATA_OVERHEAD_CLIENT, DATA_OVERHEAD_SERVER,
+    conn_id, is_early, MimicDataShaper, CONN_ID_LEN, DATA_OVERHEAD_CLIENT, DATA_OVERHEAD_SERVER,
+    EARLY_HEADER, EARLY_OVERHEAD,
 };
 pub use handshake::{
     MimicClientHandshake, MimicServer, MimicShape, MimicTlsStream, DEFAULT_SHAPE, HELLO_TAIL,

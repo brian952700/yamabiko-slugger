@@ -21,35 +21,32 @@ applicable licenses and required notices.
   Required Notice: Copyright 2026 AFK-in-RL (https://github.com/AFK-in-RL)
   ```
 - **Scope in this repository**:
-  - Vendored Go server & protocol reference under `third_party/tsubasa/` (synced to `v310.34`, version string `310.34-yamabiko`).
-  - Derivative native protocol ports in `packages/TsubasaCore/` (Swift + C99 constant-time FIPS 202/203 ML-KEM-768 & ARM64 NEON GF(256) SIMD), `android/tsubasa-core/` (pure Kotlin/JVM, including ML-KEM-768 & Chrome 158 mimicry), and `windows/crates/tsubasa-core/` (pure Rust, including ML-KEM-768, Chrome 158 mimicry, and portable Fake-TCP core) — zero new external third-party dependencies.
+  - Vendored Go server & protocol reference under `third_party/tsubasa/` (synced to `v312.25`, commit `e70cc8cae3f5331a33a66655921a1a15265d5053`, version string `312.25-yamabiko`).
+  - Derivative native protocol ports in `packages/TsubasaCore/` (Swift + C99 constant-time FIPS 202/203 ML-KEM-768 & ARM64 NEON GF(256) SIMD), `android/tsubasa-core/` (pure Kotlin/JVM, including ML-KEM-768, Chrome 158 mimicry, `Cap312`, and `CapBack`), and `windows/crates/tsubasa-core/` (pure Rust, including ML-KEM-768, Chrome 158 mimicry, `Cap312`, `CapBack`, and portable Fake-TCP core) — zero new external third-party dependencies.
   - Full license text is located in [LICENSE](LICENSE) and `third_party/tsubasa/LICENSE`.
-- **Local modifications in `third_party/tsubasa/`** (on top of upstream `AFK-in-RL/tsubasa` `v310.34`):
-  - `relay/masquerade.go` & `relay/stealth_test.go`: Added bounded HTTP reverse-proxy masquerade handler with concurrency semaphore and read/write deadlines for unauthenticated probes on the dual-stack TCP/TLS listener.
-  - `relay/config.go`, `relay/obfswire.go`, `relay/relay.go`, `relay/stream.go`: Wired dual-stack obfuscated TCP/TLS listener, masquerade fallback (`Config.TCPMasquerade`), exported `Config.DisablePQ`, and idle/stream tunings.
-  - `relay/pq.go`: Honored exported `Config.DisablePQ` alongside `noPQ` in `announced()` and `newInitiator()` for post-quantum fallback testing and explicit configuration.
-  - `relay/faketcp_wire.go` & `relay/dual_test.go`: Added `RunTripleTunServer` serving UDP + TCP/TLS stream + Fake-TCP simultaneously over a single shared `tunHub` (preserving `synGate` + gVisor `sitestack` under `-look`), plus `DisablePQ` and triple-stack unit tests.
-  - `internal/obfs/obfs.go`: Extended obfuscated framing helpers for Yamabiko stealth transport (`quic`/`dtls`).
-  - `streamconn/streamconn.go`: Added hot-reloading `ServerTLSConfigFiles` and stream connection framing adjustments.
-  - `link/paths.go`: Path selection and stability adjustments under multi-path load.
-  - `cmd/tsubasa-tun/main.go`, `cmd/tsubasa-tun/modeflags.go`, & `cmd/tsubasa-tun/faketcp_flags_test.go`: Added `-tcp-masquerade`, `-faketcp-listen` (single IPv4 port or `<= 64`-port range, validated against `-tcp-listen` overlap, wiring `RunTripleTunServer` / `RunDualUDPFakeTCPServer`), and `GOMEMLIMIT`-aware `StreamSendBuffer` sizing.
-  - `version/version.go`: Tagged local build version string as `310.34-yamabiko` to distinguish patched builds from unmodified upstream releases.
-  - `tools/interopserver/main.go` & `tools/interopserver/main_test.go`: Added local Go interop test harness covering `CapPQ`, `no_pq_port`, `-look quic` (normal, 25% lossy, v1 reject), `-look tls`, and legacy `-obfs` endpoints used by Swift, Kotlin, and Rust CI tests.
+- **Local modifications in `third_party/tsubasa/`** (on top of upstream `AFK-in-RL/tsubasa` `v312.25`):
+  - `streamconn/streamconn.go`, `relay/stream.go`, `relay/masquerade.go`, & `relay/stealth_test.go`: Preserved Yamabiko's TCP/TLS stream listener with hot-reloading `ServerTLSConfigFiles` and bounded HTTP reverse-proxy masquerade handler (concurrency semaphore and read/write deadlines for unauthenticated probes) as a clean overlay on top of `v312.25` (upstream `v312.25` removed TCP/TLS stream transport, whereas sandboxed iOS `NEPacketTunnelProvider` and non-root Android `VpnService` require TCP/TLS fallback on UDP-blocked networks).
+  - `relay/config.go`, `relay/faketcp_wire.go`, `relay/relay.go`, & `relay/dual_test.go`: Wired `RunTripleTunServer` serving `v312.25` `ListenWire("auto")` (UDP + Fake-TCP with server auto-disguise, TSO/`sendmmsg`, and `synGate` + gVisor `sitestack`) alongside the preserved TCP/TLS stream + masquerade listener (`Config.TCPMasquerade`) over a single shared `tunHub`, plus exported `Config.DisablePQ` / `Without` support for interop testing.
+  - `internal/obfs/obfs.go` & `relay/obfswire.go`: Preserved non-`Cap312` legacy `obfs-prefix` (`quic`/`dtls`) compatibility so `v310.34` clients remain wire-compatible against `312.25-yamabiko` servers.
+  - `cmd/tsubasa-tun/main.go`, `cmd/tsubasa-tun/modeflags.go`, & `cmd/tsubasa-tun/faketcp_flags_test.go`: Wired `-tcp-listen`, `-tcp-cert`, `-tcp-key`, `-tcp-masquerade`, and `-faketcp-listen` (single port or `<= 64`-port range, validated against `-tcp-listen` overlap) into `RunTripleTunServer` alongside `v312.25`'s native auto-disguise, `memory.go`, and `room.go` (dropping superseded `steadyLocked` and `GOMEMLIMIT` patches).
+  - `version/version.go`: Tagged local build version string as `312.25-yamabiko` to distinguish patched builds from unmodified upstream releases.
+  - Local Go interop test harness (`interopserver`) covering `Cap312`, `CapBack`, `CapPQ`, `no_cap312_port`, `no_pq_port`, `-look quic` (normal, 25% lossy, v1 reject), `-look tls`, TCP/TLS fallback, and legacy `-obfs` endpoints used by Swift, Kotlin, and Rust CI tests.
 
-### 1.2 `AFK-in-RL/yamabiko` (Reused Apple Icon & Logo Assets)
-- **Source**: <https://github.com/AFK-in-RL/yamabiko>
+### 1.2 `AFK-in-RL/yamabiko` (Protocol/UX Reference & Reused Apple Icon/Logo Assets)
+- **Source**: <https://github.com/AFK-in-RL/yamabiko> (baseline synced to `v312.25`, commit `f1d997df287856a0b1fd35ba2fb879c212d7e290`)
 - **Copyright**: Copyright 2026 AFK-in-RL (<https://github.com/AFK-in-RL>)
 - **License**: **PolyForm Noncommercial License 1.0.0** (`PolyForm-Noncommercial-1.0.0`)
 - **Required Notice** (verbatim):
   ```text
   Required Notice: Copyright 2026 AFK-in-RL (https://github.com/AFK-in-RL)
   ```
-- **Reused files**:
+- **Reused files** (unchanged in upstream `v312.25`):
   - `macos/Assets/logo.png`
   - `macos/Assets/logo-night.png`
   - `macos/Assets/mark.png`
   - `ios/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon.png`
-- **Non-endorsement notice**: These artwork assets are reused under the upstream PolyForm Noncommercial License 1.0.0 and remain the copyright of AFK-in-RL. This repository is an unofficial, independent native client project and is not affiliated with or endorsed by AFK-in-RL.
+- **Ported client helpers**: Stateless `noHTTP3` QUIC Version Negotiation, `linkOnly` multicast/broadcast filtering, `AutoWire` updates, and TrollStore unsigned IPA entitlements packaging logic adapted from upstream `AFK-in-RL/yamabiko` `v312.25` under `PolyForm-Noncommercial-1.0.0` (upstream funding/donation notices and cover images are intentionally not copied into this unofficial fork).
+- **Non-endorsement notice**: These artwork assets and adapted client behaviors are used under the upstream PolyForm Noncommercial License 1.0.0 and remain the copyright of AFK-in-RL. This repository is an unofficial, independent native client project and is not affiliated with or endorsed by AFK-in-RL.
 
 ---
 
@@ -67,7 +64,7 @@ applicable licenses and required notices.
 - **Project**: WinDivert — Windows Packet Divert (<https://reqrypt.org/windivert.html>)
 - **Upstream License**: Dual-licensed under **LGPLv3 / GPLv2**
 - **Non-bundling policy**: **WinDivert binaries (`WinDivert.dll`, `WinDivert64.sys`) and source code are NEVER bundled, statically linked, or redistributed in this repository or in any Yamabiko release archive** (avoiding LGPLv3/GPLv2 copyleft incompatibility with PolyForm Noncommercial releases).
-- **Optional runtime integration**: `windows/crates/yamabiko-daemon/src/faketcp_win.rs` contains only an optional dynamic `LoadLibraryExW` FFI loader restricted exclusively to `current_exe().parent()` (Admin-only `%ProgramFiles%\Yamabiko\Service\` in service mode, rejecting symlinks/reparse points with zero `PATH` fallback). Users who wish to enable Windows Fake-TCP must independently download official WHQL-signed WinDivert 2.2+ (`WinDivert.dll` + `WinDivert64.sys`) directly from upstream under WinDivert's own license and place both files alongside `yamabiko-daemon.exe` prior to installing `YamabikoService`. When WinDivert is absent, Yamabiko gracefully falls back to UDP / TCP-TLS.
+- **Optional runtime integration**: `windows/crates/yamabiko-daemon/src/faketcp_win.rs` contains only an optional dynamic `LoadLibraryExW` FFI loader (supporting `WinDivertRecvEx` batching and IPv4/IPv6 Fake-TCP) restricted exclusively to `current_exe().parent()` (Admin-only `%ProgramFiles%\Yamabiko\Service\` in service mode, rejecting symlinks/reparse points with zero `PATH` fallback). Users who wish to enable Windows Fake-TCP must independently download official WHQL-signed WinDivert 2.2+ (`WinDivert.dll` + `WinDivert64.sys`) directly from upstream under WinDivert's own license and place both files alongside `yamabiko-daemon.exe` prior to installing `YamabikoService` (note: loading the `WinDivert64.sys` kernel driver may trigger kernel-level game anti-cheat software). When WinDivert is absent, Yamabiko gracefully falls back to UDP / TCP-TLS.
 
 ### Verbatim Wintun Prebuilt Binaries License (`LICENSE.txt`)
 
@@ -224,7 +221,7 @@ The vendored `third_party/tsubasa/` server module (`go.mod`) uses:
 
 | Module | Version | License | Copyright / Project |
 |---|---|---|---|
-| Go standard library & toolchain | `go 1.27.3+` | `BSD-3-Clause` (+ Go PATENTS grant) | The Go Authors (<https://go.dev/LICENSE>) |
+| Go standard library & toolchain | `go 1.27.5+` | `BSD-3-Clause` (+ Go PATENTS grant) | The Go Authors (<https://go.dev/LICENSE>) |
 | `golang.org/x/crypto` | `v0.58.0` | `BSD-3-Clause` (+ Go PATENTS grant) | The Go Authors |
 | `golang.org/x/net` | `v0.60.0` | `BSD-3-Clause` (+ Go PATENTS grant) | The Go Authors |
 | `golang.org/x/sys` | `v0.50.0` | `BSD-3-Clause` (+ Go PATENTS grant) | The Go Authors |

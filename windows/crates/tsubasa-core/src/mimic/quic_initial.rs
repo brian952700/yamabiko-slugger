@@ -546,6 +546,7 @@ pub fn chaff_payload(rng: &mut impl Rng, piece: &[u8], off: usize, room: usize) 
 pub struct FlightParams<'a> {
     pub dcid: &'a [u8],
     pub scid: &'a [u8],
+    pub token: &'a [u8],
     pub datagram_size: usize,
     pub first_packet: u64,
     pub use_chaff: bool,
@@ -553,18 +554,34 @@ pub struct FlightParams<'a> {
 
 #[inline]
 pub fn initial_header_overhead(dcid: &[u8], scid: &[u8]) -> usize {
-    1 + 4 + 1 + dcid.len() + 1 + scid.len() + 1 + 2 + 1
+    initial_header_overhead_with_token(dcid, scid, &[])
+}
+
+#[inline]
+pub fn initial_header_overhead_with_token(dcid: &[u8], scid: &[u8], token: &[u8]) -> usize {
+    1 + 4 + 1 + dcid.len() + 1 + scid.len() + varint_len(token.len() as u64) + token.len() + 2 + 1
 }
 
 pub fn build_initial_header(dcid: &[u8], scid: &[u8], payload_len: usize, pn: u64) -> Vec<u8> {
-    let mut h = Vec::with_capacity(initial_header_overhead(dcid, scid));
+    build_initial_header_with_token(dcid, scid, &[], payload_len, pn)
+}
+
+pub fn build_initial_header_with_token(
+    dcid: &[u8],
+    scid: &[u8],
+    token: &[u8],
+    payload_len: usize,
+    pn: u64,
+) -> Vec<u8> {
+    let mut h = Vec::with_capacity(initial_header_overhead_with_token(dcid, scid, token));
     h.push(0xc0);
     h.extend_from_slice(&1u32.to_be_bytes());
     h.push(dcid.len() as u8);
     h.extend_from_slice(dcid);
     h.push(scid.len() as u8);
     h.extend_from_slice(scid);
-    h.push(0); // token len 0
+    append_varint(&mut h, token.len() as u64, 0);
+    h.extend_from_slice(token);
     append_varint(&mut h, payload_len as u64, 2);
     h.push(pn as u8);
     h
@@ -581,7 +598,7 @@ pub fn assemble_client_initial(
     if p.dcid.len() > 20 || p.scid.len() > 20 {
         return Err(MimicError::InvalidArg("CID > 20 bytes".into()));
     }
-    let overhead = initial_header_overhead(p.dcid, p.scid);
+    let overhead = initial_header_overhead_with_token(p.dcid, p.scid, p.token);
     let room = p.datagram_size.saturating_sub(overhead + AEAD_OVERHEAD);
     if room < 64 {
         return Err(MimicError::InvalidArg("DatagramSize too small".into()));
@@ -619,7 +636,13 @@ pub fn assemble_client_initial(
             }
             f
         };
-        let hdr = build_initial_header(p.dcid, p.scid, 1 + frames.len() + AEAD_OVERHEAD, pn);
+        let hdr = build_initial_header_with_token(
+            p.dcid,
+            p.scid,
+            p.token,
+            1 + frames.len() + AEAD_OVERHEAD,
+            pn,
+        );
         let pkt = secrets.client.seal(&hdr, 1, pn, &frames)?;
         if pkt.len() != p.datagram_size {
             return Err(MimicError::InvalidArg("assembled datagram wrong size".into()));

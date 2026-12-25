@@ -3,12 +3,9 @@
 // Package streamconn carries tsubasa's datagrams over a reliable byte stream
 // (TCP, optionally wrapped in TLS) by length-delimiting them. It is the
 // foundation of the TCP/TLS fallback transport: when a path does not carry UDP,
-// or carries it badly, the same sealed frames ride a stream instead, usually on
-// :443 behind TLS.
-//
-// Over a reliable, ordered stream the UDP-era machinery (FEC, the drop-window
-// padding, delay-based pacing) is meaningless or harmful, so the fallback path
-// disables it; this package only frames and de-frames messages.
+// or carries it badly (and raw Fake-TCP sockets are unavailable, e.g. iOS
+// NEPacketTunnelProvider / non-root Android VpnService), the same sealed frames
+// ride a stream instead.
 package streamconn
 
 import (
@@ -135,7 +132,7 @@ func ServerTLSConfig(certPEM, keyPEM []byte) (*tls.Config, error) {
 
 // ServerTLSConfigFiles builds a server TLS config from cert/key file paths that
 // automatically hot-reloads whenever the certificate file's mtime changes (e.g.
-// when Hysteria2 / Certbot / acme.sh renews a Let's Encrypt certificate).
+// when Certbot / acme.sh renews a Let's Encrypt certificate).
 func ServerTLSConfigFiles(certFile, keyFile string) (*tls.Config, error) {
 	initial, err := tls.LoadX509KeyPair(certFile, keyFile)
 	if err != nil {

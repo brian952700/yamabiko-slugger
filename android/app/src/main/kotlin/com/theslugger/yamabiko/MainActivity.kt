@@ -17,6 +17,8 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
+import com.theslugger.tsubasa.transport.NodeProbeResult
+import com.theslugger.tsubasa.transport.NodeProber
 import com.theslugger.yamabiko.data.CommonBypassApps
 import com.theslugger.yamabiko.data.RootHelper
 import com.theslugger.yamabiko.model.AppearancePreference
@@ -28,14 +30,22 @@ import com.theslugger.yamabiko.ui.theme.YamabikoTheme
 import com.theslugger.yamabiko.vpn.TunnelRuntime
 import com.theslugger.yamabiko.vpn.VpnState
 import com.theslugger.yamabiko.vpn.YamabikoVpnService
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
     private val app by lazy { application as YamabikoApp }
     private var pendingConnectAfterConsent = false
     private val toastMessage = MutableStateFlow<String?>(null)
     private val pendingImportNode = MutableStateFlow<NodeConfig?>(null)
+    private val nodeProbeResults = MutableStateFlow<Map<String, NodeProbeResult>>(emptyMap())
+    private val probingNodes = MutableStateFlow(false)
 
     private val vpnConsentLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -71,6 +81,8 @@ class MainActivity : ComponentActivity() {
             val runtime by TunnelRuntime.state.collectAsState()
             val toast by toastMessage.collectAsState()
             val pendingImport by pendingImportNode.collectAsState()
+            val probeResults by nodeProbeResults.collectAsState()
+            val isProbingNodes by probingNodes.collectAsState()
 
             val darkTheme = when (appConfig.look.appearance) {
                 AppearancePreference.SYSTEM -> isSystemInDarkTheme()
@@ -131,6 +143,10 @@ class MainActivity : ComponentActivity() {
                     onSetRoutingPolicy = { policy -> setRoutingPolicy(policy) },
                     onSetBypassCommonApps = { enabled -> setBypassCommonApps(enabled) },
                     onSetAppBypassed = { pkg, bypassed -> setAppBypassed(pkg, bypassed) },
+                    onSetAllowHTTP3 = { enabled -> setAllowHTTP3(enabled) },
+                    onProbeNodes = { probeAllNodes() },
+                    nodeProbeResults = probeResults,
+                    probingNodes = isProbingNodes,
                     onRefreshRules = { refreshRulesManual() },
                     onSetThemeLine = { idx -> app.store.setThemeLine(idx) },
                     onSetAppearance = { pref -> app.store.setAppearance(pref) },
@@ -152,6 +168,16 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         handleIncomingIntent(intent)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        YamabikoVpnService.setUiForeground(true)
+    }
+
+    override fun onStop() {
+        YamabikoVpnService.setUiForeground(false)
+        super.onStop()
     }
 
     override fun onResume() {
@@ -231,6 +257,53 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun setAllowHTTP3(enabled: Boolean) {
+        if (app.store.config.value.allowHTTP3 == enabled) return
+        app.store.setAllowHTTP3(enabled)
+        toastMessage.value = if (enabled) "已允许 HTTP/3 (QUIC)" else "已禁用 HTTP/3（优先走 BBR 流）"
+        if (isTunnelActive()) {
+            connectWithConsentCheck()
+        }
+    }
+
+    private fun probeAllNodes() {
+        if (probingNodes.value) return
+        val nodes = app.store.config.value.nodes
+        if (nodes.isEmpty()) return
+        probingNodes.value = true
+        lifecycleScope.launch {
+            try {
+                val sem = Semaphore(8)
+                val results = withContext(Dispatchers.IO) {
+                    nodes.map { node ->
+                        async {
+                            sem.withPermit {
+                                val pskHex = app.store.deriveOrGetPskHex(node.password)
+                                val res = NodeProber.probe(
+                                    server = node.server,
+                                    pskHex = pskHex,
+                                    transport = node.transport,
+                                    obfsEnabled = node.obfsEnabled,
+                                    obfsPrefix = node.obfsPrefix,
+                                    look = node.look,
+                                    lookName = node.lookName,
+                                    tcpSNI = node.tcpSNI,
+                                    tcpInsecure = node.tcpInsecure,
+                                    udpProtector = { sock -> YamabikoVpnService.activeInstance?.protect(sock) ?: true },
+                                    tcpProtector = { sock -> YamabikoVpnService.activeInstance?.protect(sock) ?: true }
+                                )
+                                node.id to res
+                            }
+                        }
+                    }.awaitAll().toMap()
+                }
+                nodeProbeResults.value = results
+            } finally {
+                probingNodes.value = false
+            }
+        }
+    }
+
     private fun refreshRulesManual() {
         lifecycleScope.launch {
             val res = app.store.refreshRulesNow()
@@ -277,7 +350,7 @@ class MainActivity : ComponentActivity() {
                 val pskHex = app.store.deriveOrGetPskHex(node.password)
                 YamabikoVpnService.start(
                     this@MainActivity,
-                    node.toTunnelConfig(pskHex, cfg.deviceTunAddr, cfg.routingPolicy),
+                    node.toTunnelConfig(pskHex, cfg.deviceTunAddr, cfg.routingPolicy, cfg.allowHTTP3),
                     cfg.effectiveBypassPackages(CommonBypassApps.packages)
                 )
             } catch (e: Exception) {

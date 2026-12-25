@@ -7,7 +7,6 @@ import (
 	"context"
 	"net"
 	"net/netip"
-	"sync"
 	"testing"
 	"time"
 
@@ -15,44 +14,6 @@ import (
 	"github.com/AFK-in-RL/tsubasa/sizing"
 	"github.com/AFK-in-RL/tsubasa/streamconn"
 )
-
-// chanApp is an in-memory PacketIO for tests: push a datagram on `in`, read what
-// the transport delivers back on `out`.
-type chanApp struct {
-	in  chan []byte
-	out chan []byte
-
-	once sync.Once
-	wake chan struct{}
-}
-
-func (a *chanApp) woken() chan struct{} {
-	a.once.Do(func() { a.wake = make(chan struct{}, 1) })
-	return a.wake
-}
-
-func (a *chanApp) ReadPacket() ([]byte, error) {
-	select {
-	case p := <-a.in:
-		return p, nil
-	case <-a.woken():
-		return nil, errUpTimeout
-	case <-time.After(500 * time.Millisecond):
-		return nil, errUpTimeout // lets the loop re-check ctx
-	}
-}
-
-func (a *chanApp) WakeRead() {
-	select {
-	case a.woken() <- struct{}{}:
-	default:
-	}
-}
-func (a *chanApp) WritePacket(p []byte) error {
-	a.out <- append([]byte(nil), p...)
-	return nil
-}
-func (a *chanApp) Close() error { return nil }
 
 type trackingListener struct {
 	net.Listener
@@ -285,5 +246,105 @@ func TestStreamServerHandshakeWriteHasDefaultTimeout(t *testing.T) {
 	case <-done:
 	case <-time.After(streamHandshakeTimeout + 2*time.Second):
 		t.Fatal("server handshake write exceeded default timeout")
+	}
+}
+
+func TestRunTripleTunServerSharesHubAndUsers(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	dev := &fakeDevice{reads: make(chan []byte, 16), wrote: make(chan []byte, 16), done: make(chan struct{})}
+
+	udpSock, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udpSock.Close()
+
+	ftSock, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ftSock.Close()
+
+	tcpLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tcpLn.Close()
+
+	cfg := probeCfg()
+	cfg.Users = NewUsers()
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- RunTripleTunServer(ctx, udpSock, tcpLn, ftSock, dev, cfg)
+	}()
+
+	// Verify both UDP client (10.9.0.2) and TCP stream client (10.9.0.3) reach the shared TUN hub.
+	udpApp := &chanApp{in: make(chan []byte, 4), out: make(chan []byte, 4)}
+	udpCli := NewPacketClient(udpApp, []*net.UDPAddr{udpSock.LocalAddr().(*net.UDPAddr)}, cfg, 0)
+	if err := udpCli.Start(ctx); err != nil {
+		t.Fatalf("UDP client start: %v", err)
+	}
+
+	tcpApp := &chanApp{in: make(chan []byte, 4), out: make(chan []byte, 4)}
+	tcpCli := NewStreamClient(tcpApp, StreamDialer(tcpLn.Addr().String(), nil), cfg)
+	if err := tcpCli.Start(ctx); err != nil {
+		t.Fatalf("TCP stream client start: %v", err)
+	}
+
+	pUDP := ipPacket("10.9.0.2", "1.1.1.1")
+	pTCP := ipPacket("10.9.0.3", "8.8.8.8")
+	udpApp.in <- pUDP
+	tcpApp.in <- pTCP
+
+	got := 0
+	for got < 2 {
+		select {
+		case <-dev.wrote:
+			got++
+		case <-time.After(3 * time.Second):
+			t.Fatalf("only %d/2 packets reached shared TUN device", got)
+		}
+	}
+
+	// Replies from TUN route back to the matching transport session.
+	replyUDP := ipPacket("1.1.1.1", "10.9.0.2")
+	replyTCP := ipPacket("8.8.8.8", "10.9.0.3")
+	dev.reads <- replyUDP
+	dev.reads <- replyTCP
+
+	select {
+	case p := <-udpApp.out:
+		if !bytes.Equal(p, replyUDP) {
+			t.Fatalf("UDP client got wrong reply")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("UDP client did not receive reply from shared TUN")
+	}
+	select {
+	case p := <-tcpApp.out:
+		if !bytes.Equal(p, replyTCP) {
+			t.Fatalf("TCP stream client got wrong reply")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("TCP stream client did not receive reply from shared TUN")
+	}
+
+	// Users control surface counts sessions across both UDP and StreamServer.
+	users := cfg.Users.Users()
+	if len(users) == 0 || users[0].Sessions < 2 {
+		t.Fatalf("Users() = %+v, want >=2 active sessions across UDP+TCP", users)
+	}
+
+	cancel()
+	close(dev.done)
+	select {
+	case err := <-errCh:
+		if err != nil && err != context.Canceled {
+			t.Fatalf("RunTripleTunServer err = %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("RunTripleTunServer did not exit on cancel")
 	}
 }

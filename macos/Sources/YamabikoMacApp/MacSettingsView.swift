@@ -6,7 +6,7 @@ struct MacSettingsView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     private var appVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.2.0"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.3.0"
     }
 
     var body: some View {
@@ -107,6 +107,20 @@ struct MacSettingsView: View {
                 .tint(.primary)
                 .controlSize(.small)
                 .disabled(state.isUpdatingRules)
+            }
+
+            Divider()
+
+            Toggle(isOn: Binding(
+                get: { state.config.allowHTTP3 },
+                set: { allow in Task { await state.setAllowHTTP3(allow) } }
+            )) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("允许 HTTP/3 (QUIC)").font(.caption.weight(.semibold))
+                    Text("默认关闭：对 UDP:443 QUIC Initial 返回 RFC 9000 版本协商拒绝包，引导浏览器改走 BBR Streams 加速网页加载。")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
             }
 
             Divider()

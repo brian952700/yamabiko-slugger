@@ -21,34 +21,42 @@ public final class AutoWireStateMachine {
     public struct Tick: Equatable, Sendable {
         public var bytes: UInt64
         public var rttNs: Int64
+        public var asked: Bool
 
-        public init(bytes: UInt64 = 0, rttNs: Int64 = 0) {
+        public init(bytes: UInt64 = 0, rttNs: Int64 = 0, asked: Bool = false) {
             self.bytes = bytes
             self.rttNs = rttNs
+            self.asked = asked
         }
     }
 
     public struct Input: Sendable {
         public var bytes: UInt64
+        public var streams: UInt64
         public var tookSeconds: Double
         public var rttSeconds: Double
         public var lossy: Bool
         public var silent: Bool
+        public var back: Bool
         public var probeUp: Bool
 
         public init(
             bytes: UInt64,
+            streams: UInt64 = 0,
             tookSeconds: Double = 0,
             rttSeconds: Double = 0,
             lossy: Bool = false,
             silent: Bool = false,
+            back: Bool = false,
             probeUp: Bool = false
         ) {
             self.bytes = bytes
+            self.streams = streams
             self.tookSeconds = tookSeconds
             self.rttSeconds = rttSeconds
             self.lossy = lossy
             self.silent = silent
+            self.back = back
             self.probeUp = probeUp
         }
     }
@@ -60,6 +68,7 @@ public final class AutoWireStateMachine {
     public static let probeTicks = 2
     public static let firstWait = 1 + trialTicks // 5
     public static let maxWaitFactor = 64
+    public static let firstFlight: Double = Double(CCRate.initCwndPackets * 1400)
 
     public private(set) var isFakeTCP: Bool = false
     public private(set) var phase: Phase = .steady
@@ -70,19 +79,37 @@ public final class AutoWireStateMachine {
     private var wait: Int = firstWait
     private var rest: Int = 0
     private var lastBytes: UInt64 = 0
+    private var lastStreams: UInt64 = 0
     private var counted: Bool = false
 
     public init() {}
 
+    /// Records an idle pause of `seconds` during which no traffic crossed and no tick ran (`autoWire.pause`).
+    public func pause(seconds: Double) {
+        let n = max(0, Int(seconds / Self.tickSeconds))
+        rest = max(rest - n, 0)
+        let padCount = min(max(n, 1), Self.pastLimit)
+        past.append(contentsOf: repeatElement(Tick(), count: padCount))
+        if past.count > Self.pastLimit {
+            past.removeFirst(past.count - Self.pastLimit)
+        }
+        counted = false
+    }
+
     public func step(_ input: Input) -> Action {
         let fresh = !counted
+        let took = input.tookSeconds > 0 ? input.tookSeconds : Self.tickSeconds
         let rawDelta = input.bytes >= lastBytes ? (input.bytes - lastBytes) : 0
-        var scaledBytes = rawDelta
-        if input.tookSeconds > 0 {
-            scaledBytes = UInt64((Double(rawDelta) * Self.tickSeconds / input.tookSeconds).rounded(.towardZero))
-        }
-        let tick = Tick(bytes: scaledBytes, rttNs: Int64(max(0.0, input.rttSeconds) * 1e9))
+        let streamDelta = input.streams >= lastStreams ? (input.streams - lastStreams) : 0
+        let scaledBytes = UInt64((Double(rawDelta) * Self.tickSeconds / took).rounded(.towardZero))
+        let asked = input.rttSeconds > 0 && (Double(streamDelta) * input.rttSeconds / took) > Self.firstFlight
+        let tick = Tick(
+            bytes: scaledBytes,
+            rttNs: Int64(max(0.0, input.rttSeconds) * 1e9),
+            asked: asked
+        )
         lastBytes = input.bytes
+        lastStreams = input.streams
         counted = true
         if rest > 0 {
             rest -= 1
@@ -97,8 +124,26 @@ public final class AutoWireStateMachine {
         switch phase {
         case .steady:
             if !input.silent {
-                if rest > 0 || (!isFakeTCP && !input.lossy) || !Self.carrying(past) {
+                if isFakeTCP && dead {
+                    // UDP was left because it stopped answering, not for throughput: return as soon as UDP responds.
+                    if !input.back {
+                        return .none
+                    }
+                    dead = false
+                    past = []
+                    rest = Self.firstWait
+                    return moveWire()
+                }
+                if rest > 0 || !Self.carrying(past) {
                     return .none
+                }
+                if !isFakeTCP && !input.lossy {
+                    // v312.25: sustained stream transfers (~8-10s) trigger a Fake-TCP trial even at 0% loss.
+                    let own = Self.transfer(past)
+                    if own.count < Self.trialTicks {
+                        return .none
+                    }
+                    past = own
                 }
             }
             dead = input.silent
@@ -215,8 +260,7 @@ public final class AutoWireStateMachine {
     }
 
     private static func isBetter(_ t: Tick, lo: Tick, hi: Tick) -> Bool {
-        let byteSpan = hi.bytes &- lo.bytes
-        if t.bytes > hi.bytes &+ byteSpan {
+        if t.bytes > hi.bytes {
             return true
         }
         return t.bytes >= lo.bytes && t.rttNs > 0 && lo.rttNs > 0 && (t.rttNs + (hi.rttNs - lo.rttNs)) < lo.rttNs
@@ -224,6 +268,14 @@ public final class AutoWireStateMachine {
 
     private static func isWorse(_ t: Tick, lo: Tick, hi: Tick) -> Bool {
         t.bytes < lo.bytes || (t.bytes <= hi.bytes && t.rttNs > 0 && hi.rttNs > 0 && t.rttNs > hi.rttNs)
+    }
+
+    private static func transfer(_ ts: [Tick]) -> [Tick] {
+        var i = ts.count
+        while i > 0 && ts[i - 1].asked {
+            i -= 1
+        }
+        return Array(ts[i...])
     }
 
     private static func carrying(_ ts: [Tick]) -> Bool {

@@ -33,12 +33,13 @@ data class NodeConfig(
     @SerialName("faketcp_port") val fakeTCPPort: String = "",
     @SerialName("fec_enabled") val fecEnabled: Boolean = true,
     @SerialName("fec_gen") val fecGen: Int = 16,
-    @SerialName("fec_min") val fecMin: Int = 1,
+    @SerialName("fec_min") val fecMin: Int = 0,
     @SerialName("fec_target") val fecTarget: Double = 0.001,
     @SerialName("fec_harq") val fecHARQ: Boolean = true,
     val reorder: Boolean = true,
     val keepalive: String = "15s",
-    val dns: List<String> = listOf("1.1.1.1", "8.8.8.8")
+    val dns: List<String> = listOf("1.1.1.1", "8.8.8.8"),
+    val also: List<String> = emptyList()
 ) {
     val isMimicMode: Boolean
         get() = look.equals("quic", ignoreCase = true) || look.equals("tls", ignoreCase = true)
@@ -84,7 +85,7 @@ data class NodeConfig(
             "obfsEnabled=$obfsEnabled, obfsPrefix=$obfsPrefix, look=$look, lookName=$lookName, " +
             "pqEnabled=$pqEnabled, fakeTCPPort=$fakeTCPPort, fecEnabled=$fecEnabled, " +
             "fecGen=$fecGen, fecMin=$fecMin, fecTarget=$fecTarget, fecHARQ=$fecHARQ, " +
-            "reorder=$reorder, keepalive=$keepalive, dns=$dns)"
+            "reorder=$reorder, keepalive=$keepalive, dns=$dns, also=$also)"
 
     /** Lossless `tsubasa://` share URI interoperable across iOS, macOS, Windows, and Android Yamabiko clients. */
     val shareURI: String
@@ -118,6 +119,8 @@ data class NodeConfig(
             if (ft.isNotEmpty()) params.add("faketcp=${URLEncoder.encode(ft, "UTF-8")}")
             val tun = tunAddr.trim()
             if (tun.isNotEmpty()) params.add("tun=${URLEncoder.encode(tun, "UTF-8")}")
+            val cleanAlso = also.map { it.trim() }.filter { it.isNotEmpty() }
+            if (cleanAlso.isNotEmpty()) params.add("also=${URLEncoder.encode(cleanAlso.joinToString(","), "UTF-8")}")
             if (paths in 1..8 && paths != 4) params.add("paths=$paths")
             if (!pqEnabled && effLook.isEmpty()) params.add("pq=0")
             val query = if (params.isEmpty()) "" else "?${params.joinToString("&")}"
@@ -128,9 +131,15 @@ data class NodeConfig(
     fun toTunnelConfig(
         pskHex: String,
         deviceTunAddr: String,
-        routingPolicy: RoutingPolicy = RoutingPolicy.RULE
+        routingPolicy: RoutingPolicy = RoutingPolicy.RULE,
+        allowHTTP3: Boolean = false
     ): TunnelConfig {
-        val effTun = tunAddr.trim().ifEmpty { deviceTunAddr.ifEmpty { "10.9.0.42/24" } }
+        val rawTun = tunAddr.trim()
+        val effTun = if (rawTun.isEmpty()) {
+            deviceTunAddr.ifEmpty { "10.9.0.42/24" }
+        } else {
+            resolveSubnetTunAddr(rawTun, fallbackDeviceTun = deviceTunAddr)
+        }
         val effLook = look.trim().lowercase()
         val effLookName = effectiveCoverDomain
         // Non-root Android VpnService lacks CAP_NET_RAW for Fake-TCP -> map gracefully to TCP/TLS or auto.
@@ -159,7 +168,7 @@ data class NodeConfig(
             pqEnabled = if (effLook.isNotEmpty()) true else pqEnabled,
             fecEnabled = fecEnabled,
             fecGen = if (fecGen > 0) fecGen else 16,
-            fecMin = if (fecMin > 0) fecMin else 1,
+            fecMin = maxOf(0, fecMin),
             fecMax = 4,
             fecTarget = if (fecTarget > 0.0) fecTarget else 0.001,
             fecHARQ = fecHARQ,
@@ -167,12 +176,62 @@ data class NodeConfig(
             keepalive = keepalive.ifEmpty { "15s" },
             dns = dns.ifEmpty { listOf("1.1.1.1", "8.8.8.8") },
             maxWire = 1360,
-            routingPolicy = routingPolicy.wireValue
+            routingPolicy = routingPolicy.wireValue,
+            allowHTTP3 = allowHTTP3,
+            also = also.map { it.trim() }.filter { it.isNotEmpty() }
         )
     }
 
     companion object {
         fun emptyTemplate(): NodeConfig = NodeConfig(id = "node-${System.currentTimeMillis()}-${Random.nextInt(1000, 9999)}")
+
+        /**
+         * Matches upstream `yamabiko/internal/yamabiko/init.go:firstTunAddr`:
+         * when an `ip=`/`tun=` CIDR has host bits == 0 (e.g. `10.9.0.0/24` emitted by `tsubasa-tun -multi -link`),
+         * picks a valid random host address inside that prefix (or reuses `fallbackDeviceTun` when already in the same subnet)
+         * instead of copying the `.0/24` network address verbatim.
+         */
+        fun resolveSubnetTunAddr(raw: String, fallbackDeviceTun: String = ""): String {
+            val s = raw.trim()
+            val slash = s.indexOf('/')
+            if (slash <= 0) return s
+            val ipStr = s.substring(0, slash).trim()
+            val bits = s.substring(slash + 1).trim().toIntOrNull() ?: return s
+            if (bits !in 8..29) return s
+            val ip = parseIPv4HostOrder(ipStr) ?: return s
+            val hostMask = (1L shl (32 - bits)) - 1L
+            if ((ip and hostMask) != 0L) return s // already a concrete host address (e.g. 10.9.0.2/24)
+
+            // If fallbackDeviceTun is a concrete host in the exact same subnet, reuse it.
+            val fbSlash = fallbackDeviceTun.indexOf('/')
+            if (fbSlash > 0) {
+                val fbIp = parseIPv4HostOrder(fallbackDeviceTun.substring(0, fbSlash).trim())
+                val fbBits = fallbackDeviceTun.substring(fbSlash + 1).trim().toIntOrNull()
+                val netMask = hostMask.inv() and 0xFFFF_FFFFL
+                if (fbIp != null && fbBits == bits && (fbIp and netMask) == ip && (fbIp and hostMask) != 0L && (fbIp and hostMask) != hostMask) {
+                    return fallbackDeviceTun.trim()
+                }
+            }
+
+            val size = 1L shl (32 - bits)
+            val from = minOf(64L, size / 2L)
+            val span = (size - 1L - from).toInt()
+            if (span <= 0) return s
+            val picked = (ip + from + Random.nextInt(span).toLong()) and 0xFFFF_FFFFL
+            return "${(picked ushr 24) and 0xFF}.${(picked ushr 16) and 0xFF}.${(picked ushr 8) and 0xFF}.${picked and 0xFF}/$bits"
+        }
+
+        private fun parseIPv4HostOrder(s: String): Long? {
+            val parts = s.split('.')
+            if (parts.size != 4) return null
+            var acc = 0L
+            for (p in parts) {
+                val n = p.toIntOrNull() ?: return null
+                if (n !in 0..255) return null
+                acc = (acc shl 8) or n.toLong()
+            }
+            return acc
+        }
 
         private fun decodePercent(s: String, plusAsSpace: Boolean = false): String {
             if (!s.contains('%') && (!plusAsSpace || !s.contains('+'))) return s
@@ -237,6 +296,7 @@ data class NodeConfig(
                 var sawIpParam = false
                 var fakeTCPPort = ""
                 var paths = 4
+                val alsoList = ArrayList<String>()
 
                 if (queryStr.isNotEmpty()) {
                     for (pair in queryStr.split('&')) {
@@ -266,10 +326,18 @@ data class NodeConfig(
                             "transport" -> if (v.isNotEmpty()) transport = v.lowercase()
                             "sni" -> if (v.isNotEmpty()) sni = v
                             "hop" -> hop = if (v.equals("none", true) || v.equals("off", true)) "" else v
-                            "tun" -> if (v.isNotEmpty()) tunAddr = v
+                            "tun" -> if (v.isNotEmpty()) tunAddr = resolveSubnetTunAddr(v)
                             "ip" -> if (v.isNotEmpty()) {
-                                tunAddr = v
+                                tunAddr = resolveSubnetTunAddr(v)
                                 sawIpParam = true
+                            }
+                            "also" -> if (v.isNotEmpty()) {
+                                for (part in v.split(',')) {
+                                    val trimmed = part.trim()
+                                    if (trimmed.isNotEmpty() && !alsoList.contains(trimmed)) {
+                                        alsoList.add(trimmed)
+                                    }
+                                }
                             }
                             "faketcp", "faketcp_port" -> if (v.isNotEmpty()) fakeTCPPort = v
                             "paths" -> v.toIntOrNull()?.let { if (it in 1..8) paths = it }
@@ -308,7 +376,8 @@ data class NodeConfig(
                     look = look,
                     lookName = if (look.isNotEmpty()) resolvedLookName else "",
                     pqEnabled = pqEnabled,
-                    fakeTCPPort = fakeTCPPort
+                    fakeTCPPort = fakeTCPPort,
+                    also = alsoList
                 )
             }
 
@@ -358,6 +427,7 @@ data class AppConfig(
     @SerialName("bypass_common_apps") val bypassCommonApps: Boolean = true,
     @SerialName("custom_bypass_apps") val customBypassApps: List<String> = emptyList(),
     @SerialName("excluded_common_apps") val excludedCommonApps: List<String> = emptyList(),
+    @SerialName("allow_http3") val allowHTTP3: Boolean = false,
     val nodes: List<NodeConfig> = emptyList(),
     val look: LookTheme = LookTheme()
 ) {

@@ -12,9 +12,13 @@ use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
-use tsubasa_core::{ServerEndpoint, SplitRules, TelemetrySnapshot, TsubasaEngine, TunnelConfig};
+use tsubasa_core::transport::udp_multipath::UDPMultiPath;
+use tsubasa_core::{
+    decode_hex, derive_psk_hex, ObfsMode, Obfuscator, ServerEndpoint, SplitRules,
+    TelemetrySnapshot, TsubasaEngine, TunnelConfig, WireShaper, PSK_SIZE,
+};
 
-pub const DAEMON_VERSION: &str = "3.2.0-rust";
+pub const DAEMON_VERSION: &str = "3.3.0-rust";
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 
@@ -255,6 +259,61 @@ struct DaemonRulesRequest {
     packed_base64: String,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct NodeCheckSpec {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    pub server: String,
+    #[serde(default)]
+    pub password: String,
+    #[serde(default)]
+    pub psk_hex: String,
+    #[serde(default)]
+    pub transport: String,
+    #[serde(default)]
+    pub look: String,
+    #[serde(default)]
+    pub look_name: String,
+    #[serde(default)]
+    pub tcp_sni: String,
+    #[serde(default = "default_true")]
+    pub obfs_enabled: bool,
+    #[serde(default)]
+    pub obfs_prefix: String,
+    #[serde(default = "default_true")]
+    pub enable_pq: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+struct DaemonNodeCheckRequest {
+    nodes: Vec<NodeCheckSpec>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct NodeCheckResult {
+    pub id: String,
+    pub name: String,
+    pub server: String,
+    /// `"ok"` | `"unchecked"` | `"timeout"`
+    pub status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct DaemonNodeCheckResponse {
+    ok: bool,
+    results: Vec<NodeCheckResult>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct DaemonStatusResponse {
     ok: bool,
@@ -356,6 +415,7 @@ impl DaemonController {
                 &ep.host,
                 &req.tunnel.dns,
                 rule_mode,
+                req.tunnel.allow_http3,
                 Arc::clone(&self.engine),
                 &self.rt,
             )?;
@@ -386,6 +446,8 @@ impl DaemonController {
             st.active_tunnel = Some(req.tunnel);
             st.tun_dev = Some(tun);
             st.netstack = None;
+            drop(st);
+            self.schedule_post_connect_trim();
             Ok(())
         } else {
             // Proxy mode: Zero-Admin smoltcp userspace IPv4/TCP/UDP stack + SOCKS5/HTTP proxy
@@ -440,8 +502,48 @@ impl DaemonController {
             st.active_tunnel = Some(req.tunnel);
             st.netstack = Some(netstack);
             st.tun_dev = None;
+            drop(st);
+            self.schedule_post_connect_trim();
             Ok(())
         }
+    }
+
+    fn schedule_post_connect_trim(&self) {
+        self.rt.spawn(async {
+            tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+            crate::service_win::trim_working_set();
+        });
+    }
+
+    /// Probes candidate nodes concurrently over plain `tokio::net::UdpSocket` (NEVER loading
+    /// `WinDivert.dll`!). Matches upstream `yamabiko v312.25` `/nodes` behavior:
+    /// - Caps total probe wall time to 6 seconds with up to 16 concurrent workers.
+    /// - Leaves TCP-only (`tcp` / `look=tls`) and `faketcp + look` nodes `"unchecked"`.
+    /// - Marks unanswered `faketcp` / `faketcp-auto` nodes `"unchecked"` instead of dead.
+    pub async fn check_nodes(&self, nodes: Vec<NodeCheckSpec>) -> Vec<NodeCheckResult> {
+        let count = nodes.len().min(64);
+        let sem = Arc::new(tokio::sync::Semaphore::new(16));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+        let mut handles = Vec::with_capacity(count);
+
+        for (idx, spec) in nodes.into_iter().take(count).enumerate() {
+            let sem_c = Arc::clone(&sem);
+            handles.push(self.rt.spawn(async move {
+                let _permit = sem_c.acquire().await.ok();
+                let res = probe_single_node(spec, deadline).await;
+                (idx, res)
+            }));
+        }
+
+        let mut ordered: Vec<Option<NodeCheckResult>> = vec![None; count];
+        for h in handles {
+            if let Ok((idx, res)) = h.await {
+                if idx < ordered.len() {
+                    ordered[idx] = Some(res);
+                }
+            }
+        }
+        ordered.into_iter().flatten().collect()
     }
 
     pub async fn disconnect(&self) {
@@ -1077,6 +1179,28 @@ async fn handle_http_conn(
                 .await
             }
         },
+        ("POST", "/nodes/check") => match serde_json::from_slice::<DaemonNodeCheckRequest>(body) {
+            Ok(req) => {
+                let results = ctrl.check_nodes(req.nodes).await;
+                write_json(
+                    &mut stream,
+                    200,
+                    &DaemonNodeCheckResponse { ok: true, results },
+                )
+                .await;
+            }
+            Err(e) => {
+                write_json(
+                    &mut stream,
+                    400,
+                    &SimpleError {
+                        ok: false,
+                        error: format!("invalid json: {e}"),
+                    },
+                )
+                .await
+            }
+        },
         ("POST", "/shutdown") => {
             ctrl.disconnect().await;
             write_json(&mut stream, 200, &serde_json::json!({ "ok": true })).await;
@@ -1114,6 +1238,98 @@ async fn write_json<T: Serialize>(stream: &mut TcpStream, status: u16, payload: 
     let _ = stream.write_all(head.as_bytes()).await;
     let _ = stream.write_all(&body).await;
     let _ = stream.flush().await;
+}
+
+/// Non-WinDivert UDP handshake reachability probe for a single node (`yamabiko v312.25`).
+async fn probe_single_node(spec: NodeCheckSpec, deadline: std::time::Instant) -> NodeCheckResult {
+    let tr = spec.transport.trim().to_ascii_lowercase();
+    let look = spec.look.trim().to_ascii_lowercase();
+    let is_faketcp = tr == "faketcp" || tr == "faketcp-auto";
+    let base = |status: &'static str, rtt_ms: Option<u64>, error: Option<String>| NodeCheckResult {
+        id: spec.id.clone(),
+        name: spec.name.clone(),
+        server: spec.server.clone(),
+        status,
+        rtt_ms,
+        error,
+    };
+
+    // Never probe TCP-only nodes or Fake-TCP + look (never load WinDivert for probes!).
+    if tr == "tcp" || look == "tls" || (is_faketcp && !look.is_empty()) {
+        return base("unchecked", None, None);
+    }
+    let Some(ep) = ServerEndpoint::parse(&spec.server) else {
+        return base("timeout", None, Some("服务器地址无效".into()));
+    };
+    let rem = deadline.saturating_duration_since(std::time::Instant::now());
+    if rem.is_zero() {
+        return base(if is_faketcp { "unchecked" } else { "timeout" }, None, None);
+    }
+
+    let psk_hex = if !spec.psk_hex.trim().is_empty() {
+        spec.psk_hex.trim().to_string()
+    } else if !spec.password.trim().is_empty() {
+        let pw = spec.password.trim().to_string();
+        match tokio::task::spawn_blocking(move || derive_psk_hex(&pw)).await {
+            Ok(h) => h,
+            Err(_) => return base("timeout", None, Some("密钥派生失败".into())),
+        }
+    } else {
+        return base("unchecked", None, Some("未配置密钥".into()));
+    };
+    let Some(psk) = decode_hex(&psk_hex).filter(|b| b.len() == PSK_SIZE) else {
+        return base("timeout", None, Some("密钥格式无效".into()));
+    };
+
+    let look_quic = look == "quic";
+    let look_name = if !spec.look_name.trim().is_empty() {
+        spec.look_name.trim().to_string()
+    } else {
+        spec.tcp_sni.trim().to_string()
+    };
+    if look_quic && look_name.is_empty() {
+        return base("unchecked", None, Some("缺少伪装域名".into()));
+    }
+
+    let mode = ObfsMode::from_wire_name(&spec.obfs_prefix);
+    let allow_cap312 = look_quic || !spec.obfs_enabled || mode.supports_cap312();
+    let shaper: Option<Arc<dyn WireShaper>> = if !look_quic && spec.obfs_enabled {
+        Some(Arc::new(Obfuscator::new(&psk, mode)))
+    } else {
+        None
+    };
+
+    let rem_s = deadline
+        .saturating_duration_since(std::time::Instant::now())
+        .as_secs_f64()
+        .clamp(0.5, 3.5);
+    let cancel: Arc<dyn Fn() -> bool + Send + Sync> =
+        Arc::new(move || std::time::Instant::now() >= deadline);
+
+    match UDPMultiPath::dial_path0(
+        &ep,
+        &psk,
+        shaper,
+        None,
+        spec.enable_pq,
+        allow_cap312,
+        false,
+        look_quic,
+        &look_name,
+        rem_s,
+        cancel,
+    )
+    .await
+    {
+        Ok((_, p0)) => base("ok", Some(p0.hs_rtt.as_millis().max(1) as u64), None),
+        Err(e) => {
+            if is_faketcp {
+                base("unchecked", None, None)
+            } else {
+                base("timeout", None, Some(e.to_string()))
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1272,6 +1488,37 @@ mod tests {
         }))
         .unwrap();
         assert!(validate_connect_request(&good_look).is_ok());
+
+        // 11. POST /nodes/check leaves tcp & faketcp+look nodes "unchecked" (never loads WinDivert)
+        let check_body = serde_json::json!({
+            "nodes": [
+                {
+                    "id": "n-tcp",
+                    "name": "TCP Node",
+                    "server": "127.0.0.1:443",
+                    "password": "secret",
+                    "transport": "tcp"
+                },
+                {
+                    "id": "n-fake-look",
+                    "name": "FakeTCP Look",
+                    "server": "127.0.0.1:443",
+                    "password": "secret",
+                    "transport": "faketcp",
+                    "look": "tls",
+                    "look_name": "www.cloudflare.com"
+                }
+            ]
+        })
+        .to_string();
+        let req_check = format!(
+            "POST /nodes/check HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n{check_body}",
+            check_body.len()
+        );
+        let r_check = raw_http(port, &req_check).await;
+        assert!(r_check.starts_with("HTTP/1.1 200"), "got: {r_check}");
+        assert!(r_check.contains("\"n-tcp\"") && r_check.contains("\"unchecked\""));
+        assert!(r_check.contains("\"n-fake-look\""));
 
         stop.notify_waiters();
         let _ = srv.await;

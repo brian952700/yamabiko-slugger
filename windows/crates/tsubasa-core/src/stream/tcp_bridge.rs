@@ -81,6 +81,7 @@ struct TcpConn {
     tx_queue: VecDeque<TxSegment>,
     tx_bytes: usize,
     fin_queued_to_os: bool,
+    pending_rst_to_os: Option<Instant>,
 
     // OS -> Local (receiving upstream bytes from local OS TCP stack into TsubasaStream)
     rcv_nxt: u32,
@@ -117,6 +118,7 @@ impl TcpConn {
             tx_queue: VecDeque::new(),
             tx_bytes: 0,
             fin_queued_to_os: false,
+            pending_rst_to_os: None,
             rcv_nxt: client_isn.wrapping_add(1),
             rcv_fin_seen: false,
             ooo: Vec::new(),
@@ -519,6 +521,21 @@ impl BridgeDriver {
                     } else if conn.state == TcpState::LastAck && conn.tx_queue.is_empty() {
                         finished_action = Some(false);
                         return_early = true;
+                    } else if conn.pending_rst_to_os.is_some() && conn.tx_queue.is_empty() {
+                        // All prior reply segments have now been ACKed by the OS; emit deferred RST cleanly.
+                        let (snd_nxt, rcv_nxt) = (conn.snd_nxt, conn.rcv_nxt);
+                        let _ = conn;
+                        out.push(self.build_raw_rst(
+                            key.dst_ip,
+                            key.dst_port,
+                            key.src_ip,
+                            key.src_port,
+                            snd_nxt,
+                            rcv_nxt,
+                            true,
+                        ));
+                        self.tear_down(key, false);
+                        return;
                     }
                 }
             }
@@ -684,11 +701,33 @@ impl BridgeDriver {
     }
 
     fn pump_stream_to_os(&mut self, key: FlowKey, out: &mut Vec<Vec<u8>>) -> bool {
-        let state_ok = self
-            .conns
-            .get(&key)
-            .is_some_and(|c| c.state == TcpState::Established || c.state == TcpState::CloseWait);
+        let (state_ok, pending_rst, tx_empty, snd_nxt, rcv_nxt) = match self.conns.get(&key) {
+            Some(c) => (
+                c.state == TcpState::Established || c.state == TcpState::CloseWait,
+                c.pending_rst_to_os.is_some(),
+                c.tx_queue.is_empty(),
+                c.snd_nxt,
+                c.rcv_nxt,
+            ),
+            None => return false,
+        };
         if !state_ok {
+            return false;
+        }
+        if pending_rst {
+            if tx_empty {
+                out.push(self.build_raw_rst(
+                    key.dst_ip,
+                    key.dst_port,
+                    key.src_ip,
+                    key.src_port,
+                    snd_nxt,
+                    rcv_nxt,
+                    true,
+                ));
+                self.tear_down(key, false);
+                return true;
+            }
             return false;
         }
 
@@ -784,6 +823,19 @@ impl BridgeDriver {
                     return emitted_any;
                 }
                 NonBlockingReadResult::Error(_) => {
+                    let deferred = if let Some(conn) = self.conns.get_mut(&key) {
+                        if !conn.tx_queue.is_empty() {
+                            conn.pending_rst_to_os.get_or_insert_with(Instant::now);
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if deferred {
+                        return emitted_any;
+                    }
                     if let Some((snd_nxt, rcv_nxt)) =
                         self.conns.get(&key).map(|c| (c.snd_nxt, c.rcv_nxt))
                     {
@@ -837,9 +889,18 @@ impl BridgeDriver {
         let now = Instant::now();
         let mut out = Vec::new();
         let mut to_drop: Vec<(FlowKey, bool)> = Vec::new();
+        let mut to_rst: Vec<(FlowKey, u32, u32)> = Vec::new();
         let mut to_retx: Vec<(FlowKey, u32, u8, Vec<u8>, Vec<u8>)> = Vec::new();
 
         for (&key, conn) in self.conns.iter_mut() {
+            if let Some(rst_at) = conn.pending_rst_to_os {
+                if conn.tx_queue.is_empty()
+                    || now.saturating_duration_since(rst_at) >= Duration::from_millis(200)
+                {
+                    to_rst.push((key, conn.snd_nxt, conn.rcv_nxt));
+                    continue;
+                }
+            }
             if conn.state == TcpState::TimeWait {
                 if conn
                     .closed_at
@@ -876,6 +937,18 @@ impl BridgeDriver {
             if let Some(pkt) = self.build_segment_for(key, seq, flags, &opts, &payload) {
                 out.push(pkt);
             }
+        }
+        for (key, snd_nxt, rcv_nxt) in to_rst {
+            out.push(self.build_raw_rst(
+                key.dst_ip,
+                key.dst_port,
+                key.src_ip,
+                key.src_port,
+                snd_nxt,
+                rcv_nxt,
+                true,
+            ));
+            self.tear_down(key, false);
         }
         for (key, reset_s) in to_drop {
             self.tear_down(key, reset_s);

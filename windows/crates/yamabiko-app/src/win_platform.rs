@@ -19,7 +19,7 @@ pub enum TrayCommand {
 mod imp {
     use super::*;
     use std::os::windows::process::CommandExt;
-    use std::sync::mpsc::Sender;
+    use tokio::sync::mpsc::UnboundedSender;
     use tray_icon::menu::{Menu, MenuEvent, MenuItem};
     use tray_icon::{Icon, MouseButton, TrayIconBuilder, TrayIconEvent};
     use windows::core::PCWSTR;
@@ -182,12 +182,31 @@ mod imp {
         Ok(())
     }
 
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut core::ffi::c_void;
+        fn SetProcessWorkingSetSizeEx(
+            h_process: *mut core::ffi::c_void,
+            dw_minimum_working_set_size: usize,
+            dw_maximum_working_set_size: usize,
+            flags: u32,
+        ) -> i32;
+    }
+
+    /// Trims the GUI process working set (`SetProcessWorkingSetSizeEx(-1, -1, 0)`),
+    /// called when hiding to the system tray and 15s after connect settle.
+    pub fn trim_working_set() {
+        unsafe {
+            let _ = SetProcessWorkingSetSizeEx(GetCurrentProcess(), usize::MAX, usize::MAX, 0);
+        }
+    }
+
     pub fn acquire_single_instance() -> Option<single_instance::SingleInstance> {
         let inst = single_instance::SingleInstance::new("yamabiko-windows-single-instance").ok()?;
         if inst.is_single() { Some(inst) } else { None }
     }
 
-    pub fn start_tray_thread(tx: Sender<TrayCommand>) {
+    pub fn start_tray_thread(tx: UnboundedSender<TrayCommand>) {
         std::thread::Builder::new()
             .name("yamabiko-tray".into())
             .spawn(move || {
@@ -290,7 +309,9 @@ mod imp {
 #[cfg(not(windows))]
 mod imp {
     use super::*;
-    use std::sync::mpsc::Sender;
+    use tokio::sync::mpsc::UnboundedSender;
+
+    pub fn trim_working_set() {}
 
     pub fn app_data_dir() -> PathBuf {
         let base = std::env::var_os("HOME")
@@ -339,10 +360,11 @@ mod imp {
         Some(())
     }
 
-    pub fn start_tray_thread(_tx: Sender<TrayCommand>) {}
+    pub fn start_tray_thread(_tx: UnboundedSender<TrayCommand>) {}
 }
 
 pub use imp::{
     acquire_single_instance, app_data_dir, control_token_path, install_windows_service_uac,
     recover_system_proxy_if_dirty, set_system_proxy, spawn_user_daemon, start_tray_thread,
+    trim_working_set,
 };

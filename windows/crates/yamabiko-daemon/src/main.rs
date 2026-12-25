@@ -12,6 +12,8 @@ use std::sync::Arc;
 use tokio::sync::Notify;
 
 fn main() {
+    service_win::boost_process_priority();
+
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--install-service") {
         if let Err(e) = service_win::install_service() {

@@ -46,6 +46,13 @@ impl ObfsMode {
             Self::Plain => "none",
         }
     }
+
+    /// `Cap312` `obfs.Short` strips ONLY the 5B TLS record header (`0x17 0x03 0x03 len16`) or
+    /// 0B plain header; legacy `quic`/`dtls` prefixes MUST withhold `CAP_312` for wire parity!
+    #[inline]
+    pub fn supports_cap312(self) -> bool {
+        matches!(self, Self::Plain | Self::Tls)
+    }
 }
 
 #[derive(Debug, Error)]
@@ -87,6 +94,15 @@ impl Obfuscator {
 
     pub fn set_mode(&self, m: ObfsMode) {
         *self.mode.lock() = m;
+    }
+
+    /// Returns a `Cap312` short-header obfuscator (`internal/obfs/short.go`) sharing this PSK key
+    /// and current mode (`Plain` = 0B overhead, `Tls` = 5B TLS record header; masks ONLY 8B header).
+    pub fn short(&self) -> ShortObfuscator {
+        ShortObfuscator {
+            key: self.key,
+            mode: Mutex::new(self.mode()),
+        }
     }
 
     pub fn wrap(&self, pkt: &[u8]) -> Vec<u8> {
@@ -171,5 +187,158 @@ impl WireShaper for Obfuscator {
             return None;
         }
         Some(u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]))
+    }
+}
+
+/// `Cap312` short-header datagram obfuscator (`internal/obfs/short.go`).
+///
+/// Layout: `[optional 5B TLS record header][8B ShortHeader XOR AES-256(key, sealed[0..12] || 0x00000000)][sealed]`.
+/// Overhead is 0B in `Plain` mode and 5B in `Tls` mode.
+pub struct ShortObfuscator {
+    key: [u8; 32],
+    mode: Mutex<ObfsMode>,
+}
+
+impl ShortObfuscator {
+    pub const HEAD: usize = crate::crypto::SHORT_HEADER_SIZE; // 8
+    pub const LEAST: usize = Self::HEAD + 16; // 24
+
+    pub fn new(psk: &[u8], mode: ObfsMode) -> Self {
+        Obfuscator::new(psk, mode).short()
+    }
+
+    pub fn mode(&self) -> ObfsMode {
+        *self.mode.lock()
+    }
+
+    pub fn set_mode(&self, m: ObfsMode) {
+        *self.mode.lock() = m;
+    }
+
+    #[inline]
+    pub fn overhead_bytes(&self) -> usize {
+        if self.mode() == ObfsMode::Tls {
+            PREFIX_LEN
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    fn header_masked(&self, pkt: &[u8]) -> u64 {
+        let mut iv = [0u8; 16];
+        iv[..NONCE_LEN].copy_from_slice(&pkt[Self::HEAD..Self::HEAD + NONCE_LEN]);
+        let mut hdr = [0u8; 8];
+        hdr.copy_from_slice(&pkt[..Self::HEAD]);
+        let mut cipher = Aes256CtrBe::new((&self.key).into(), (&iv).into());
+        cipher.apply_keystream(&mut hdr);
+        u64::from_be_bytes(hdr)
+    }
+
+    #[inline]
+    fn behind(pkt: &[u8]) -> &[u8] {
+        if pkt.len() > PREFIX_LEN
+            && pkt[0] == 0x17
+            && pkt[1] == 0x03
+            && pkt[2] == 0x03
+            && (u16::from_be_bytes([pkt[3], pkt[4]]) as usize) == pkt.len() - PREFIX_LEN
+        {
+            &pkt[PREFIX_LEN..]
+        } else {
+            pkt
+        }
+    }
+
+    pub fn wrap(&self, pkt: &[u8]) -> Vec<u8> {
+        assert!(
+            pkt.len() >= Self::LEAST,
+            "obfs::Short: packet shorter than 8B header + 16B tag"
+        );
+        let masked_hdr = self.header_masked(pkt).to_be_bytes();
+        let tls = self.mode() == ObfsMode::Tls;
+        let mut out = Vec::with_capacity(if tls { PREFIX_LEN } else { 0 } + pkt.len());
+        if tls {
+            let rlen = pkt.len() as u16;
+            out.extend_from_slice(&[0x17, 0x03, 0x03, (rlen >> 8) as u8, (rlen & 0xFF) as u8]);
+        }
+        out.extend_from_slice(&masked_hdr);
+        out.extend_from_slice(&pkt[Self::HEAD..]);
+        out
+    }
+
+    pub fn unwrap(&self, pkt: &[u8]) -> Result<Vec<u8>, ObfsError> {
+        let body = Self::behind(pkt);
+        if body.len() < Self::LEAST {
+            return Err(ObfsError::ShortDatagram);
+        }
+        let unmasked = self.header_masked(body).to_be_bytes();
+        let mut out = Vec::with_capacity(body.len());
+        out.extend_from_slice(&unmasked);
+        out.extend_from_slice(&body[Self::HEAD..]);
+        Ok(out)
+    }
+
+    pub fn peek_sid(&self, pkt: &[u8]) -> Option<u32> {
+        let body = Self::behind(pkt);
+        if body.len() < Self::LEAST {
+            return None;
+        }
+        Some((self.header_masked(body) >> 32) as u32)
+    }
+}
+
+impl WireShaper for ShortObfuscator {
+    fn overhead(&self) -> usize {
+        self.overhead_bytes()
+    }
+
+    fn wrap(&self, pkt: &[u8]) -> Vec<u8> {
+        ShortObfuscator::wrap(self, pkt)
+    }
+
+    fn unwrap(&self, pkt: &[u8]) -> Result<Vec<u8>, MimicError> {
+        ShortObfuscator::unwrap(self, pkt).map_err(|_| MimicError::ShortPacket)
+    }
+
+    fn peek_sid(&self, pkt: &[u8]) -> Option<u32> {
+        ShortObfuscator::peek_sid(self, pkt)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_obfuscator_plain_and_tls_roundtrip_and_mode_support() {
+        assert!(ObfsMode::Plain.supports_cap312());
+        assert!(ObfsMode::Tls.supports_cap312());
+        assert!(!ObfsMode::Quic.supports_cap312());
+        assert!(!ObfsMode::Dtls.supports_cap312());
+
+        let psk = [0x5Au8; 32];
+        let mut pkt = vec![0xDE, 0xAD, 0xBE, 0xEF, 0x82, 0x00, 0x00, 0x07];
+        pkt.extend_from_slice(&[0x33u8; 32]);
+
+        // Plain mode: 0B overhead, only first 8 bytes masked, ciphertext untouched.
+        let sp = ShortObfuscator::new(&psk, ObfsMode::Plain);
+        assert_eq!(sp.overhead(), 0);
+        let wp = sp.wrap(&pkt);
+        assert_eq!(wp.len(), pkt.len());
+        assert_ne!(&wp[..8], &pkt[..8]);
+        assert_eq!(&wp[8..], &pkt[8..]);
+        assert_eq!(sp.peek_sid(&wp), Some(0xDEAD_BEEF));
+        assert_eq!(sp.unwrap(&wp).unwrap(), pkt);
+
+        // TLS mode: 5B TLS header (0x17 0x03 0x03 len16), unwrap works with Plain or TLS receiver.
+        let st = ShortObfuscator::new(&psk, ObfsMode::Tls);
+        assert_eq!(st.overhead(), 5);
+        let wt = st.wrap(&pkt);
+        assert_eq!(wt.len(), pkt.len() + 5);
+        assert_eq!(&wt[..3], &[0x17, 0x03, 0x03]);
+        assert_eq!(u16::from_be_bytes([wt[3], wt[4]]) as usize, pkt.len());
+        assert_eq!(sp.peek_sid(&wt), Some(0xDEAD_BEEF));
+        assert_eq!(sp.unwrap(&wt).unwrap(), pkt);
+        assert_eq!(st.unwrap(&wp).unwrap(), pkt);
     }
 }

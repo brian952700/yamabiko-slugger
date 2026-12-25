@@ -38,8 +38,12 @@ public enum TsubasaCryptoError: Error, LocalizedError, Equatable {
 }
 
 public enum TsubasaCrypto {
-    /// Wire bytes added by AEAD data framing: sid(4) + counter(8) + GCM tag(16).
-    public static let overhead = 28
+    /// Cleartext wire header lengths: 12B full (`sid[4] | ctr[8]`) and 8B `Cap312` short (`sid[4] | ctr[0] | ctr[5..7]`).
+    public static let headerSize = 12
+    public static let shortHeader = 8
+    /// Wire bytes added by AEAD data framing: full 28B (12B header + 16B tag), short 24B (8B header + 16B tag).
+    public static let overhead = headerSize + tagSize       // 28
+    public static let shortOverhead = shortHeader + tagSize // 24
     public static let hsPadMin = 128
     public static let hsPadMax = 280
     public static let pskSize = 32
@@ -52,6 +56,10 @@ public enum TsubasaCrypto {
     public static let capDatagram: UInt64 = 1 << 4
     public static let capCarry: UInt64 = 1 << 5
     public static let capHops: UInt64 = 1 << 6
+    public static let cap310: UInt64 = 1 << 7
+    public static let capBack: UInt64 = 1 << 12
+    public static let cap312: UInt64 = 1 << 15
+    public static let allCapabilities: UInt64 = capPQ | capStream | capDatagram | cap310 | cap312
 
     static let pubSize = 32
     static let nonceSize = 12
@@ -66,6 +74,7 @@ public enum TsubasaCrypto {
     static let phaseBit: UInt64 = 1 << 63
     static let pathShift: UInt64 = 56
     static let numberMask: UInt64 = (1 << 56) - 1
+    static let shortNumbers: UInt64 = 1 << 24
 
     public static let hybridKEMKeySize = MLKEM768.encapsulationKeySize
     public static let hybridKEMCipherSize = MLKEM768.ciphertextSize
@@ -77,6 +86,25 @@ public enum TsubasaCrypto {
     static let fieldVersions: UInt8 = 1
     static let fieldCaps: UInt8 = 2
     static let fieldPath: UInt8 = 3
+    static let fieldHere: UInt8 = 4
+
+    /// Reconstructs a 56-bit packet number from its low 24 bits (`Cap312` `ShortHeader`),
+    /// choosing the candidate nearest to `next` (matching `third_party/tsubasa/crypto/crypto.go:nearest`).
+    public static func nearestPacketNumber(next: UInt64, low: UInt64) -> UInt64 {
+        var n = (next & ~(shortNumbers - 1)) | (low & (shortNumbers - 1))
+        if n &+ (shortNumbers / 2) <= next {
+            n &+= shortNumbers
+        } else if n > next &+ (shortNumbers / 2) && n >= shortNumbers {
+            n &-= shortNumbers
+        }
+        return n & numberMask
+    }
+
+    /// Extracts the path ID from a sealed wire packet regardless of 8B or 12B header length.
+    public static func path(of wire: Data) -> UInt8 {
+        guard wire.count > 4 else { return 0 }
+        return wire[wire.startIndex + 4] & 0x7F
+    }
 
     /// Matches Go's `crypto/hkdf.Expand(sha256.New, prk, info, 32)` directly
     /// (NO Extract step — `prk` is used verbatim as the HMAC-SHA256 key!).
@@ -200,12 +228,14 @@ public struct TsubasaPacketHeader: Sendable {
     public let path: UInt8
     public let upgraded: Bool
     public let number: UInt64
+    public let counter: UInt64
 
     public static func parse(counter ctr: UInt64) -> TsubasaPacketHeader {
         TsubasaPacketHeader(
             path: UInt8((ctr >> TsubasaCrypto.pathShift) & 0x7F),
             upgraded: (ctr & TsubasaCrypto.phaseBit) != 0,
-            number: ctr & TsubasaCrypto.numberMask
+            number: ctr & TsubasaCrypto.numberMask,
+            counter: ctr
         )
     }
 }
@@ -364,6 +394,16 @@ public final class TsubasaSession: @unchecked Sendable {
         (peerCaps & cap) != 0
     }
 
+    /// Cleartext wire header length for this session (8B when `Cap312` is negotiated, else 12B).
+    public var headerSize: Int {
+        hasCapability(TsubasaCrypto.cap312) ? TsubasaCrypto.shortHeader : TsubasaCrypto.headerSize
+    }
+
+    /// Total AEAD wire overhead for this session (`headerSize + 16B GCM tag`: 24B for `Cap312`, else 28B).
+    public var overhead: Int {
+        headerSize + TsubasaCrypto.tagSize
+    }
+
     public var isUpgraded: Bool {
         state.withLock { $0.upgraded }
     }
@@ -410,16 +450,22 @@ public final class TsubasaSession: @unchecked Sendable {
     }
 
     public func seal(path: UInt8 = 0, plaintext: Data) -> Data {
+        sealInternal(path: path, initial: false, plaintext: plaintext).wire
+    }
+
+    /// Seals a frame on `path` and returns both the wire packet and the full 64-bit packet counter
+    /// (needed under `Cap312` where the 8B short wire header only carries 24 low number bits).
+    public func sealWithCounter(path: UInt8 = 0, plaintext: Data) -> (wire: Data, counter: UInt64) {
         sealInternal(path: path, initial: false, plaintext: plaintext)
     }
 
     /// Seals a frame under phase-0 keys on path 0, even after `upgrade(...)` has run
     /// (for two-step `TypeKEM` exchange frames).
     public func sealInitial(plaintext: Data) -> Data {
-        sealInternal(path: 0, initial: true, plaintext: plaintext)
+        sealInternal(path: 0, initial: true, plaintext: plaintext).wire
     }
 
-    private func sealInternal(path: UInt8, initial: Bool, plaintext: Data) -> Data {
+    private func sealInternal(path: UInt8, initial: Bool, plaintext: Data) -> (wire: Data, counter: UInt64) {
         precondition(Int(path) < TsubasaCrypto.maxPaths, "crypto: path out of range")
         let (ph, sendKey, num): (Int, SymmetricKey, UInt64) = state.withLock { st in
             let p = (st.upgraded && !initial) ? 1 : 0
@@ -435,21 +481,29 @@ public final class TsubasaSession: @unchecked Sendable {
         let pathBits: UInt64 = UInt64(path) << TsubasaCrypto.pathShift
         let ctr: UInt64 = phaseMask | pathBits | num
 
-        var header = Data(count: 12)
+        let headLen = headerSize
+        var header = Data(count: headLen)
         header.withUnsafeMutableBytes { raw in
             let p = raw.bindMemory(to: UInt8.self)
             p[0] = UInt8(truncatingIfNeeded: id >> 24)
             p[1] = UInt8(truncatingIfNeeded: id >> 16)
             p[2] = UInt8(truncatingIfNeeded: id >> 8)
             p[3] = UInt8(truncatingIfNeeded: id)
-            p[4] = UInt8(truncatingIfNeeded: ctr >> 56)
-            p[5] = UInt8(truncatingIfNeeded: ctr >> 48)
-            p[6] = UInt8(truncatingIfNeeded: ctr >> 40)
-            p[7] = UInt8(truncatingIfNeeded: ctr >> 32)
-            p[8] = UInt8(truncatingIfNeeded: ctr >> 24)
-            p[9] = UInt8(truncatingIfNeeded: ctr >> 16)
-            p[10] = UInt8(truncatingIfNeeded: ctr >> 8)
-            p[11] = UInt8(truncatingIfNeeded: ctr)
+            if headLen == TsubasaCrypto.shortHeader {
+                p[4] = UInt8(truncatingIfNeeded: ctr >> TsubasaCrypto.pathShift)
+                p[5] = UInt8(truncatingIfNeeded: ctr >> 16)
+                p[6] = UInt8(truncatingIfNeeded: ctr >> 8)
+                p[7] = UInt8(truncatingIfNeeded: ctr)
+            } else {
+                p[4] = UInt8(truncatingIfNeeded: ctr >> 56)
+                p[5] = UInt8(truncatingIfNeeded: ctr >> 48)
+                p[6] = UInt8(truncatingIfNeeded: ctr >> 40)
+                p[7] = UInt8(truncatingIfNeeded: ctr >> 32)
+                p[8] = UInt8(truncatingIfNeeded: ctr >> 24)
+                p[9] = UInt8(truncatingIfNeeded: ctr >> 16)
+                p[10] = UInt8(truncatingIfNeeded: ctr >> 8)
+                p[11] = UInt8(truncatingIfNeeded: ctr)
+            }
         }
 
         var nonceBytes = [UInt8](repeating: 0, count: 12)
@@ -459,16 +513,17 @@ public final class TsubasaSession: @unchecked Sendable {
         let nonce = try! AES.GCM.Nonce(data: nonceBytes)
         let sealed = try! AES.GCM.seal(plaintext, using: sendKey, nonce: nonce, authenticating: header)
 
-        var out = Data(capacity: 12 + sealed.ciphertext.count + 16)
+        var out = Data(capacity: headLen + sealed.ciphertext.count + 16)
         out.append(header)
         out.append(sealed.ciphertext)
         out.append(sealed.tag)
-        return out
+        return (out, ctr)
     }
 
     public func openPacket(_ wire: Data) throws -> (plaintext: Data, header: TsubasaPacketHeader) {
+        let headLen = headerSize
         let count = wire.count
-        if count < 12 + TsubasaCrypto.tagSize {
+        if count < headLen + TsubasaCrypto.tagSize {
             throw TsubasaCryptoError.shortPacket
         }
         let base = wire.startIndex
@@ -481,24 +536,45 @@ public final class TsubasaSession: @unchecked Sendable {
             throw TsubasaCryptoError.wrongSession
         }
 
-        var ctr: UInt64 = 0
-        for i in 0..<8 {
-            ctr = (ctr << 8) | UInt64(wire[base + 4 + i])
-        }
-        let pk = TsubasaPacketHeader.parse(counter: ctr)
-        let ph = pk.upgraded ? 1 : 0
-        guard Int(pk.path) < TsubasaCrypto.maxPaths,
-              let recvKey = state.withLock({ $0.phase[ph]?.recv }) else {
+        let pathByte = wire[base + 4]
+        let path = pathByte & 0x7F
+        let ph = Int(pathByte >> 7)
+        guard Int(path) < TsubasaCrypto.maxPaths else {
             throw TsubasaCryptoError.authFailed
         }
 
+        let (recvKeyOpt, nextNum): (SymmetricKey?, UInt64) = state.withLock { st in
+            let k = st.phase[ph]?.recv
+            var nxt: UInt64 = 0
+            if let w = st.windows[ph][Int(path)], w.isInitialized {
+                nxt = w.highestCounter &+ 1
+            }
+            return (k, nxt)
+        }
+        guard let recvKey = recvKeyOpt else {
+            throw TsubasaCryptoError.authFailed
+        }
+
+        let ctr: UInt64
+        if headLen == TsubasaCrypto.shortHeader {
+            let low = (UInt64(wire[base + 5]) << 16) | (UInt64(wire[base + 6]) << 8) | UInt64(wire[base + 7])
+            ctr = (UInt64(pathByte) << TsubasaCrypto.pathShift) | TsubasaCrypto.nearestPacketNumber(next: nextNum, low: low)
+        } else {
+            var full: UInt64 = 0
+            for i in 0..<8 {
+                full = (full << 8) | UInt64(wire[base + 4 + i])
+            }
+            ctr = full
+        }
+        let pk = TsubasaPacketHeader.parse(counter: ctr)
+
         var nonceBytes = [UInt8](repeating: 0, count: 12)
         for i in 0..<8 {
-            nonceBytes[4 + i] = wire[base + 4 + i]
+            nonceBytes[4 + i] = UInt8(truncatingIfNeeded: ctr >> UInt64((7 - i) * 8))
         }
         let nonce = try AES.GCM.Nonce(data: nonceBytes)
-        let aad = wire[base..<(base + 12)]
-        let ctStart = base + 12
+        let aad = wire[base..<(base + headLen)]
+        let ctStart = base + headLen
         let tagStart = base + count - TsubasaCrypto.tagSize
         let ct = wire[ctStart..<tagStart]
         let tag = wire[tagStart..<(base + count)]
@@ -675,6 +751,9 @@ public final class TsubasaResponder: @unchecked Sendable {
     private let maxVer: UInt8
     private let caps: UInt64
     private let seenLock = OSAllocatedUnfairLock<[Data: Int64]>(initialState: [:])
+    /// Optional lookup reporting whether a returning `PathJoin(back: true)` session ID is still live
+    /// (writes `fieldHere = 1` if true / unset, or `0` if false).
+    public var hasSession: (@Sendable (UInt32) -> Bool)?
 
     public init(
         psk: Data,
@@ -961,6 +1040,10 @@ public final class TsubasaResponder: @unchecked Sendable {
             kemKey: initMsg.kemKey,
             kemCipher: kemCT
         )
+        var here: UInt8? = nil
+        if let pj = pathJoin, pj.back {
+            here = (hasSession?(pj.sid) ?? true) ? 1 : 0
+        }
         let reply = try makeHybridReply(
             ephC: initMsg.x25519,
             ephS: ephS,
@@ -968,6 +1051,7 @@ public final class TsubasaResponder: @unchecked Sendable {
             nowUnix: nowUnix,
             sid: sid,
             versions: [chosenVer],
+            here: here,
             replyLen: replyLen
         )
         return (reply, sess, pathJoin)
@@ -980,6 +1064,7 @@ public final class TsubasaResponder: @unchecked Sendable {
         nowUnix: Int64,
         sid: UInt32,
         versions: [UInt8],
+        here: UInt8? = nil,
         replyLen: Int
     ) throws -> HybridReply {
         let nonceData = TsubasaCrypto.randomBytes(TsubasaCrypto.nonceSize)
@@ -994,6 +1079,12 @@ public final class TsubasaResponder: @unchecked Sendable {
         pt[10] = UInt8(truncatingIfNeeded: sid >> 8)
         pt[11] = UInt8(truncatingIfNeeded: sid)
         TsubasaCrypto.putFields(into: &pt, offset: 12, versions: versions, caps: caps)
+        let at = 12 + 2 + versions.count + 2 + 8
+        if let here, pt.count >= at + 3 {
+            pt[at] = TsubasaCrypto.fieldHere
+            pt[at + 1] = 1
+            pt[at + 2] = here
+        }
 
         let key = HybridInitiator.hybridReplyKey(psk: psk, ephC: ephC, ephS: ephS)
         var aad = Data(capacity: ephS.count + ct.count)
@@ -1012,10 +1103,12 @@ public final class TsubasaResponder: @unchecked Sendable {
 public struct PathJoin: Equatable, Sendable {
     public let sid: UInt32
     public let path: UInt8
+    public let back: Bool
 
-    public init(sid: UInt32, path: UInt8) {
+    public init(sid: UInt32, path: UInt8, back: Bool = false) {
         self.sid = sid
         self.path = path
+        self.back = back
     }
 }
 
@@ -1055,13 +1148,17 @@ public final class HybridInitiator {
     private let maxVer: UInt8
     private let caps: UInt64
     private var pathJoin: PathJoin?
+    private var gone: Bool = false
 
     public var clientPublicKey: Data { privKey.publicKey.rawRepresentation }
     public var kemEncapsulationKey: Data { dk.encapsulationKey.bytes }
+    /// Reports, after `finish(reply:)` succeeds on a `PathJoin(back: true)` handshake,
+    /// that the responder no longer holds that session (`fieldHere == 0`).
+    public var isGone: Bool { gone }
 
     public init(
         psk: Data,
-        caps: UInt64 = TsubasaCrypto.capPQ | TsubasaCrypto.capStream | TsubasaCrypto.capDatagram,
+        caps: UInt64 = TsubasaCrypto.allCapabilities,
         minVersion: UInt8 = TsubasaCrypto.minProtocolVersion,
         maxVersion: UInt8 = TsubasaCrypto.protocolVersion,
         pathJoin: PathJoin? = nil
@@ -1095,23 +1192,30 @@ public final class HybridInitiator {
         return TsubasaCrypto.handshakeKey(psk: psk, bind: bind)
     }
 
-    static func parsePathJoin(_ slice: ArraySlice<UInt8>) -> PathJoin? {
+    static func fieldValue(_ slice: ArraySlice<UInt8>, tag target: UInt8) -> [UInt8]? {
         var idx = slice.startIndex
         let end = slice.endIndex
         while end - idx >= 2 && slice[idx] != TsubasaCrypto.fieldEnd {
             let t = slice[idx]
             let l = Int(slice[idx + 1])
             if idx + 2 + l > end { return nil }
-            if t == TsubasaCrypto.fieldPath && l == 5 {
-                let s0 = UInt32(slice[idx + 2]) << 24
-                let s1 = UInt32(slice[idx + 3]) << 16
-                let s2 = UInt32(slice[idx + 4]) << 8
-                let s3 = UInt32(slice[idx + 5])
-                return PathJoin(sid: s0 | s1 | s2 | s3, path: slice[idx + 6])
+            if t == target {
+                return Array(slice[(idx + 2)..<(idx + 2 + l)])
             }
             idx += 2 + l
         }
         return nil
+    }
+
+    static func parsePathJoin(_ slice: ArraySlice<UInt8>) -> PathJoin? {
+        guard let v = fieldValue(slice, tag: TsubasaCrypto.fieldPath) else { return nil }
+        let back = v.count == 6 && v[5] == 1
+        guard v.count == 5 || back else { return nil }
+        let s0 = UInt32(v[0]) << 24
+        let s1 = UInt32(v[1]) << 16
+        let s2 = UInt32(v[2]) << 8
+        let s3 = UInt32(v[3])
+        return PathJoin(sid: s0 | s1 | s2 | s3, path: v[4], back: back)
     }
 
     static func makeHybridSession(
@@ -1170,16 +1274,19 @@ public final class HybridInitiator {
         TsubasaCrypto.putFields(into: &pt, offset: 8, versions: [minVer, maxVer], caps: caps)
         if let pj = pathJoin {
             let at = 8 + 4 + 10
-            guard pt.count >= at + 7 else {
+            guard pt.count >= at + 8 else {
                 throw TsubasaCryptoError.malformedHandshake
             }
             pt[at] = TsubasaCrypto.fieldPath
-            pt[at + 1] = 5
+            pt[at + 1] = pj.back ? 6 : 5
             pt[at + 2] = UInt8(truncatingIfNeeded: pj.sid >> 24)
             pt[at + 3] = UInt8(truncatingIfNeeded: pj.sid >> 16)
             pt[at + 4] = UInt8(truncatingIfNeeded: pj.sid >> 8)
             pt[at + 5] = UInt8(truncatingIfNeeded: pj.sid)
             pt[at + 6] = pj.path
+            if pj.back {
+                pt[at + 7] = 1
+            }
         }
 
         var aad = Data(capacity: ephC.count + ek.count)
@@ -1248,6 +1355,11 @@ public final class HybridInitiator {
               parsed.versions[0] >= minVer,
               parsed.versions[0] <= maxVer else {
             throw TsubasaCryptoError.malformedHandshake
+        }
+        if let here = Self.fieldValue(pt[12...], tag: TsubasaCrypto.fieldHere), here == [0] {
+            self.gone = true
+        } else {
+            self.gone = false
         }
 
         let peerPub: Curve25519.KeyAgreement.PublicKey

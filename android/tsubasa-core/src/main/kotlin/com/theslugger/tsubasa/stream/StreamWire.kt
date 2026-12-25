@@ -2,7 +2,9 @@
 
 package com.theslugger.tsubasa.stream
 
-// MARK: - v310.29 Stream Wire Framing & Data Structures (bit-exact with `tsubasa/internal/stream/wire.go`)
+import com.theslugger.tsubasa.fec.FECEncoder
+
+// MARK: - v312.25 Stream Wire Framing & Data Structures (bit-exact with `tsubasa/internal/stream/wire.go`)
 
 internal val EMPTY_BYTES = ByteArray(0)
 
@@ -36,6 +38,12 @@ internal class StreamByteBuf(initialCapacity: Int = 1280) {
         size += 1
     }
 
+    fun orByte(index: Int, mask: Int) {
+        if (index in 0 until size) {
+            buf[index] = ((buf[index].toInt() and 0xFF) or mask).toByte()
+        }
+    }
+
     fun appendBytes(src: ByteArray, off: Int = 0, len: Int = src.size - off) {
         if (len <= 0) return
         ensureCapacity(size + len)
@@ -62,7 +70,7 @@ internal class StreamByteBuf(initialCapacity: Int = 1280) {
 }
 
 /**
- * v310.29 stream frame types (`wire.go:34-48`).
+ * v312.25 stream frame types (`wire.go:34-76`).
  * Note: legacy `fSeen (0x0C)` is removed in Wire v2.
  */
 internal enum class StreamFrameType(val code: Byte) {
@@ -77,18 +85,29 @@ internal enum class StreamFrameType(val code: Byte) {
     MEMBER(0x0B),
     TALLY(0x0D),
     WINDOWS(0x0E),
-    GONE(0x0F);
+    GONE(0x0F),
+    BRIEF_MEMBER(0x10),
+    BRIEF_REPAIR(0x11),
+    AGAIN(0x12),
+    WAYS(0x13),
+    WHOLE_REPAIR(0x14),
+    COPY(0x15),
+    LAST(0x18),
+    LAST_REPAIR(0x1C);
 
     val isReport: Boolean
-        get() = this == TALLY || this == GONE
+        get() = this == TALLY || this == GONE || this == AGAIN || this == WAYS || this == COPY
 
     companion object {
-        private val byCode = arrayOfNulls<StreamFrameType>(16).apply {
+        private val byCode = arrayOfNulls<StreamFrameType>(32).apply {
             for (ft in entries) {
                 val idx = ft.code.toInt() and 0xFF
                 if (idx < size) this[idx] = ft
             }
         }
+
+        fun isReportCode(b: Int): Boolean =
+            b == 0x0D || b == 0x0F || b == 0x12 || b == 0x13 || b == 0x15
 
         fun fromCode(b: Int): StreamFrameType? =
             if (b in 0 until byCode.size) byCode[b] else null
@@ -97,8 +116,13 @@ internal enum class StreamFrameType(val code: Byte) {
 
 internal object StreamWireConstants {
     const val FLAG_FIN = 0x01
+    const val FLAG_UNCUT = 0x01
+    const val FLAG_BRIEF = 0x02
+
     const val STREAM_FRAME_OVERHEAD = 1 + 1 + 10 + 10 + 10 // 32 bytes worst-case
     const val MEMBER_ROOM = 1 + 2 + 3                      // 6 bytes worst-case
+    const val LAST_TAIL = 1 + 2                            // 3 bytes (index u8 + off u16)
+    const val LAST_MORE = 1 + 2 + MEMBER_ROOM - LAST_TAIL  // 6 bytes extra data room
     const val REPAIR_HEADER = 1 + 10 + 2 + 2 + 4 + 3       // 22 bytes worst-case
     const val DATAGRAM_OVERHEAD = 64
 
@@ -106,9 +130,15 @@ internal object StreamWireConstants {
     const val STRIPE_MAX = 256
     const val MAX_STRIPE_SPAN = 4 * STRIPE_MAX             // 1024
     const val MAX_STRIPES_NAMED = 32
+    const val MAX_STRIPES_ALL = 400
+    const val WHOLE_ROOM = 3
+    const val SHORT_ROOM = 6
+    const val TALLY_ROOM = 84
 }
 
 internal class StreamWireFrame(val type: StreamFrameType) {
+    var brief: Boolean = false
+    var uncut: Boolean = false
     var id: Long = 0L
     var off: Long = 0L
     var fin: Boolean = false
@@ -130,7 +160,8 @@ internal data class ParsedStreamPacket(
 internal class StreamWireReader(
     private val buf: ByteArray,
     start: Int = 0,
-    private val end: Int = buf.size
+    private val end: Int = buf.size,
+    var pn: Long = 0L
 ) {
     var pos: Int = start
         private set
@@ -138,6 +169,11 @@ internal class StreamWireReader(
         private set
 
     val remaining: Int get() = maxOf(0, end - pos)
+
+    fun slice(fromPos: Int, toPos: Int): ByteArray {
+        if (fromPos < 0 || toPos < fromPos || toPos > end) return EMPTY_BYTES
+        return if (fromPos == toPos) EMPTY_BYTES else buf.copyOfRange(fromPos, toPos)
+    }
 
     fun readByte(): Int {
         if (failed || pos >= end) {
@@ -254,12 +290,60 @@ internal object StreamWireCodec {
         return if (start == packet.size) EMPTY_BYTES else packet.copyOfRange(start, packet.size)
     }
 
+    fun streamHead(id: Long, off: Long, n: Int): Int =
+        2 + uvLen(id) + uvLen(off) + uvLen(n.toLong())
+
+    fun repairHead(first: Long, shorts: Boolean): Int =
+        if (shorts) (1 + 3 + 2 + 1 + 2 + 2) else (1 + uvLen(first) + 2 + 2 + 4 + 2 + 2)
+
     fun appendStreamHeader(out: StreamByteBuf, id: Long, off: Long, length: Long, fin: Boolean) {
         out.appendByte(StreamFrameType.STREAM.code.toInt())
         out.appendByte(if (fin) StreamWireConstants.FLAG_FIN else 0)
         appendUvarint(out, id)
         appendUvarint(out, off)
         appendUvarint(out, length)
+    }
+
+    fun appendLast(out: StreamByteBuf, id: Long, off: Long, fin: Boolean) {
+        var typ = StreamFrameType.LAST.code.toInt() and 0xFF
+        if (fin) typ = typ or StreamWireConstants.FLAG_FIN
+        out.appendByte(typ)
+        appendUvarint(out, id)
+        appendUvarint(out, off)
+    }
+
+    fun endLast(out: StreamByteBuf, at: Int, index: Int, brief: Boolean, off: Long) {
+        if (brief) {
+            out.orByte(at, StreamWireConstants.FLAG_BRIEF)
+        }
+        out.appendByte(index and 0xFF)
+        out.appendByte(((off ushr 8) and 0xFFL).toInt())
+        out.appendByte((off and 0xFFL).toInt())
+    }
+
+    fun appendLastRepair(
+        out: StreamByteBuf,
+        back: Long,
+        span: Long,
+        k: Int,
+        brief: Boolean,
+        uncut: Boolean,
+        r: Int,
+        coded: ByteArray
+    ) {
+        var typ = StreamFrameType.LAST_REPAIR.code.toInt() and 0xFF
+        if (brief) typ = typ or StreamWireConstants.FLAG_BRIEF
+        if (uncut) typ = typ or StreamWireConstants.FLAG_UNCUT
+        out.appendByte(typ)
+        out.appendByte(((back ushr 16) and 0xFFL).toInt())
+        out.appendByte(((back ushr 8) and 0xFFL).toInt())
+        out.appendByte((back and 0xFFL).toInt())
+        out.appendByte(((span ushr 8) and 0xFFL).toInt())
+        out.appendByte((span and 0xFFL).toInt())
+        out.appendByte((k - 1) and 0xFF)
+        out.appendByte((r ushr 8) and 0xFF)
+        out.appendByte(r and 0xFF)
+        out.appendBytes(coded)
     }
 
     fun appendOpen(out: StreamByteBuf, id: Long, addr: String) {
@@ -305,8 +389,8 @@ internal object StreamWireCodec {
         out.appendBytes(payload)
     }
 
-    fun appendMember(out: StreamByteBuf, index: Int, off: Long) {
-        out.appendByte(StreamFrameType.MEMBER.code.toInt())
+    fun appendMember(out: StreamByteBuf, index: Int, off: Long, brief: Boolean = false) {
+        out.appendByte(if (brief) StreamFrameType.BRIEF_MEMBER.code.toInt() else StreamFrameType.MEMBER.code.toInt())
         appendUvarint(out, index.toLong())
         appendUvarint(out, off)
     }
@@ -321,8 +405,62 @@ internal object StreamWireCodec {
         out.appendBytes(coded)
     }
 
+    fun appendRepairV312(
+        out: StreamByteBuf,
+        first: Long,
+        span: Long,
+        k: Int,
+        brief: Boolean,
+        uncut: Boolean,
+        r: Int,
+        coded: ByteArray
+    ) {
+        var typ = StreamFrameType.REPAIR.code.toInt()
+        var n = k.toLong()
+        if (brief) {
+            typ = StreamFrameType.BRIEF_REPAIR.code.toInt()
+            n = (n shl 1) or (if (uncut) 1L else 0L)
+        } else if (uncut) {
+            typ = StreamFrameType.WHOLE_REPAIR.code.toInt()
+        }
+        out.appendByte(typ)
+        appendUvarint(out, first)
+        appendUvarint(out, span)
+        appendUvarint(out, n)
+        appendBE32(out, FECEncoder.repairSeed(0L, r))
+        appendUvarint(out, coded.size.toLong())
+        out.appendBytes(coded)
+    }
+
+    fun appendAgain(out: StreamByteBuf, thousandths: Long) {
+        out.appendByte(StreamFrameType.AGAIN.code.toInt())
+        appendUvarint(out, thousandths)
+    }
+
+    fun appendCopy(out: StreamByteBuf) {
+        out.appendByte(StreamFrameType.COPY.code.toInt())
+    }
+
     fun appendGone(out: StreamByteBuf) {
         out.appendByte(StreamFrameType.GONE.code.toInt())
+    }
+
+    fun farewell(times: Int): ByteArray {
+        val count = maxOf(1, times)
+        val rep = ByteArray(count) { StreamFrameType.GONE.code }
+        val buf = StreamByteBuf(count + 4)
+        appendReportPart(buf, rep)
+        return buf.toByteArray()
+    }
+
+    fun isFarewell(packet: ByteArray): Boolean {
+        if (packet.size <= 2) return false
+        val own = ownPart(packet) ?: return false
+        if (own.isNotEmpty()) return false
+        for (i in 2 until packet.size) {
+            if (packet[i] != StreamFrameType.GONE.code) return false
+        }
+        return true
     }
 
     /**
@@ -363,7 +501,7 @@ internal object StreamWireCodec {
         if (r.failed ||
             uGT(settledDelta, largest + 1L) ||
             uGT(nextDelta, largest + 1L) ||
-            uGT(n ushr 1, StreamWireConstants.MAX_STRIPES_NAMED.toLong())
+            uGT(n ushr 1, StreamWireConstants.MAX_STRIPES_ALL.toLong())
         ) {
             return null
         }
@@ -437,6 +575,7 @@ internal object StreamWireCodec {
         val pn = r.readUv()
         val below = r.readUv()
         if (r.failed || pn == 0L) return false
+        r.pn = pn
         if (!parseFrames(r, out, reports = false)) return false
         headerOut[0] = pn
         headerOut[1] = below
@@ -450,11 +589,10 @@ internal object StreamWireCodec {
     ): Boolean {
         while (r.remaining > 0 && !r.failed) {
             val rawType = r.readByte()
-            val ft = StreamFrameType.fromCode(rawType) ?: return false
-            if (ft.isReport != reports) return false
-            val f = StreamWireFrame(ft)
-            when (ft) {
-                StreamFrameType.STREAM -> {
+            if (StreamFrameType.isReportCode(rawType) != reports) return false
+            when (rawType) {
+                0x01 -> { // STREAM
+                    val f = StreamWireFrame(StreamFrameType.STREAM)
                     val flags = r.readByte()
                     f.fin = (flags and StreamWireConstants.FLAG_FIN) != 0
                     f.id = r.readUv()
@@ -462,63 +600,154 @@ internal object StreamWireCodec {
                     val n = r.readUv()
                     if (r.failed || uGT(n, r.remaining.toLong())) return false
                     f.data = r.readBytes(n.toInt())
+                    if (r.failed) return false
+                    out.add(f)
                 }
 
-                StreamFrameType.MAX_DATA, StreamFrameType.WINDOWS -> {
+                0x03, 0x0E -> { // MAX_DATA, WINDOWS
+                    val f = StreamWireFrame(if (rawType == 0x03) StreamFrameType.MAX_DATA else StreamFrameType.WINDOWS)
                     f.id = r.readUv()
                     f.max = r.readUv()
+                    if (r.failed) return false
+                    out.add(f)
                 }
 
-                StreamFrameType.RESET -> {
+                0x04 -> { // RESET
+                    val f = StreamWireFrame(StreamFrameType.RESET)
                     f.id = r.readUv()
                     f.code = r.readByte()
+                    if (r.failed) return false
+                    out.add(f)
                 }
 
-                StreamFrameType.OPEN -> {
+                0x05 -> { // OPEN
+                    val f = StreamWireFrame(StreamFrameType.OPEN)
                     f.id = r.readUv()
                     val n = r.readByte()
                     val rawAddr = r.readBytes(n)
                     if (r.failed) return false
                     f.addr = String(rawAddr, Charsets.UTF_8)
+                    out.add(f)
                 }
 
-                StreamFrameType.PING, StreamFrameType.GONE -> {}
+                0x06 -> out.add(StreamWireFrame(StreamFrameType.PING))
+                0x0F -> out.add(StreamWireFrame(StreamFrameType.GONE))
+                0x15 -> out.add(StreamWireFrame(StreamFrameType.COPY))
 
-                StreamFrameType.TALLY -> {
+                0x12 -> { // AGAIN
+                    val f = StreamWireFrame(StreamFrameType.AGAIN)
+                    f.id = r.readUv()
+                    if (r.failed) return false
+                    out.add(f)
+                }
+
+                0x13 -> { // WAYS
+                    val startPos = r.pos
+                    var n = r.readUv()
+                    while (n > 0L && !r.failed) {
+                        r.readByte()
+                        r.readUv()
+                        n -= 1L
+                    }
+                    if (r.failed) return false
+                    val f = StreamWireFrame(StreamFrameType.WAYS)
+                    f.data = r.slice(startPos, r.pos)
+                    out.add(f)
+                }
+
+                0x0D -> { // TALLY
                     val t = readTally(r) ?: return false
+                    val f = StreamWireFrame(StreamFrameType.TALLY)
                     f.tally = t
+                    out.add(f)
                 }
 
-                StreamFrameType.ACK_FREQ -> {
+                0x09 -> { // ACK_FREQ
+                    val f = StreamWireFrame(StreamFrameType.ACK_FREQ)
                     f.id = r.readUv()
                     f.max = r.readUv()
                     f.off = r.readUv()
+                    if (r.failed) return false
+                    out.add(f)
                 }
 
-                StreamFrameType.DATAGRAM -> {
+                0x0A -> { // DATAGRAM
+                    val f = StreamWireFrame(StreamFrameType.DATAGRAM)
                     f.id = r.readUv()
                     val n = r.readUv()
                     if (r.failed || uGT(n, r.remaining.toLong())) return false
                     f.data = r.readBytes(n.toInt())
+                    if (r.failed) return false
+                    out.add(f)
                 }
 
-                StreamFrameType.MEMBER -> {
+                0x0B, 0x10 -> { // MEMBER, BRIEF_MEMBER
+                    val f = StreamWireFrame(StreamFrameType.MEMBER)
+                    f.brief = (rawType == 0x10)
                     f.id = r.readUv()
                     f.off = r.readUv()
+                    if (r.failed) return false
+                    out.add(f)
                 }
 
-                StreamFrameType.REPAIR -> {
+                0x07, 0x11, 0x14 -> { // REPAIR, BRIEF_REPAIR, WHOLE_REPAIR
+                    val f = StreamWireFrame(StreamFrameType.REPAIR)
+                    f.brief = (rawType == 0x11)
+                    f.uncut = (rawType == 0x14)
                     f.off = r.readUv()
                     f.max = r.readUv()
                     f.id = r.readUv()
+                    if (f.brief) {
+                        f.uncut = (f.id and 1L) != 0L
+                        f.id = f.id ushr 1
+                    }
                     f.seed = r.readBE32()
                     val rawLen = r.readUv()
                     val clampedLen = if (uGT(rawLen, 65536L)) 65536 else rawLen.toInt()
                     f.data = r.readBytes(clampedLen)
+                    if (r.failed) return false
+                    out.add(f)
                 }
+
+                0x18, 0x19, 0x1A, 0x1B -> { // LAST + flags (1 FIN, 2 brief)
+                    val streamFrame = StreamWireFrame(StreamFrameType.STREAM)
+                    streamFrame.fin = (rawType and StreamWireConstants.FLAG_FIN) != 0
+                    streamFrame.id = r.readUv()
+                    streamFrame.off = r.readUv()
+                    val dataLen = r.remaining - StreamWireConstants.LAST_TAIL
+                    if (r.failed || dataLen < 0) return false
+                    streamFrame.data = r.readBytes(dataLen)
+                    val tail = r.readBytes(StreamWireConstants.LAST_TAIL)
+                    if (r.failed || tail.size != StreamWireConstants.LAST_TAIL) return false
+                    val member = StreamWireFrame(StreamFrameType.MEMBER)
+                    member.brief = (rawType and StreamWireConstants.FLAG_BRIEF) != 0
+                    member.id = (tail[0].toInt() and 0xFF).toLong()
+                    member.off = (((tail[1].toInt() and 0xFF) shl 8) or (tail[2].toInt() and 0xFF)).toLong()
+                    out.add(streamFrame)
+                    out.add(member)
+                }
+
+                0x1C, 0x1D, 0x1E, 0x1F -> { // LAST_REPAIR + flags (1 uncut, 2 brief)
+                    val f = StreamWireFrame(StreamFrameType.REPAIR)
+                    f.brief = (rawType and StreamWireConstants.FLAG_BRIEF) != 0
+                    f.uncut = (rawType and StreamWireConstants.FLAG_UNCUT) != 0
+                    val h = r.readBytes(8)
+                    if (r.failed || h.size != 8) return false
+                    val back = ((h[0].toLong() and 0xFFL) shl 16) or
+                        ((h[1].toLong() and 0xFFL) shl 8) or
+                        (h[2].toLong() and 0xFFL)
+                    f.off = r.pn - uMin(back, r.pn)
+                    f.max = (((h[3].toInt() and 0xFF) shl 8) or (h[4].toInt() and 0xFF)).toLong()
+                    f.id = ((h[5].toInt() and 0xFF) + 1).toLong()
+                    val rIdx = ((h[6].toInt() and 0xFF) shl 8) or (h[7].toInt() and 0xFF)
+                    f.seed = FECEncoder.repairSeed(0L, rIdx)
+                    f.data = r.readBytes(r.remaining)
+                    if (r.failed) return false
+                    out.add(f)
+                }
+
+                else -> return false
             }
-            if (r.failed) return false
-            out.add(f)
         }
         return !r.failed
     }

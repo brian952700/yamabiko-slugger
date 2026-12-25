@@ -31,7 +31,7 @@ data class TunnelConfig(
     @SerialName("pq_enabled") val pqEnabled: Boolean = true,
     @SerialName("fec_enabled") val fecEnabled: Boolean = true,
     @SerialName("fec_gen") val fecGen: Int = 16,
-    @SerialName("fec_min") val fecMin: Int = 1,
+    @SerialName("fec_min") val fecMin: Int = 0,
     @SerialName("fec_max") val fecMax: Int = 4,
     @SerialName("fec_target") val fecTarget: Double = 0.001,
     @SerialName("fec_harq") val fecHARQ: Boolean = true,
@@ -39,7 +39,9 @@ data class TunnelConfig(
     val keepalive: String = "15s",
     val dns: List<String> = listOf("1.1.1.1", "8.8.8.8"),
     @SerialName("max_wire") val maxWire: Int = 1360,
-    @SerialName("routing_policy") val routingPolicy: String = "rule"
+    @SerialName("routing_policy") val routingPolicy: String = "rule",
+    @SerialName("allow_http3") val allowHTTP3: Boolean = false,
+    val also: List<String> = emptyList()
 ) {
     val isRuleMode: Boolean get() = !routingPolicy.equals("global", ignoreCase = true)
 
@@ -51,7 +53,7 @@ data class TunnelConfig(
             "pqEnabled=$pqEnabled, fecEnabled=$fecEnabled, " +
             "fecGen=$fecGen, fecMin=$fecMin, fecMax=$fecMax, fecTarget=$fecTarget, " +
             "fecHARQ=$fecHARQ, reorder=$reorder, keepalive=$keepalive, dns=$dns, " +
-            "maxWire=$maxWire, routingPolicy=$routingPolicy)"
+            "maxWire=$maxWire, routingPolicy=$routingPolicy, allowHTTP3=$allowHTTP3, also=$also)"
 }
 
 data class ServerEndpoint(val host: String, val port: Int) {
@@ -73,6 +75,24 @@ data class ServerEndpoint(val host: String, val port: Int) {
             val host = s.substring(0, colon)
             val port = s.substring(colon + 1).toIntOrNull() ?: return null
             return if (host.isNotEmpty() && port in 1..65535) ServerEndpoint(host, port) else null
+        }
+
+        /** Parses `host:port`, `[ipv6]:port`, or bare `host`/`[ipv6]` inheriting `defaultPort` (for `also=`). */
+        fun parseWithDefaultPort(raw: String, defaultPort: Int): ServerEndpoint? {
+            val s = raw.trim()
+            if (s.isEmpty()) return null
+            parse(s)?.let { return it }
+            if (defaultPort !in 1..65535) return null
+            if (s.startsWith("[") && s.endsWith("]")) {
+                val host = s.substring(1, s.length - 1).trim()
+                return if (host.isNotEmpty()) ServerEndpoint(host, defaultPort) else null
+            }
+            // Bare IPv6 address (contains multiple colons) or bare IPv4/hostname (no colon)
+            val colonCount = s.count { it == ':' }
+            if (colonCount == 0 || colonCount >= 2) {
+                return ServerEndpoint(s, defaultPort)
+            }
+            return null
         }
     }
 }
@@ -110,6 +130,7 @@ object ConfigParsers {
         if (s.endsWith("ms")) return s.dropLast(2).toDoubleOrNull()?.div(1000.0) ?: defaultSeconds
         if (s.endsWith("s")) return s.dropLast(1).toDoubleOrNull() ?: defaultSeconds
         if (s.endsWith("m")) return s.dropLast(1).toDoubleOrNull()?.times(60.0) ?: defaultSeconds
+        if (s.endsWith("h")) return s.dropLast(1).toDoubleOrNull()?.times(3600.0) ?: defaultSeconds
         return s.toDoubleOrNull() ?: defaultSeconds
     }
 }

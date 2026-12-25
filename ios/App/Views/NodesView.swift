@@ -1,4 +1,5 @@
 import SwiftUI
+import TsubasaCore
 import UIKit
 import YamabikoShared
 
@@ -26,7 +27,22 @@ struct NodesView: View {
             .navigationTitle("节点")
             .navigationBarTitleDisplayMode(.large)
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    if !vpn.config.nodes.isEmpty {
+                        Button {
+                            Task { await vpn.checkAllNodes() }
+                        } label: {
+                            if vpn.isProbingNodes {
+                                ProgressView()
+                            } else {
+                                Image(systemName: "bolt.horizontal.circle")
+                                    .font(.body.weight(.medium))
+                            }
+                        }
+                        .disabled(vpn.isProbingNodes)
+                        .accessibilityLabel("批量测速")
+                    }
+
                     Menu {
                         Button {
                             showImportSheet = true
@@ -150,6 +166,10 @@ struct NodesView: View {
 
             Spacer(minLength: 4)
 
+            if let probe = vpn.nodeProbeResults[node.id] {
+                probeBadge(probe)
+            }
+
             Button {
                 UIPasteboard.general.string = node.shareURI
                 vpn.showToast("已复制「\(node.name)」链接")
@@ -174,6 +194,27 @@ struct NodesView: View {
             .accessibilityLabel("编辑节点")
         }
         .padding(.vertical, 2)
+    }
+
+    private func probeBadge(_ res: NodeProbeResult) -> some View {
+        let (label, color): (String, Color) = {
+            switch res.status {
+            case .reachable:
+                let ms = res.rttMs ?? 0
+                let c: Color = ms < 120 ? .green : (ms < 260 ? .orange : .red)
+                return ("\(ms) ms", c)
+            case .unchecked:
+                return (res.note ?? "未测", .secondary)
+            case .unreachable:
+                return (res.note ?? "超时", .red)
+            }
+        }()
+        return Text(label)
+            .font(.caption2.weight(.semibold).monospacedDigit())
+            .foregroundStyle(color)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background(Capsule().fill(color.opacity(0.14)))
     }
 }
 
@@ -310,6 +351,18 @@ private struct NodeEditorSheet: View {
         )
     }
 
+    private var alsoTextBinding: Binding<String> {
+        Binding(
+            get: { draft.also.joined(separator: ",") },
+            set: { raw in
+                draft.also = raw
+                    .split(separator: ",")
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+            }
+        )
+    }
+
     var body: some View {
         NavigationStack {
             Form {
@@ -353,6 +406,10 @@ private struct NodeEditorSheet: View {
                             Text("TLS").tag("tls")
                         }
 
+                        Text("v312.25+ 服务端会自动识别客户端伪装，无需单独配置服务端参数。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+
                         if isMimicSelected {
                             HStack {
                                 Text("伪装域名 (SNI)")
@@ -379,6 +436,15 @@ private struct NodeEditorSheet: View {
                             Text("端口跳跃")
                             Spacer()
                             TextField("15000-15999", text: $draft.portHop)
+                                .multilineTextAlignment(.trailing)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                        }
+
+                        HStack {
+                            Text("备用地址 (also)")
+                            Spacer()
+                            TextField("逗号分隔，可选", text: alsoTextBinding)
                                 .multilineTextAlignment(.trailing)
                                 .textInputAutocapitalization(.never)
                                 .autocorrectionDisabled()

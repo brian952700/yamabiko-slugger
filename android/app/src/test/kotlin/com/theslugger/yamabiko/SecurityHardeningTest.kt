@@ -121,4 +121,48 @@ class SecurityHardeningTest {
         assertFalse(RootHelper.isValidPackageName("com.foo\"bar"))
         assertFalse(RootHelper.isValidPackageName("a".repeat(257)))
     }
+
+    @Test
+    fun v330FecMinZeroIpNetworkAutoPickAlsoAndAllowHttp3Defaults() {
+        // 1. fecMin defaults to 0 and is NOT clamped to 1
+        val defNode = NodeConfig(server = "203.0.113.10:15300", password = "pw")
+        assertEquals(0, defNode.fecMin)
+        val defTun = defNode.toTunnelConfig("00".repeat(32), "10.9.0.42/24")
+        assertEquals(0, defTun.fecMin, "fecMin=0 must NOT be clamped to 1")
+        assertFalse(defTun.allowHTTP3, "allowHTTP3 must default to false")
+
+        // 2. AppConfig allowHTTP3 defaults to false
+        val appCfg = AppConfig()
+        assertFalse(appCfg.allowHTTP3)
+
+        // 3. ip=10.9.0.0/24 (host bits == 0) must NOT copy .0/24 verbatim!
+        val netNode = NodeConfig.parseImport("tsubasa://pw@203.0.113.10:15300?look=quic&sni=www.cloudflare.com&ip=10.9.0.0/24")
+        assertFalse(netNode.tunAddr == "10.9.0.0/24", "Network address 10.9.0.0/24 must never be copied verbatim!")
+        if (netNode.tunAddr.isNotEmpty()) {
+            val parts = netNode.tunAddr.split("/")
+            assertEquals(2, parts.size)
+            assertEquals("24", parts[1])
+            val lastOctet = parts[0].split(".").last().toInt()
+            assertTrue(lastOctet in 2..254, "Auto-picked host octet must be in 2..254, got $lastOctet")
+        }
+
+        // Different subnet prefix with zero host bits -> picks valid host in that prefix
+        val otherNet = NodeConfig.parseImport("tsubasa://pw@203.0.113.10:15300?obfs=tls&ip=10.77.5.0/24")
+        assertTrue(otherNet.tunAddr.startsWith("10.77.5."), "Expected host in 10.77.5.0/24, got ${otherNet.tunAddr}")
+        assertFalse(otherNet.tunAddr == "10.77.5.0/24")
+        assertFalse(otherNet.tunAddr == "10.77.5.1/24")
+
+        // 4. also= comma-separated extra server addresses round-trip
+        val alsoUri = "tsubasa://pw@203.0.113.10:15300?look=quic&sni=www.cloudflare.com&also=203.0.113.11:15300,203.0.113.12#MultiAddr"
+        val parsedAlso = NodeConfig.parseImport(alsoUri)
+        assertEquals(listOf("203.0.113.11:15300", "203.0.113.12"), parsedAlso.also)
+        val tunAlso = parsedAlso.toTunnelConfig("00".repeat(32), "10.9.0.42/24", allowHTTP3 = true)
+        assertEquals(listOf("203.0.113.11:15300", "203.0.113.12"), tunAlso.also)
+        assertTrue(tunAlso.allowHTTP3)
+
+        val reExported = parsedAlso.shareURI
+        assertTrue(reExported.contains("also="), "shareURI must preserve also=")
+        val reParsed = NodeConfig.parseImport(reExported)
+        assertEquals(parsedAlso.also, reParsed.also)
+    }
 }

@@ -279,18 +279,25 @@ object QUICInitial {
         return InitialHeader(dcid, scid, token, pnOffset, end)
     }
 
-    fun initialHeaderOverhead(dcidLen: Int, scidLen: Int): Int =
-        1 + 4 + 1 + dcidLen + 1 + scidLen + 1 + 2 + 1
+    fun initialHeaderOverhead(dcidLen: Int, scidLen: Int, tokenLen: Int = 0): Int =
+        1 + 4 + 1 + dcidLen + 1 + scidLen + varintLen(tokenLen.toLong()) + tokenLen + 2 + 1
 
-    fun buildInitialHeader(dcid: ByteArray, scid: ByteArray, payloadLen: Int, pn: Long): ByteArray {
-        val out = ByteArrayOutputStream(initialHeaderOverhead(dcid.size, scid.size))
+    fun buildInitialHeader(
+        dcid: ByteArray,
+        scid: ByteArray,
+        payloadLen: Int,
+        pn: Long,
+        token: ByteArray = ByteArray(0)
+    ): ByteArray {
+        val out = ByteArrayOutputStream(initialHeaderOverhead(dcid.size, scid.size, token.size))
         out.write(0xc0)
         out.write(0); out.write(0); out.write(0); out.write(1)
         out.write(dcid.size)
         out.write(dcid)
         out.write(scid.size)
         out.write(scid)
-        out.write(0) // token length 0
+        appendVarint(out, token.size.toLong(), 0)
+        if (token.isNotEmpty()) out.write(token)
         appendVarint(out, payloadLen.toLong(), 2)
         out.write((pn and 0xFFL).toInt())
         return out.toByteArray()
@@ -476,11 +483,12 @@ object QUICInitial {
         scid: ByteArray = ByteArray(0),
         datagramSize: Int = 1250,
         firstPacket: Long = 1L,
-        rng: Random? = Random.Default
+        rng: Random? = Random.Default,
+        token: ByteArray = ByteArray(0)
     ): List<ByteArray> {
         if (datagramSize < 1200) throw MimicException("mimic: DatagramSize below QUIC minimum 1200")
         if (dcid.size > 20 || scid.size > 20) throw MimicException("mimic: connection ID > 20 bytes")
-        val overhead = initialHeaderOverhead(dcid.size, scid.size)
+        val overhead = initialHeaderOverhead(dcid.size, scid.size, token.size)
         val room = datagramSize - overhead - TAG_SIZE
         if (room < 64) throw MimicException("mimic: DatagramSize too small")
         if (hello.size > MAX_CRYPTO_STREAM) throw MimicException("mimic: ClientHello exceeds stream bound")
@@ -512,7 +520,7 @@ object QUICInitial {
                 System.arraycopy(cur, 0, res, 0, cur.size)
                 res
             }
-            val hdr = buildInitialHeader(dcid, scid, 1 + frames.size + TAG_SIZE, pn)
+            val hdr = buildInitialHeader(dcid, scid, 1 + frames.size + TAG_SIZE, pn, token)
             val pkt = secrets.client.seal(hdr, 1, pn, frames)
             if (pkt.size != datagramSize) throw MimicException("mimic: assembled datagram size mismatch")
             out.add(pkt)

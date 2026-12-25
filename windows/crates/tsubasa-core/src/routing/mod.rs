@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
 pub mod dns_interceptor;
+pub mod link_only;
+pub mod no_http3;
 pub mod refuse6;
 pub mod split_rule_data;
 
 pub use dns_interceptor::PacketDNSInterceptor;
+pub use link_only::LinkOnlyFilter;
+pub use no_http3::no_http3;
 pub use refuse6::Refuser6;
 
 use base64::Engine as _;
@@ -295,7 +299,7 @@ impl SplitRules {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(18))
-            .user_agent("Yamabiko/3.1")
+            .user_agent("Yamabiko/3.3")
             .build()
             .map_err(|e| format!("HTTP 客户端初始化失败: {e}"))?;
 

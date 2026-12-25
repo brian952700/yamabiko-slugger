@@ -196,6 +196,8 @@ pub struct NodeConfig {
     pub enable_pq: bool,
     #[serde(default)]
     pub fake_tcp_port: u16,
+    #[serde(default)]
+    pub also: String,
 }
 
 fn default_mtu() -> usize { 1280 }
@@ -206,7 +208,7 @@ fn default_paths() -> usize { 4 }
 fn default_true() -> bool { true }
 fn default_obfs() -> String { "quic".into() }
 fn default_fec_gen() -> usize { 16 }
-fn default_fec_min() -> usize { 1 }
+fn default_fec_min() -> usize { 0 }
 fn default_fec_target() -> f64 { 0.001 }
 fn default_keepalive() -> String { "15s".into() }
 fn default_dns() -> Vec<String> { vec!["1.1.1.1".into(), "8.8.8.8".into()] }
@@ -240,6 +242,7 @@ impl fmt::Debug for NodeConfig {
             .field("look_name", &self.look_name)
             .field("enable_pq", &self.enable_pq)
             .field("fake_tcp_port", &self.fake_tcp_port)
+            .field("also", &self.also)
             .finish()
     }
 }
@@ -267,7 +270,7 @@ impl NodeConfig {
             obfs_prefix: "quic".into(),
             fec_enabled: true,
             fec_gen: 16,
-            fec_min: 1,
+            fec_min: 0,
             fec_target: 0.001,
             fec_harq: true,
             reorder: true,
@@ -277,6 +280,7 @@ impl NodeConfig {
             look_name: String::new(),
             enable_pq: true,
             fake_tcp_port: 0,
+            also: String::new(),
         }
     }
 
@@ -335,6 +339,10 @@ impl NodeConfig {
         }
         if !self.enable_pq {
             q.push("pq=0".into());
+        }
+        let also = self.also.trim();
+        if !also.is_empty() {
+            q.push(format!("also={}", url_encode_component(also)));
         }
         if !q.is_empty() {
             out.push('?');
@@ -411,7 +419,12 @@ impl NodeConfig {
                         }
                     }
                     "tun" | "ip" if !val.is_empty() => {
-                        n.tun_addr = val.to_string();
+                        n.tun_addr = normalize_imported_tun_addr(val);
+                    }
+                    "also" if !val.is_empty() => {
+                        // Validate syntax immediately; port is optional (defaults to server port).
+                        parse_also_endpoints(val, port)?;
+                        n.also = val.to_string();
                     }
                     "pq" if !val.is_empty() => {
                         n.enable_pq = !matches!(
@@ -490,13 +503,7 @@ impl NodeConfig {
         device_tun_addr: &str,
         routing_policy: RoutingPolicy,
     ) -> TunnelConfig {
-        let addr = if !self.tun_addr.trim().is_empty() {
-            self.tun_addr.trim().to_string()
-        } else if !device_tun_addr.trim().is_empty() {
-            device_tun_addr.trim().to_string()
-        } else {
-            "10.9.0.42/24".to_string()
-        };
+        let addr = resolve_effective_tun_addr(&self.tun_addr, device_tun_addr);
         TunnelConfig {
             name: self.name.clone(),
             server: self.server.clone(),
@@ -530,7 +537,112 @@ impl NodeConfig {
             look_name: self.look_name.clone(),
             enable_pq: self.enable_pq,
             fake_tcp_port: self.fake_tcp_port,
+            also: self.also.clone(),
+            allow_http3: false,
         }
+    }
+}
+
+/// Parses comma-separated `also=` extra server endpoints (`IP`, `IP:PORT`, `[IPv6]`, `[IPv6]:PORT`).
+/// When a port is omitted, `default_port` (the primary server's port) is used.
+pub fn parse_also_endpoints(raw: &str, default_port: u16) -> Result<Vec<std::net::SocketAddr>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for part in trimmed.split(',') {
+        let item = part.trim();
+        if item.is_empty() {
+            return Err(format!("also={raw} 包含空地址项"));
+        }
+        if let Ok(sa) = item.parse::<std::net::SocketAddr>() {
+            if sa.port() == 0 {
+                return Err(format!("also= 地址端口无效: {item}"));
+            }
+            out.push(sa);
+            continue;
+        }
+        let bare = item.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(item);
+        if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+            if default_port == 0 {
+                return Err(format!("also= 缺少默认端口: {item}"));
+            }
+            out.push(std::net::SocketAddr::new(ip, default_port));
+            continue;
+        }
+        return Err(format!(
+            "also={raw} 格式无效：需使用逗号分隔的 IP 或 IP:端口（错误项: {item}）"
+        ));
+    }
+    Ok(out)
+}
+
+fn parse_ipv4_cidr(raw: &str) -> Option<(u32, u8)> {
+    let (ip_str, pref_str) = raw.trim().split_once('/')?;
+    let ip: std::net::Ipv4Addr = ip_str.trim().parse().ok()?;
+    let pref: u8 = pref_str.trim().parse().ok()?;
+    if pref > 32 {
+        return None;
+    }
+    Some((u32::from(ip), pref))
+}
+
+fn pick_random_host_in_prefix(net_u32: u32, prefix: u8) -> String {
+    let size: u32 = 1u32 << (32 - prefix);
+    let from = 64u32.min(size / 2).max(2);
+    let span = size.saturating_sub(1).saturating_sub(from).max(1);
+    let offset = from + (rand::random::<u32>() % span);
+    let picked = std::net::Ipv4Addr::from(net_u32 + offset);
+    format!("{picked}/{prefix}")
+}
+
+/// Normalizes an imported `ip=`/`tun=` CIDR value:
+/// - If host bits are non-zero (specific client IP like `10.9.0.55/24`), keep verbatim.
+/// - If it is the default network prefix `10.9.0.0/24` (host bits == 0), return empty so
+///   `to_tunnel_config` falls back to the device's stable random `device_tun_addr`.
+/// - If it is any other masked IPv4 network prefix (`8 <= prefix <= 29`, host bits == 0),
+///   pick a valid random host IP within that prefix (matching upstream `init.go:firstTunAddr`).
+fn normalize_imported_tun_addr(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some((ip_u32, pref)) = parse_ipv4_cidr(trimmed) {
+        if (8..=29).contains(&pref) {
+            let mask = !0u32 << (32 - pref);
+            if (ip_u32 & !mask) == 0 {
+                if ip_u32 == u32::from(std::net::Ipv4Addr::new(10, 9, 0, 0)) && pref == 24 {
+                    return String::new();
+                }
+                return pick_random_host_in_prefix(ip_u32, pref);
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
+fn resolve_effective_tun_addr(node_tun: &str, device_tun: &str) -> String {
+    let n = node_tun.trim();
+    let d = device_tun.trim();
+    if !n.is_empty() {
+        if let Some((ip_u32, pref)) = parse_ipv4_cidr(n) {
+            if (8..=29).contains(&pref) {
+                let mask = !0u32 << (32 - pref);
+                if (ip_u32 & !mask) == 0 {
+                    // Saved legacy network address (host bits == 0): reuse device_tun if in same prefix.
+                    if let Some((dev_u32, dev_pref)) = parse_ipv4_cidr(d) {
+                        if dev_pref == pref && (dev_u32 & mask) == ip_u32 && (dev_u32 & !mask) != 0 {
+                            return d.to_string();
+                        }
+                    }
+                    return pick_random_host_in_prefix(ip_u32, pref);
+                }
+            }
+        }
+        return n.to_string();
+    }
+    if !d.is_empty() {
+        d.to_string()
+    } else {
+        "10.9.0.42/24".to_string()
     }
 }
 
@@ -546,6 +658,8 @@ pub struct AppConfig {
     pub device_tun_addr: String,
     #[serde(default)]
     pub routing_policy: RoutingPolicy,
+    #[serde(default)]
+    pub allow_http3: bool,
 }
 
 fn default_device_tun() -> String {
@@ -561,6 +675,7 @@ impl Default for AppConfig {
             look: LookConfig::default(),
             device_tun_addr: default_device_tun(),
             routing_policy: RoutingPolicy::Rule,
+            allow_http3: false,
         }
     }
 }
@@ -842,7 +957,50 @@ mod tests {
             assert!(n.look.is_empty());
             assert!(n.obfs_enabled);
             assert_eq!(n.obfs_prefix, obfs);
+            assert_eq!(n.fec_min, 0, "v312.25 default fec_min must be 0");
         }
+
+        // 6. v312.25 ip= masked network prefixes (host bits == 0) + also= multi-endpoint
+        let n_net = NodeConfig::parse_import(
+            "tsubasa://pw@edge.example.com:443?ip=10.9.0.0/24&also=198.51.100.2,203.0.113.5:15301,[2001:db8::2]",
+            "",
+        )
+        .expect("parse masked default prefix and also=");
+        assert!(
+            n_net.tun_addr.is_empty(),
+            "10.9.0.0/24 must fall back to device_tun_addr"
+        );
+        let tc_net = n_net.to_tunnel_config("11".repeat(32), "10.9.0.88/24", RoutingPolicy::Rule);
+        assert_eq!(tc_net.tun_addr, "10.9.0.88/24");
+        assert_eq!(tc_net.fec_min, 0);
+        assert!(!tc_net.allow_http3);
+        let also_eps = parse_also_endpoints(&n_net.also, 443).expect("parse also endpoints");
+        assert_eq!(also_eps.len(), 3);
+        assert_eq!(also_eps[0].to_string(), "198.51.100.2:443");
+        assert_eq!(also_eps[1].to_string(), "203.0.113.5:15301");
+        assert_eq!(also_eps[2].to_string(), "[2001:db8::2]:443");
+        let uri_also = n_net.share_uri();
+        assert!(uri_also.contains("also="));
+        let round_also = NodeConfig::parse_import(&uri_also, "").expect("roundtrip also");
+        assert_eq!(round_also.also, n_net.also);
+
+        // Non-default masked prefix picks a valid host IP (never .0 or .255)
+        let n_custom_net = NodeConfig::parse_import(
+            "tsubasa://pw@edge.example.com:443?ip=10.20.0.0/24",
+            "",
+        )
+        .expect("parse custom masked prefix");
+        assert!(n_custom_net.tun_addr.starts_with("10.20.0."));
+        assert_ne!(n_custom_net.tun_addr, "10.20.0.0/24");
+        assert_ne!(n_custom_net.tun_addr, "10.20.0.255/24");
+
+        // look=tls with explicit transport=faketcp preserves faketcp
+        let n_tls_ftcp = NodeConfig::parse_import(
+            "tsubasa://pw@edge.example.com:443?look=tls&sni=www.cloudflare.com&transport=faketcp",
+            "",
+        )
+        .expect("parse look=tls + faketcp");
+        assert_eq!(n_tls_ftcp.transport, "faketcp");
     }
 
     #[test]

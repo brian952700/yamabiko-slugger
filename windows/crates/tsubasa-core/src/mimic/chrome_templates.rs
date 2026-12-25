@@ -23,6 +23,7 @@ pub const EXT_SUPPORTED_GROUPS: u16 = 10;
 pub const EXT_SIGNATURE_ALGORITHMS: u16 = 13;
 pub const EXT_ALPN: u16 = 16;
 pub const EXT_PRE_SHARED_KEY: u16 = 41;
+pub const EXT_EARLY_DATA: u16 = 42;
 pub const EXT_SUPPORTED_VERSIONS: u16 = 43;
 pub const EXT_KEY_SHARE: u16 = 51;
 pub const EXT_QUIC_TRANSPORT_PARAMS: u16 = 57;
@@ -287,6 +288,7 @@ pub struct ServerHelloFill<'a> {
     pub suite: u16,
     pub group: u16,
     pub key_exchange: &'a [u8],
+    pub ticket: bool,
 }
 
 impl ServerHello {
@@ -389,20 +391,27 @@ pub fn build_server_hello(f: ServerHelloFill<'_>) -> Result<Vec<u8>, MimicError>
     ks_data.extend_from_slice(&(f.key_exchange.len() as u16).to_be_bytes());
     ks_data.extend_from_slice(f.key_exchange);
 
+    let mut extensions = vec![
+        Extension {
+            ext_type: EXT_SUPPORTED_VERSIONS,
+            data: VERSION_TLS13.to_be_bytes().to_vec(),
+        },
+        Extension {
+            ext_type: EXT_KEY_SHARE,
+            data: ks_data,
+        },
+    ];
+    if f.ticket {
+        extensions.push(Extension {
+            ext_type: EXT_PRE_SHARED_KEY,
+            data: vec![0, 0],
+        });
+    }
     let sh = ServerHello {
         random: f.random.to_vec(),
         session_id: f.session_id.to_vec(),
         suite: f.suite,
-        extensions: vec![
-            Extension {
-                ext_type: EXT_SUPPORTED_VERSIONS,
-                data: VERSION_TLS13.to_be_bytes().to_vec(),
-            },
-            Extension {
-                ext_type: EXT_KEY_SHARE,
-                data: ks_data,
-            },
-        ],
+        extensions,
     };
     Ok(sh.marshal())
 }
@@ -538,6 +547,8 @@ pub struct Fill<'a> {
     pub x25519_key: &'a [u8],
     pub quic_params: &'a [u8],
     pub ech_payload: &'a [u8],
+    pub ticket: Option<&'a [u8]>,
+    pub early: bool,
 }
 
 pub struct Template {
@@ -706,6 +717,23 @@ impl Template {
                 }
             };
             extensions.push(Extension { ext_type, data });
+        }
+        if f.early {
+            let mut rng = rand::thread_rng();
+            let pos = rng.gen_range(0..=extensions.len());
+            extensions.insert(
+                pos,
+                Extension {
+                    ext_type: EXT_EARLY_DATA,
+                    data: Vec::new(),
+                },
+            );
+        }
+        if let Some(ticket) = f.ticket {
+            extensions.push(Extension {
+                ext_type: EXT_PRE_SHARED_KEY,
+                data: offer_ticket(ticket),
+            });
         }
         let ch = ClientHello {
             version: self.version,
@@ -910,6 +938,23 @@ impl<'a> Reader<'a> {
     }
 }
 
+fn offer_ticket(ticket: &[u8]) -> Vec<u8> {
+    let mut age = [0u8; 4];
+    let mut binder = [0u8; 32];
+    let mut rng = rand::thread_rng();
+    rng.fill(&mut age);
+    rng.fill(&mut binder);
+    let mut b = Vec::with_capacity(2 + 2 + ticket.len() + 4 + 2 + 1 + 32);
+    b.extend_from_slice(&((2 + ticket.len() + age.len()) as u16).to_be_bytes());
+    b.extend_from_slice(&(ticket.len() as u16).to_be_bytes());
+    b.extend_from_slice(ticket);
+    b.extend_from_slice(&age);
+    b.extend_from_slice(&((1 + binder.len()) as u16).to_be_bytes());
+    b.push(binder.len() as u8);
+    b.extend_from_slice(&binder);
+    b
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -936,6 +981,8 @@ mod tests {
                 x25519_key: &[0x33; 32],
                 quic_params: &chrome_transport_params(&mut rng),
                 ech_payload: &ech_body(0x05, &[0x44; 32], &[0x55; 176]),
+                ticket: Some(&[0x77; 192]),
+                early: true,
             })
             .unwrap();
         let (parsed_q, pn) = parse_client_hello(&built_q).unwrap();
@@ -943,6 +990,8 @@ mod tests {
         assert_eq!(parsed_q.server_name().as_deref(), Some("www.cloudflare.com"));
         assert_eq!(choose_group(&parsed_q), Some(GROUP_X25519_MLKEM768));
         assert_eq!(choose_suite(&parsed_q.cipher_suites), Some(SUITE_AES128_GCM_SHA256));
+        assert!(parsed_q.extension(EXT_EARLY_DATA).is_some());
+        assert_eq!(parsed_q.extensions.last().unwrap().ext_type, EXT_PRE_SHARED_KEY);
 
         let tls_raw = decode_hex(TLS_CLIENTHELLO_158_HEX).unwrap();
         assert_eq!(tls_raw.len(), 1912);
@@ -963,6 +1012,8 @@ mod tests {
                 x25519_key: &[0x33; 32],
                 quic_params: &[],
                 ech_payload: &ech_body(0x07, &[0x44; 32], &[0x55; 144]),
+                ticket: None,
+                early: false,
             })
             .unwrap();
         let (parsed_t, ptn) = parse_client_hello(&built_t).unwrap();

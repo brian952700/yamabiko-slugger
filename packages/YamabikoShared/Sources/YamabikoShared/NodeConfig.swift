@@ -6,6 +6,7 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
     public var id: String
     public var name: String
     public var server: String
+    public var also: [String]
     public var password: String
     public var tunAddr: String
     public var tunMTU: Int
@@ -31,7 +32,7 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
     public var dns: [String]
 
     enum CodingKeys: String, CodingKey {
-        case id, name, server, password
+        case id, name, server, also, password
         case tunAddr = "tun_addr"
         case tunMTU = "tun_mtu"
         case transport
@@ -59,6 +60,7 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
             id: "node-\(Int64(Date().timeIntervalSince1970 * 1_000_000))",
             name: "",
             server: "",
+            also: [],
             password: "",
             tunAddr: "",
             tunMTU: 1280,
@@ -76,7 +78,7 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
             fakeTCPPort: 0,
             fecEnabled: true,
             fecGen: 16,
-            fecMin: 1,
+            fecMin: 0,
             fecTarget: 0.001,
             fecHARQ: true,
             reorder: true,
@@ -89,6 +91,7 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
         id: String,
         name: String,
         server: String,
+        also: [String] = [],
         password: String,
         tunAddr: String = "",
         tunMTU: Int = 1280,
@@ -106,7 +109,7 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
         fakeTCPPort: Int = 0,
         fecEnabled: Bool = true,
         fecGen: Int = 16,
-        fecMin: Int = 1,
+        fecMin: Int = 0,
         fecTarget: Double = 0.001,
         fecHARQ: Bool = true,
         reorder: Bool = true,
@@ -116,6 +119,7 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
         self.id = id
         self.name = name
         self.server = server
+        self.also = also
         self.password = password
         self.tunAddr = tunAddr
         self.tunMTU = tunMTU
@@ -146,6 +150,7 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
         id = try c.decodeIfPresent(String.self, forKey: .id) ?? "node-\(UUID().uuidString.prefix(8))"
         name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
         server = try c.decodeIfPresent(String.self, forKey: .server) ?? ""
+        also = try c.decodeIfPresent([String].self, forKey: .also) ?? []
         password = try c.decodeIfPresent(String.self, forKey: .password) ?? ""
         tunAddr = try c.decodeIfPresent(String.self, forKey: .tunAddr) ?? ""
         let mtu = try c.decodeIfPresent(Int.self, forKey: .tunMTU) ?? 1280
@@ -165,7 +170,7 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
         fakeTCPPort = try c.decodeIfPresent(Int.self, forKey: .fakeTCPPort) ?? 0
         fecEnabled = try c.decodeIfPresent(Bool.self, forKey: .fecEnabled) ?? true
         fecGen = try c.decodeIfPresent(Int.self, forKey: .fecGen) ?? 16
-        fecMin = try c.decodeIfPresent(Int.self, forKey: .fecMin) ?? 1
+        fecMin = try c.decodeIfPresent(Int.self, forKey: .fecMin) ?? 0
         fecTarget = try c.decodeIfPresent(Double.self, forKey: .fecTarget) ?? 0.001
         fecHARQ = try c.decodeIfPresent(Bool.self, forKey: .fecHARQ) ?? true
         reorder = try c.decodeIfPresent(Bool.self, forKey: .reorder) ?? true
@@ -243,6 +248,10 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
         let effectiveSNI = !lookNameTrimmed.isEmpty ? lookNameTrimmed : sniTrimmed
         if !effectiveSNI.isEmpty {
             items.append(URLQueryItem(name: "sni", value: effectiveSNI))
+        }
+        let cleanedAlso = also.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        if !cleanedAlso.isEmpty {
+            items.append(URLQueryItem(name: "also", value: cleanedAlso.joined(separator: ",")))
         }
         if !items.isEmpty {
             comps.queryItems = items
@@ -326,7 +335,28 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
                             n.portHop = v
                         }
                     case "tun", "ip":
-                        if !v.isEmpty { n.tunAddr = v }
+                        if !v.isEmpty {
+                            // Upstream v312.25 `-multi -link` emits a masked network CIDR like
+                            // `10.9.0.0/24` (host bits == 0). Never copy `.0/24` verbatim:
+                            // leave empty for default `10.9.0.0/24` (uses stable deviceTunAddr),
+                            // or pick a valid random host IP within any other masked prefix.
+                            if TunAddressHelper.isMaskedIPv4Prefix(v) {
+                                if v == "10.9.0.0/24" {
+                                    n.tunAddr = ""
+                                } else {
+                                    n.tunAddr = TunAddressHelper.pickRandomHost(inMaskedPrefix: v)
+                                }
+                            } else {
+                                n.tunAddr = v
+                            }
+                        }
+                    case "also":
+                        let extras = v.split(separator: ",")
+                            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                            .filter { !$0.isEmpty }
+                        if !extras.isEmpty {
+                            n.also = extras
+                        }
                     case "paths":
                         if let p = Int(v), p >= 1, p <= 8 { n.paths = p }
                     default:
@@ -372,19 +402,35 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
         pskHex: String,
         deviceTunAddr: String,
         routingPolicy: RoutingPolicy = .rule,
-        strictPrivacyDNS: Bool = false
+        strictPrivacyDNS: Bool = false,
+        allowHTTP3: Bool = false
     ) -> TunnelConfig {
-        let effectiveTun = tunAddr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? deviceTunAddr
-            : tunAddr.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawTun = tunAddr.trimmingCharacters(in: .whitespacesAndNewlines)
+        var effectiveTun: String
+        if rawTun.isEmpty {
+            effectiveTun = deviceTunAddr
+        } else if TunAddressHelper.isMaskedIPv4Prefix(rawTun) {
+            if TunAddressHelper.isHost(deviceTunAddr, insideSubnet: rawTun) {
+                effectiveTun = deviceTunAddr
+            } else {
+                effectiveTun = TunAddressHelper.pickRandomHost(inMaskedPrefix: rawTun)
+            }
+        } else {
+            effectiveTun = rawTun
+        }
+        if effectiveTun.isEmpty || TunAddressHelper.isMaskedIPv4Prefix(effectiveTun) {
+            effectiveTun = "10.9.0.42/24"
+        }
         let effectiveLookName = lookName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? tcpSNI.trimmingCharacters(in: .whitespacesAndNewlines)
             : lookName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanedAlso = also.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
         return TunnelConfig(
             name: name.isEmpty ? server : name,
             server: server,
+            also: cleanedAlso,
             pskHex: pskHex,
-            tunAddr: effectiveTun.isEmpty ? "10.9.0.42/24" : effectiveTun,
+            tunAddr: effectiveTun,
             tunMTU: tunMTU,
             transport: transport,
             tcpSNI: tcpSNI,
@@ -409,7 +455,8 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
             dns: dns,
             maxWire: 1360,
             routingPolicy: routingPolicy.rawValue,
-            strictPrivacyDNS: strictPrivacyDNS
+            strictPrivacyDNS: strictPrivacyDNS,
+            allowHTTP3: allowHTTP3
         )
     }
 }
@@ -420,7 +467,7 @@ extension NodeConfig: CustomStringConvertible, CustomDebugStringConvertible {
     public var debugDescription: String {
         let pwState = password.isEmpty ? "<empty>" : "<redacted>"
         let lookState = look.isEmpty ? (obfsEnabled ? obfsPrefix : "off") : "look:\(look)(\(lookName))"
-        return "NodeConfig(id: \(id), name: \(name), server: \(server), password: \(pwState), tunAddr: \(tunAddr), tunMTU: \(tunMTU), transport: \(transport), tcpSNI: \(tcpSNI), tcpInsecure: \(tcpInsecure), portHop: \(portHop), paths: \(paths), obfs: \(lookState), pq: \(pqEnabled), fakeTCPPort: \(fakeTCPPort))"
+        return "NodeConfig(id: \(id), name: \(name), server: \(server), also: \(also), password: \(pwState), tunAddr: \(tunAddr), tunMTU: \(tunMTU), transport: \(transport), tcpSNI: \(tcpSNI), tcpInsecure: \(tcpInsecure), portHop: \(portHop), paths: \(paths), obfs: \(lookState), pq: \(pqEnabled), fakeTCPPort: \(fakeTCPPort), fecMin: \(fecMin))"
     }
 }
 
@@ -486,6 +533,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
     public var deviceTunAddr: String = AppConfig.generateDeviceTunAddr()
     public var routingPolicy: RoutingPolicy = .rule
     public var strictPrivacyDNS: Bool = false
+    public var allowHTTP3: Bool = false
     public var nodes: [NodeConfig] = []
     public var look: LookTheme = LookTheme()
 
@@ -494,6 +542,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         case deviceTunAddr = "device_tun_addr"
         case routingPolicy = "routing_policy"
         case strictPrivacyDNS = "strict_privacy_dns"
+        case allowHTTP3 = "allow_http3"
         case nodes
         case look
     }
@@ -503,6 +552,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         deviceTunAddr: String = AppConfig.generateDeviceTunAddr(),
         routingPolicy: RoutingPolicy = .rule,
         strictPrivacyDNS: Bool = false,
+        allowHTTP3: Bool = false,
         nodes: [NodeConfig] = [],
         look: LookTheme = LookTheme()
     ) {
@@ -510,6 +560,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.deviceTunAddr = deviceTunAddr
         self.routingPolicy = routingPolicy
         self.strictPrivacyDNS = strictPrivacyDNS
+        self.allowHTTP3 = allowHTTP3
         self.nodes = nodes
         self.look = look
     }
@@ -520,6 +571,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         deviceTunAddr = try c.decodeIfPresent(String.self, forKey: .deviceTunAddr) ?? AppConfig.generateDeviceTunAddr()
         routingPolicy = try c.decodeIfPresent(RoutingPolicy.self, forKey: .routingPolicy) ?? .rule
         strictPrivacyDNS = try c.decodeIfPresent(Bool.self, forKey: .strictPrivacyDNS) ?? false
+        allowHTTP3 = try c.decodeIfPresent(Bool.self, forKey: .allowHTTP3) ?? false
         nodes = try c.decodeIfPresent([NodeConfig].self, forKey: .nodes) ?? []
         look = try c.decodeIfPresent(LookTheme.self, forKey: .look) ?? LookTheme()
     }

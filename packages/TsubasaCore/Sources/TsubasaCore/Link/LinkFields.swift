@@ -142,7 +142,7 @@ extension TsubasaLink {
     /// How many bytes of trailing TLV fields fit behind a plaintext of `n` bytes
     /// while staying under `baseMaxWire` and outside the calibrated drop window.
     func roomBehind(_ n: Int) -> Int {
-        let (win, most, ov) = paramsLock.withLock { ($0.params.win, $0.baseMaxWire, TsubasaCrypto.overhead + $0.obfsOverhead) }
+        let (win, most, ov) = paramsLock.withLock { ($0.params.win, $0.baseMaxWire, aroundLocked($0)) }
         var room = most - ov - n - 2
         if win.isActive && ov + n < win.lo {
             room = min(room, win.lo - 1 - ov - n - 2)
@@ -194,18 +194,26 @@ extension TsubasaLink {
             return buf
         }
 
-        let bit = UInt32(1) << UInt32(path)
-        if (ctl.owedMask & bit) != 0 && out.count + 2 + FrameCodec.ackLen <= room {
+        while out.count + 2 + FrameCodec.ackLen <= room {
+            let owed = ctl.owedMask
+            if owed == 0 { break }
+            let targetPath: UInt8
+            if (owed & (UInt32(1) << UInt32(path))) != 0 {
+                targetPath = path
+            } else {
+                targetPath = UInt8(owed.trailingZeroBitCount)
+            }
+            let bit = UInt32(1) << UInt32(targetPath)
             let ack: AckPayload? = recvLock.withLock { st in
-                let idx = Int(path)
-                guard ctl.takeOwed(bit: bit), st.paths[idx].pkts > 0 else { return nil }
+                let idx = Int(targetPath)
+                guard idx < st.paths.count, ctl.takeOwed(bit: bit), st.paths[idx].pkts > 0 else { return nil }
                 let nowLocked: ContinuousClock.Instant = .now
                 st.paths[idx].toldAt = nowLocked
                 st.paths[idx].toldPkts = st.paths[idx].pkts
                 let recvAtUs = max(0, durationNanos(st.paths[idx].highAt - epoch) / 1_000)
                 let holdUs = max(0, min(Int64(UInt32.max), durationNanos(nowLocked - st.paths[idx].highAt) / 1_000))
                 return AckPayload(
-                    path: path,
+                    path: targetPath,
                     ctr: st.paths[idx].high,
                     packets: st.paths[idx].pkts,
                     bytes: st.paths[idx].bytes,
@@ -217,6 +225,8 @@ extension TsubasaLink {
                 out.append(FrameCodec.fieldReport)
                 out.append(UInt8(FrameCodec.ackLen))
                 FrameCodec.appendAck(&out, ack)
+            } else if ctl.owedMask == owed {
+                break
             }
         }
         return out
@@ -227,7 +237,7 @@ extension TsubasaLink {
         if isPQPending {
             return nil
         }
-        let (win, most, ov) = paramsLock.withLock { ($0.params.win, $0.baseMaxWire, TsubasaCrypto.overhead + $0.obfsOverhead) }
+        let (win, most, ov) = paramsLock.withLock { ($0.params.win, $0.baseMaxWire, aroundLocked($0)) }
         let fields = gather(path: path, now: .now, room: most - ov - 1 - 2, alone: true)
         guard !fields.isEmpty else { return nil }
         var body = FrameCodec.buildNone(padTo: 1)
@@ -511,7 +521,7 @@ extension TsubasaLink {
         let byNs = PathSet.answerTimeNanos(est.view())
         let sampledBefore = est.rttSamples()
         let hdr = TsubasaPacketHeader.parse(counter: a.ctr)
-        est.onAck(PathAck(
+        let sample = est.onAck(PathAck(
             ctr: a.ctr,
             number: hdr.number,
             packets: a.packets,
@@ -519,6 +529,9 @@ extension TsubasaLink {
             recvAtMicros: a.recvAtMicros,
             holdMicros: a.holdMicros
         ), now: now)
+        if sample.vanished > 0 {
+            counterLock.withLock { $0.vanishedLength = sample.vanished }
+        }
         if pathSet.isLossless && est.rttSamples() > sampledBefore {
             let lastRTTNs = Int64(est.lastRTTSeconds() * 1e9)
             pathSet.recordLosslessSample(path: a.path, late: sampledBefore > 0 && lastRTTNs > byNs)

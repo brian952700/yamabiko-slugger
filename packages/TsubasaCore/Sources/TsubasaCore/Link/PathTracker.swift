@@ -111,6 +111,11 @@ public final class PathSet: @unchecked Sendable {
     public static let reportEverySeconds: Double = 0.250
     public static let deadChance: Double = 1e-6
     public static let lossInMost: Double = 0.75
+    /// `FieldCarry` flags matching `third_party/tsubasa/link/paths.go` / `relay/explore.go`:
+    /// low 6 bits = count, `0x40` = `carryFew` (fixed extra paths), `0x80` = `carryAlone`.
+    public static let carryAlone: Int = 0x80
+    public static let carryFew: Int = 0x40
+    public static let carryCountMask: Int = 0x3F
 
     private static let lossMarginAbs = 0.02
     private static let lossMarginRel = 0.25
@@ -207,6 +212,7 @@ public final class PathSet: @unchecked Sendable {
     private struct State {
         var send = [PathSend](repeating: PathSend(), count: TsubasaCrypto.maxPaths)
         var active: [UInt8] = [0]
+        var timedMask: UInt32 = 0
         var steady: UInt8 = 0
         var turn: UInt32 = 0
         var multi: Bool = false
@@ -282,7 +288,7 @@ public final class PathSet: @unchecked Sendable {
     }
 
     public func setCarry(_ n: Int) {
-        lock.withLock { $0.carry = max(0, n) }
+        lock.withLock { $0.carry = max(0, n & Self.carryCountMask) }
     }
 
     public func setJudgeOn(_ n: Int) {
@@ -349,6 +355,7 @@ public final class PathSet: @unchecked Sendable {
         st.send[idx].unackedSince = nil
         st.send[idx].reportedAt = now
         st.send[idx].dueFrom = nil
+        st.timedMask &= ~(UInt32(1) << UInt32(idx))
         estimators[idx].reset()
         for j in 0..<estimators.count where j != idx {
             estimators[j].mark(idx)
@@ -382,6 +389,38 @@ public final class PathSet: @unchecked Sendable {
 
     public func pickSteady() -> UInt8 {
         lock.withLock { $0.steady }
+    }
+
+    /// Returns the paths a `Cap312` stream connection may stripe packets across right now
+    /// (`Link.StreamPaths` in `third_party/tsubasa/link/paths.go`).
+    public func streamPaths(cap312: Bool) -> (paths: [UInt8], most: Int) {
+        lock.withLock { st in
+            let steady = st.steady
+            let timed = st.timedMask
+            var paths: [UInt8] = []
+            if cap312 && (timed & (timed &- 1)) != 0 {
+                var steadyUntimed = false
+                for i in 0..<st.send.count {
+                    let s = st.send[i]
+                    let on = (timed & (UInt32(1) << UInt32(i))) != 0
+                    if UInt8(i) == steady && !on && !s.dead {
+                        steadyUntimed = true
+                        break
+                    }
+                    if on && s.open && !s.dead {
+                        paths.append(UInt8(i))
+                    }
+                }
+                if steadyUntimed {
+                    paths.removeAll()
+                }
+            }
+            if paths.isEmpty {
+                paths.append(steady)
+            }
+            let most = st.carry > 0 ? st.carry : paths.count
+            return (paths, most)
+        }
     }
 
     public func activeIDs() -> [UInt8] {
@@ -574,6 +613,7 @@ public final class PathSet: @unchecked Sendable {
     public func onPathAcked(path: UInt8, estimators: [PathEstimator], now: ContinuousClock.Instant = .now) {
         let idx = Int(path)
         guard idx < TsubasaCrypto.maxPaths else { return }
+        let outKnown = estimators[idx].outDelayNanos().1
         lock.withLock { st in
             st.send[idx].asked = 0
             st.send[idx].dead = false
@@ -581,6 +621,9 @@ public final class PathSet: @unchecked Sendable {
             st.send[idx].unackedSince = nil
             st.send[idx].reportedAt = now
             st.send[idx].dueFrom = nil
+            if outKnown {
+                st.timedMask |= (UInt32(1) << UInt32(idx))
+            }
         }
         evaluatePaths(estimators: estimators, now: now)
     }

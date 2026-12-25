@@ -91,7 +91,8 @@ internal class TCPTLSStream private constructor(
             protector: ((Socket) -> Boolean)?,
             makeLink: (TsubasaSession, Long) -> TsubasaLink,
             onMessage: (ByteArray) -> Unit,
-            onDisconnect: (String) -> Unit
+            onDisconnect: (String) -> Unit,
+            connectTimeoutMs: Int = HANDSHAKE_TIMEOUT_MS
         ): DialResult {
             val all = try {
                 InetAddress.getAllByName(endpoint.host)
@@ -113,7 +114,8 @@ internal class TCPTLSStream private constructor(
                     protector = protector,
                     makeLink = makeLink,
                     onMessage = onMessage,
-                    onDisconnect = onDisconnect
+                    onDisconnect = onDisconnect,
+                    connectTimeoutMs = connectTimeoutMs
                 )
             }
 
@@ -122,21 +124,21 @@ internal class TCPTLSStream private constructor(
                 return dialOnce(
                     addr, endpoint.port, psk, useTLS = true, sni = trimmedSNI, insecure = insecure,
                     pqEnabled = pqEnabled, protector = protector, makeLink = makeLink,
-                    onMessage = onMessage, onDisconnect = onDisconnect
+                    onMessage = onMessage, onDisconnect = onDisconnect, connectTimeoutMs = connectTimeoutMs
                 )
             }
             return try {
                 dialOnce(
                     addr, endpoint.port, psk, useTLS = true, sni = "", insecure = true,
                     pqEnabled = pqEnabled, protector = protector, makeLink = makeLink,
-                    onMessage = onMessage, onDisconnect = onDisconnect
+                    onMessage = onMessage, onDisconnect = onDisconnect, connectTimeoutMs = connectTimeoutMs
                 )
             } catch (e: Exception) {
                 if (containsUnsupportedVersion(e) != null) throw e
                 dialOnce(
                     addr, endpoint.port, psk, useTLS = false, sni = "", insecure = false,
                     pqEnabled = pqEnabled, protector = protector, makeLink = makeLink,
-                    onMessage = onMessage, onDisconnect = onDisconnect
+                    onMessage = onMessage, onDisconnect = onDisconnect, connectTimeoutMs = connectTimeoutMs
                 )
             }
         }
@@ -149,7 +151,8 @@ internal class TCPTLSStream private constructor(
             protector: ((Socket) -> Boolean)?,
             makeLink: (TsubasaSession, Long) -> TsubasaLink,
             onMessage: (ByteArray) -> Unit,
-            onDisconnect: (String) -> Unit
+            onDisconnect: (String) -> Unit,
+            connectTimeoutMs: Int = HANDSHAKE_TIMEOUT_MS
         ): DialResult {
             val raw = Socket()
             try {
@@ -158,8 +161,8 @@ internal class TCPTLSStream private constructor(
                 raw.keepAlive = true
                 try { raw.receiveBufferSize = 1 shl 20 } catch (_: Throwable) {}
                 try { raw.sendBufferSize = 1 shl 20 } catch (_: Throwable) {}
-                raw.connect(InetSocketAddress(addr, port), HANDSHAKE_TIMEOUT_MS)
-                raw.soTimeout = HANDSHAKE_TIMEOUT_MS
+                raw.connect(InetSocketAddress(addr, port), connectTimeoutMs)
+                raw.soTimeout = connectTimeoutMs
 
                 val hsStart = System.nanoTime()
                 val res = try {
@@ -197,7 +200,8 @@ internal class TCPTLSStream private constructor(
             protector: ((Socket) -> Boolean)?,
             makeLink: (TsubasaSession, Long) -> TsubasaLink,
             onMessage: (ByteArray) -> Unit,
-            onDisconnect: (String) -> Unit
+            onDisconnect: (String) -> Unit,
+            connectTimeoutMs: Int = HANDSHAKE_TIMEOUT_MS
         ): DialResult {
             val raw = Socket()
             try {
@@ -206,8 +210,8 @@ internal class TCPTLSStream private constructor(
                 raw.keepAlive = true
                 try { raw.receiveBufferSize = 1 shl 20 } catch (_: Throwable) {}
                 try { raw.sendBufferSize = 1 shl 20 } catch (_: Throwable) {}
-                raw.connect(InetSocketAddress(addr, port), HANDSHAKE_TIMEOUT_MS)
-                raw.soTimeout = HANDSHAKE_TIMEOUT_MS
+                raw.connect(InetSocketAddress(addr, port), connectTimeoutMs)
+                raw.soTimeout = connectTimeoutMs
 
                 val activeSock: Socket = if (useTLS) {
                     val factory: SSLSocketFactory = if (insecure || sni.isEmpty()) {
@@ -237,7 +241,8 @@ internal class TCPTLSStream private constructor(
                 val out = BufferedOutputStream(activeSock.getOutputStream(), 65536)
                 val inp = DataInputStream(BufferedInputStream(activeSock.getInputStream(), 131072))
 
-                val caps = if (pqEnabled) TsubasaCrypto.CAP_PQ else 0L
+                val caps = (if (pqEnabled) TsubasaCrypto.CAP_PQ else 0L) or
+                    TsubasaCrypto.CAP_310 or TsubasaCrypto.CAP_312
                 val initiator = TsubasaInitiator(psk, caps = caps)
                 val hello = initiator.makeHello()
                 val hsSent = System.nanoTime()

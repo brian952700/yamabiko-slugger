@@ -18,6 +18,7 @@ import android.os.ParcelFileDescriptor
 import android.util.Log
 import com.theslugger.tsubasa.crypto.TsubasaCryptoException
 import com.theslugger.tsubasa.routing.IPv4CIDR
+import com.theslugger.tsubasa.routing.LinkOnlyFilter
 import com.theslugger.tsubasa.routing.PacketDNSInterceptor
 import com.theslugger.tsubasa.routing.Refuser6
 import com.theslugger.tsubasa.routing.SplitRules
@@ -34,6 +35,7 @@ import java.net.InetAddress
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.locks.ReentrantLock
@@ -62,6 +64,14 @@ class YamabikoVpnService : VpnService() {
         @Volatile
         var activeInstance: YamabikoVpnService? = null
             private set
+
+        @Volatile
+        private var uiForeground: Boolean = false
+
+        fun setUiForeground(foreground: Boolean) {
+            uiForeground = foreground
+            activeInstance?.syncTelemetrySchedule()
+        }
 
         fun start(context: Context, config: TunnelConfig, bypassPackages: List<String> = emptyList()) {
             val intent = Intent(context, YamabikoVpnService::class.java).apply {
@@ -96,6 +106,8 @@ class YamabikoVpnService : VpnService() {
     private var writerThread: Thread? = null
     private val writeQueue = ArrayBlockingQueue<ByteArray>(1024)
     private var telemetryExec: ScheduledExecutorService? = null
+    private var telemetryFuture: ScheduledFuture<*>? = null
+    private val telemetryLock = ReentrantLock()
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private val physLock = ReentrantLock()
     private val activePhysicalNetworks = LinkedHashMap<Long, Network>()
@@ -162,6 +174,36 @@ class YamabikoVpnService : VpnService() {
         TunnelRuntime.clearLogsUi()
     }
 
+    /**
+     * Pauses the 1 Hz UI telemetry ticker while the app is backgrounded to avoid waking the CPU
+     * during Doze, and resumes immediately (initialDelay=0) when the UI returns to the foreground.
+     */
+    internal fun syncTelemetrySchedule() {
+        telemetryLock.withLock {
+            val exec = telemetryExec
+            val eng = engine
+            if (!uiForeground || stopping.get() || exec == null || exec.isShutdown || eng == null) {
+                telemetryFuture?.cancel(false)
+                telemetryFuture = null
+                return
+            }
+            if (telemetryFuture != null && telemetryFuture?.isCancelled == false) {
+                return
+            }
+            telemetryFuture = try {
+                exec.scheduleAtFixedRate({
+                    try {
+                        val snap = eng.telemetrySnapshot()
+                        val logs = eng.logsSnapshot()
+                        TunnelRuntime.onTelemetryTick(snap, logs)
+                    } catch (_: Exception) {}
+                }, 0, 1000, TimeUnit.MILLISECONDS)
+            } catch (_: Exception) {
+                null
+            }
+        }
+    }
+
     private fun enqueueToTun(packets: List<ByteArray>) {
         for (pkt in packets) {
             if (!writeQueue.offer(pkt)) {
@@ -193,12 +235,14 @@ class YamabikoVpnService : VpnService() {
                 PacketDNSInterceptor(
                     virtualDNS = vdns,
                     remoteDNS = remoteDNS,
+                    suppressHTTPSSVCB = !cfg.allowHTTP3,
                     udpProtector = { sock -> protect(sock) },
                     sendToTunnel = { pkt -> eng.pushPacket(pkt) },
                     deliverToTUN = { pkts -> enqueueToTun(pkts) }
                 )
             } else null
             dnsInterceptor = interceptor
+            val linkOnly = LinkOnlyFilter(cfg.tunAddr)
 
             eng.start(cfg) { packets ->
                 val delivered = interceptor?.interceptInbound(packets) ?: packets
@@ -243,6 +287,9 @@ class YamabikoVpnService : VpnService() {
                             continue
                         }
                         val version = (buf[0].toInt() ushr 4) and 0x0F
+                        if (!linkOnly.allowOutbound(buf, n)) {
+                            continue
+                        }
                         if (version == 4) {
                             rxPkts += 1L
                             val pkt = buf.copyOf(n)
@@ -269,16 +316,13 @@ class YamabikoVpnService : VpnService() {
             // 4. Observe underlying Wi-Fi <-> 5G transitions (`onAvailable` + `onLost` + `setUnderlyingNetworks`).
             registerNetworkObserver()
 
-            // 5. Start 1 Hz telemetry loop.
-            val tExec = Executors.newSingleThreadScheduledExecutor { r ->
-                Thread(r, "yamabiko-telemetry").apply { isDaemon = true }
+            // 5. Start 1 Hz telemetry loop only while UI is in the foreground (0 Hz when backgrounded).
+            telemetryLock.withLock {
+                telemetryExec = Executors.newSingleThreadScheduledExecutor { r ->
+                    Thread(r, "yamabiko-telemetry").apply { isDaemon = true }
+                }
             }
-            telemetryExec = tExec
-            tExec.scheduleAtFixedRate({
-                val snap = eng.telemetrySnapshot()
-                val logs = eng.logsSnapshot()
-                TunnelRuntime.onTelemetryTick(snap, logs)
-            }, 0, 1000, TimeUnit.MILLISECONDS)
+            syncTelemetrySchedule()
 
             val policyLabel = if (cfg.isRuleMode) "规则模式" else "全局模式"
             promoteToForeground("已连接 · ${cfg.name.ifEmpty { cfg.server }} ($policyLabel)")
@@ -507,8 +551,12 @@ class YamabikoVpnService : VpnService() {
             lastPreferredHandle = -1L
         }
 
-        telemetryExec?.shutdownNow()
-        telemetryExec = null
+        telemetryLock.withLock {
+            telemetryFuture?.cancel(false)
+            telemetryFuture = null
+            telemetryExec?.shutdownNow()
+            telemetryExec = null
+        }
 
         val oldInt = dnsInterceptor
         dnsInterceptor = null

@@ -19,11 +19,22 @@ enum class FrameType(val code: Byte) {
     FEC_REPAIR(0x08),
     NACK(0x0D),
     KEM(0x0E),
-    STREAM(0x0F);
+    STREAM(0x0F),
+    STREAM_SHORT(0x13),
+    DATA_SHORT(0x14),
+    FEC_DATA_SHORT(0x15),
+    FEC_REPAIR_SHORT(0x16);
 
     companion object {
         private val byCode = entries.associateBy { it.code }
         fun fromCode(b: Byte): FrameType? = byCode[b]
+        fun canonical(b: Byte): FrameType? = when (val ft = byCode[b]) {
+            STREAM_SHORT -> STREAM
+            DATA_SHORT -> DATA
+            FEC_DATA_SHORT -> FEC_DATA
+            FEC_REPAIR_SHORT -> FEC_REPAIR
+            else -> ft
+        }
     }
 }
 
@@ -54,6 +65,7 @@ data class NextFieldResult(
 )
 
 class ParsedFrame(val type: FrameType) {
+    var short: Boolean = false
     var data: ByteArray = ByteArray(0)
     var seq: Long = 0L // UInt32
     var msgID: Int = 0
@@ -118,6 +130,16 @@ object FrameCodec {
     const val NACK_ENTRY_LEN = 7
     const val KEM_HDR = 9
     const val STREAM_HDR = 7
+
+    // Cap312 short-frame header lengths
+    const val STREAM_SHORT_HDR = 2
+    const val DATA_SHORT_HDR = 4
+    const val FEC_DATA_SHORT_HDR = 4
+    const val FEC_REPAIR_SHORT_HDR = 5
+
+    // FieldCarry flags (`link/fields.go`)
+    const val CARRY_ALONE = 0x80
+    const val CARRY_FEW = 0x40
 
     const val FEC_CFG_HARQ = 1 shl 0
     const val FEC_CFG_REST = 1 shl 1
@@ -339,6 +361,45 @@ object FrameCodec {
         return out
     }
 
+    fun buildStreamShort(token: Long, data: ByteArray): ByteArray {
+        val out = ByteArray(STREAM_SHORT_HDR + data.size)
+        out[0] = FrameType.STREAM_SHORT.code
+        out[1] = (token and 0xFFL).toByte()
+        if (data.isNotEmpty()) System.arraycopy(data, 0, out, STREAM_SHORT_HDR, data.size)
+        return out
+    }
+
+    fun buildDataShort(data: ByteArray, seq: Long): ByteArray {
+        val out = ByteArray(DATA_SHORT_HDR + data.size)
+        out[0] = FrameType.DATA_SHORT.code
+        out[1] = (seq ushr 16).toByte()
+        out[2] = (seq ushr 8).toByte()
+        out[3] = seq.toByte()
+        if (data.isNotEmpty()) System.arraycopy(data, 0, out, DATA_SHORT_HDR, data.size)
+        return out
+    }
+
+    fun buildFecDataShort(gen: Long, idx: Int, inner: ByteArray): ByteArray {
+        val out = ByteArray(FEC_DATA_SHORT_HDR + inner.size)
+        out[0] = FrameType.FEC_DATA_SHORT.code
+        out[1] = (gen ushr 8).toByte()
+        out[2] = gen.toByte()
+        out[3] = (idx and 0xFF).toByte()
+        if (inner.isNotEmpty()) System.arraycopy(inner, 0, out, FEC_DATA_SHORT_HDR, inner.size)
+        return out
+    }
+
+    fun buildFecRepairShort(gen: Long, k: Int, idx: Int, coded: ByteArray): ByteArray {
+        val out = ByteArray(FEC_REPAIR_SHORT_HDR + coded.size)
+        out[0] = FrameType.FEC_REPAIR_SHORT.code
+        out[1] = (gen ushr 8).toByte()
+        out[2] = gen.toByte()
+        out[3] = ((k - 1) and 0xFF).toByte()
+        out[4] = (idx and 0xFF).toByte()
+        if (coded.isNotEmpty()) System.arraycopy(coded, 0, out, FEC_REPAIR_SHORT_HDR, coded.size)
+        return out
+    }
+
     fun buildKEM(
         kind: Int,
         n: Int,
@@ -471,6 +532,44 @@ object FrameCodec {
                 ParsedFrame(FrameType.STREAM).apply {
                     token = readBE32(plain, 3)
                     data = plain.copyOfRange(STREAM_HDR, STREAM_HDR + n)
+                }
+            }
+            FrameType.STREAM_SHORT -> {
+                if (count < STREAM_SHORT_HDR) throw FrameException("frame: truncated")
+                ParsedFrame(FrameType.STREAM).apply {
+                    short = true
+                    token = plain[1].toLong() and 0xFFL
+                    data = plain.copyOfRange(STREAM_SHORT_HDR, count)
+                }
+            }
+            FrameType.DATA_SHORT -> {
+                if (count < DATA_SHORT_HDR) throw FrameException("frame: truncated")
+                ParsedFrame(FrameType.DATA).apply {
+                    short = true
+                    seq = ((plain[1].toLong() and 0xFFL) shl 16) or
+                        ((plain[2].toLong() and 0xFFL) shl 8) or
+                        (plain[3].toLong() and 0xFFL)
+                    data = plain.copyOfRange(DATA_SHORT_HDR, count)
+                }
+            }
+            FrameType.FEC_DATA_SHORT -> {
+                if (count < FEC_DATA_SHORT_HDR) throw FrameException("frame: truncated")
+                ParsedFrame(FrameType.FEC_DATA).apply {
+                    short = true
+                    fecGen = readBE16(plain, 1).toLong()
+                    fecIdx = plain[3].toInt() and 0xFF
+                    data = plain.copyOfRange(FEC_DATA_SHORT_HDR, count)
+                }
+            }
+            FrameType.FEC_REPAIR_SHORT -> {
+                if (count < FEC_REPAIR_SHORT_HDR) throw FrameException("frame: truncated")
+                ParsedFrame(FrameType.FEC_REPAIR).apply {
+                    short = true
+                    fecGen = readBE16(plain, 1).toLong()
+                    fecK = (plain[3].toInt() and 0xFF) + 1
+                    fecIdx = plain[4].toInt() and 0xFF
+                    fecE = count - FEC_REPAIR_SHORT_HDR
+                    data = plain.copyOfRange(FEC_REPAIR_SHORT_HDR, count)
                 }
             }
         }

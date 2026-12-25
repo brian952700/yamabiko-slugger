@@ -14,6 +14,11 @@ public enum FrameType: UInt8, Sendable {
     case nack = 0x0D
     case kem = 0x0E
     case stream = 0x0F
+    // Cap312 short tunnel frames (no length field, no padding).
+    case streamShort = 0x13
+    case dataShort = 0x14
+    case fecDataShort = 0x15
+    case fecRepairShort = 0x16
 }
 
 public enum FrameError: Error, LocalizedError, Equatable {
@@ -73,6 +78,8 @@ public struct AckPayload: Equatable, Sendable {
 
 public struct ParsedFrame: Sendable {
     public var type: FrameType
+    /// `true` when decoded from a `Cap312` short frame (`0x13`..`0x16`): `seq`, `fecGen`, and `token` hold truncated low bytes and `fecSeed` must be reconstructed via `FECEncoder.repairSeed`.
+    public var isShort: Bool = false
     public var data: Data = Data()
     public var seq: UInt32 = 0
     public var msgID: UInt16 = 0
@@ -142,6 +149,22 @@ public enum FrameCodec {
     public static let nackEntryLen = 7
     public static let kemHdr = 9
     public static let streamHdr = 7
+    public static let streamShortHdr = 2
+    public static let dataShortHdr = 4
+    public static let fecDataShortHdr = 4
+    public static let fecRepairShortHdr = 5
+
+    /// Canonical frame type of a plaintext (maps `Cap312` short frame opcodes `0x13`..`0x16` to their base types).
+    public static func canonicalType(of plain: Data) -> FrameType? {
+        guard let first = plain.first, let ft = FrameType(rawValue: first & typeBits) else { return nil }
+        switch ft {
+        case .streamShort: return .stream
+        case .dataShort: return .data
+        case .fecDataShort: return .fecData
+        case .fecRepairShort: return .fecRepair
+        default: return ft
+        }
+    }
 
     public static let fecCfgHARQ: UInt8 = 1 << 0
     public static let fecCfgRest: UInt8 = 1 << 1
@@ -475,6 +498,45 @@ public enum FrameCodec {
         return out
     }
 
+    public static func buildStreamShort(token: UInt32, data: Data) -> Data {
+        var out = Data(capacity: streamShortHdr + data.count)
+        out.append(FrameType.streamShort.rawValue)
+        out.append(UInt8(truncatingIfNeeded: token))
+        out.append(data)
+        return out
+    }
+
+    public static func buildDataShort(_ data: Data, seq: UInt32) -> Data {
+        var out = Data(capacity: dataShortHdr + data.count)
+        out.append(FrameType.dataShort.rawValue)
+        out.append(UInt8(truncatingIfNeeded: seq >> 16))
+        out.append(UInt8(truncatingIfNeeded: seq >> 8))
+        out.append(UInt8(truncatingIfNeeded: seq))
+        out.append(data)
+        return out
+    }
+
+    public static func buildFecDataShort(gen: UInt32, idx: UInt8, inner: Data) -> Data {
+        var out = Data(capacity: fecDataShortHdr + inner.count)
+        out.append(FrameType.fecDataShort.rawValue)
+        out.append(UInt8(truncatingIfNeeded: gen >> 8))
+        out.append(UInt8(truncatingIfNeeded: gen))
+        out.append(idx)
+        out.append(inner)
+        return out
+    }
+
+    public static func buildFecRepairShort(gen: UInt32, k: UInt16, idx: UInt8, coded: Data) -> Data {
+        var out = Data(capacity: fecRepairShortHdr + coded.count)
+        out.append(FrameType.fecRepairShort.rawValue)
+        out.append(UInt8(truncatingIfNeeded: gen >> 8))
+        out.append(UInt8(truncatingIfNeeded: gen))
+        out.append(UInt8(truncatingIfNeeded: k &- 1))
+        out.append(idx)
+        out.append(coded)
+        return out
+    }
+
     // MARK: - Parser
 
     public static func parse(_ plain: Data) throws -> ParsedFrame {
@@ -605,6 +667,45 @@ public enum FrameCodec {
             var f = ParsedFrame(type: .stream)
             f.token = readBE32(plain, base + 3)
             f.data = Data(plain[(base + streamHdr)..<(base + streamHdr + n)])
+            return f
+
+        case .streamShort:
+            guard count >= streamShortHdr else { throw FrameError.truncated }
+            var f = ParsedFrame(type: .stream)
+            f.isShort = true
+            f.token = UInt32(plain[base + 1])
+            f.data = Data(plain[(base + streamShortHdr)..<(base + count)])
+            return f
+
+        case .dataShort:
+            guard count >= dataShortHdr else { throw FrameError.truncated }
+            var f = ParsedFrame(type: .data)
+            f.isShort = true
+            f.seq = (UInt32(plain[base + 1]) << 16)
+                | (UInt32(plain[base + 2]) << 8)
+                | UInt32(plain[base + 3])
+            f.data = Data(plain[(base + dataShortHdr)..<(base + count)])
+            return f
+
+        case .fecDataShort:
+            guard count >= fecDataShortHdr else { throw FrameError.truncated }
+            var f = ParsedFrame(type: .fecData)
+            f.isShort = true
+            f.fecGen = UInt32(readBE16(plain, base + 1))
+            f.fecIdx = UInt16(plain[base + 3])
+            f.data = Data(plain[(base + fecDataShortHdr)..<(base + count)])
+            return f
+
+        case .fecRepairShort:
+            guard count >= fecRepairShortHdr else { throw FrameError.truncated }
+            var f = ParsedFrame(type: .fecRepair)
+            f.isShort = true
+            f.fecGen = UInt32(readBE16(plain, base + 1))
+            f.fecK = UInt16(plain[base + 3]) &+ 1
+            f.fecIdx = UInt16(plain[base + 4])
+            let codedLen = count - fecRepairShortHdr
+            f.fecE = UInt16(truncatingIfNeeded: codedLen)
+            f.data = Data(plain[(base + fecRepairShortHdr)..<(base + count)])
             return f
         }
     }

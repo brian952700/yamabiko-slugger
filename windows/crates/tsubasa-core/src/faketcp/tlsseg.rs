@@ -4,14 +4,15 @@
 //! (`internal/mimic/tlsseg.go`).
 
 use crate::crypto::{
-    HybridInitiator, HybridReply, TsubasaCryptoError, TsubasaSession, HYBRID_KEM_CIPHER_SIZE,
-    HYBRID_REPLY_MIN,
+    HybridInitiator, HybridReply, PathJoin, TsubasaCryptoError, TsubasaSession, HEADER_SIZE,
+    HYBRID_KEM_CIPHER_SIZE, HYBRID_REPLY_MIN, SHORT_HEADER_SIZE,
 };
 use crate::mimic::chrome_templates::{
     check_server_hello, chrome_tls_template, ech_body, parse_client_hello, parse_server_hello,
     tls_finished_len, ClientHello, Fill, ECH_NONCE_LEN, ECH_PAYLOAD_LENS, GROUP_X25519_MLKEM768,
     HYBRID_SERVER_SHARE_LEN,
 };
+use crate::mimic::handshake::given_before;
 use crate::mimic::{MimicError, WireShaper};
 use aes::cipher::{BlockEncrypt, KeyInit};
 use aes::{Aes128, Block};
@@ -27,7 +28,6 @@ const REC_HANDSHAKE: u8 = 22;
 const REC_APPLICATION_DATA: u8 = 23;
 const REC_HEADER_LEN: usize = 5;
 const TLS_REPLY_MIN: usize = ECH_NONCE_LEN + HYBRID_REPLY_MIN;
-const SHORT_HDR_INNER: usize = 12;
 const SHORT_SAMPLE: usize = 16;
 
 fn append_record(out: &mut Vec<u8>, typ: u8, version: u16, body: &[u8]) {
@@ -66,7 +66,20 @@ impl SegClient {
         server_name: &str,
         caps: u64,
     ) -> Result<(Self, Vec<Vec<u8>>), MimicError> {
-        let hi = HybridInitiator::new(psk, caps)?;
+        Self::start_tls_segments_with(psk, server_name, caps, None, false)
+    }
+
+    pub fn start_tls_segments_with(
+        psk: &[u8],
+        server_name: &str,
+        caps: u64,
+        path: Option<PathJoin>,
+        returns: bool,
+    ) -> Result<(Self, Vec<Vec<u8>>), MimicError> {
+        let mut hi = HybridInitiator::new(psk, caps)?;
+        if let Some(pj) = path {
+            hi.for_path(pj);
+        }
         let mut rng = rand::thread_rng();
         let plen = ECH_PAYLOAD_LENS[rng.gen_range(0..ECH_PAYLOAD_LENS.len())];
         let init = hi.init(plen - ECH_NONCE_LEN)?;
@@ -79,6 +92,18 @@ impl SegClient {
         rng.fill_bytes(&mut session_id);
         rng.fill_bytes(&mut enc);
         rng.fill_bytes(&mut cfg);
+
+        let ticket_buf = if returns {
+            let (mut n, more) = given_before(server_name);
+            if more > 0 {
+                n = n.saturating_sub(23);
+            }
+            let mut tb = vec![0u8; n];
+            rng.fill_bytes(&mut tb);
+            Some(tb)
+        } else {
+            None
+        };
 
         let mut payload = Vec::with_capacity(init.nonce.len() + init.sealed.len());
         payload.extend_from_slice(&init.nonce);
@@ -96,6 +121,8 @@ impl SegClient {
             x25519_key: &init.x25519,
             quic_params: &[],
             ech_payload: &ech,
+            ticket: ticket_buf.as_deref(),
+            early: false,
         })?;
         let (ch, _) = parse_client_hello(&hello_bytes)?;
 
@@ -116,6 +143,10 @@ impl SegClient {
             },
             ret,
         ))
+    }
+
+    pub fn gone(&self) -> bool {
+        self.hi.gone()
     }
 
     pub fn hello(&self) -> Vec<Vec<u8>> {
@@ -185,8 +216,10 @@ impl SegClient {
 }
 
 /// 5-byte TLS application-data record shaper for Fake-TCP segments (`mimic.RecordShaper`).
+#[derive(Clone)]
 pub struct RecordShaper {
     hp: Aes128,
+    inner: usize,
 }
 
 impl RecordShaper {
@@ -197,6 +230,15 @@ impl RecordShaper {
             .expect("HKDF expand 16B");
         Self {
             hp: Aes128::new_from_slice(&k).expect("AES-128 key"),
+            inner: HEADER_SIZE,
+        }
+    }
+
+    /// Returns a `Cap312` short-header variant (`inner = 8`).
+    pub fn short(&self) -> Self {
+        Self {
+            hp: self.hp.clone(),
+            inner: SHORT_HEADER_SIZE,
         }
     }
 
@@ -215,13 +257,13 @@ impl WireShaper for RecordShaper {
 
     fn wrap(&self, pkt: &[u8]) -> Vec<u8> {
         assert!(
-            pkt.len() >= SHORT_HDR_INNER + SHORT_SAMPLE,
+            pkt.len() >= self.inner + SHORT_SAMPLE,
             "mimic: data packet shorter than header + tag"
         );
         let mut out = Vec::with_capacity(REC_HEADER_LEN + pkt.len());
         append_record(&mut out, REC_APPLICATION_DATA, 0x0303, pkt);
-        let m = self.mask(&out[REC_HEADER_LEN + SHORT_HDR_INNER..]);
-        for i in 0..SHORT_HDR_INNER {
+        let m = self.mask(&out[REC_HEADER_LEN + self.inner..]);
+        for i in 0..self.inner {
             out[REC_HEADER_LEN + i] ^= m[i];
         }
         out
@@ -231,12 +273,12 @@ impl WireShaper for RecordShaper {
         let Some((typ, body, rest)) = cut_record(b) else {
             return Err(MimicError::NotData);
         };
-        if !rest.is_empty() || typ != REC_APPLICATION_DATA || body.len() < SHORT_HDR_INNER + SHORT_SAMPLE {
+        if !rest.is_empty() || typ != REC_APPLICATION_DATA || body.len() < self.inner + SHORT_SAMPLE {
             return Err(MimicError::NotData);
         }
         let mut out = body.to_vec();
-        let m = self.mask(&out[SHORT_HDR_INNER..]);
-        for i in 0..SHORT_HDR_INNER {
+        let m = self.mask(&out[self.inner..]);
+        for i in 0..self.inner {
             out[i] ^= m[i];
         }
         Ok(out)
@@ -244,10 +286,10 @@ impl WireShaper for RecordShaper {
 
     fn peek_sid(&self, b: &[u8]) -> Option<u32> {
         let (typ, body, rest) = cut_record(b)?;
-        if !rest.is_empty() || typ != REC_APPLICATION_DATA || body.len() < SHORT_HDR_INNER + SHORT_SAMPLE {
+        if !rest.is_empty() || typ != REC_APPLICATION_DATA || body.len() < self.inner + SHORT_SAMPLE {
             return None;
         }
-        let m = self.mask(&body[SHORT_HDR_INNER..]);
+        let m = self.mask(&body[self.inner..]);
         let mut hdr = [0u8; 4];
         for i in 0..4 {
             hdr[i] = body[i] ^ m[i];
@@ -284,5 +326,13 @@ mod tests {
         assert_eq!(seg_cli.hello(), segs);
         let fin = seg_cli.finished();
         assert_eq!(fin[0], REC_CHANGE_CIPHER_SPEC);
+
+        // Cap312 RecordShaper::short() (8B header mask)
+        let short_shaper = shaper.short();
+        let mut spkt = vec![0u8; 32];
+        spkt[0..4].copy_from_slice(&0x1122_3344u32.to_be_bytes());
+        let swire = short_shaper.wrap(&spkt);
+        assert_eq!(short_shaper.peek_sid(&swire), Some(0x1122_3344));
+        assert_eq!(short_shaper.unwrap(&swire).unwrap(), spkt);
     }
 }

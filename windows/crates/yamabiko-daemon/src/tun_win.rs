@@ -2,7 +2,7 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
-use tsubasa_core::{Refuser6, TsubasaEngine};
+use tsubasa_core::{no_http3, LinkOnlyFilter, Refuser6, TsubasaEngine};
 
 /// Pinned SHA-256 digest of official Wintun 0.14.1 `wintun/bin/amd64/wintun.dll`
 /// (extracted from `https://www.wintun.net/builds/wintun-0.14.1.zip`, archive SHA-256
@@ -180,9 +180,46 @@ pub fn ipv6_way_out(tun_v6_addrs: &[Ipv6Addr]) -> Option<Ipv6Addr> {
     }
 }
 
-/// Classifies an outbound TUN packet: IPv4 packets are forwarded to the tunnel, while IPv6
-/// packets are immediately refused via `Refuser6` (TCP RST / rate-limited ICMPv6 Unreachable)
-/// and returned for direct injection back into WinTun.
+/// Classifies an outbound TUN packet:
+/// 1. Drops link-only multicast / TUN subnet broadcast / IPv6 link-local via `LinkOnlyFilter`.
+/// 2. Refuses global IPv6 via `Refuser6` (TCP RST / rate-limited ICMPv6 Unreachable).
+/// 3. When `block_http3` is true (streams active & `allow_http3 == false`), answers outbound
+///    UDP:443 QUIC Initials with RFC 9000 Version Negotiation (`no_http3`) back into WinTun so
+///    browsers immediately use TCP/HTTP2 over Tsubasa streams.
+/// 4. Forwards remaining IPv4 packets to the tunnel.
+#[allow(dead_code)]
+pub fn filter_outbound_tun_packet(
+    link_only: &LinkOnlyFilter,
+    refuser: &mut Refuser6,
+    block_http3: bool,
+    pkt: &[u8],
+    now: Instant,
+    v4_out: &mut Vec<Vec<u8>>,
+    local_replies: &mut Vec<Vec<u8>>,
+) {
+    if pkt.is_empty() || !link_only.allow_outbound(pkt) {
+        return;
+    }
+    match pkt[0] >> 4 {
+        4 => {
+            if block_http3 {
+                if let Some(vn) = no_http3(pkt) {
+                    local_replies.push(vn);
+                    return;
+                }
+            }
+            v4_out.push(pkt.to_vec());
+        }
+        6 => {
+            if let Some(reply) = refuser.refuse(pkt, now) {
+                local_replies.push(reply);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Legacy wrapper kept for unit tests and IPv4/IPv6 splitting without `LinkOnlyFilter`/`no_http3`.
 #[allow(dead_code)]
 pub fn split_v4_and_refuse_v6(
     refuser: &mut Refuser6,
@@ -241,6 +278,7 @@ mod imp {
         dns_interceptor: Mutex<Option<Arc<PacketDNSInterceptor>>>,
         server_ip: Mutex<Option<Ipv4Addr>>,
         rule_mode: AtomicBool,
+        allow_http3: AtomicBool,
         stopped: Arc<AtomicBool>,
     }
 
@@ -251,6 +289,7 @@ mod imp {
             server_host: &str,
             dns_servers: &[String],
             rule_mode: bool,
+            allow_http3: bool,
             engine: Arc<TsubasaEngine>,
             rt: &tokio::runtime::Handle,
         ) -> Result<Arc<Self>, String> {
@@ -313,6 +352,7 @@ mod imp {
                 dns_interceptor: Mutex::new(None),
                 server_ip: Mutex::new(srv_ip),
                 rule_mode: AtomicBool::new(rule_mode),
+                allow_http3: AtomicBool::new(allow_http3),
                 stopped: Arc::new(AtomicBool::new(false)),
             });
 
@@ -331,6 +371,7 @@ mod imp {
                     Arc::new(move |pkt| eng_tx.push_packets(&[pkt])),
                     Arc::new(move |pkts| dev_rx.write_packets(&pkts)),
                 );
+                interceptor.set_suppress_https_svcb(!allow_http3);
                 *dev.dns_interceptor.lock() = Some(interceptor);
             }
 
@@ -338,10 +379,11 @@ mod imp {
             dev.install_all_routes(rule_mode)?;
 
             // Dedicated blocking WinTun reader thread (minimum latency, zero Tokio worker starvation).
-            // Wires Wire v2 `Refuser6` so IPv6 packets hitting the WinTun sink get immediate TCP RST /
-            // ICMPv6 Unreachable replies injected back into WinTun for fast IPv4 Happy Eyeballs fallback.
+            // Wires L3 `LinkOnlyFilter`, Wire v2 `Refuser6`, and `no_http3` RFC 9000 QUIC Version
+            // Negotiation when streams are active and `allow_http3 == false`.
             let dev_rd = Arc::clone(&dev);
             let eng_rd = Arc::clone(&engine);
+            let link_only = LinkOnlyFilter::new(local_ip, prefix);
             std::thread::Builder::new()
                 .name("yamabiko-wintun-rx".into())
                 .spawn(move || {
@@ -350,31 +392,36 @@ mod imp {
                         match dev_rd.session.receive_blocking() {
                             Ok(pkt) => {
                                 let now = Instant::now();
+                                let block_http3 = !allow_http3 && eng_rd.streams_available();
                                 let mut batch = Vec::with_capacity(32);
-                                let mut v6_replies = Vec::new();
-                                split_v4_and_refuse_v6(
+                                let mut local_replies = Vec::new();
+                                filter_outbound_tun_packet(
+                                    &link_only,
                                     &mut refuser6,
+                                    block_http3,
                                     pkt.bytes(),
                                     now,
                                     &mut batch,
-                                    &mut v6_replies,
+                                    &mut local_replies,
                                 );
                                 for _ in 0..31 {
                                     match dev_rd.session.try_receive() {
                                         Ok(Some(p2)) => {
-                                            split_v4_and_refuse_v6(
+                                            filter_outbound_tun_packet(
+                                                &link_only,
                                                 &mut refuser6,
+                                                block_http3,
                                                 p2.bytes(),
                                                 now,
                                                 &mut batch,
-                                                &mut v6_replies,
+                                                &mut local_replies,
                                             );
                                         }
                                         _ => break,
                                     }
                                 }
-                                if !v6_replies.is_empty() {
-                                    dev_rd.write_packets(&v6_replies);
+                                if !local_replies.is_empty() {
+                                    dev_rd.write_packets(&local_replies);
                                 }
                                 if batch.is_empty() {
                                     continue;
@@ -487,6 +534,7 @@ mod imp {
                     Arc::new(move |pkt| eng_tx.push_packets(&[pkt])),
                     Arc::new(move |pkts| dev_rx.write_packets(&pkts)),
                 );
+                ic.set_suppress_https_svcb(!self.allow_http3.load(Ordering::Acquire));
                 *self.dns_interceptor.lock() = Some(ic);
                 apply_dns_netsh(&[vdns])?;
             } else {
@@ -768,6 +816,7 @@ mod imp {
             _server_host: &str,
             _dns_servers: &[String],
             _rule_mode: bool,
+            _allow_http3: bool,
             _engine: Arc<TsubasaEngine>,
             _rt: &tokio::runtime::Handle,
         ) -> Result<Arc<Self>, String> {
@@ -838,6 +887,51 @@ mod tests {
 
         // ipv6_way_out runs cleanly without panicking on any host.
         let _ = ipv6_way_out(&[]);
+    }
+
+    #[test]
+    fn tun_win_filter_drops_link_only_and_answers_http3_when_enabled() {
+        let link_only = LinkOnlyFilter::from_tun_cidr("10.9.0.42/24");
+        let mut refuser = Refuser6::new();
+        let mut v4_out = Vec::new();
+        let mut replies = Vec::new();
+        let now = Instant::now();
+
+        // Multicast & subnet broadcast are dropped silently
+        let mcast = vec![0x45, 0, 0, 20, 0, 0, 0, 0, 64, 17, 0, 0, 10, 9, 0, 42, 224, 0, 0, 251];
+        let bcast = vec![0x45, 0, 0, 20, 0, 0, 0, 0, 64, 17, 0, 0, 10, 9, 0, 42, 10, 9, 0, 255];
+        filter_outbound_tun_packet(&link_only, &mut refuser, true, &mcast, now, &mut v4_out, &mut replies);
+        filter_outbound_tun_packet(&link_only, &mut refuser, true, &bcast, now, &mut v4_out, &mut replies);
+        assert!(v4_out.is_empty());
+        assert!(replies.is_empty());
+
+        // UDP:443 QUIC Initial (>= 1200B) answered with QUIC Version Negotiation when block_http3 == true
+        let mut q = vec![0u8; 20 + 8 + 1200];
+        q[0] = 0x45;
+        let tot = q.len() as u16;
+        q[2..4].copy_from_slice(&tot.to_be_bytes());
+        q[8] = 64;
+        q[9] = 17;
+        q[12..16].copy_from_slice(&[10, 9, 0, 42]);
+        q[16..20].copy_from_slice(&[1, 1, 1, 1]);
+        q[20..22].copy_from_slice(&50000u16.to_be_bytes());
+        q[22..24].copy_from_slice(&443u16.to_be_bytes());
+        q[24..26].copy_from_slice(&1208u16.to_be_bytes());
+        q[28] = 0xc3;
+        q[29..33].copy_from_slice(&1u32.to_be_bytes());
+        q[33] = 8;
+        q[34..42].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        q[42] = 4;
+        q[43..47].copy_from_slice(&[9, 10, 11, 12]);
+
+        filter_outbound_tun_packet(&link_only, &mut refuser, true, &q, now, &mut v4_out, &mut replies);
+        assert!(v4_out.is_empty(), "blocked HTTP/3 Initial must not enter tunnel");
+        assert_eq!(replies.len(), 1);
+        assert_eq!(&replies[0][28..33], &[0xc0, 0, 0, 0, 0]);
+
+        // With allow_http3 (block_http3 == false), QUIC Initial forwards normally
+        filter_outbound_tun_packet(&link_only, &mut refuser, false, &q, now, &mut v4_out, &mut replies);
+        assert_eq!(v4_out.len(), 1);
     }
 
     #[test]

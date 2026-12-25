@@ -135,6 +135,11 @@ public struct CCView: Sendable {
     public var knee: Double = 0
     public var resume: String = ""
     public var keepNs: Int64 = 0
+    public var outKnown: Bool = false
+    public var atNs: Int64 = 0
+    public var outNs: Int64 = 0
+    public var passes: Int = 0
+    public var drops: Int = 0
 
     public var srttSeconds: Double { Double(srttNs) * 1e-9 }
     public var rttVarSeconds: Double { Double(rttVarNs) * 1e-9 }
@@ -172,11 +177,32 @@ struct CCRateSample {
     var rttNs: Int64 = 0
     var outNs: Int64 = 0
     var queueNs: Int64 = 0
+    var sentAtNs: Int64 = 0
 }
 
 struct CCPhaseFate {
     var delivered: Double = 0
     var lost: Double = 0
+}
+
+/// Spell-loss variance tracker (`mood` in `third_party/tsubasa/internal/cc/rate.go`, v312.25).
+struct CCMood {
+    static let moodRounds = 32
+    var now = CCPhaseFate()
+    var n: Int = 0
+    var mean: Double = 0
+    var v: Double = 0
+
+    mutating func endRound(mss: Double) {
+        let all = now.delivered + now.lost
+        guard all >= CCRate.kneePackets * mss else { return }
+        n = min(n + 1, Self.moodRounds)
+        let d = now.lost / all - mean
+        let a = 1.0 / Double(n)
+        mean += a * d
+        v = (1.0 - a) * (v + a * d * d)
+        now = CCPhaseFate()
+    }
 }
 
 private struct CCCycleFate {
@@ -244,6 +270,13 @@ private struct CCMaxFilter {
         maxVal = 0
         update(round: round, v: v)
     }
+
+    mutating func scale(_ factor: Double) {
+        for i in 0..<slots.count where slots[i].set {
+            slots[i].v *= factor
+        }
+        maxVal *= factor
+    }
 }
 
 /// Unified BBR + Careful Resume rate controller, matching `third_party/tsubasa/internal/cc/{rate,resume}.go`.
@@ -281,6 +314,7 @@ final class CCRate {
         var maxRTTNs: Int64 = 0
         var outcome: String = ""
         var jumpedAt: ContinuousClock.Instant = .now
+        var seeded: Bool = false
     }
 
     static let initialRTTNs: Int64 = 300_000_000
@@ -306,6 +340,8 @@ final class CCRate {
     static let crExcessLoss: Double = 0.05
     static let crRetreatShare: Double = 0.5
     static let crCeiling: Double = 0.9
+    static let bbrMargin: Double = 0.012
+    static let probeOver: Double = 0.25
 
     var mss: Int
     var initCwnd: Int
@@ -354,6 +390,20 @@ final class CCRate {
     private var cyc: [CCCycleFate] = [CCCycleFate](repeating: CCCycleFate(), count: 4)
     private var sumFate: [CCPhaseFate] = [CCPhaseFate](repeating: CCPhaseFate(), count: 3)
     private var sumCruiseSec: Double = 0
+    private var sumCycles: Double = 0
+    private var mood = CCMood()
+
+    // Fairness & thirds-of-round queue slope (`giveWay` in `internal/cc/rate.go`, v312.25)
+    private var thirds: (Int64, Int64, Int64) = (0, 0, 0)
+    private var seenThirds: (Bool, Bool, Bool) = (false, false, false)
+    private var mixedThirds: Bool = false
+    private var sentFromNs: Int64 = 0
+    private var sentForNs: Int64 = 0
+    private var cutAt: ContinuousClock.Instant? = nil
+    private var stillUntil: ContinuousClock.Instant? = nil
+    private var probeOverRate: Double = probeOver
+    private var probeBw: Double = 0
+    private var probeQNs: Int64 = 0
 
     private var roundFate = CCPhaseFate()
     private var roundAt: ContinuousClock.Instant?
@@ -438,8 +488,24 @@ final class CCRate {
     }
 
     func crJudge() {
+        guard cr.state == .validating else {
+            return
+        }
+        // PR #30: retreat cleanly when Careful Resume enters validating with zero sent bytes,
+        // avoiding a permanent crValidating hang and clearing any seeded loss prior.
+        if cr.sent <= 0 {
+            if cr.seeded && fateRuns == 1 {
+                lossDown = 0
+                fateRuns = 0
+                cr.seeded = false
+            }
+            retreat(rate: 0)
+            cr.outcome = "retreated"
+            cr.state = .done
+            return
+        }
         let total = cr.fate.lost + cr.fate.delivered
-        if cr.state != .validating || total < cr.sent - 0.5 || total == 0 {
+        if total < cr.sent - 0.5 || total == 0 {
             return
         }
         let loss = cr.fate.lost / total
@@ -473,6 +539,7 @@ final class CCRate {
         if r.loss > 0 && fateRuns == 0 {
             lossDown = r.loss
             fateRuns = 1
+            cr.seeded = true
         }
         mode = .startup
         pacingGain = 1.0
@@ -505,15 +572,40 @@ final class CCRate {
         ceiling = 0
     }
 
+    func still(for seconds: Double, now: ContinuousClock.Instant = .now) {
+        let until = now.advanced(by: .nanoseconds(Int64(max(0, seconds) * 1e9)))
+        if let cur = stillUntil, cur > until { return }
+        stillUntil = until
+    }
+
     // MARK: - Core BBR Ack Processing
 
     func onAck(now: ContinuousClock.Instant, delivered: UInt64, rs: CCRateSample, inflight: Int) {
         if rs.outNs > 0 && (roundMinRTTNs == 0 || rs.outNs < roundMinRTTNs) {
             roundMinRTTNs = rs.outNs
         }
-        if rs.outNs > 0 && (!qSeen || rs.queueNs < qRoundNs) {
-            qRoundNs = rs.queueNs
-            qSeen = true
+        if rs.outNs > 0 {
+            if !qSeen || rs.queueNs < qRoundNs {
+                qRoundNs = rs.queueNs
+                qSeen = true
+            }
+            // Track minimum queue in each third of the previous round for `giveWay` fairness.
+            if mode == .probeBW && sentForNs > 0 && rs.sentAtNs >= sentFromNs {
+                let rel = rs.sentAtNs - sentFromNs
+                let tIdx = Int(min(2, (rel &* 3) / sentForNs))
+                if pacingGain != 1.0 || rs.appLimited {
+                    mixedThirds = true
+                } else {
+                    switch tIdx {
+                    case 0:
+                        if !seenThirds.0 || rs.queueNs < thirds.0 { thirds.0 = rs.queueNs; seenThirds.0 = true }
+                    case 1:
+                        if !seenThirds.1 || rs.queueNs < thirds.1 { thirds.1 = rs.queueNs; seenThirds.1 = true }
+                    default:
+                        if !seenThirds.2 || rs.queueNs < thirds.2 { thirds.2 = rs.queueNs; seenThirds.2 = true }
+                    }
+                }
+            }
         }
         if rs.outNs > 0 && mode == .probeBW && cycleIdx < 2 && rs.queueNs > qProbeNs {
             qProbeNs = rs.queueNs
@@ -522,12 +614,13 @@ final class CCRate {
             round &+= 1
             nextRoundAt = delivered
             checkFullPipe(rs)
-            checkStartupQueue(appLimited: rs.appLimited)
-            roundMinRTTNs = 0
             if qSeen {
+                giveWay(now: now)
                 qLastNs = qRoundNs
                 qSeen = false
             }
+            checkStartupQueue(appLimited: rs.appLimited)
+            roundMinRTTNs = 0
             let f = roundFate
             if mode == .startup {
                 topFate = CCPhaseFate(
@@ -544,6 +637,8 @@ final class CCRate {
                 let dNs = durationNanos(now - rAt)
                 if dNs > 0 {
                     lastRound = f.delivered / (Double(dNs) * 1e-9)
+                    sentForNs = dNs
+                    sentFromNs = max(0, rs.sentAtNs - dNs)
                 }
             }
             if f.delivered + f.lost >= Double(Self.lossRoundPackets * mss) && pastLine(f) {
@@ -551,6 +646,10 @@ final class CCRate {
             } else {
                 lossRounds = 0
             }
+            mood.endRound(mss: Double(mss))
+            thirds = (0, 0, 0)
+            seenThirds = (false, false, false)
+            mixedThirds = false
             roundFate = CCPhaseFate()
             roundAt = now
             overrun()
@@ -599,7 +698,13 @@ final class CCRate {
                 }
             }
         case .probeBW:
-            advanceCycle(now: now, inflight: inflight)
+            if let stUntil = stillUntil, now < stUntil {
+                pacingGain = 1.0
+                cycleIdx = max(cycleIdx, 2)
+                cycleAt = now
+            } else {
+                advanceCycle(now: now, inflight: inflight)
+            }
         case .probeRTT:
             if probeRTTUntil == nil && inflight <= cwnd() {
                 probeRTTUntil = now.advanced(by: .nanoseconds(Self.probeRTTTimeNs))
@@ -669,6 +774,8 @@ final class CCRate {
         } else {
             fate.1.lost += lost
             fate.1.delivered += delivered
+            mood.now.lost += lost
+            mood.now.delivered += delivered
         }
         foldFate()
     }
@@ -727,6 +834,10 @@ final class CCRate {
 
     private func beginCycle(full: Bool) {
         cycles &+= 1
+        // PR #27: clear qProbe at cycle start so skipped/interrupted probes never carry stale peaks.
+        probeBw = bw.get()
+        probeQNs = qLastNs
+        qProbeNs = 0
         let shift = min(fruitless, 3)
         let strideMask = UInt64(1 << shift)
         skip = !full || (fruitless > 0 && (cycles % strideMask) != 0)
@@ -734,16 +845,51 @@ final class CCRate {
         cyc[Int(cycles % 4)] = CCCycleFate(n: cycles, id: id, full: !skip)
     }
 
+    /// Coexistence fairness (`giveWay` in `internal/cc/rate.go`, v312.25):
+    /// scales down `bw` when the queue grows steadily across all three thirds of a cruise round,
+    /// or starts probing early when the queue shrinks steadily across all three thirds.
+    private func giveWay(now: ContinuousClock.Instant) {
+        guard mode == .probeBW,
+              !mixedThirds,
+              seenThirds.0 && seenThirds.1 && seenThirds.2,
+              sentForNs > 0 else { return }
+        if let cAt = cutAt, durationNanos(now - cAt) < max(minRTTNs, sentForNs) {
+            return
+        }
+        let k = keepNs()
+        if thirds.0 > thirds.1 &+ k && thirds.1 > thirds.2 &+ k && cycleIdx >= 2 {
+            beginCycle(full: true)
+            cycleIdx = 0
+            pacingGain = skip ? 1.0 : (1.0 + probeOverRate)
+            cycleAt = now
+            return
+        }
+        let g1 = max(thirds.1, k) &- max(thirds.0, k)
+        let g2 = max(thirds.2, k) &- max(thirds.1, k)
+        let g = min(g1, g2)
+        if g > 0 {
+            let factor = 1.0 / (1.0 + 3.0 * Double(g) / Double(sentForNs))
+            bw.scale(factor)
+            cutAt = now
+        }
+    }
+
     private func judgeCycle(_ c: CCCycleFate) {
         guard c.full, c.n >= since, mode == .probeBW else { return }
         sumCruiseSec = sumCruiseSec * 0.75 + Double(c.cruiseNs) * 1e-9
+        sumCycles = sumCycles * 0.75 + 1.0
         var l = (0.0, 0.0, 0.0)
         var sd = (0.0, 0.0, 0.0)
+        var all = CCPhaseFate()
         for k in 0..<3 {
             let cf = c.fateAt(k)
             sumFate[k].delivered = sumFate[k].delivered * 0.75 + cf.delivered
             sumFate[k].lost = sumFate[k].lost * 0.75 + cf.lost
+            all.delivered += sumFate[k].delivered
+            all.lost += sumFate[k].lost
         }
+        let p = all.lost / max(all.delivered + all.lost, 1.0)
+        let minRTTSec = max(Double(minRTTNs) * 1e-9, 1e-3)
         for k in 0..<3 {
             let tot = sumFate[k].delivered + sumFate[k].lost
             let n = tot / Double(mss)
@@ -751,7 +897,8 @@ final class CCRate {
                 return
             }
             let lk = sumFate[k].lost / tot
-            let sdk = sqrt(lk * (1.0 - lk) / n)
+            let rounds = (k == 1) ? max(sumCruiseSec / minRTTSec, 1.0) : max(sumCycles, 1.0)
+            let sdk = sqrt(mood.v / rounds + p * (1.0 - p) / n)
             switch k {
             case 0: l.0 = lk; sd.0 = sdk
             case 1: l.1 = lk; sd.1 = sdk
@@ -769,6 +916,7 @@ final class CCRate {
         func resetSum() {
             sumFate = [CCPhaseFate](repeating: CCPhaseFate(), count: 3)
             sumCruiseSec = 0
+            sumCycles = 0
             since = cycles &+ 1
         }
 
@@ -815,6 +963,7 @@ final class CCRate {
         fruitless = 0
         sumFate = [CCPhaseFate](repeating: CCPhaseFate(), count: 3)
         sumCruiseSec = 0
+        sumCycles = 0
         since = cycles &+ 1
     }
 
@@ -995,7 +1144,8 @@ final class CCRate {
             if !filled {
                 floor = max(floor, initial)
             }
-            return max(gain() * curBw * lossFactor(), floor)
+            let rate = gain() * curBw * (1.0 - Self.bbrMargin) * lossFactor()
+            return max(rate, floor)
         }
         return max(initial, floor)
     }

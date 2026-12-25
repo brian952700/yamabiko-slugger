@@ -9,6 +9,7 @@ import os
 public struct TunnelConfig: Codable, Equatable, Sendable {
     public var name: String
     public var server: String
+    public var also: [String]           // optional extra server addresses (`also=` multi-addr)
     public var pskHex: String
     public var tunAddr: String
     public var tunMTU: Int
@@ -36,6 +37,7 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
     public var maxWire: Int
     public var routingPolicy: String    // "rule" | "global"
     public var strictPrivacyDNS: Bool
+    public var allowHTTP3: Bool         // false = refuse UDP:443 QUIC Initials via RFC 9000 VN (noHTTP3)
 
     public var isRuleMode: Bool {
         routingPolicy.lowercased() != "global"
@@ -44,6 +46,7 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
     enum CodingKeys: String, CodingKey {
         case name
         case server
+        case also
         case pskHex = "psk_hex"
         case tunAddr = "tun_addr"
         case tunMTU = "tun_mtu"
@@ -71,11 +74,13 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         case maxWire = "max_wire"
         case routingPolicy = "routing_policy"
         case strictPrivacyDNS = "strict_privacy_dns"
+        case allowHTTP3 = "allow_http3"
     }
 
     public init(
         name: String = "",
         server: String,
+        also: [String] = [],
         pskHex: String,
         tunAddr: String = "10.9.0.42/24",
         tunMTU: Int = 1280,
@@ -93,7 +98,7 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         fakeTCPPort: Int = 0,
         fecEnabled: Bool = true,
         fecGen: Int = 16,
-        fecMin: Int = 1,
+        fecMin: Int = 0,
         fecMax: Int = 4,
         fecTarget: Double = 0.001,
         fecHARQ: Bool = true,
@@ -102,10 +107,12 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         dns: [String] = ["1.1.1.1", "8.8.8.8"],
         maxWire: Int = 1360,
         routingPolicy: String = "rule",
-        strictPrivacyDNS: Bool = false
+        strictPrivacyDNS: Bool = false,
+        allowHTTP3: Bool = false
     ) {
         self.name = name
         self.server = server
+        self.also = also
         self.pskHex = pskHex
         self.tunAddr = tunAddr
         self.tunMTU = tunMTU
@@ -133,12 +140,14 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         self.maxWire = maxWire
         self.routingPolicy = routingPolicy
         self.strictPrivacyDNS = strictPrivacyDNS
+        self.allowHTTP3 = allowHTTP3
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
         server = try c.decode(String.self, forKey: .server)
+        also = try c.decodeIfPresent([String].self, forKey: .also) ?? []
         pskHex = try c.decode(String.self, forKey: .pskHex)
         tunAddr = try c.decodeIfPresent(String.self, forKey: .tunAddr) ?? "10.9.0.42/24"
         tunMTU = try c.decodeIfPresent(Int.self, forKey: .tunMTU) ?? 1280
@@ -156,7 +165,7 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         fakeTCPPort = try c.decodeIfPresent(Int.self, forKey: .fakeTCPPort) ?? 0
         fecEnabled = try c.decodeIfPresent(Bool.self, forKey: .fecEnabled) ?? true
         fecGen = try c.decodeIfPresent(Int.self, forKey: .fecGen) ?? 16
-        fecMin = try c.decodeIfPresent(Int.self, forKey: .fecMin) ?? 1
+        fecMin = try c.decodeIfPresent(Int.self, forKey: .fecMin) ?? 0
         fecMax = try c.decodeIfPresent(Int.self, forKey: .fecMax) ?? 4
         fecTarget = try c.decodeIfPresent(Double.self, forKey: .fecTarget) ?? 0.001
         fecHARQ = try c.decodeIfPresent(Bool.self, forKey: .fecHARQ) ?? true
@@ -166,6 +175,7 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         maxWire = try c.decodeIfPresent(Int.self, forKey: .maxWire) ?? 1360
         routingPolicy = try c.decodeIfPresent(String.self, forKey: .routingPolicy) ?? "rule"
         strictPrivacyDNS = try c.decodeIfPresent(Bool.self, forKey: .strictPrivacyDNS) ?? false
+        allowHTTP3 = try c.decodeIfPresent(Bool.self, forKey: .allowHTTP3) ?? false
     }
 }
 
@@ -174,7 +184,7 @@ extension TunnelConfig: CustomStringConvertible, CustomDebugStringConvertible {
 
     public var debugDescription: String {
         let pskState = pskHex.isEmpty ? "<empty>" : "<redacted>"
-        return "TunnelConfig(name: \(name), server: \(server), pskHex: \(pskState), tunAddr: \(tunAddr), tunMTU: \(tunMTU), transport: \(transport), tcpSNI: \(tcpSNI), tcpInsecure: \(tcpInsecure), portHop: \(portHop), paths: \(paths), obfs: \(obfsEnabled ? obfsPrefix : "off"), look: \(look.isEmpty ? "off" : "\(look)(\(lookName))"), pq: \(pqEnabled), fakeTCPPort: \(fakeTCPPort), fec: \(fecEnabled), routingPolicy: \(routingPolicy), strictPrivacyDNS: \(strictPrivacyDNS))"
+        return "TunnelConfig(name: \(name), server: \(server), also: \(also), pskHex: \(pskState), tunAddr: \(tunAddr), tunMTU: \(tunMTU), transport: \(transport), tcpSNI: \(tcpSNI), tcpInsecure: \(tcpInsecure), portHop: \(portHop), paths: \(paths), obfs: \(obfsEnabled ? obfsPrefix : "off"), look: \(look.isEmpty ? "off" : "\(look)(\(lookName))"), pq: \(pqEnabled), fakeTCPPort: \(fakeTCPPort), fec: \(fecEnabled)(min=\(fecMin)), routingPolicy: \(routingPolicy), strictPrivacyDNS: \(strictPrivacyDNS), allowHTTP3: \(allowHTTP3))"
     }
 }
 

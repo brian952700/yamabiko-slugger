@@ -34,7 +34,7 @@ use tsubasa_core::{
 
 #[test]
 fn golden_vectors_vs_go_and_split_rules() {
-    assert_eq!(TsubasaEngine::ENGINE_VERSION, "3.2.0-rust");
+    assert_eq!(TsubasaEngine::ENGINE_VERSION, "3.3.0-rust");
     assert_eq!(PROTOCOL_VERSION, 2);
     assert_eq!(MIN_PROTOCOL_VERSION, 2);
     let kernel = gf_kernel_name();
@@ -145,6 +145,7 @@ fn golden_vectors_vs_go_and_split_rules() {
             k: 3,
             e: 34,
             seed: 0,
+            r: 0,
             mixed: false,
         }
     );
@@ -159,6 +160,7 @@ fn golden_vectors_vs_go_and_split_rules() {
             k: 3,
             e: 34,
             seed: 885_181_228,
+            r: 1,
             mixed: false,
         }
     );
@@ -561,6 +563,10 @@ async fn stream_wire_bbr_stripe_tally_and_unit_tests() {
 #[derive(Deserialize)]
 struct InteropPorts {
     udp_port: u16,
+    #[serde(default)]
+    obfs_tls_port: u16,
+    #[serde(default)]
+    no_cap312_port: u16,
     lossy_port: u16,
     #[serde(default)]
     lossy14_bidir_port: u16,
@@ -804,6 +810,8 @@ async fn live_end_to_end_rust_vs_real_go_interopserver() {
         look_name: String::new(),
         enable_pq: true,
         fake_tcp_port: 0,
+        also: String::new(),
+        allow_http3: false,
     };
 
     // A. 0% Loss UDP + QUIC + 4-path + FEC + HARQ + CAP_STREAM negotiation
@@ -852,7 +860,7 @@ async fn live_end_to_end_rust_vs_real_go_interopserver() {
         for (k, v) in &sent {
             assert_eq!(got.get(k), Some(v));
         }
-        assert_eq!(snap.version, "3.2.0-rust");
+        assert_eq!(snap.version, "3.3.0-rust");
         assert_eq!(snap.transport, "udp+bbr");
         assert!(streams_ok, "Wire v2 CAP_STREAM (1<<3) must be negotiated against Go v310.29");
         assert!(pq_ok && snap.pq_secured, "CapPQ (1<<7) ML-KEM-768 upgrade must complete on UDP");
@@ -1661,6 +1669,8 @@ async fn run_v320_live_interop(
         look_name: String::new(),
         enable_pq: true,
         fake_tcp_port: 0,
+        also: String::new(),
+        allow_http3: false,
     };
 
     // H. Graceful CapPQ Fallback (`no_pq_port`: server disables PQ, client keeps enable_pq=true)
@@ -1918,6 +1928,314 @@ async fn run_v320_live_interop(
         assert!(snap.pq_secured);
         println!("[PASS] Chrome 158 -look tls raw TCP mimicry + AES-256-CTR record stream (64/64 echo, pq_secured=true)");
     }
+
+    // M. v312.25 Cap312 + obfs=none (0B obfs.Short + 8B ShortHeader + short frames + Stream v312)
+    {
+        let engine = TsubasaEngine::new(handle.clone());
+        let received = Arc::new(Mutex::new(HashMap::<u32, Vec<u8>>::new()));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let rec_cb = Arc::clone(&received);
+        let n_cb = Arc::clone(&notify);
+
+        let mut cfg = make_cfg("Go-Cap312-Plain", ports.udp_port, 2);
+        cfg.obfs_enabled = true;
+        cfg.obfs_prefix = "none".into();
+        cfg.fec_min = 0;
+
+        engine
+            .start(
+                cfg,
+                Arc::new(move |pkts| {
+                    let mut m = rec_cb.lock();
+                    for p in pkts {
+                        if let Some(seq) = extract_seq(&p) {
+                            m.insert(seq, p);
+                        }
+                    }
+                    if m.len() >= 64 {
+                        n_cb.notify_one();
+                    }
+                }),
+            )
+            .await
+            .expect("v312.25 Cap312 obfs=none start");
+
+        assert!(engine.pq_secured(), "Cap312 obfs=none must complete CapPQ upgrade");
+        let mut sent = HashMap::new();
+        for i in 0..64u32 {
+            let p = make_fake_ipv4(i, 300);
+            sent.insert(i, p.clone());
+            engine.push_packets(&[p]);
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(5), notify.notified()).await;
+        let got = received.lock().clone();
+        assert_eq!(got.len(), 64, "Cap312 obfs=none must echo all 64 packets");
+        for (k, v) in &sent {
+            assert_eq!(got.get(k), Some(v));
+        }
+
+        if !ports.tcp_bulk_addr.is_empty() && engine.streams_available() {
+            let bulk_len = 512 * 1024usize;
+            let s = engine
+                .open_stream(&ports.tcp_bulk_addr)
+                .expect("open stream over Cap312 obfs=none");
+            s.write(&(bulk_len as u32).to_be_bytes()).await.unwrap();
+            let mut acc = Vec::with_capacity(bulk_len);
+            while acc.len() < bulk_len {
+                let c = s
+                    .read(65536, Some(Duration::from_secs(10)))
+                    .await
+                    .expect("read bulk over Cap312 obfs=none");
+                if c.is_empty() {
+                    break;
+                }
+                acc.extend_from_slice(&c);
+            }
+            s.close();
+            assert_eq!(acc.len(), bulk_len);
+            for (i, &b) in acc.iter().enumerate() {
+                let want = ((i.wrapping_mul(31).wrapping_add(17)) & 0xFF) as u8;
+                assert_eq!(b, want, "Cap312 obfs=none bulk mismatch at {i}");
+            }
+        }
+        let logs = engine.logs_snapshot().logs.join("\n");
+        assert!(
+            logs.contains("cap312=on"),
+            "expected Cap312 negotiated on obfs=none; logs:\n{logs}"
+        );
+        engine.stop();
+        println!("[PASS] v312.25 Cap312 + obfs=none (0B obfs.Short + 8B ShortHeader + Stream v312): 64/64 echo + 512 KiB bulk");
+    }
+
+    // N. v312.25 Cap312 + obfs=tls (5B TLS obfs.Short + 8B ShortHeader + Stream v312)
+    if ports.obfs_tls_port != 0 {
+        let engine = TsubasaEngine::new(handle.clone());
+        let received = Arc::new(Mutex::new(HashMap::<u32, Vec<u8>>::new()));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let rec_cb = Arc::clone(&received);
+        let n_cb = Arc::clone(&notify);
+
+        let mut cfg = make_cfg("Go-Cap312-ObfsTLS", ports.obfs_tls_port, 2);
+        cfg.obfs_enabled = true;
+        cfg.obfs_prefix = "tls".into();
+        cfg.fec_min = 0;
+
+        engine
+            .start(
+                cfg,
+                Arc::new(move |pkts| {
+                    let mut m = rec_cb.lock();
+                    for p in pkts {
+                        if let Some(seq) = extract_seq(&p) {
+                            m.insert(seq, p);
+                        }
+                    }
+                    if m.len() >= 64 {
+                        n_cb.notify_one();
+                    }
+                }),
+            )
+            .await
+            .expect("v312.25 Cap312 obfs=tls start");
+
+        assert!(engine.pq_secured());
+        let mut sent = HashMap::new();
+        for i in 0..64u32 {
+            let p = make_fake_ipv4(i, 280);
+            sent.insert(i, p.clone());
+            engine.push_packets(&[p]);
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(5), notify.notified()).await;
+        let got = received.lock().clone();
+        assert_eq!(got.len(), 64, "Cap312 obfs=tls must echo all 64 packets");
+        for (k, v) in &sent {
+            assert_eq!(got.get(k), Some(v));
+        }
+
+        if !ports.tcp_bulk_addr.is_empty() && engine.streams_available() {
+            let bulk_len = 256 * 1024usize;
+            let s = engine
+                .open_stream(&ports.tcp_bulk_addr)
+                .expect("open stream over Cap312 obfs=tls");
+            s.write(&(bulk_len as u32).to_be_bytes()).await.unwrap();
+            let mut acc = Vec::with_capacity(bulk_len);
+            while acc.len() < bulk_len {
+                let c = s
+                    .read(65536, Some(Duration::from_secs(10)))
+                    .await
+                    .expect("read bulk over Cap312 obfs=tls");
+                if c.is_empty() {
+                    break;
+                }
+                acc.extend_from_slice(&c);
+            }
+            s.close();
+            assert_eq!(acc.len(), bulk_len);
+        }
+        let logs = engine.logs_snapshot().logs.join("\n");
+        assert!(
+            logs.contains("cap312=on"),
+            "expected Cap312 negotiated on obfs=tls; logs:\n{logs}"
+        );
+        engine.stop();
+        println!("[PASS] v312.25 Cap312 + obfs=tls (5B TLS obfs.Short + 8B ShortHeader + Stream v312): 64/64 echo + 256 KiB bulk");
+    }
+
+    // O. Graceful v310 long-header/long-frame fallback when server withholds Cap312 (`no_cap312_port`)
+    if ports.no_cap312_port != 0 {
+        let engine = TsubasaEngine::new(handle.clone());
+        let received = Arc::new(Mutex::new(HashMap::<u32, Vec<u8>>::new()));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let rec_cb = Arc::clone(&received);
+        let n_cb = Arc::clone(&notify);
+
+        let mut cfg = make_cfg("Go-NoCap312", ports.no_cap312_port, 1);
+        cfg.obfs_enabled = true;
+        cfg.obfs_prefix = "none".into();
+        cfg.fec_min = 0;
+
+        engine
+            .start(
+                cfg,
+                Arc::new(move |pkts| {
+                    let mut m = rec_cb.lock();
+                    for p in pkts {
+                        if let Some(seq) = extract_seq(&p) {
+                            m.insert(seq, p);
+                        }
+                    }
+                    if m.len() >= 48 {
+                        n_cb.notify_one();
+                    }
+                }),
+            )
+            .await
+            .expect("no_cap312_port v310 fallback start");
+
+        let mut sent = HashMap::new();
+        for i in 0..48u32 {
+            let p = make_fake_ipv4(i, 240);
+            sent.insert(i, p.clone());
+            engine.push_packets(&[p]);
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(5), notify.notified()).await;
+        let got = received.lock().clone();
+        assert_eq!(got.len(), 48, "no_cap312_port must echo all 48 packets");
+        for (k, v) in &sent {
+            assert_eq!(got.get(k), Some(v));
+        }
+        let logs = engine.logs_snapshot().logs.join("\n");
+        assert!(
+            logs.contains("cap312=off"),
+            "expected Cap312 disabled on no_cap312_port; logs:\n{logs}"
+        );
+        engine.stop();
+        println!("[PASS] Graceful v310 fallback on no_cap312_port (cap312=off, 48/48 echo)");
+    }
+
+    // P. CapBack 0-RTT returning flow (`start_back` + `0xd0` early-data + `fieldHere` + per-flow CID)
+    //    directly against live Go v312.25 `look_quic_port`!
+    if ports.look_quic_port != 0 {
+        use tsubasa_core::crypto::{CAP_310, CAP_312, CAP_BACK, CAP_DATAGRAM};
+        let psk = decode_hex(&psk_hex).unwrap();
+        let addr: SocketAddr = format!("127.0.0.1:{}", ports.look_quic_port)
+            .parse()
+            .unwrap();
+        let caps = CAP_PQ | CAP_STREAM | CAP_DATAGRAM | CAP_310 | CAP_BACK | CAP_312;
+
+        // 1. Open initial `-look quic` session negotiating CapBack + Cap312
+        let sock1 = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        sock1.connect(addr).await.unwrap();
+        let (mut hs1, flight1) =
+            MimicClientHandshake::start(&psk, "www.cloudflare.com", caps, DEFAULT_SHAPE).unwrap();
+        for d in &flight1 {
+            sock1.send(d).await.unwrap();
+        }
+        let mut buf = vec![0u8; 4096];
+        let sess = loop {
+            let n = tokio::time::timeout(Duration::from_secs(3), sock1.recv(&mut buf))
+                .await
+                .expect("initial look_quic reply timeout")
+                .unwrap();
+            if let Some(s) = hs1.receive(&buf[..n]).unwrap() {
+                break s;
+            }
+        };
+        assert!(
+            sess.has_capability(CAP_312) && sess.has_capability(CAP_BACK),
+            "Go v312.25 look_quic_port must negotiate both Cap312 and CapBack"
+        );
+        let link = TsubasaLink::new(sess, DropWindow::default(), 1360, SizingPolicy::Auto).unwrap();
+        let sh1 = MimicDataShaper::new(&psk, true).short();
+        // Send one packet on flow 1 so server registers flow 1, then drop flow 1 socket!
+        let p1 = make_fake_ipv4(100, 120);
+        for w in link.encode(&p1).unwrap() {
+            sock1.send(&sh1.wrap(&w)).await.unwrap();
+        }
+        let n1 = tokio::time::timeout(Duration::from_secs(3), sock1.recv(&mut buf))
+            .await
+            .expect("flow 1 echo timeout")
+            .unwrap();
+        let inner1 = sh1.unwrap(&buf[..n1]).unwrap();
+        let evs1 = link.decode(&inner1).unwrap();
+        assert!(evs1
+            .iter()
+            .any(|e| matches!(e, LinkEvent::Data { payload, .. } if payload == &p1)));
+        drop(sock1); // Flow 1 retired!
+
+        // 2. Open fresh UDP socket (new client port!) and resume via CapBack 0-RTT early-data!
+        let sock2 = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        sock2.connect(addr).await.unwrap();
+        let (mut hs2, flight2) = MimicClientHandshake::start_back(
+            &psk,
+            "www.cloudflare.com",
+            caps,
+            DEFAULT_SHAPE,
+            link.id(),
+            0,
+        )
+        .unwrap();
+        let sh2 = hs2.shaper().short(); // per-flow CID + Cap312 8B short header!
+        for d in &flight2 {
+            sock2.send(d).await.unwrap();
+        }
+        // Immediately send 0-RTT `0xd0` early-data packet behind returning hello!
+        let p2 = make_fake_ipv4(200, 120);
+        let wires2 = link.encode(&p2).unwrap();
+        assert_eq!(wires2.len(), 1);
+        let early = hs2.early(&sh2, &wires2[0]);
+        assert_eq!(early[0] & 0xF0, 0xD0, "early packet must carry QUIC 0-RTT 0xd0 header");
+        sock2.send(&early).await.unwrap();
+
+        // Receive BOTH the returning hello reply (fieldHere=1 -> !gone()) AND the echoed p2!
+        let mut got_hello = false;
+        let mut got_p2 = false;
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while !(got_hello && got_p2) {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            assert!(!rem.is_zero(), "CapBack 0-RTT timed out (got_hello={got_hello}, got_p2={got_p2})");
+            let n = tokio::time::timeout(rem, sock2.recv(&mut buf))
+                .await
+                .expect("flow 2 recv timeout")
+                .unwrap();
+            if (buf[0] & 0x80) != 0 {
+                if hs2.receive(&buf[..n]).unwrap().is_some() {
+                    assert!(!hs2.gone(), "server must report fieldHere=1 (session still alive!)");
+                    got_hello = true;
+                }
+            } else if let Ok(inner) = sh2.unwrap(&buf[..n]) {
+                if let Ok(evs) = link.decode(&inner) {
+                    if evs
+                        .iter()
+                        .any(|e| matches!(e, LinkEvent::Data { payload, .. } if payload == &p2))
+                    {
+                        got_p2 = true;
+                    }
+                }
+            }
+        }
+        println!("[PASS] v312.25 CapBack 0-RTT resume on look_quic_port (start_back + 0xd0 early-data + fieldHere=1 + per-flow CID DataShaper.Short)");
+    }
 }
 
 #[test]
@@ -2113,6 +2431,8 @@ fn v320_pq_mimic_faketcp_and_quickwins_unit_suite() {
     let forged_rst = tsubasa_core::faketcp::build_packet(&tsubasa_core::faketcp::FakeTcpSegment {
         src_ip: [10, 0, 0, 2],
         dst_ip: [198, 51, 100, 10],
+        src_addr: None,
+        dst_addr: None,
         src_port: 50001,
         dst_port: 443,
         seq: 0x1001u32.wrapping_add(1234),
@@ -2122,6 +2442,7 @@ fn v320_pq_mimic_faketcp_and_quickwins_unit_suite() {
         options: Vec::new(),
         window: 65535,
         id: 1,
+        label: 0,
         ttl: 64,
     })
     .expect("build forged RST");

@@ -68,6 +68,56 @@ pub fn resolve_service_dir_from(program_files: Option<&str>) -> Result<PathBuf, 
 }
 
 #[cfg(windows)]
+mod win_proc {
+    use std::ffi::c_void;
+
+    const NORMAL_PRIORITY_CLASS: u32 = 0x0000_0020;
+    const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn GetPriorityClass(h_process: *mut c_void) -> u32;
+        fn SetPriorityClass(h_process: *mut c_void, dw_priority_class: u32) -> i32;
+        fn SetProcessWorkingSetSizeEx(
+            h_process: *mut c_void,
+            dw_minimum_working_set_size: usize,
+            dw_maximum_working_set_size: usize,
+            flags: u32,
+        ) -> i32;
+    }
+
+    /// Raises the daemon process to `ABOVE_NORMAL_PRIORITY_CLASS` if it is currently at
+    /// `NORMAL_PRIORITY_CLASS`, preserving any user-customized priority (matching upstream
+    /// `relay/first_windows.go`).
+    pub fn boost_process_priority() {
+        unsafe {
+            let p = GetCurrentProcess();
+            if GetPriorityClass(p) == NORMAL_PRIORITY_CLASS {
+                let _ = SetPriorityClass(p, ABOVE_NORMAL_PRIORITY_CLASS);
+            }
+        }
+    }
+
+    /// Hints Windows to trim cold pages from the process working set (`memory_windows.go`).
+    pub fn trim_working_set() {
+        unsafe {
+            let p = GetCurrentProcess();
+            let _ = SetProcessWorkingSetSizeEx(p, usize::MAX, usize::MAX, 0);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod win_proc {
+    pub fn boost_process_priority() {}
+    pub fn trim_working_set() {}
+}
+
+#[allow(dead_code)]
+pub use win_proc::{boost_process_priority, trim_working_set};
+
+#[cfg(windows)]
 mod imp {
     use super::*;
     use crate::control::{control_token_path, run_control_server};
@@ -294,6 +344,8 @@ mod imp {
     }
 
     fn service_main(_args: Vec<OsString>) {
+        boost_process_priority();
+
         let stop_notify = std::sync::Arc::new(Notify::new());
         let stop_cb = std::sync::Arc::clone(&stop_notify);
 

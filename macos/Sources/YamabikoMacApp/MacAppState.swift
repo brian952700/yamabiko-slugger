@@ -73,6 +73,19 @@ private struct DaemonRulesReplyDTO: Decodable {
     let count: Int
 }
 
+private struct DaemonHTTP3DTO: Encodable {
+    let allowHTTP3: Bool
+}
+
+private struct DaemonNodesCheckDTO: Encodable {
+    let nodes: [NodeProbeTarget]
+}
+
+private struct DaemonNodesCheckReplyDTO: Decodable {
+    let ok: Bool
+    let results: [NodeProbeResult]
+}
+
 private struct CachedRulePackDTO: Codable {
     let version: String
     let updatedAt: Double
@@ -120,8 +133,16 @@ final class MacAppState {
     var ruleCount: Int = SplitRules.shared.cidrCount
     var isUpdatingRules: Bool = false
 
+    // Batch node reachability & RTT probe results
+    var nodeProbeResults: [String: NodeProbeResult] = [:]
+    var isProbingNodes: Bool = false
+
     @ObservationIgnored private var pskCache: [String: String] = [:]
     @ObservationIgnored private var pollTask: Task<Void, Never>?
+    @ObservationIgnored private var windowObservers: [NSObjectProtocol] = []
+    @ObservationIgnored private var isMainWindowOpen: Bool = false
+    @ObservationIgnored private var isAppHidden: Bool = false
+    @ObservationIgnored private var isMainWindowMiniaturized: Bool = false
     @ObservationIgnored private var toastTask: Task<Void, Never>?
     @ObservationIgnored private var consecutivePollFailures: Int = 0
     @ObservationIgnored private var scorecardSamples: [ScorecardSample] = []
@@ -155,7 +176,8 @@ final class MacAppState {
         loadConfigWithLegacyMigration()
         loadPrefs()
         loadCachedRules()
-        startPolling()
+        installWindowVisibilityObservers()
+        Task { await pollOnce() }
         Task { await syncSystemProxyState() }
         Task { await autoRefreshRulesIfNeeded() }
     }
@@ -234,7 +256,8 @@ final class MacAppState {
             pskHex: pskHex,
             deviceTunAddr: config.deviceTunAddr,
             routingPolicy: config.routingPolicy,
-            strictPrivacyDNS: config.strictPrivacyDNS
+            strictPrivacyDNS: config.strictPrivacyDNS,
+            allowHTTP3: config.allowHTTP3
         )
         let reqBody = DaemonConnectDTO(
             tunnel: tunnelCfg,
@@ -324,6 +347,78 @@ final class MacAppState {
         } catch {
             showToast("切换分流策略失败：\(error.localizedDescription)")
         }
+    }
+
+    func setAllowHTTP3(_ allow: Bool) async {
+        guard config.allowHTTP3 != allow else { return }
+        config.allowHTTP3 = allow
+        saveConfig()
+        if isConnected && daemonOnline {
+            _ = try? await postRawJSON(path: "/http3", body: DaemonHTTP3DTO(allowHTTP3: allow))
+        }
+        showToast(allow ? "已允许 HTTP/3 (QUIC)" : "已关闭 HTTP/3（浏览器改走 BBR Streams 加速）")
+    }
+
+    /// One-click non-root-safe UDP/TCP batch RTT probe across all saved nodes.
+    /// Uses `POST /nodes/check` on the daemon when online, or falls back directly to
+    /// `TsubasaNodeProbe.probeBatch` in-app (never arming PF or Fake-TCP raw sockets).
+    func checkAllNodes() async {
+        guard !isProbingNodes else { return }
+        let nodes = config.nodes
+        guard !nodes.isEmpty else {
+            showToast("没有可测速的节点")
+            return
+        }
+        isProbingNodes = true
+        defer { isProbingNodes = false }
+
+        var targets: [NodeProbeTarget] = []
+        targets.reserveCapacity(nodes.count)
+        for n in nodes {
+            let pw = n.password.trimmingCharacters(in: .whitespacesAndNewlines)
+            var pskHex = ""
+            if !pw.isEmpty {
+                if let cached = pskCache[pw] {
+                    pskHex = cached
+                } else {
+                    let derived = await Task.detached(priority: .utility) {
+                        Argon2id.derivePSKHex(password: pw)
+                    }.value
+                    pskCache[pw] = derived
+                    pskHex = derived
+                }
+            }
+            targets.append(NodeProbeTarget(
+                id: n.id,
+                name: n.name,
+                server: n.server,
+                pskHex: pskHex,
+                transport: n.transport,
+                look: n.look,
+                lookName: n.lookName,
+                obfsEnabled: n.obfsEnabled,
+                obfsPrefix: n.obfsPrefix,
+                tcpSNI: n.tcpSNI
+            ))
+        }
+
+        let results: [NodeProbeResult]
+        if daemonOnline,
+           let reply: DaemonNodesCheckReplyDTO = try? await postJSON(path: "/nodes/check", body: DaemonNodesCheckDTO(nodes: targets))
+        {
+            results = reply.results
+        } else {
+            results = await TsubasaNodeProbe.probeBatch(targets, timeoutSeconds: 3.0)
+        }
+
+        var map = nodeProbeResults
+        var okCount = 0
+        for r in results {
+            map[r.id] = r
+            if r.status == .reachable { okCount += 1 }
+        }
+        nodeProbeResults = map
+        showToast("测速完成：\(okCount)/\(results.count) 个节点可达")
     }
 
     // MARK: - Split Rules Cache & Weekly Auto-Refresh
@@ -741,6 +836,9 @@ final class MacAppState {
         node.look = node.look.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         node.lookName = node.lookName.trimmingCharacters(in: .whitespacesAndNewlines)
         node.portHop = node.portHop.trimmingCharacters(in: .whitespacesAndNewlines)
+        node.also = node.also
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
 
         guard ServerEndpoint.parse(node.server) != nil else {
             throw NSError(domain: "Yamabiko", code: 10, userInfo: [NSLocalizedDescriptionKey: "服务器地址必须为 主机:端口"])
@@ -816,7 +914,79 @@ final class MacAppState {
         }
     }
 
-    // MARK: - Polling & On-Demand Logs
+    // MARK: - Window-Visibility-Aware Polling & On-Demand Logs
+
+    func setMainWindowVisible(_ visible: Bool) {
+        isMainWindowOpen = visible
+        if visible {
+            isMainWindowMiniaturized = false
+            isAppHidden = false
+        }
+        updatePollingForWindowVisibility()
+    }
+
+    func refreshStatusOnce() {
+        Task { await pollOnce() }
+    }
+
+    private func installWindowVisibilityObservers() {
+        let nc = NotificationCenter.default
+        let names: [Notification.Name] = [
+            NSApplication.didHideNotification,
+            NSApplication.didUnhideNotification,
+            NSWindow.didMiniaturizeNotification,
+            NSWindow.didDeminiaturizeNotification,
+            NSWindow.didBecomeKeyNotification,
+            NSWindow.willCloseNotification,
+        ]
+        for name in names {
+            let obs = nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    switch note.name {
+                    case NSApplication.didHideNotification:
+                        self.isAppHidden = true
+                    case NSApplication.didUnhideNotification:
+                        self.isAppHidden = false
+                    case NSWindow.didMiniaturizeNotification:
+                        if let w = note.object as? NSWindow, w.title == "Yamabiko" {
+                            self.isMainWindowMiniaturized = true
+                        }
+                    case NSWindow.didDeminiaturizeNotification, NSWindow.didBecomeKeyNotification:
+                        if let w = note.object as? NSWindow, w.title == "Yamabiko" {
+                            self.isMainWindowOpen = true
+                            self.isMainWindowMiniaturized = false
+                            self.isAppHidden = false
+                        }
+                    case NSWindow.willCloseNotification:
+                        if let w = note.object as? NSWindow, w.title == "Yamabiko" {
+                            self.isMainWindowOpen = false
+                            self.isMainWindowMiniaturized = false
+                        }
+                    default:
+                        break
+                    }
+                    self.updatePollingForWindowVisibility()
+                }
+            }
+            windowObservers.append(obs)
+        }
+    }
+
+    private var shouldPollTelemetry: Bool {
+        isMainWindowOpen && !isAppHidden && !isMainWindowMiniaturized
+    }
+
+    private func updatePollingForWindowVisibility() {
+        if shouldPollTelemetry {
+            if pollTask == nil {
+                startPolling()
+            }
+        } else {
+            pollTask?.cancel()
+            pollTask = nil
+        }
+    }
 
     func refreshLogs() async {
         guard daemonOnline else { return }
@@ -1000,6 +1170,25 @@ final class MacAppState {
             throw NSError(domain: "Daemon", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: errObj?.error ?? "请求失败 (\(http.statusCode))"])
         }
         return try JSONDecoder().decode(T.self, from: data)
+    }
+
+    private func postRawJSON<B: Encodable>(path: String, body: B) async throws -> Data {
+        let clean = path.hasPrefix("/") ? String(path.dropFirst()) : path
+        let url = Self.daemonControlURL.appendingPathComponent(clean)
+        let encoded = try JSONEncoder().encode(body)
+        let (data, http) = try await performDaemonRequest { tok in
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            if let tok { req.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization") }
+            req.httpBody = encoded
+            return req
+        }
+        if http.statusCode != 200 {
+            let errObj = try? JSONDecoder().decode(DaemonErrorDTO.self, from: data)
+            throw NSError(domain: "Daemon", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: errObj?.error ?? "请求失败 (\(http.statusCode))"])
+        }
+        return data
     }
 
     private func postEmpty(path: String) async throws -> Data {

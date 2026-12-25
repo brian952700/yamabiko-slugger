@@ -253,9 +253,17 @@ class LinkFields {
                 due.getAndUpdate { it and DUE_HOPS.inv() }
             }
         }
-        val bit = 1 shl path
-        if ((owed.get() and bit) != 0 && out.size() + 2 + FrameCodec.ACK_LEN <= room) {
-            val ack = claimReport(path)
+        var remainingOwed = owed.get()
+        var first = true
+        while (remainingOwed != 0 && out.size() + 2 + FrameCodec.ACK_LEN <= room) {
+            val targetPath = if (first && ((remainingOwed ushr path) and 1) != 0) {
+                path
+            } else {
+                Integer.numberOfTrailingZeros(remainingOwed)
+            }
+            first = false
+            remainingOwed = remainingOwed and (1 shl targetPath).inv()
+            val ack = claimReport(targetPath)
             if (ack != null) {
                 out.write(FrameCodec.FIELD_REPORT)
                 out.write(FrameCodec.ACK_LEN)

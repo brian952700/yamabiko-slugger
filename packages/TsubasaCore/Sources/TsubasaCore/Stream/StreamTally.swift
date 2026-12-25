@@ -7,6 +7,9 @@ enum StreamTallyConstants {
     static let arrivalSpan = 4096
     static let lateSpan = 512
     static let maxStripesNamed = 32
+    static let stripesAll = 400
+    static let againSpan = 128
+    static let againUnit = 1000
 }
 
 struct StreamHeldStripe: Equatable, Sendable {
@@ -66,7 +69,7 @@ enum StreamTallyCodec {
         if r.failed
             || settledOff > t.largest &+ 1
             || nextOff > t.largest &+ 1
-            || stripeCount > UInt64(StreamTallyConstants.maxStripesNamed)
+            || stripeCount > UInt64(StreamTallyConstants.stripesAll)
         {
             return nil
         }
@@ -108,6 +111,25 @@ enum StreamTallyCodec {
         }
         return t
     }
+    /// Reads a `Cap312` `fWays` (0x13) payload into `(path, below)` pairs.
+    static func readWays(_ data: Data) -> [(path: UInt8, below: UInt64)] {
+        guard !data.isEmpty else { return [] }
+        return data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return [] }
+            var r = StreamWireReader(base: base, count: raw.count)
+            let count = r.readUv()
+            guard !r.failed, count <= 64 else { return [] }
+            var out: [(UInt8, UInt64)] = []
+            out.reserveCapacity(Int(count))
+            for _ in 0..<count {
+                let path = r.readByte()
+                let below = r.readUv()
+                if r.failed { return [] }
+                out.append((path, below))
+            }
+            return out
+        }
+    }
 }
 
 // MARK: - Receiver Arrivals Account & Adaptive Out-of-Order Lateness Window
@@ -117,13 +139,80 @@ struct StreamTopMark {
     let at: ContinuousClock.Instant
 }
 
-/// Slimmed `[Bool]` arrival tracker matching `tsubasa/internal/stream/tally.go` v310.29.
+/// Per-path arrival order tracker (`order` in `third_party/tsubasa/internal/stream/tally.go` v312.25).
+struct StreamOrder {
+    private(set) var top: UInt64 = 0
+    private(set) var topAt: ContinuousClock.Instant? = nil
+    private(set) var below: UInt64 = 0
+    var gap: UInt64 = 0
+
+    private var tops: [StreamTopMark] = []
+    private var past: Int = 0
+    private var lateSec: Double = 0
+    private var lateWasSec: Double = 0
+    private var lateIn: Int = 0
+
+    @inline(__always)
+    func latenessSeconds() -> Double { max(lateSec, lateWasSec) }
+
+    mutating func came(pn: UInt64, now: ContinuousClock.Instant) {
+        lateIn += 1
+        if lateIn >= StreamTallyConstants.lateSpan {
+            lateWasSec = lateSec
+            lateSec = 0
+            lateIn = 0
+        }
+        if pn > top || topAt == nil {
+            top = pn
+            topAt = now
+            tops.append(StreamTopMark(n: pn, at: now))
+            if tops.count >= 2 * StreamTallyConstants.arrivalSpan {
+                let drop = tops.count - StreamTallyConstants.arrivalSpan
+                pastTo(tops[drop - 1].n &+ 1)
+                past -= drop
+                tops.removeFirst(drop)
+            }
+            return
+        }
+        var lo = 0
+        var hi = tops.count
+        while lo < hi {
+            let mid = (lo + hi) >> 1
+            if tops[mid].n > pn { hi = mid } else { lo = mid + 1 }
+        }
+        if lo < tops.count {
+            let d = durationSeconds(now - tops[lo].at)
+            if d > lateSec { lateSec = d }
+        }
+    }
+
+    mutating func pass(now: ContinuousClock.Instant, waitSeconds: Double) {
+        let before = now - streamDurationFromSeconds(waitSeconds)
+        var i = past
+        while i < tops.count && tops[i].at <= before {
+            i += 1
+        }
+        if i > past {
+            pastTo(tops[i - 1].n &+ 1)
+        }
+    }
+
+    mutating func pastTo(_ w: UInt64) {
+        if w > below { below = w }
+        while past < tops.count && tops[past].n < below {
+            past += 1
+        }
+    }
+}
+
+/// Receiver arrival tracker with v312.25 spell-loss (`lostAgain`) and multi-path `by` tracking.
 struct StreamArrivals {
     private(set) var top: UInt64 = 0
     private(set) var topAt: ContinuousClock.Instant? = nil
     private(set) var settled: UInt64 = 0
     var next: UInt64 = 0
 
+    private var by: [UInt8: StreamOrder] = [:]
     private var here: [Bool] = []
     private var hereHead: Int = 0
     private(set) var open: Int = 0
@@ -131,6 +220,9 @@ struct StreamArrivals {
     /// Numbers passed by the settled mark, and those that had not arrived (`back` sizing fallback).
     private(set) var passed: UInt64 = 0
     private(set) var gone: UInt64 = 0
+    private var after: Double = 0
+    private var again: Double = 0
+    private var wasGone: Bool = false
 
     private var tops: [StreamTopMark] = []
     private var past: Int = 0
@@ -142,6 +234,31 @@ struct StreamArrivals {
     @inline(__always)
     func latenessSeconds() -> Double {
         max(lateSec, lateWasSec)
+    }
+
+    /// Probability that the packet after a lost packet is also lost (`arrivals.lostAgain`, v312.25).
+    func lostAgain() -> Double {
+        guard passed > 0, gone > 0 else { return 0 }
+        let p = Double(gone) / Double(passed)
+        return max((again + 8.0 * p) / (after + 8.0), p)
+    }
+
+    mutating func addBy(path: UInt8, pn: UInt64, now: ContinuousClock.Instant, gap: Bool = false) {
+        var o = by[path] ?? StreamOrder()
+        o.came(pn: pn, now: now)
+        if gap && pn >= o.below {
+            o.gap = pn
+        }
+        by[path] = o
+    }
+
+    /// Per-path `(path, below)` entries for `fWays` (0x13) when more than one path has delivered packets.
+    func waysEntries() -> [(path: UInt8, below: UInt64)] {
+        guard by.count > 1 else { return [] }
+        return by.keys.sorted().compactMap { path in
+            guard let o = by[path], o.below > 0 else { return nil }
+            return (path, o.below)
+        }
     }
 
     mutating func add(pn: UInt64, now: ContinuousClock.Instant, fresh: Bool) {
@@ -206,16 +323,42 @@ struct StreamArrivals {
         }
     }
 
-    mutating func settle(now: ContinuousClock.Instant) -> Bool {
-        let before = now - streamDurationFromSeconds(latenessSeconds())
+    mutating func settle(now: ContinuousClock.Instant, tripSeconds: Double = 0) -> Bool {
+        var pathLost = false
+        var activeCount = 0
+        var allBelow: UInt64 = UInt64.max
+        if !by.isEmpty {
+            for key in Array(by.keys) {
+                var o = by[key]!
+                o.pass(now: now, waitSeconds: o.latenessSeconds())
+                if o.gap > 0 && o.below > o.gap {
+                    o.gap = 0
+                    pathLost = true
+                }
+                if tripSeconds > 0, let tAt = o.topAt, durationSeconds(now - tAt) < tripSeconds {
+                    activeCount += 1
+                    allBelow = min(allBelow, o.below)
+                }
+                by[key] = o
+            }
+        }
+        let waitSec = (activeCount > 1 && tripSeconds > 0) ? max(latenessSeconds(), tripSeconds) : latenessSeconds()
+        let before = now - streamDurationFromSeconds(waitSec)
         var i = past
         while i < tops.count && tops[i].at <= before {
             i += 1
         }
-        if i == past {
-            return false
+        var target: UInt64 = settled
+        if i > past {
+            target = max(target, tops[i - 1].n &+ 1)
         }
-        return settleTo(tops[i - 1].n &+ 1)
+        if activeCount > 1 && allBelow != UInt64.max {
+            target = max(target, allBelow)
+        }
+        if target <= settled {
+            return pathLost
+        }
+        return settleTo(target) || pathLost
     }
 
     mutating func settleTo(_ w: UInt64) -> Bool {
@@ -231,7 +374,19 @@ struct StreamArrivals {
         let avail = UInt64(here.count - hereHead)
         let take = Int(min(n, avail))
         for k in 0..<take {
-            if !here[hereHead + k] {
+            let arrivedHere = here[hereHead + k]
+            if wasGone {
+                after += 1.0
+                if !arrivedHere {
+                    again += 1.0
+                }
+                if after >= Double(StreamTallyConstants.againSpan) {
+                    after *= 0.5
+                    again *= 0.5
+                }
+            }
+            wasGone = !arrivedHere
+            if !arrivedHere {
                 open -= 1
                 gone &+= 1
                 lost = true

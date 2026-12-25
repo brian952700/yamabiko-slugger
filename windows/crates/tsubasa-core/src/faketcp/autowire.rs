@@ -2,6 +2,7 @@
 
 //! UDP <-> Fake-TCP automatic transport switching state machine (`relay/autowire.go`).
 
+use crate::stream::bbr::FIRST_WINDOW;
 use std::time::Duration;
 
 pub const AUTO_EVERY: Duration = Duration::from_secs(2);
@@ -11,6 +12,7 @@ pub const AUTO_PAST: usize = 64;
 pub const AUTO_PROBE: usize = 2;
 pub const AUTO_FIRST: usize = 1 + AUTO_TICKS; // 5
 pub const AUTO_MOST: usize = 64;
+pub const FIRST_FLIGHT: f64 = (FIRST_WINDOW * 1400) as f64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AutoPhase {
@@ -33,15 +35,18 @@ pub enum AutoAct {
 pub struct AutoTick {
     pub bytes: u64,
     pub rtt: Duration,
+    pub asked: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct AutoIn {
     pub bytes: u64,
+    pub streams: u64,
     pub took: Duration,
     pub rtt: Duration,
     pub lossy: bool,
     pub silent: bool,
+    pub back: bool,
     pub probe_up: bool,
 }
 
@@ -55,6 +60,7 @@ pub struct AutoWire {
     wait: usize,
     rest: usize,
     last: u64,
+    last_streams: u64,
     counted: bool,
 }
 
@@ -76,6 +82,7 @@ impl AutoWire {
             wait: AUTO_FIRST,
             rest: 0,
             last: 0,
+            last_streams: 0,
             counted: false,
         }
     }
@@ -88,17 +95,38 @@ impl AutoWire {
         self.phase
     }
 
+    /// Notes that nothing crossed for `d` and no step was taken (`autoWire.pause`).
+    pub fn pause(&mut self, d: Duration) {
+        let n = (d.as_nanos() / AUTO_EVERY.as_nanos().max(1)) as usize;
+        self.rest = self.rest.saturating_sub(n);
+        let pad = n.clamp(1, AUTO_PAST);
+        self.past
+            .extend(std::iter::repeat_n(AutoTick::default(), pad));
+        if self.past.len() > AUTO_PAST {
+            let drop_n = self.past.len() - AUTO_PAST;
+            self.past.drain(0..drop_n);
+        }
+        self.counted = false;
+    }
+
     pub fn step(&mut self, input: AutoIn) -> AutoAct {
         let fresh = !self.counted;
-        let mut t = AutoTick {
-            bytes: input.bytes.saturating_sub(self.last),
-            rtt: input.rtt,
+        let took = if input.took.is_zero() {
+            AUTO_EVERY
+        } else {
+            input.took
         };
-        if !input.took.is_zero() {
-            let scaled = (t.bytes as f64) * AUTO_EVERY.as_secs_f64() / input.took.as_secs_f64();
-            t.bytes = scaled.max(0.0) as u64;
-        }
+        let d_bytes = input.bytes.saturating_sub(self.last);
+        let d_streams = input.streams.saturating_sub(self.last_streams);
+        let scaled = (d_bytes as f64) * AUTO_EVERY.as_secs_f64() / took.as_secs_f64();
+        let asked = (d_streams as f64) * input.rtt.as_secs_f64() / took.as_secs_f64() > FIRST_FLIGHT;
+        let t = AutoTick {
+            bytes: scaled.max(0.0) as u64,
+            rtt: input.rtt,
+            asked,
+        };
         self.last = input.bytes;
+        self.last_streams = input.streams;
         self.counted = true;
         if self.rest > 0 {
             self.rest -= 1;
@@ -112,8 +140,28 @@ impl AutoWire {
 
         match self.phase {
             AutoPhase::Steady => {
-                if !input.silent && (self.rest > 0 || (!self.fake && !input.lossy) || !carrying(&self.past)) {
-                    return AutoAct::None;
+                if !input.silent {
+                    if self.fake && self.dead {
+                        // UDP was left because it went silent; return as soon as UDP answers again.
+                        if !input.back {
+                            return AutoAct::None;
+                        }
+                        self.dead = false;
+                        self.past.clear();
+                        self.rest = AUTO_FIRST;
+                        return self.move_wire();
+                    }
+                    if self.rest > 0 || !carrying(&self.past) {
+                        return AutoAct::None;
+                    }
+                    if !self.fake && !input.lossy {
+                        // Trigger a Fake-TCP trial on sustained stream downloads (~10s) even at 0% loss.
+                        let own = transfer(&self.past);
+                        if own.len() < AUTO_TICKS {
+                            return AutoAct::None;
+                        }
+                        self.past = own;
+                    }
                 }
                 self.dead = input.silent;
                 if self.fake {
@@ -229,6 +277,7 @@ fn span(ts: &[AutoTick]) -> (AutoTick, AutoTick) {
     let mut lo = AutoTick {
         bytes: ts[0].bytes,
         rtt: Duration::ZERO,
+        asked: false,
     };
     let mut hi = AutoTick::default();
     for &t in ts {
@@ -246,8 +295,9 @@ fn span(ts: &[AutoTick]) -> (AutoTick, AutoTick) {
     (lo, hi)
 }
 
+/// Relaxed `v312` `better()`: strictly more bytes than `hi.bytes`, OR >= `lo.bytes` with shorter RTT.
 fn better(t: AutoTick, lo: AutoTick, hi: AutoTick) -> bool {
-    if t.bytes > hi.bytes.saturating_add(hi.bytes.saturating_sub(lo.bytes)) {
+    if t.bytes > hi.bytes {
         return true;
     }
     t.bytes >= lo.bytes
@@ -259,6 +309,14 @@ fn better(t: AutoTick, lo: AutoTick, hi: AutoTick) -> bool {
 fn worse(t: AutoTick, lo: AutoTick, hi: AutoTick) -> bool {
     t.bytes < lo.bytes
         || (t.bytes <= hi.bytes && !t.rtt.is_zero() && !hi.rtt.is_zero() && t.rtt > hi.rtt)
+}
+
+fn transfer(ts: &[AutoTick]) -> Vec<AutoTick> {
+    let mut i = ts.len();
+    while i > 0 && ts[i - 1].asked {
+        i -= 1;
+    }
+    ts[i..].to_vec()
 }
 
 fn carrying(ts: &[AutoTick]) -> bool {
@@ -346,5 +404,62 @@ mod tests {
         bytes += 1000;
         assert_eq!(aw2.step(AutoIn { bytes, ..Default::default() }), AutoAct::ToFakeTcp);
         assert!(aw2.is_faketcp());
+    }
+
+    #[test]
+    fn v312_autowire_sustained_stream_trigger_zero_loss_fast_back_and_pause() {
+        // 1. Fast UDP return (`back=true`) after silence-triggered switch to Fake-TCP.
+        let mut aw = AutoWire::new();
+        assert_eq!(aw.step(AutoIn { silent: true, ..Default::default() }), AutoAct::StartProbe);
+        assert_eq!(
+            aw.step(AutoIn {
+                silent: true,
+                probe_up: true,
+                ..Default::default()
+            }),
+            AutoAct::ToFakeTcp
+        );
+        assert!(aw.is_faketcp());
+        // While UDP is not back yet, stay on Fake-TCP.
+        assert_eq!(aw.step(AutoIn { bytes: 1000, back: false, ..Default::default() }), AutoAct::None);
+        // The moment UDP answers again (`back=true`), return immediately to UDP!
+        assert_eq!(aw.step(AutoIn { bytes: 2000, back: true, ..Default::default() }), AutoAct::ToUdp);
+        assert!(!aw.is_faketcp());
+
+        // 2. Sustained stream transfer (~10s = 1 fresh + 4 asked ticks) triggers probe even at 0% loss!
+        let mut aw_dl = AutoWire::new();
+        let mut b = 0u64;
+        let step_bytes = 1_200_000u64; // 1.2 MB per 2s tick * 100ms / 2s = 60 KB > FIRST_FLIGHT (44.8 KB)
+        let rtt = Duration::from_millis(100);
+        // Fresh tick (ignored) + 3 ticks: not enough yet
+        for _ in 0..4 {
+            b += step_bytes;
+            assert_eq!(
+                aw_dl.step(AutoIn {
+                    bytes: b,
+                    streams: b,
+                    rtt,
+                    lossy: false,
+                    ..Default::default()
+                }),
+                AutoAct::None
+            );
+        }
+        // 4th counted asked tick triggers StartProbe with lossy=false!
+        b += step_bytes;
+        assert_eq!(
+            aw_dl.step(AutoIn {
+                bytes: b,
+                streams: b,
+                rtt,
+                lossy: false,
+                ..Default::default()
+            }),
+            AutoAct::StartProbe
+        );
+
+        // 3. Pause clears counted flag and pads past with zero ticks so carrying() resets.
+        aw_dl.pause(Duration::from_secs(10));
+        assert!(!carrying(&aw_dl.past));
     }
 }

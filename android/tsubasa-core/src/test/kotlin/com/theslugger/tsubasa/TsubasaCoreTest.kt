@@ -1322,8 +1322,8 @@ class TsubasaCoreTest {
             st.close()
             assertContentEquals(data, got.toByteArray())
 
-            // Allow one-shot markDelay=1s watermark PING + immediate TALLY reply to complete and settle.
-            Thread.sleep(1500)
+            // Allow one-shot randomized markDelay (1s..2s) watermark PING + immediate TALLY reply to settle.
+            Thread.sleep(2300)
             c2s.set(0)
             s2c.set(0)
 
@@ -1659,8 +1659,8 @@ class TsubasaCoreTest {
     // MARK: - v3.1.0 Upstream v310.29 Alignment & Regression Tests
 
     @Test
-    fun engineVersionIs320Kotlin() {
-        assertEquals("3.2.0-kotlin", com.theslugger.tsubasa.transport.TsubasaEngine.ENGINE_VERSION)
+    fun engineVersionIs330Kotlin() {
+        assertEquals("3.3.0-kotlin", com.theslugger.tsubasa.transport.TsubasaEngine.ENGINE_VERSION)
     }
 
     @Test
@@ -2188,25 +2188,29 @@ class TsubasaCoreTest {
         del += 10_000L
         bbrQCheck.onAck(now, del, com.theslugger.tsubasa.stream.StreamBBR.RateSample(rate = 500_000.0, priorDelivered = 0L, appLimited = false, rttNanos = 20_000_000L, outNanos = 20_000_000L), inflight = 4800)
         assertEquals(2.885, bbrQCheck.currentPacingGain, 1e-6)
+        // v312.25 (`cc/rate.go:checkStartupQueue`): no CSS_GAIN slow-down on a single inflated round
+        // (avoids slowing on other traffic's queue); exits STARTUP after 3 consecutive inflated rounds
+        // without >= 1.25x bandwidth growth.
         var prior = del; del += 20_000L; now += 80_000_000L
         bbrQCheck.onAck(now, del, com.theslugger.tsubasa.stream.StreamBBR.RateSample(rate = 1_000_000.0, priorDelivered = prior, appLimited = false, rttNanos = 80_000_000L, outNanos = 80_000_000L), inflight = 20_000)
         assertFalse(bbrQCheck.filled)
-        assertTrue(bbrQCheck.currentPacingGain < 2.0, "1 inflated round must enter CSS_GAIN, got ${bbrQCheck.currentPacingGain}")
+        assertEquals(2.885, bbrQCheck.currentPacingGain, 1e-6)
         prior = del; del += 20_000L; now += 20_000_000L
         bbrQCheck.onAck(now, del, com.theslugger.tsubasa.stream.StreamBBR.RateSample(rate = 2_000_000.0, priorDelivered = prior, appLimited = false, rttNanos = 20_000_000L, outNanos = 20_000_000L), inflight = 20_000)
         assertFalse(bbrQCheck.filled)
         assertEquals(2.885, bbrQCheck.currentPacingGain, 1e-6)
         for (r in 0 until 3) {
             prior = del; del += 20_000L; now += 80_000_000L
-            bbrQCheck.onAck(now, del, com.theslugger.tsubasa.stream.StreamBBR.RateSample(rate = 4_000_000.0 * (r + 1), priorDelivered = prior, appLimited = false, rttNanos = 80_000_000L, outNanos = 80_000_000L), inflight = 20_000)
+            bbrQCheck.onAck(now, del, com.theslugger.tsubasa.stream.StreamBBR.RateSample(rate = 2_100_000.0, priorDelivered = prior, appLimited = false, rttNanos = 80_000_000L, outNanos = 80_000_000L), inflight = 20_000)
         }
-        assertTrue(bbrQCheck.filled, "3 consecutive inflated RTT rounds must exit STARTUP")
+        assertTrue(bbrQCheck.filled, "3 consecutive inflated RTT rounds without 1.25x growth must exit STARTUP")
 
         val bbrLoss = com.theslugger.tsubasa.stream.StreamBBR(mss, now)
         for (i in 0 until 200) {
             bbrLoss.fateOf(0, 1200, lost = (i % 5 < 2))
         }
-        assertTrue(bbrLoss.lossFactor() > 1.60 && bbrLoss.lossFactor() < 1.72, "Expected ~1.667 uncapped lossFactor, got ${bbrLoss.lossFactor()}")
+        // v312.25 foldFate() fires at lossRoundPackets=32: 14/32 lost for (i % 5 < 2) -> 1/(1-14/32) = 1.7778
+        assertTrue(bbrLoss.lossFactor() > 1.60 && bbrLoss.lossFactor() < 1.85, "Expected uncapped lossFactor (~1.778 at 32-pkt fold), got ${bbrLoss.lossFactor()}")
 
         val bbrQ = com.theslugger.tsubasa.stream.StreamBBR(mss, now)
         var dQ = 0L

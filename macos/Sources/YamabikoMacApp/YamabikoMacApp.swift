@@ -131,6 +131,12 @@ struct MacRootView: View {
             }
         }
         .animation(.spring(response: 0.3, dampingFraction: 0.85), value: state.toastMessage)
+        .onAppear {
+            state.setMainWindowVisible(true)
+        }
+        .onDisappear {
+            state.setMainWindowVisible(false)
+        }
     }
 
     private var sidebarBrandHeader: some View {
@@ -271,5 +277,8 @@ struct MacMenuBarContent: View {
             NSApp.terminate(nil)
         }
         .keyboardShortcut("q")
+        .onAppear {
+            state.refreshStatusOnce()
+        }
     }
 }

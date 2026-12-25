@@ -23,7 +23,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use x25519_dalek::{PublicKey, StaticSecret};
 
-pub const OVERHEAD: usize = 28; // sid(4) + counter(8) + GCM tag(16)
+pub const HEADER_SIZE: usize = 12; // sid(4) + counter(8)
+pub const SHORT_HEADER_SIZE: usize = 8; // sid(4) + phase|path(1) + counter_low24(3)
+pub const OVERHEAD: usize = HEADER_SIZE + TAG_SIZE; // 28
+pub const SHORT_OVERHEAD: usize = SHORT_HEADER_SIZE + TAG_SIZE; // 24
 pub const HS_PAD_MIN: usize = 128;
 pub const HS_PAD_MAX: usize = 280;
 pub const PSK_SIZE: usize = 32;
@@ -35,6 +38,13 @@ pub const CAP_STREAM: u64 = 1 << 3;
 pub const CAP_DATAGRAM: u64 = 1 << 4;
 pub const CAP_CARRY: u64 = 1 << 5;
 pub const CAP_HOPS: u64 = 1 << 6;
+pub const CAP_310: u64 = (1 << 7) | (1 << 8);
+pub const CAP_BACK: u64 = 1 << 12;
+pub const CAP_312: u64 = 1 << 15;
+pub const CAPABILITIES: u64 =
+    CAP_PQ | CAP_STREAM | CAP_DATAGRAM | CAP_CARRY | CAP_HOPS | CAP_310 | CAP_BACK | CAP_312;
+
+const SHORT_NUMBERS: u64 = 1 << 24;
 
 const PUB_SIZE: usize = 32;
 const NONCE_SIZE: usize = 12;
@@ -54,6 +64,7 @@ const FIELD_END: u8 = 0;
 const FIELD_VERSIONS: u8 = 1;
 const FIELD_CAPS: u8 = 2;
 const FIELD_PATH: u8 = 3;
+const FIELD_HERE: u8 = 4;
 
 pub const HYBRID_KEM_KEY_SIZE: usize = ENCAPSULATION_KEY_SIZE_768;
 pub const HYBRID_KEM_CIPHER_SIZE: usize = CIPHERTEXT_SIZE_768;
@@ -194,6 +205,29 @@ impl TsubasaPacketHeader {
             number: ctr & NUMBER_MASK,
         }
     }
+
+    #[inline]
+    pub fn counter(&self) -> u64 {
+        ((self.upgraded as u64) << 63) | (((self.path & 0x7F) as u64) << PATH_SHIFT) | self.number
+    }
+}
+
+/// Returns the path number of a sealed data packet (works for both 12B and 8B `Cap312` headers).
+#[inline]
+pub fn packet_path(wire: &[u8]) -> u8 {
+    wire[4] & 0x7F
+}
+
+/// Reconstructs the full 56-bit packet number nearest to `next` whose low 24 bits equal `low`.
+#[inline]
+fn nearest(next: u64, low: u64) -> u64 {
+    let mut n = (next & !(SHORT_NUMBERS - 1)) | (low & (SHORT_NUMBERS - 1));
+    if n.saturating_add(SHORT_NUMBERS / 2) <= next {
+        n = n.wrapping_add(SHORT_NUMBERS);
+    } else if n > next.saturating_add(SHORT_NUMBERS / 2) && n >= SHORT_NUMBERS {
+        n = n.wrapping_sub(SHORT_NUMBERS);
+    }
+    n & NUMBER_MASK
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -400,6 +434,20 @@ impl TsubasaSession {
     }
 
     #[inline]
+    pub fn header_size(&self) -> usize {
+        if self.has_capability(CAP_312) {
+            SHORT_HEADER_SIZE
+        } else {
+            HEADER_SIZE
+        }
+    }
+
+    #[inline]
+    pub fn overhead(&self) -> usize {
+        self.header_size() + TAG_SIZE
+    }
+
+    #[inline]
     pub fn peer_announced(&self, cap: u64) -> bool {
         (self.peer_caps & cap) != 0
     }
@@ -451,16 +499,22 @@ impl TsubasaSession {
 
     /// Seals a frame under the session's active key phase (phase 1 once upgraded, else phase 0).
     pub fn seal(&self, path: u8, plaintext: &[u8]) -> Vec<u8> {
+        self.seal_inner(path, false, plaintext).0
+    }
+
+    /// Seals a frame under the session's active key phase and returns `(wire, full_64bit_ctr)`.
+    /// Works identically for both 12B headers and 8B `Cap312` short headers.
+    pub fn seal_with_ctr(&self, path: u8, plaintext: &[u8]) -> (Vec<u8>, u64) {
         self.seal_inner(path, false, plaintext)
     }
 
     /// Seals a frame under phase 0 (initial handshake keys) on path 0, even after `upgrade()`.
     /// Used exclusively by the two-step post-quantum `TypeKEM` exchange (`crypto.Session.SealInitial`).
     pub fn seal_initial(&self, plaintext: &[u8]) -> Vec<u8> {
-        self.seal_inner(0, true, plaintext)
+        self.seal_inner(0, true, plaintext).0
     }
 
-    fn seal_inner(&self, path: u8, initial: bool, plaintext: &[u8]) -> Vec<u8> {
+    fn seal_inner(&self, path: u8, initial: bool, plaintext: &[u8]) -> (Vec<u8>, u64) {
         assert!((path as usize) < MAX_PATHS, "crypto: path out of range");
         let (ph, keys, num) = {
             let mut st = self.state.lock();
@@ -475,10 +529,18 @@ impl TsubasaSession {
         };
         assert!(num <= NUMBER_MASK, "crypto: packet numbers exhausted");
         let ctr: u64 = ((ph as u64) << 63) | ((path as u64) << PATH_SHIFT) | num;
+        let head = self.header_size();
 
-        let mut header = [0u8; 12];
+        let mut header = [0u8; HEADER_SIZE];
         header[0..4].copy_from_slice(&self.id.to_be_bytes());
-        header[4..12].copy_from_slice(&ctr.to_be_bytes());
+        if head == SHORT_HEADER_SIZE {
+            header[4] = (ctr >> PATH_SHIFT) as u8;
+            header[5] = (ctr >> 16) as u8;
+            header[6] = (ctr >> 8) as u8;
+            header[7] = ctr as u8;
+        } else {
+            header[4..12].copy_from_slice(&ctr.to_be_bytes());
+        }
 
         let mut nonce_bytes = [0u8; 12];
         nonce_bytes[4..12].copy_from_slice(&ctr.to_be_bytes());
@@ -490,43 +552,57 @@ impl TsubasaSession {
                 nonce,
                 Payload {
                     msg: plaintext,
-                    aad: &header,
+                    aad: &header[..head],
                 },
             )
             .expect("AES-GCM seal");
 
-        let mut out = Vec::with_capacity(12 + ct_and_tag.len());
-        out.extend_from_slice(&header);
+        let mut out = Vec::with_capacity(head + ct_and_tag.len());
+        out.extend_from_slice(&header[..head]);
         out.extend_from_slice(&ct_and_tag);
-        out
+        (out, ctr)
     }
 
     pub fn open_packet(&self, wire: &[u8]) -> Result<(Vec<u8>, TsubasaPacketHeader), TsubasaCryptoError> {
-        if wire.len() < 12 + TAG_SIZE {
+        let head = self.header_size();
+        if wire.len() < head + TAG_SIZE {
             return Err(TsubasaCryptoError::ShortPacket);
         }
         let pkt_id = u32::from_be_bytes([wire[0], wire[1], wire[2], wire[3]]);
         if pkt_id != self.id {
             return Err(TsubasaCryptoError::WrongSession);
         }
-        let ctr = u64::from_be_bytes([
-            wire[4], wire[5], wire[6], wire[7], wire[8], wire[9], wire[10], wire[11],
-        ]);
-        let pk = TsubasaPacketHeader::parse(ctr);
-        if (pk.path as usize) >= MAX_PATHS {
+        let path = packet_path(wire);
+        let ph = (wire[4] >> 7) as usize;
+        if (path as usize) >= MAX_PATHS {
             return Err(TsubasaCryptoError::AuthFailed);
         }
-        let ph = if pk.upgraded { 1usize } else { 0usize };
-        let keys = {
+        let (keys, next) = {
             let st = self.state.lock();
-            st.phase[ph].clone()
+            let k = st.phase[ph].clone();
+            let nxt = st.windows[ph][path as usize]
+                .as_ref()
+                .filter(|w| w.initialized)
+                .map(|w| w.last.wrapping_add(1))
+                .unwrap_or(0);
+            (k, nxt)
         };
         let Some(keys) = keys else {
             return Err(TsubasaCryptoError::AuthFailed);
         };
 
+        let ctr = if head == SHORT_HEADER_SIZE {
+            let low = ((wire[5] as u64) << 16) | ((wire[6] as u64) << 8) | (wire[7] as u64);
+            ((wire[4] as u64) << PATH_SHIFT) | nearest(next, low)
+        } else {
+            u64::from_be_bytes([
+                wire[4], wire[5], wire[6], wire[7], wire[8], wire[9], wire[10], wire[11],
+            ])
+        };
+        let pk = TsubasaPacketHeader::parse(ctr);
+
         let mut nonce_bytes = [0u8; 12];
-        nonce_bytes[4..12].copy_from_slice(&wire[4..12]);
+        nonce_bytes[4..12].copy_from_slice(&ctr.to_be_bytes());
         let nonce = Nonce::from_slice(&nonce_bytes);
 
         let pt = keys
@@ -534,8 +610,8 @@ impl TsubasaSession {
             .decrypt(
                 nonce,
                 Payload {
-                    msg: &wire[12..],
-                    aad: &wire[0..12],
+                    msg: &wire[head..],
+                    aad: &wire[..head],
                 },
             )
             .map_err(|_| TsubasaCryptoError::AuthFailed)?;
@@ -905,6 +981,16 @@ impl TsubasaResponder {
         reply_len: usize,
         now_unix: i64,
     ) -> Result<(HybridReply, Option<TsubasaSession>, Option<PathJoin>), TsubasaCryptoError> {
+        self.accept_hybrid_path_with_here(init, reply_len, now_unix, None)
+    }
+
+    pub fn accept_hybrid_path_with_here(
+        &self,
+        init: &HybridInit,
+        reply_len: usize,
+        now_unix: i64,
+        here_check: Option<&dyn Fn(u32) -> bool>,
+    ) -> Result<(HybridReply, Option<TsubasaSession>, Option<PathJoin>), TsubasaCryptoError> {
         if init.x25519.len() != PUB_SIZE
             || init.kem_key.len() != HYBRID_KEM_KEY_SIZE
             || init.nonce.len() != NONCE_SIZE
@@ -960,6 +1046,7 @@ impl TsubasaResponder {
                 now_unix,
                 0,
                 &[self.min_ver, self.max_ver],
+                None,
                 reply_len,
             )?;
             return Ok((reply, None, path_join));
@@ -994,6 +1081,14 @@ impl TsubasaResponder {
             &ct,
         )?;
         volatile_zeroize(&mut shared);
+        let here = path_join.and_then(|pj| {
+            if pj.back {
+                let present = here_check.map(|f| f(pj.sid)).unwrap_or(true);
+                Some(if present { 1u8 } else { 0u8 })
+            } else {
+                None
+            }
+        });
         let reply = self.build_hybrid_reply(
             &init.x25519,
             &eph_s,
@@ -1001,6 +1096,7 @@ impl TsubasaResponder {
             now_unix,
             sid,
             &[version],
+            here,
             reply_len,
         )?;
         Ok((reply, Some(sess), path_join))
@@ -1015,6 +1111,7 @@ impl TsubasaResponder {
         now_unix: i64,
         sid: u32,
         versions: &[u8],
+        here: Option<u8>,
         reply_len: usize,
     ) -> Result<HybridReply, TsubasaCryptoError> {
         let mut nonce = [0u8; NONCE_SIZE];
@@ -1023,6 +1120,14 @@ impl TsubasaResponder {
         pt[0..8].copy_from_slice(&(now_unix as u64).to_be_bytes());
         pt[8..12].copy_from_slice(&sid.to_be_bytes());
         put_fields(&mut pt, 12, versions, self.caps);
+        if let Some(h) = here {
+            let at = 12 + 2 + versions.len() + 2 + 8;
+            if pt.len() >= at + 3 {
+                pt[at] = FIELD_HERE;
+                pt[at + 1] = 1;
+                pt[at + 2] = h;
+            }
+        }
 
         let key = hybrid_reply_key(&self.psk, eph_c, eph_s);
         let cipher = Aes256Gcm::new_from_slice(&key).map_err(|_| TsubasaCryptoError::AuthFailed)?;
@@ -1047,6 +1152,7 @@ impl TsubasaResponder {
 pub struct PathJoin {
     pub sid: u32,
     pub path: u8,
+    pub back: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1082,7 +1188,7 @@ fn hybrid_reply_key(psk: &[u8], eph_c: &[u8], eph_s: &[u8]) -> [u8; 32] {
     handshake_key(psk, &bind)
 }
 
-fn parse_path_join(slice: &[u8]) -> Option<PathJoin> {
+fn find_field(slice: &[u8], want: u8) -> Option<&[u8]> {
     let mut idx = 0usize;
     while slice.len().saturating_sub(idx) >= 2 && slice[idx] != FIELD_END {
         let t = slice[idx];
@@ -1090,19 +1196,23 @@ fn parse_path_join(slice: &[u8]) -> Option<PathJoin> {
         if idx + 2 + l > slice.len() {
             return None;
         }
-        if t == FIELD_PATH && l == 5 {
-            let sid = u32::from_be_bytes([
-                slice[idx + 2],
-                slice[idx + 3],
-                slice[idx + 4],
-                slice[idx + 5],
-            ]);
-            let path = slice[idx + 6];
-            return Some(PathJoin { sid, path });
+        if t == want {
+            return Some(&slice[idx + 2..idx + 2 + l]);
         }
         idx += 2 + l;
     }
     None
+}
+
+fn parse_path_join(slice: &[u8]) -> Option<PathJoin> {
+    let v = find_field(slice, FIELD_PATH)?;
+    let back = v.len() == 6 && v[5] == 1;
+    if v.len() != 5 && !back {
+        return None;
+    }
+    let sid = u32::from_be_bytes([v[0], v[1], v[2], v[3]]);
+    let path = v[4];
+    Some(PathJoin { sid, path, back })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1150,6 +1260,7 @@ pub struct HybridInitiator {
     max_ver: u8,
     caps: u64,
     path: Option<PathJoin>,
+    gone: std::sync::atomic::AtomicBool,
 }
 
 impl HybridInitiator {
@@ -1172,12 +1283,19 @@ impl HybridInitiator {
             max_ver: PROTOCOL_VERSION,
             caps,
             path: None,
+            gone: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
     pub fn for_path(&mut self, join: PathJoin) -> &mut Self {
         self.path = Some(join);
         self
+    }
+
+    /// Reports whether the server answered a `PathJoin { back: true }` handshake with `fieldHere == 0`
+    /// (the session is gone and must be reopened cleanly).
+    pub fn gone(&self) -> bool {
+        self.gone.load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub fn offer(&mut self, min_ver: u8, max_ver: u8) -> &mut Self {
@@ -1215,13 +1333,17 @@ impl HybridInitiator {
         put_fields(&mut pt, 8, &[self.min_ver, self.max_ver], self.caps);
         if let Some(pj) = self.path {
             const AT: usize = 8 + 4 + 10;
-            if pt.len() < AT + 7 {
+            let need = if pj.back { AT + 8 } else { AT + 7 };
+            if pt.len() < need {
                 return Err(TsubasaCryptoError::ShortPacket);
             }
             pt[AT] = FIELD_PATH;
-            pt[AT + 1] = 5;
+            pt[AT + 1] = if pj.back { 6 } else { 5 };
             pt[AT + 2..AT + 6].copy_from_slice(&pj.sid.to_be_bytes());
             pt[AT + 6] = pj.path;
+            if pj.back {
+                pt[AT + 7] = 1;
+            }
         }
 
         let mut aad = Vec::with_capacity(PUB_SIZE + self.ek.len());
@@ -1300,6 +1422,9 @@ impl HybridInitiator {
         if versions.len() != 1 || versions[0] < self.min_ver || versions[0] > self.max_ver {
             return Err(TsubasaCryptoError::MalformedHandshake);
         }
+        let is_gone = find_field(&pt[12..], FIELD_HERE) == Some(&[0]);
+        self.gone
+            .store(is_gone, std::sync::atomic::Ordering::Release);
 
         let mut eph_s_arr = [0u8; 32];
         eph_s_arr.copy_from_slice(&reply.x25519);
@@ -1402,5 +1527,67 @@ mod tests {
         assert_eq!(srv_sess.open_packet(&w2).unwrap().0, b"pkt-2");
         assert!(srv_sess.open_packet(&w2).is_err());
         assert_eq!(srv_sess.arrived(), (2, 3));
+    }
+
+    #[test]
+    fn cap312_short_header_24bit_wraparound_and_capback_here_field() {
+        assert_eq!(CAP_310, (1 << 7) | (1 << 8));
+        assert_eq!(CAP_BACK, 1 << 12);
+        assert_eq!(CAP_312, 1 << 15);
+
+        let psk = [0x91u8; PSK_SIZE];
+        let init = TsubasaInitiator::new(&psk, CAPABILITIES).unwrap();
+        let resp = TsubasaResponder::new(&psk, CAPABILITIES).unwrap();
+        let hello = init.make_hello().unwrap();
+        let (resp_pkt, srv) = resp.accept(&hello).unwrap();
+        let cli = init.finish(&resp_pkt).unwrap();
+
+        assert!(cli.has_capability(CAP_312));
+        assert_eq!(cli.header_size(), SHORT_HEADER_SIZE);
+        assert_eq!(cli.overhead(), SHORT_OVERHEAD);
+        assert_eq!(srv.header_size(), SHORT_HEADER_SIZE);
+
+        // Seal & open across 2^24 counter boundary
+        {
+            let mut st = cli.state.lock();
+            st.send_num[0][3] = (1 << 24) - 2;
+        }
+        {
+            let mut st = srv.state.lock();
+            let mut w = ReplayWindow::new();
+            assert_eq!(w.admit((1 << 24) - 3), ReplayVerdict::Accepted);
+            st.windows[0][3] = Some(Box::new(w));
+        }
+        for expected in [(1u64 << 24) - 2, (1u64 << 24) - 1, 1u64 << 24, (1u64 << 24) + 1] {
+            let wire = cli.seal(3, b"short-hdr-msg");
+            assert_eq!(wire.len(), SHORT_OVERHEAD + 13);
+            assert_eq!(packet_path(&wire), 3);
+            let (pt, hdr) = srv.open_packet(&wire).expect("open across 2^24 wrap");
+            assert_eq!(pt, b"short-hdr-msg");
+            assert_eq!(hdr.path, 3);
+            assert_eq!(hdr.number, expected);
+        }
+
+        // CapBack PathJoin { back: true } + FIELD_HERE = 0 -> initiator.gone() == true
+        let mut hi = HybridInitiator::new(&psk, CAPABILITIES).unwrap();
+        hi.for_path(PathJoin {
+            sid: 0x1234_5678,
+            path: 2,
+            back: true,
+        });
+        let h_init = hi.init(96).unwrap();
+        let (h_reply, _, pj) = resp
+            .accept_hybrid_path_with_here(&h_init, 96, unix_now(), Some(&|_| false))
+            .unwrap();
+        assert_eq!(
+            pj,
+            Some(PathJoin {
+                sid: 0x1234_5678,
+                path: 2,
+                back: true,
+            })
+        );
+        let _ = hi.finish(&h_reply).unwrap();
+        assert!(hi.gone(), "fieldHere=0 must mark HybridInitiator::gone() == true");
     }
 }

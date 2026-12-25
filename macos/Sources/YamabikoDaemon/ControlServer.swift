@@ -25,6 +25,19 @@ struct DaemonRulesRequest: Codable {
     var packedBase64: String
 }
 
+struct DaemonHTTP3Request: Codable {
+    var allowHTTP3: Bool
+}
+
+struct DaemonNodesCheckRequest: Codable {
+    var nodes: [NodeProbeTarget]
+}
+
+struct DaemonNodesCheckResponse: Codable {
+    var ok: Bool
+    var results: [NodeProbeResult]
+}
+
 struct DaemonStatusResponse: Codable {
     var ok: Bool
     var running: Bool
@@ -56,6 +69,7 @@ final class DaemonController: @unchecked Sendable {
         var activeServerHost: String = ""
         var activeDNS: [String] = ["1.1.1.1", "8.8.8.8"]
         var activeStrictPrivacyDNS: Bool = false
+        var activeAllowHTTP3: Bool = false
         var socksPort: UInt16 = 1080
         var httpPort: UInt16 = 1081
     }
@@ -72,7 +86,10 @@ final class DaemonController: @unchecked Sendable {
 
             let ruleMode = req.tunnel.isRuleMode
             let strictPrivacyDNS = req.tunnel.strictPrivacyDNS
+            let allowHTTP3 = req.tunnel.allowHTTP3
             let wantGlobal = req.mode.lowercased() == "tun"
+
+            stateLock.withLock { $0.activeAllowHTTP3 = allowHTTP3 }
 
             let utun = try UTUNDevice(
                 tunAddrCIDR: req.tunnel.tunAddr,
@@ -80,8 +97,28 @@ final class DaemonController: @unchecked Sendable {
                 queue: utunQueue,
                 onIPv4Packet: { [weak self] pkts in
                     guard let self else { return }
-                    let interceptor = self.stateLock.withLock { $0.dnsInterceptor }
-                    let forward = interceptor?.interceptOutbound(pkts) ?? pkts
+                    let (interceptor, curAllowHTTP3, curUTUN) = self.stateLock.withLock {
+                        ($0.dnsInterceptor, $0.activeAllowHTTP3, $0.utun)
+                    }
+                    var remaining = pkts
+                    if !curAllowHTTP3 && self.engine.streamsAvailable {
+                        var filtered: [Data] = []
+                        var vnReplies: [Data] = []
+                        filtered.reserveCapacity(pkts.count)
+                        for pkt in pkts {
+                            if let vn = HTTP3Refuser.refuse(pkt) {
+                                vnReplies.append(vn)
+                            } else {
+                                filtered.append(pkt)
+                            }
+                        }
+                        if !vnReplies.isEmpty {
+                            curUTUN?.writeIPv4Packets(vnReplies)
+                        }
+                        remaining = filtered
+                    }
+                    guard !remaining.isEmpty else { return }
+                    let forward = interceptor?.interceptOutbound(remaining) ?? remaining
                     if !forward.isEmpty {
                         self.engine.pushPackets(forward)
                     }
@@ -90,7 +127,12 @@ final class DaemonController: @unchecked Sendable {
 
             do {
                 let interceptor: PacketDNSInterceptor? = (wantGlobal && ruleMode)
-                    ? makeDNSInterceptor(utun: utun, dnsServers: req.tunnel.dns, strictPrivacyDNS: strictPrivacyDNS)
+                    ? makeDNSInterceptor(
+                        utun: utun,
+                        dnsServers: req.tunnel.dns,
+                        strictPrivacyDNS: strictPrivacyDNS,
+                        allowHTTP3: allowHTTP3
+                    )
                     : nil
                 stateLock.withLock { $0.dnsInterceptor = interceptor }
 
@@ -124,6 +166,7 @@ final class DaemonController: @unchecked Sendable {
 
                 if wantGlobal {
                     try utun.setGlobalTUN(enabled: true, serverHost: ep.host, dnsServers: req.tunnel.dns, ruleMode: ruleMode)
+                    FakeTCPTransport.schedulePostTUNPFRearmBurst()
                 }
 
                 stateLock.withLock { st in
@@ -207,6 +250,7 @@ final class DaemonController: @unchecked Sendable {
             // Refresh TUN physical gateway bypass routes if router changed (e.g. Wi-Fi <-> iPhone Hotspot)
             self.opQueue.async {
                 changed.1?.refreshPhysicalGatewayIfNeeded(serverHost: changed.2, dnsServers: changed.3)
+                FakeTCPTransport.schedulePostTUNPFRearmBurst()
                 self.engine.handleNetworkPathChange()
             }
         }
@@ -221,8 +265,8 @@ final class DaemonController: @unchecked Sendable {
         }
         try opQueue.sync {
             let wantGlobal = lower == "tun"
-            let (utun, host, dns, policy, strictPrivacyDNS) = stateLock.withLock {
-                ($0.utun, $0.activeServerHost, $0.activeDNS, $0.routingPolicy, $0.activeStrictPrivacyDNS)
+            let (utun, host, dns, policy, strictPrivacyDNS, allowHTTP3) = stateLock.withLock {
+                ($0.utun, $0.activeServerHost, $0.activeDNS, $0.routingPolicy, $0.activeStrictPrivacyDNS, $0.activeAllowHTTP3)
             }
             let ruleMode = policy.lowercased() != "global"
             guard let utun else {
@@ -230,7 +274,7 @@ final class DaemonController: @unchecked Sendable {
                 return
             }
             let newInt: PacketDNSInterceptor? = (wantGlobal && ruleMode)
-                ? makeDNSInterceptor(utun: utun, dnsServers: dns, strictPrivacyDNS: strictPrivacyDNS)
+                ? makeDNSInterceptor(utun: utun, dnsServers: dns, strictPrivacyDNS: strictPrivacyDNS, allowHTTP3: allowHTTP3)
                 : nil
             let prevInt = stateLock.withLock { st -> PacketDNSInterceptor? in
                 let old = st.dnsInterceptor
@@ -239,6 +283,7 @@ final class DaemonController: @unchecked Sendable {
             }
             prevInt?.stop()
             try utun.setGlobalTUN(enabled: wantGlobal, serverHost: host, dnsServers: dns, ruleMode: ruleMode)
+            FakeTCPTransport.schedulePostTUNPFRearmBurst()
             stateLock.withLock { $0.mode = wantGlobal ? "tun" : "proxy" }
         }
     }
@@ -254,8 +299,8 @@ final class DaemonController: @unchecked Sendable {
             proxy.setRuleMode(ruleMode)
             engine.setRoutingPolicy(normalized)
 
-            let (utun, mode, host, dns, strictPrivacyDNS) = stateLock.withLock {
-                ($0.utun, $0.mode, $0.activeServerHost, $0.activeDNS, $0.activeStrictPrivacyDNS)
+            let (utun, mode, host, dns, strictPrivacyDNS, allowHTTP3) = stateLock.withLock {
+                ($0.utun, $0.mode, $0.activeServerHost, $0.activeDNS, $0.activeStrictPrivacyDNS, $0.activeAllowHTTP3)
             }
             guard let utun else {
                 stateLock.withLock { $0.routingPolicy = normalized }
@@ -263,7 +308,7 @@ final class DaemonController: @unchecked Sendable {
             }
             if mode == "tun" {
                 let newInt: PacketDNSInterceptor? = ruleMode
-                    ? makeDNSInterceptor(utun: utun, dnsServers: dns, strictPrivacyDNS: strictPrivacyDNS)
+                    ? makeDNSInterceptor(utun: utun, dnsServers: dns, strictPrivacyDNS: strictPrivacyDNS, allowHTTP3: allowHTTP3)
                     : nil
                 let prevInt = stateLock.withLock { st -> PacketDNSInterceptor? in
                     let old = st.dnsInterceptor
@@ -272,19 +317,48 @@ final class DaemonController: @unchecked Sendable {
                 }
                 prevInt?.stop()
                 try utun.setGlobalTUN(enabled: true, serverHost: host, dnsServers: dns, ruleMode: ruleMode)
+                FakeTCPTransport.schedulePostTUNPFRearmBurst()
             }
             stateLock.withLock { $0.routingPolicy = normalized }
         }
     }
 
-    private func makeDNSInterceptor(utun: UTUNDevice, dnsServers: [String], strictPrivacyDNS: Bool = false) -> PacketDNSInterceptor {
+    func setAllowHTTP3(_ allow: Bool) {
+        opQueue.sync {
+            let (utun, mode, policy, dns, strictPrivacyDNS) = stateLock.withLock { st -> (UTUNDevice?, String, String, [String], Bool) in
+                st.activeAllowHTTP3 = allow
+                return (st.utun, st.mode, st.routingPolicy, st.activeDNS, st.activeStrictPrivacyDNS)
+            }
+            if let utun, mode == "tun", policy.lowercased() != "global" {
+                let newInt = makeDNSInterceptor(utun: utun, dnsServers: dns, strictPrivacyDNS: strictPrivacyDNS, allowHTTP3: allow)
+                let prevInt = stateLock.withLock { st -> PacketDNSInterceptor? in
+                    let old = st.dnsInterceptor
+                    st.dnsInterceptor = newInt
+                    return old
+                }
+                prevInt?.stop()
+            }
+        }
+    }
+
+    func checkNodes(_ targets: [NodeProbeTarget]) -> [NodeProbeResult] {
+        let capped = Array(targets.prefix(64))
+        return TsubasaNodeProbe.probeBatchSync(capped, timeoutSeconds: 3.0, maxConcurrency: 8)
+    }
+
+    private func makeDNSInterceptor(
+        utun: UTUNDevice,
+        dnsServers: [String],
+        strictPrivacyDNS: Bool = false,
+        allowHTTP3: Bool = false
+    ) -> PacketDNSInterceptor {
         let vdns = SplitRules.virtualDNSIP(for: "\(utun.tunIP)/\(utun.prefixLen)")
         let remoteDNS = dnsServers.first ?? "1.1.1.1"
         return PacketDNSInterceptor(
             virtualDNS: vdns,
             remoteDNS: remoteDNS,
             strictPrivacyDNS: strictPrivacyDNS,
-            suppressHTTPSSVCB: true,
+            suppressHTTPSSVCB: !allowHTTP3,
             sendToTunnel: { [weak self] pkt in
                 self?.engine.pushPackets([pkt])
             },
@@ -431,6 +505,25 @@ enum ControlInputValidator {
         }
         guard req.tunnel.fakeTCPPort >= 0 && req.tunnel.fakeTCPPort <= 65535 else {
             throw TsubasaEngineError.invalidConfig("Fake-TCP 端口必须为 0-65535")
+        }
+        guard req.tunnel.also.count <= 16 else {
+            throw TsubasaEngineError.invalidConfig("备用地址数量过多（最多 16 个）")
+        }
+        for extra in req.tunnel.also {
+            let trimmed = extra.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            if let extraEP = ServerEndpoint.parse(trimmed) {
+                guard isValidHost(extraEP.host), extraEP.port > 0 else {
+                    throw TsubasaEngineError.invalidConfig("备用地址格式无效：\(trimmed)")
+                }
+            } else {
+                let bareHost = (trimmed.hasPrefix("[") && trimmed.hasSuffix("]"))
+                    ? String(trimmed.dropFirst().dropLast())
+                    : trimmed
+                guard isValidHost(bareHost) else {
+                    throw TsubasaEngineError.invalidConfig("备用地址格式无效：\(trimmed)")
+                }
+            }
         }
     }
 }
@@ -788,6 +881,27 @@ final class ControlHTTPServer: @unchecked Sendable {
                     throw TsubasaEngineError.invalidConfig("规则数据校验失败")
                 }
                 sendJSON(fd, status: 200, body: Data("{\"ok\":true,\"version\":\"\(SplitRules.shared.ruleVersion)\",\"count\":\(applied)}".utf8))
+            } catch {
+                sendError(fd, status: 400, message: error.localizedDescription)
+            }
+
+        case ("POST", "/http3"):
+            do {
+                let req = try decoder.decode(DaemonHTTP3Request.self, from: body)
+                controller.setAllowHTTP3(req.allowHTTP3)
+                sendJSON(fd, status: 200, body: Data("{\"ok\":true,\"allow_http3\":\(req.allowHTTP3 ? "true" : "false")}".utf8))
+            } catch {
+                sendError(fd, status: 400, message: error.localizedDescription)
+            }
+
+        case ("POST", "/nodes/check"):
+            do {
+                let req = try decoder.decode(DaemonNodesCheckRequest.self, from: body)
+                let results = controller.checkNodes(req.nodes)
+                let resp = DaemonNodesCheckResponse(ok: true, results: results)
+                if let data = try? encoder.encode(resp) {
+                    sendJSON(fd, status: 200, body: data)
+                }
             } catch {
                 sendError(fd, status: 400, message: error.localizedDescription)
             }

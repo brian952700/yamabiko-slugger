@@ -19,6 +19,12 @@ struct DashboardView: View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 14) {
+                    if vpn.isExtensionSilent {
+                        extensionSilentBanner
+                    }
+                    if let problem = vpn.lastDisconnectProblem, !vpn.isConnectedOrConnecting {
+                        disconnectProblemBanner(problem)
+                    }
                     heroCard
                     routingPolicyCard
                     scorecardCard
@@ -52,6 +58,54 @@ struct DashboardView: View {
             }
             .sensoryFeedback(.impact(flexibility: .soft), trigger: hapticCount)
         }
+    }
+
+    // MARK: - Diagnostic Banners (Extension IPC Silence / Unexpected Disconnect)
+
+    private var extensionSilentBanner: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(.orange)
+                .font(.subheadline)
+                .padding(.top, 2)
+            VStack(alignment: .leading, spacing: 3) {
+                Text("隧道扩展未响应 IPC")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
+                Text("隧道可能仍在运行，但主应用无法读取状态。若通过 TrollStore 安装未签名 IPA，请确认使用 v3.3.0+（包含 application-identifier 与 team-identifier 权限签名）。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 0)
+        }
+        .yamabikoContentCard()
+    }
+
+    private func disconnectProblemBanner(_ message: String) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "xmark.octagon.fill")
+                .foregroundStyle(.red)
+                .font(.subheadline)
+                .padding(.top, 2)
+            VStack(alignment: .leading, spacing: 3) {
+                Text("上次连接异常中断")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
+                Text(message)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 4)
+            Button {
+                vpn.lastDisconnectProblem = nil
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+        }
+        .yamabikoContentCard()
     }
 
     // MARK: - 1. Hero Connection Card

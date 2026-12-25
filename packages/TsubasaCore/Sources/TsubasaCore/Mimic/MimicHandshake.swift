@@ -23,9 +23,11 @@ public final class MimicClientHandshake {
     private let psk: Data
     private let shape: MimicShape
     public let dcid: Data
+    private let token: Data
+    public let isReturning: Bool
     public let hello: Data
     private let ch: ClientHello
-    private let x25519: Data
+    public let x25519: Data
     private let hybrid: HybridInitiator
     private var nextPN: UInt64 = 1
 
@@ -37,12 +39,17 @@ public final class MimicClientHandshake {
     private var heldInitials: [Data] = []
     private var heldHandshake: [Data] = []
 
+    /// Reports, after `receive(_:)` succeeds on a `PathJoin(back: true)` returning handshake,
+    /// that the server no longer holds the session (`fieldHere == 0`).
+    public var isGone: Bool { hybrid.isGone }
+
     public static func start(
         psk: Data,
         serverName: String,
-        caps: UInt64 = TsubasaCrypto.capPQ | TsubasaCrypto.capStream | TsubasaCrypto.capDatagram,
+        caps: UInt64 = TsubasaCrypto.allCapabilities | TsubasaCrypto.capBack,
         shape: MimicShape = .default,
-        pathJoin: PathJoin? = nil
+        pathJoin: PathJoin? = nil,
+        returns: Bool = false
     ) throws -> (handshake: MimicClientHandshake, flight: [Data]) {
         let hi = try HybridInitiator(psk: psk, caps: caps, pathJoin: pathJoin)
         let payloadLen = MimicConstants.echPayloadLens.randomElement() ?? 176
@@ -52,6 +59,16 @@ public final class MimicClientHandshake {
         let enc = TsubasaCrypto.randomBytes(32)
         let cfg = TsubasaCrypto.randomBytes(1)[0]
         let dcid = TsubasaCrypto.randomBytes(8)
+
+        var ticket: Data? = nil
+        var token = Data()
+        if returns {
+            let (ticketLen, tokenLen) = ChromeTemplates.givenBefore(serverName: serverName)
+            ticket = TsubasaCrypto.randomBytes(ticketLen)
+            if tokenLen > 0 {
+                token = TsubasaCrypto.randomBytes(tokenLen)
+            }
+        }
 
         var echPayload = Data(capacity: initMsg.nonce.count + initMsg.sealed.count)
         echPayload.append(initMsg.nonce)
@@ -68,13 +85,17 @@ public final class MimicClientHandshake {
             hybridKey: hybridKey,
             x25519Key: initMsg.x25519,
             quicParams: ChromeTemplates.chromeTransportParams(),
-            echPayload: ChromeTemplates.echBody(config: cfg, enc: enc, payload: echPayload)
+            echPayload: ChromeTemplates.echBody(config: cfg, enc: enc, payload: echPayload),
+            ticket: ticket,
+            early: returns
         ))
         let (ch, _) = try ClientHello.parse(hello)
         let hs = MimicClientHandshake(
             psk: psk,
             shape: shape,
             dcid: dcid,
+            token: token,
+            isReturning: returns,
             hello: hello,
             ch: ch,
             x25519: initMsg.x25519,
@@ -88,6 +109,8 @@ public final class MimicClientHandshake {
         psk: Data,
         shape: MimicShape,
         dcid: Data,
+        token: Data,
+        isReturning: Bool,
         hello: Data,
         ch: ClientHello,
         x25519: Data,
@@ -96,6 +119,8 @@ public final class MimicClientHandshake {
         self.psk = psk
         self.shape = shape
         self.dcid = dcid
+        self.token = token
+        self.isReturning = isReturning
         self.hello = hello
         self.ch = ch
         self.x25519 = x25519
@@ -109,12 +134,24 @@ public final class MimicClientHandshake {
             secrets: secrets,
             hello: hello,
             dcid: dcid,
+            token: token,
             datagramSize: shape.datagram,
             firstPacket: nextPN,
             useChaff: true
         )
         nextPN += UInt64(flight.count)
         return flight
+    }
+
+    /// Wraps a sealed data packet as a QUIC v1 0-RTT (`0xD0`) early-data packet sent behind a returning hello.
+    public func early(shaper: MimicDataShaper, packet: Data) -> Data {
+        shaper.wrapEarly(dcid: dcid, pkt: packet)
+    }
+
+    /// Builds a per-flow `MimicDataShaper` carrying `flowID(psk, x25519)` for a returning `CapBack` flow.
+    public func flowShaper(short: Bool = false) -> MimicDataShaper {
+        let base = MimicDataShaper(psk: psk, isClient: true).withFlow(MimicDataShaper.flowID(psk: psk, x25519: x25519))
+        return short ? base.short() : base
     }
 
     /// Feeds one datagram from the server (possibly coalesced Initial + Handshake packets).
@@ -425,7 +462,7 @@ public final class MimicTLSClient {
     public static func handshake(
         psk: Data,
         serverName: String,
-        caps: UInt64 = TsubasaCrypto.capPQ,
+        caps: UInt64 = TsubasaCrypto.capPQ | TsubasaCrypto.cap310 | TsubasaCrypto.cap312,
         writeAll: (Data) throws -> Void,
         readExact: (Int) throws -> Data
     ) throws -> HandshakeResult {

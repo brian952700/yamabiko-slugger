@@ -31,6 +31,7 @@ final class UTUNDevice: @unchecked Sendable {
     private let readSource: DispatchSourceRead
     private let queue: DispatchQueue
     private let refuser6 = Refuser6()
+    private let linkOnly: LinkOnlyFilter
 
     private struct RouteState {
         var closed: Bool = false
@@ -126,6 +127,7 @@ final class UTUNDevice: @unchecked Sendable {
         self.tunNetwork = net
         self.prefixLen = prefix
         self.queue = queue
+        self.linkOnly = LinkOnlyFilter(tunAddrCIDR: tunAddrCIDR)
 
         // 2. Configure interface address, MTU, subnet route, and scoped default route for IP_BOUND_IF
         let effMTU = max(1200, min(1500, mtu))
@@ -146,6 +148,7 @@ final class UTUNDevice: @unchecked Sendable {
         }
         let readBufBox = ReadBufferBox()
         let refuser = self.refuser6
+        let linkFilter = self.linkOnly
         src.setEventHandler {
             autoreleasepool {
                 var batch: [Data] = []
@@ -163,11 +166,14 @@ final class UTUNDevice: @unchecked Sendable {
                         let pkt = readBufBox.bytes.withUnsafeBytes { raw in
                             Data(bytes: raw.baseAddress!.advanced(by: 4), count: n - 4)
                         }
-                        batch.append(pkt)
+                        if linkFilter.shouldForwardOutbound(pkt) {
+                            batch.append(pkt)
+                        }
                     } else if fam == UInt8(AF_INET6) {
                         let pkt = readBufBox.bytes.withUnsafeBytes { raw in
                             Data(bytes: raw.baseAddress!.advanced(by: 4), count: n - 4)
                         }
+                        guard linkFilter.shouldForwardOutbound(pkt) else { continue }
                         if let reply = refuser.refuse(pkt) {
                             var hdr6: [UInt8] = [0, 0, 0, UInt8(AF_INET6)]
                             reply.withUnsafeBytes { raw in

@@ -36,13 +36,10 @@ pub fn syn_token(key: &[u8], minute: i64, nonce: u16) -> u32 {
     ((nonce as u32) << 16) | (low as u32)
 }
 
-/// Computes the client's Fake-TCP ISN: authenticated token when `look_segments == true`,
-/// random `u32` otherwise.
-pub fn syn_isn(psk: &[u8], now_unix: i64, look_segments: bool) -> u32 {
+/// Computes the client's Fake-TCP ISN: always authenticated with `SynToken` (`v312.25`,
+/// matching `relay/syntoken.go` — the server admits Fake-TCP SYNs by token regardless of `look`).
+pub fn syn_isn(psk: &[u8], now_unix: i64, _look_segments: bool) -> u32 {
     let mut rng = rand::thread_rng();
-    if !look_segments {
-        return rng.gen();
-    }
     let key = syn_key(psk);
     syn_token(&key, now_unix / SYN_MINUTE, rng.gen())
 }
@@ -112,10 +109,12 @@ mod tests {
         let gate = SynGate::new(&[&psk]);
         let t = 1_700_000_000i64;
         let tok = syn_isn(&psk, t, true);
+        let tok_no_look = syn_isn(&psk, t, false);
         let a1 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 40000);
         let a2 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)), 40001);
 
         assert!(gate.admit(tok, a1, t + 90)); // within +2 min skew
+        assert!(gate.admit(tok_no_look, a1, t + 90)); // always signed even without look
         assert!(gate.admit(tok, a1, t + 91)); // same source retransmit allowed
         assert!(!gate.admit(tok, a2, t + 91)); // cross-IP replay rejected
         assert!(!gate.admit(tok ^ 1, a2, t)); // forged tag rejected

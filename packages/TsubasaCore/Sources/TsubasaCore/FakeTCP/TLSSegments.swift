@@ -19,9 +19,10 @@ public final class TLSSegClient {
     public static func start(
         psk: Data,
         serverName: String,
-        caps: UInt64 = TsubasaCrypto.capPQ | TsubasaCrypto.capStream | TsubasaCrypto.capDatagram
+        caps: UInt64 = TsubasaCrypto.allCapabilities,
+        pathJoin: PathJoin? = nil
     ) throws -> (client: TLSSegClient, segments: [Data]) {
-        let hi = try HybridInitiator(psk: psk, caps: caps)
+        let hi = try HybridInitiator(psk: psk, caps: caps, pathJoin: pathJoin)
         let payloadLen = MimicConstants.echPayloadLens.randomElement() ?? 176
         let initMsg = try hi.makeInit(sealedLen: payloadLen - MimicConstants.echNonceLen)
 
@@ -133,27 +134,38 @@ public final class TLSSegClient {
 /// 5-byte TLS ApplicationData record shaper for Fake-TCP `-look`, matching Go `mimic.RecordShaper` bit-for-bit.
 public final class FakeTCPRecordShaper: WireShaper, @unchecked Sendable {
     public static let overhead = TLSSegmentsConstants.recordOverhead // 5
-    private static let shortHdrInner = 12
     private static let shortSample = 16
 
     private let hpCipher: AESBlockCipher
+    public let innerLen: Int
     public var overhead: Int { Self.overhead }
 
-    public init(psk: Data) {
+    public init(psk: Data, innerLen: Int = TsubasaCrypto.headerSize) {
         let k = TsubasaCrypto.hkdfExpandSHA256(
             prk: psk,
             info: Data("tsubasa tls record hp v1".utf8),
             length: 16
         )
         self.hpCipher = AESBlockCipher(key: k)
+        self.innerLen = innerLen
+    }
+
+    private init(hpCipher: AESBlockCipher, innerLen: Int) {
+        self.hpCipher = hpCipher
+        self.innerLen = innerLen
+    }
+
+    /// Returns a `Cap312` short-header variant masking only the 8-byte `ShortHeader` (`RecordShaper.Short()`).
+    public func short() -> FakeTCPRecordShaper {
+        FakeTCPRecordShaper(hpCipher: hpCipher, innerLen: TsubasaCrypto.shortHeader)
     }
 
     public func wrap(_ pkt: Data) -> Data {
-        precondition(pkt.count >= Self.shortHdrInner + Self.shortSample, "faketcp: packet too short for RecordShaper")
+        precondition(pkt.count >= innerLen + Self.shortSample, "faketcp: packet too short for RecordShaper")
         var body = Array(pkt)
-        let sample = Array(body[Self.shortHdrInner..<(Self.shortHdrInner + Self.shortSample)])
+        let sample = Array(body[innerLen..<(innerLen + Self.shortSample)])
         let mask = hpCipher.encryptBlock(sample)
-        for i in 0..<Self.shortHdrInner {
+        for i in 0..<innerLen {
             body[i] ^= mask[i]
         }
         return MimicTLSRecord.build(type: MimicTLSRecord.applicationData, version: 0x0303, body: Data(body))
@@ -163,15 +175,32 @@ public final class FakeTCPRecordShaper: WireShaper, @unchecked Sendable {
         guard let (typ, body, rest) = TLSSegClient.cutRecord(wire),
               rest.isEmpty,
               typ == MimicTLSRecord.applicationData,
-              body.count >= Self.shortHdrInner + Self.shortSample else {
+              body.count >= innerLen + Self.shortSample else {
             throw MimicError.notData
         }
         var out = Array(body)
-        let sample = Array(out[Self.shortHdrInner..<(Self.shortHdrInner + Self.shortSample)])
+        let sample = Array(out[innerLen..<(innerLen + Self.shortSample)])
         let mask = hpCipher.encryptBlock(sample)
-        for i in 0..<Self.shortHdrInner {
+        for i in 0..<innerLen {
             out[i] ^= mask[i]
         }
         return Data(out)
+    }
+
+    /// Extracts the 4-byte session ID without unmasking the rest of the header.
+    public func peekSID(_ wire: Data) -> UInt32? {
+        guard let (typ, body, rest) = TLSSegClient.cutRecord(wire),
+              rest.isEmpty,
+              typ == MimicTLSRecord.applicationData,
+              body.count >= innerLen + Self.shortSample else {
+            return nil
+        }
+        let b = Array(body)
+        let mask = hpCipher.encryptBlock(Array(b[innerLen..<(innerLen + Self.shortSample)]))
+        let s0 = UInt32(b[0] ^ mask[0]) << 24
+        let s1 = UInt32(b[1] ^ mask[1]) << 16
+        let s2 = UInt32(b[2] ^ mask[2]) << 8
+        let s3 = UInt32(b[3] ^ mask[3])
+        return s0 | s1 | s2 | s3
     }
 }

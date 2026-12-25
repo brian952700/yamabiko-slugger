@@ -10,6 +10,44 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [3.3.0] - 2026-12-25
+
+### Upstream `v312.25` Protocol Core (`Cap312`, `CapBack` & Wire Interop Fixes)
+- **`Cap312` (`1<<15`) Wire Efficiency, Multi-Path Striping & Brief Interactive Stripes**: Implemented `tsubasa v312.25` compact wire formats natively across Swift (`packages/TsubasaCore`), Kotlin (`android/tsubasa-core`), and Rust (`windows/crates/tsubasa-core`):
+  - 8-byte `ShortHeader` (24 B AEAD overhead with 24-bit `nearest()` reconstruction), zero-overhead plain / 5 B TLS `obfs.Short` (automatically withholding `Cap312` when legacy `obfs=quic`/`dtls` is active so `v312.25` servers fall back seamlessly), `DataShaper.Short()` / `RecordShaper.Short()`, and short tunnel frames (`0x13`–`0x16` with SplitMix64 FEC seed).
+  - Fake-TCP `Cap312` `PSH`-elision on interior TLS-record segments and receive-side TLS record uncoalescing.
+  - Stream v312 frames (`0x10`–`0x1F`), multi-path `lane` stream striping with shared-bottleneck detection, dedicated **brief** interactive/datagram stripes (`briefSpan=8ms`) with `haste` post-idle burst pacing, passive length-drop detection (`PROBE` round 0), BBR `mood`/spell-loss resilience & `thirds`/`giveWay` fairness, hole-aware `kept()` window credit, `creditStep=32`, ordered `Stream.Cut()` RST draining, and `maxStreams` raised to `4096` on desktop (keeping Jetsam-safe mobile bridge caps).
+- **`CapBack` (`1<<12`) QUIC Browser Lifecycle & 0-RTT Resume**: Added 29 s idle flow retirement (`27 s` keepalive while active, 24 h session retention), `0xd0` 0-RTT early-data resume behind fake `pre_shared_key` + `early_data` extensions, `fieldPath(Back=1)` / `fieldHere` reply handling, per-flow CIDs, and 15 min default session hop under `-look` (`0` disables).
+- **Critical Protocol Fixes (`SynToken`, PR #26, PR #27, PR #30)**:
+  - **Always-signed Fake-TCP `SynToken`**: Removed the `!lookEnabled` random ISN fallback in Swift (`SynToken.swift`) and Rust (`syntoken.rs`) so Fake-TCP clients with `-obfs` are never rejected as strangers by `v312.25` `-look-site` servers.
+  - **Upstream PR #26 / #27 / #30**: Fixed stream connection-window leak on trailing data after local `Close` (PR #26), cleared stale BBR `qProbe` at `beginCycle` (PR #27), and handled Careful Resume `cr.sent == 0` retreat in `crJudge` (PR #30) across Swift, Kotlin, and Rust.
+
+### Linux Server (`312.25-yamabiko`, Go `1.27.5`) & Installer
+- Upgraded vendored `third_party/tsubasa/` and `scripts/install-node.sh` to upstream **`AFK-in-RL/tsubasa v312.25`** (`e70cc8c`, **Go `1.27.5`**), gaining **server auto-disguise** (serving plain, `-obfs`, `-look quic`, and Fake-TCP TLS clients simultaneously on one port with dynamic SNI mirroring), Linux Fake-TCP TSO (`AF_PACKET`/`PACKET_VNET_HDR`) + `sendmmsg` batching + `nf_conntrack` `BE_LIBERAL` + IPv6/multi-path Fake-TCP, automatic cgroup/RAM `GOMEMLIMIT=75%` memory shedding, and systemd `CAP_NET_BIND_SERVICE` + `ExecReload=/bin/kill -HUP $MAINPID`.
+- **Preserved Triple-Stack TCP/TLS Overlay**: Vanilla upstream `v312.25` removed TCP/TLS stream transport (`-tcp-listen`); Yamabiko carries forward a clean `streamconn` + `relay/stream.go` + `relay/masquerade.go` (`RunTripleTunServer`) overlay wired into `v312.25`'s shared `tunHub` and `ListenWire("auto")` so sandboxed iOS (`NEPacketTunnelProvider`) and non-root Android (`VpnService`) retain UDP-blocked TCP/TLS fallback alongside bounded HTTP masquerade.
+- Fixed `scripts/install-node.sh` so `--upgrade` honors explicit CLI flag overrides (`--look`, `--look-site`, `--faketcp-port`, `--tcp-port`) and `--binary /usr/local/bin/tsubasa-tun` skips redundant same-file `install` copies.
+
+### Cross-Platform Client Upgrades (iOS, macOS, Android, Windows)
+- **`fec.min = 0` Default**: Changed default `fecMin` from `1` to `0` across all four platforms and removed Swift/Kotlin `<= 0 -> 1` clamps, eliminating wasted repair bytes on 0%-loss links.
+- **Active HTTP/3 Refusal (`noHTTP3`)**: Ported stateless RFC 9000 QUIC Version Negotiation (`0x1a2a3a4a`) responder on outbound UDP:443 QUIC Initials across all four TUN dataplanes when streams are enabled (catching cached `Alt-Svc: h3`, DoH browsers, and Global Mode), with an optional **"Allow HTTP/3"** toggle in Settings.
+- **Layer-3 `linkOnly` Multicast & Broadcast Filter**: Dropped outbound IPv4 multicast (`224.0.0.0/4`) and TUN subnet broadcast packets at Layer 3 in all four TUN loops to prevent idle chatter and improve mobile battery life.
+- **`tsubasa://` `ip=.0/24` Subnet Auto-Pick & `also=` Multi-Address**: Auto-pick a valid host IP when `-multi -link` emits a masked network CIDR (`ip=10.9.0.0/24`), and parse/preserve comma-separated `also=` extra server addresses (`CarryFew=0x40`) across all four clients.
+- **Nodes Batch UDP RTT Probe**: Added one-click non-root-safe UDP reachability probing and RTT badges in Nodes UI across all four clients (never loading WinDivert or arming PF for probes; marking unanswered Fake-TCP nodes cleanly rather than dead).
+- **Hidden-Window Telemetry Polling Pause**: Paused 1 Hz status/telemetry polling when windows are closed, minimized to tray, or backgrounded on macOS, Windows, and Android (matching iOS background suspension).
+
+### Platform-Specific Improvements & CI
+- **iOS (TrollStore Unsigned IPA IPC Entitlements & Disconnect Reporting)**:
+  - Fixed `.github/workflows/build-ios.yml` and `.github/workflows/release.yml` unsigned IPA ad-hoc signing to stamp `application-identifier` (`TROLLTROLL.<bundleId>` / `TROLLTROLL.<extBundleId>`) and `com.apple.developer.team-identifier` (`TROLLTROLL`) into temporary entitlements plists (verified via `codesign -d --entitlements - --xml`, while keeping committed `ios/{App,Extension}/*.entitlements` clean for App Store / Ad-Hoc builds) so TrollStore installations can establish `NETunnelProviderSession.sendProviderMessage` IPC between App and PacketTunnel Extension.
+  - Added mid-session `.connected -> .disconnected` disconnect error surfacing, explicit `NEVPNConnectionError.pluginFailed` Jetsam OOM explanation, and an "extension silent / IPC unresponsive" diagnostic banner.
+- **macOS (PF Anti-Flush Hardening & Fake-TCP Resilience)**:
+  - Hardened XNU Fake-TCP with PF anchor anti-flush watchdog & post-TUN re-arm burst (protecting against third-party firewall/VPN tools flushing PF anchors), peer-RST `FakeTCPDisconnectGate` reconnect & watchdog, and `v312.25` `AutoWire` (`faketcp-auto`) sustained-download trial + TCP/TLS fallback.
+- **Windows (Priority Boost, WinDivert Batching, IPv6 Fake-TCP, Memory Trim & Anti-Cheat Notice)**:
+  - Raised `yamabiko-daemon` from `NORMAL_PRIORITY_CLASS` to `ABOVE_NORMAL_PRIORITY_CLASS` on startup (preserving custom priorities; slashing p90 TUN latency under CPU load).
+  - Upgraded optional user-supplied WinDivert FFI loader (`faketcp_win.rs`, never bundled) to batched `WinDivertRecvEx` (up to 255 packets/call) + queue tuning + IPv6 Fake-TCP, added `SetProcessWorkingSetSizeEx(-1, -1)` working-set trim on tray hide and 15 s post-connect settle, upgraded `AutoWire` to `v312.25`, and added a kernel anti-cheat warning in the Windows node editor.
+- **Versioning**: Bumped client releases to **`3.3.0`** (`3.3.0-swift`, `3.3.0-kotlin`, `3.3.0-rust`) and server baseline to **`312.25-yamabiko`**.
+
+---
+
 ## [3.2.0] - 2026-12-24
 
 ### Post-Quantum Hybrid Handshake (`CapPQ` / FIPS 203 ML-KEM-768)

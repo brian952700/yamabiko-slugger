@@ -8,6 +8,7 @@ public enum MimicConstants {
     public static let extALPN: UInt16 = 16
     public static let extPadding: UInt16 = 21
     public static let extPreSharedKey: UInt16 = 41
+    public static let extEarlyData: UInt16 = 42
     public static let extSupportedVersions: UInt16 = 43
     public static let extKeyShare: UInt16 = 51
     public static let extQUICTransportParams: UInt16 = 57
@@ -467,6 +468,8 @@ public struct ClientHelloFill: Sendable {
     public var x25519Key: Data    // 32 bytes
     public var quicParams: Data   // for QUIC template
     public var echPayload: Data   // outer ECH extension body
+    public var ticket: Data?      // returning browser PSK ticket (CapBack)
+    public var early: Bool        // include TLS 1.3 early_data (0x002A) extension
 
     public init(
         random: Data,
@@ -475,7 +478,9 @@ public struct ClientHelloFill: Sendable {
         hybridKey: Data,
         x25519Key: Data,
         quicParams: Data = Data(),
-        echPayload: Data
+        echPayload: Data,
+        ticket: Data? = nil,
+        early: Bool = false
     ) {
         self.random = random
         self.sessionID = sessionID
@@ -484,6 +489,8 @@ public struct ClientHelloFill: Sendable {
         self.x25519Key = x25519Key
         self.quicParams = quicParams
         self.echPayload = echPayload
+        self.ticket = ticket
+        self.early = early
     }
 }
 
@@ -717,6 +724,13 @@ public final class ClientHelloTemplate: Sendable {
             }
             outExts.append(TLSExtension(type: typ, data: body))
         }
+        if fill.early {
+            let pos = Int.random(in: 0...outExts.count)
+            outExts.insert(TLSExtension(type: MimicConstants.extEarlyData, data: Data()), at: pos)
+        }
+        if let ticket = fill.ticket {
+            outExts.append(TLSExtension(type: MimicConstants.extPreSharedKey, data: Self.offerTicket(ticket)))
+        }
 
         let ch = ClientHello(
             version: version,
@@ -758,6 +772,23 @@ public final class ClientHelloTemplate: Sendable {
         FrameCodec.appendBE16(&out, UInt16(list.count))
         out.append(contentsOf: list)
         return Data(out)
+    }
+
+    /// Builds a TLS 1.3 `pre_shared_key` (41) extension offering one fake resumption ticket,
+    /// matching `third_party/tsubasa/internal/mimic/template.go:offerTicket`.
+    public static func offerTicket(_ ticket: Data) -> Data {
+        let age = TsubasaCrypto.randomBytes(4)
+        let binder = TsubasaCrypto.randomBytes(32)
+        var b: [UInt8] = []
+        b.reserveCapacity(2 + 2 + ticket.count + 4 + 2 + 1 + 32)
+        FrameCodec.appendBE16(&b, UInt16(2 + ticket.count + age.count))
+        FrameCodec.appendBE16(&b, UInt16(ticket.count))
+        b.append(contentsOf: ticket)
+        b.append(contentsOf: age)
+        FrameCodec.appendBE16(&b, UInt16(1 + binder.count))
+        b.append(UInt8(binder.count))
+        b.append(contentsOf: binder)
+        return Data(b)
     }
 }
 
@@ -821,6 +852,18 @@ public enum ChromeTemplates {
             out.append(contentsOf: p.value)
         }
         return Data(out)
+    }
+
+    /// Returns the expected resumption ticket and QUIC Initial token lengths for a returning browser
+    /// (`third_party/tsubasa/internal/mimic/carrier.go:givenBefore`).
+    public static func givenBefore(serverName name: String) -> (ticket: Int, token: Int) {
+        let lower = name.lowercased()
+        for domain in ["google.com", "googleapis.com", "gstatic.com", "youtube.com", "ytimg.com"] {
+            if lower == domain || lower.hasSuffix("." + domain) {
+                return (416 + name.utf8.count, 70)
+            }
+        }
+        return (192, 0)
     }
 
     public static func echBody(config: UInt8, enc: Data, payload: Data) -> Data {

@@ -181,11 +181,23 @@ fn push_held(list: &mut Vec<Vec<u8>>, d: &[u8], bound: usize) {
     list.push(d.to_vec());
 }
 
+/// Fake ticket and QUIC token lengths for returning browser flows (`carrier.go:givenBefore`).
+pub fn given_before(name: &str) -> (usize, usize) {
+    let lower = name.trim().to_ascii_lowercase();
+    for dom in ["google.com", "googleapis.com", "gstatic.com", "youtube.com", "ytimg.com"] {
+        if lower == dom || lower.ends_with(&format!(".{dom}")) {
+            return (416 + name.len(), 70);
+        }
+    }
+    (192, 0)
+}
+
 /// Client side of a `-look quic` Chrome 158 1-RTT hybrid handshake (`mimic.ClientHandshake`).
 pub struct MimicClientHandshake {
     psk: Vec<u8>,
     shape: MimicShape,
     dcid: Vec<u8>,
+    token: Vec<u8>,
     hello: Vec<u8>,
     ch: ClientHello,
     x25519: Vec<u8>,
@@ -208,7 +220,7 @@ impl MimicClientHandshake {
         caps: u64,
         shape: MimicShape,
     ) -> Result<(Self, Vec<Vec<u8>>), MimicError> {
-        Self::start_inner(psk, server_name, caps, shape, None)
+        Self::start_inner(psk, server_name, caps, shape, None, false)
     }
 
     pub fn start_path(
@@ -218,7 +230,32 @@ impl MimicClientHandshake {
         shape: MimicShape,
         path: PathJoin,
     ) -> Result<(Self, Vec<Vec<u8>>), MimicError> {
-        Self::start_inner(psk, server_name, caps, shape, Some(path))
+        let returns = path.back;
+        Self::start_inner(psk, server_name, caps, shape, Some(path), returns)
+    }
+
+    /// Starts a returning QUIC flow (`CapBack`: `PathJoin { sid, path, back: true }` + fake PSK
+    /// ticket + `early_data` extension + Initial token + 0-RTT early-data packet support).
+    pub fn start_back(
+        psk: &[u8],
+        server_name: &str,
+        caps: u64,
+        shape: MimicShape,
+        sid: u32,
+        path: u8,
+    ) -> Result<(Self, Vec<Vec<u8>>), MimicError> {
+        Self::start_inner(
+            psk,
+            server_name,
+            caps,
+            shape,
+            Some(PathJoin {
+                sid,
+                path,
+                back: true,
+            }),
+            true,
+        )
     }
 
     fn start_inner(
@@ -227,6 +264,7 @@ impl MimicClientHandshake {
         caps: u64,
         shape: MimicShape,
         path: Option<PathJoin>,
+        returns: bool,
     ) -> Result<(Self, Vec<Vec<u8>>), MimicError> {
         let mut hi = HybridInitiator::new(psk, caps)?;
         if let Some(pj) = path {
@@ -244,6 +282,17 @@ impl MimicClientHandshake {
         rng.fill_bytes(&mut enc);
         rng.fill_bytes(&mut cfg);
         rng.fill_bytes(&mut dcid);
+
+        let (ticket_buf, token_buf) = if returns {
+            let (tlen, toklen) = given_before(server_name);
+            let mut tb = vec![0u8; tlen];
+            let mut tkb = vec![0u8; toklen];
+            rng.fill_bytes(&mut tb);
+            rng.fill_bytes(&mut tkb);
+            (Some(tb), tkb)
+        } else {
+            (None, Vec::new())
+        };
 
         let mut ech_payload = Vec::with_capacity(init.nonce.len() + init.sealed.len());
         ech_payload.extend_from_slice(&init.nonce);
@@ -264,6 +313,8 @@ impl MimicClientHandshake {
             x25519_key: &init.x25519,
             quic_params: &quic_params,
             ech_payload: &ech,
+            ticket: ticket_buf.as_deref(),
+            early: returns,
         })?;
         let (ch, _) = parse_client_hello(&hello)?;
 
@@ -271,6 +322,7 @@ impl MimicClientHandshake {
             psk: psk.to_vec(),
             shape,
             dcid: dcid.to_vec(),
+            token: token_buf,
             hello,
             ch,
             x25519: init.x25519,
@@ -295,6 +347,7 @@ impl MimicClientHandshake {
             &FlightParams {
                 dcid: &self.dcid,
                 scid: &[],
+                token: &self.token,
                 datagram_size: self.shape.datagram,
                 first_packet: self.next_pn,
                 use_chaff: true,
@@ -302,6 +355,21 @@ impl MimicClientHandshake {
         )?;
         self.next_pn += flight.len() as u64;
         Ok(flight)
+    }
+
+    /// Wraps a sealed data packet as a `0xd0` 0-RTT early-data packet sent behind this hello.
+    pub fn early(&self, shaper: &crate::mimic::MimicDataShaper, pkt: &[u8]) -> Vec<u8> {
+        shaper.wrap_early(&self.dcid, pkt)
+    }
+
+    /// Returns a client `MimicDataShaper` using this flow's unique per-flow CID (`CapBack`).
+    pub fn shaper(&self) -> crate::mimic::MimicDataShaper {
+        crate::mimic::MimicDataShaper::with_flow(&self.psk, &self.x25519, true)
+    }
+
+    /// Reports whether the server answered with `fieldHere == 0` (session no longer present).
+    pub fn gone(&self) -> bool {
+        self.hybrid.gone()
     }
 
     /// Consumes one server datagram (which may hold coalesced `0xc0` Initial and `0xe0` Handshake
@@ -559,12 +627,16 @@ impl MimicServer {
         let mut kx = Vec::with_capacity(HYBRID_SERVER_SHARE_LEN);
         kx.extend_from_slice(&reply.kem_cipher);
         kx.extend_from_slice(&reply.x25519);
+        let returns = ch
+            .extension(crate::mimic::chrome_templates::EXT_PRE_SHARED_KEY)
+            .is_some();
         let sh = build_server_hello(ServerHelloFill {
             random,
             session_id: &ch.session_id,
             suite,
             group: GROUP_X25519_MLKEM768,
             key_exchange: &kx,
+            ticket: returns,
         })?;
 
         let secrets = derive_initial_secrets(&opened.dcid)?;
@@ -712,6 +784,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> MimicTlsStream<S> {
                 x25519_key: &init.x25519,
                 quic_params: &[],
                 ech_payload: &ech,
+                ticket: None,
+                early: false,
             })?;
             let (ch, _) = parse_client_hello(&hello)?;
             (hello, ch, init.x25519)
@@ -1037,7 +1111,7 @@ mod tests {
         assert_eq!(second.len(), 2);
         assert_eq!(second[0].len(), 1250);
 
-        // 2. PathJoin handshake carries SID & Path
+        // 2. PathJoin handshake carries SID & Path (both fresh and CapBack returning flow)
         let (mut p_cli, pf) = MimicClientHandshake::start_path(
             &psk,
             "www.cloudflare.com",
@@ -1046,6 +1120,7 @@ mod tests {
             PathJoin {
                 sid: cli_sess.id,
                 path: 2,
+                back: false,
             },
         )
         .unwrap();
@@ -1054,12 +1129,41 @@ mod tests {
             pj,
             Some(PathJoin {
                 sid: cli_sess.id,
-                path: 2
+                path: 2,
+                back: false,
             })
         );
         let mut coalesced = p_ans[0].clone();
         coalesced.extend_from_slice(&p_ans[1]);
         assert!(p_cli.receive(&coalesced).unwrap().is_some());
+
+        // 2b. CapBack returning flow carries PSK ticket + early_data + Google token + 0-RTT early packet
+        let (mut back_cli, back_flight) = MimicClientHandshake::start_back(
+            &psk,
+            "www.google.com",
+            crate::crypto::CAPABILITIES,
+            DEFAULT_SHAPE,
+            cli_sess.id,
+            0,
+        )
+        .unwrap();
+        assert!(back_flight.len() >= 2);
+        let back_refs: Vec<&[u8]> = back_flight.iter().map(|v| v.as_slice()).collect();
+        let (back_ans, _, back_pj) = srv.answer(&back_refs, 0).unwrap();
+        assert_eq!(
+            back_pj,
+            Some(PathJoin {
+                sid: cli_sess.id,
+                path: 0,
+                back: true,
+            })
+        );
+        let mut back_coal = back_ans[0].clone();
+        back_coal.extend_from_slice(&back_ans[1]);
+        assert!(back_cli.receive(&back_coal).unwrap().is_some());
+        assert!(!back_cli.gone());
+        let early_pkt = back_cli.early(&back_cli.shaper().short(), &[0u8; 32]);
+        assert!(crate::mimic::data_shaper::is_early(&early_pkt));
 
         // 3. Authenticated version refusal (Speak(1, 1) -> sid=0)
         let mut v1_srv = MimicServer::new(&psk, 0, DEFAULT_SHAPE).unwrap();

@@ -2,13 +2,13 @@
 
 ## Supported Versions
 
-Only the current **Wire Protocol v2** release series (`v3.1.x` paired with server `310.34-yamabiko` / `310.29+`) receives security fixes. Older Wire Protocol v1 releases (`v3.0.x`, `v2.x`, `v1.x`) are end-of-life and unsupported.
+Only the current **Wire Protocol v2** release series (`v3.3.x` / `v3.1.0+` paired with server `312.25-yamabiko` / `310.29+`) receives security fixes. Older Wire Protocol v1 releases (`v3.0.x`, `v2.x`, `v1.x`) are end-of-life and unsupported.
 
 | Version / Component | Wire Protocol | Supported |
 |---|---|---|
-| `v3.1.x` (iOS, macOS, Android, Windows) | v2 (`min=2, max=2`) | Yes |
-| `third_party/tsubasa` (`310.34-yamabiko`) & `scripts/install-node.sh` | v2 | Yes |
-| `v3.0.x` / `v2.x` / `v1.x` | v1 | No (upgrade to `v3.1.x` + Wire v2) |
+| `v3.3.x` (iOS, macOS, Android, Windows) | v2 (`min=2, max=2`) | Yes |
+| `third_party/tsubasa` (`312.25-yamabiko`) & `scripts/install-node.sh` | v2 | Yes |
+| `v3.0.x` / `v2.x` / `v1.x` | v1 | No (upgrade to `v3.3.x` + Wire v2) |
 
 ---
 

@@ -41,6 +41,7 @@ public final class LocalTCPBridge: @unchecked Sendable {
     private static let retxIntervalSec: Double = 0.080
     private static let maxRetxAttempts = 12
     private static let timeWaitSec: Double = 2.0
+    private static let pendingResetGraceSec: Double = 0.250
     private static let idleConnSec: Double = 300.0
 
     private struct FlowKey: Hashable, Sendable {
@@ -102,6 +103,8 @@ public final class LocalTCPBridge: @unchecked Sendable {
         var hasSackInfo: Bool = false
         var highestSackedSeq: UInt32 = 0
         var finQueuedToOS: Bool = false
+        var pendingResetToOS: Bool = false
+        var pendingResetAt: ContinuousClock.Instant? = nil
 
         var hasTxPending: Bool { txHead < txQueue.count }
 
@@ -592,6 +595,15 @@ public final class LocalTCPBridge: @unchecked Sendable {
                 }
                 if conn.state == .synReceived && Self.seqGE(conn.sndUna, conn.sndNxt) {
                     conn.state = .established
+                } else if conn.pendingResetToOS && !conn.hasTxPending {
+                    // Ordered Stream.Cut(): all queued reply segments were ACKed by local OS; now deliver RST.
+                    out.append(buildRawRST(
+                        srcIP: conn.key.dstIP, srcPort: conn.key.dstPort,
+                        dstIP: conn.key.srcIP, dstPort: conn.key.srcPort,
+                        seq: conn.sndNxt, ack: conn.rcvNxt, ackFlag: true
+                    ))
+                    tearDown(conn: conn, resetStream: false)
+                    return
                 } else if conn.state == .finWait1 && conn.finQueuedToOS && !conn.hasTxPending {
                     conn.state = .timeWait
                     conn.closedAt = now
@@ -818,6 +830,16 @@ public final class LocalTCPBridge: @unchecked Sendable {
                 return segsThisTurn
 
             case .error:
+                // Ordered Stream.Cut() semantics: if local OS still has unacked reply segments in txQueue,
+                // let them drain briefly before emitting RST so trailing response bytes are not truncated.
+                if conn.hasTxPending && !conn.pendingResetToOS {
+                    conn.pendingResetToOS = true
+                    conn.pendingResetAt = now
+                    return segsThisTurn
+                }
+                if conn.pendingResetToOS && conn.hasTxPending {
+                    return segsThisTurn
+                }
                 out.append(buildRawRST(
                     srcIP: conn.key.dstIP, srcPort: conn.key.dstPort,
                     dstIP: conn.key.srcIP, dstPort: conn.key.srcPort,
@@ -869,6 +891,17 @@ public final class LocalTCPBridge: @unchecked Sendable {
                 }
                 continue
             }
+            if conn.pendingResetToOS {
+                if !conn.hasTxPending || (conn.pendingResetAt.map { durationSeconds(now - $0) >= Self.pendingResetGraceSec } ?? true) {
+                    out.append(buildRawRST(
+                        srcIP: conn.key.dstIP, srcPort: conn.key.dstPort,
+                        dstIP: conn.key.srcIP, dstPort: conn.key.srcPort,
+                        seq: conn.sndNxt, ack: conn.rcvNxt, ackFlag: true
+                    ))
+                    toDrop.append(conn)
+                    continue
+                }
+            }
             if durationSeconds(now - conn.lastActivity) >= Self.idleConnSec {
                 toDrop.append(conn)
                 continue
@@ -918,7 +951,7 @@ public final class LocalTCPBridge: @unchecked Sendable {
         } else {
             var needFast = false
             for (_, c) in conns {
-                if c.hasTxPending || c.state == .timeWait || c.state == .synReceived {
+                if c.hasTxPending || c.pendingResetToOS || c.state == .timeWait || c.state == .synReceived {
                     needFast = true
                     break
                 }

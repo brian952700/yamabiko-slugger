@@ -693,6 +693,7 @@ pub struct RepairMeta {
     pub k: u16,
     pub e: u16,
     pub seed: u32,
+    pub r: usize,
     pub mixed: bool,
 }
 
@@ -1214,6 +1215,7 @@ impl FECEncoder {
                 k: k as u16,
                 e: e as u16,
                 seed,
+                r,
                 mixed,
             },
             c,

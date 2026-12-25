@@ -21,6 +21,7 @@ internal class SizeWindowCalibrator(
     private val sendReq: (Long, List<ProbeSpec>) -> Boolean,
     private val onResult: (DropWindow, Int) -> Unit,
     private val shouldRunPeriodic: () -> Boolean = { true },
+    private val watched: () -> Boolean = { false },
     private val log: (String) -> Unit,
     private val roundTimeoutMs: Long = ROUND_TIMEOUT_MS
 ) {
@@ -45,7 +46,9 @@ internal class SizeWindowCalibrator(
         .ifEmpty { listOf(MIN_WIRE) }
 
     private val lock = ReentrantLock()
+    private val wakeCond = lock.newCondition()
     private var stopped = false
+    private var lookRequested = false
     private var gen = 0L
     private val pending = HashMap<Long, MutableMap<Int, Int>>()
     private val stopLatch = CountDownLatch(1)
@@ -61,11 +64,21 @@ internal class SizeWindowCalibrator(
         t.start()
     }
 
+    /** Triggers an on-demand calibration round (e.g., on `Cap312` `Vanished` or `PROBE` round 0). */
+    fun look() {
+        lock.withLock {
+            if (stopped) return
+            lookRequested = true
+            wakeCond.signalAll()
+        }
+    }
+
     fun stop() {
         lock.withLock {
             if (stopped) return
             stopped = true
             pending.clear()
+            wakeCond.signalAll()
         }
         stopLatch.countDown()
     }
@@ -94,14 +107,40 @@ internal class SizeWindowCalibrator(
     private fun jitteredMs(ms: Long): Long =
         maxOf(1L, (ms.toDouble() * Random.nextDouble(0.8, 1.2)).toLong())
 
+    private fun awaitNextWake(ms: Long): Boolean {
+        lock.withLock {
+            if (stopped) return false
+            if (lookRequested) return true
+            var remNanos = ms * 1_000_000L
+            while (!stopped && !lookRequested && remNanos > 0L) {
+                remNanos = try {
+                    wakeCond.awaitNanos(remNanos)
+                } catch (_: InterruptedException) {
+                    return false
+                }
+            }
+            return !stopped
+        }
+    }
+
     private fun runLoop() {
-        if (!sleepOrStop(INITIAL_DELAY_MS)) return
+        if (!watched()) {
+            if (!sleepOrStop(INITIAL_DELAY_MS)) return
+        } else {
+            // Under Cap312 passive length-drop detection (`lengths`), wait for `look()` unless woken.
+            if (!awaitNextWake(INTERVAL_MS)) return
+        }
         var retry = RETRY_AFTER_MS
         var completedInitial = false
         while (!isStopped()) {
+            val forced = lock.withLock {
+                val f = lookRequested
+                lookRequested = false
+                f
+            }
             var wait = INTERVAL_MS
-            if (completedInitial && !shouldRunPeriodic()) {
-                if (!sleepOrStop(jitteredMs(wait))) return
+            if (!forced && ((completedInitial && !shouldRunPeriodic()) || watched())) {
+                if (!awaitNextWake(jitteredMs(wait))) return
                 continue
             }
             val win = calibrateOnce()
@@ -114,7 +153,7 @@ internal class SizeWindowCalibrator(
                 wait = minOf(retry, wait)
                 retry = minOf(retry * 2L, INTERVAL_MS)
             }
-            if (!sleepOrStop(jitteredMs(wait))) return
+            if (!awaitNextWake(jitteredMs(wait))) return
         }
     }
 

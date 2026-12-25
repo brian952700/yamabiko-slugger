@@ -34,7 +34,7 @@ By submitting a pull request, patch, or other contribution to `theslugger/yamabi
 Run the relevant verification suite(s) before opening a pull request:
 
 ### Go Server (`third_party/tsubasa/`)
-Requires Go `1.27.3+` (matching `third_party/tsubasa/go.mod`):
+Requires Go `1.27.5+` (matching `third_party/tsubasa/go.mod`):
 ```bash
 cd third_party/tsubasa
 go test -count=1 ./...
@@ -54,7 +54,7 @@ swift build
 For iOS local signing, create an untracked `Local.xcconfig` (ignored by `.gitignore`) to override your development team / bundle identifier rather than committing personal signing settings into `ios/project.yml`.
 
 ### Windows / Rust (`windows/`)
-Requires Rust stable (`cargo`) and Go `1.27.3+` (for live Rust ↔ Go interop tests):
+Requires Rust stable (`cargo`) and Go `1.27.5+` (for live Rust ↔ Go interop tests):
 ```bash
 cd windows
 cargo fmt --check
@@ -64,7 +64,7 @@ cargo check --workspace
 ```
 
 ### Android (`android/`)
-Requires JDK 17+ (and Go `1.27.3+` for live Kotlin ↔ Go interop tests):
+Requires JDK 17+ (and Go `1.27.5+` for live Kotlin ↔ Go interop tests):
 ```bash
 cd android
 ./gradlew :tsubasa-core:test :app:compileDebugKotlin

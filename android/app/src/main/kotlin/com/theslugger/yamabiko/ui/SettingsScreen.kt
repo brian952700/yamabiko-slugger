@@ -81,6 +81,7 @@ fun SettingsScreen(
     onSetRoutingPolicy: (RoutingPolicy) -> Unit,
     onSetBypassCommonApps: (Boolean) -> Unit,
     onSetAppBypassed: (String, Boolean) -> Unit,
+    onSetAllowHTTP3: (Boolean) -> Unit = {},
     onRefreshRules: () -> Unit,
     onSetThemeLine: (Int) -> Unit,
     onSetAppearance: (AppearancePreference) -> Unit,
@@ -164,6 +165,26 @@ fun SettingsScreen(
                     ) {
                         Text("管理应用分流（${matchedInstalledCount} / ${installedApps.size}）")
                     }
+                }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("允许 HTTP/3 (QUIC)", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                        Text(
+                            text = "默认关闭：返回 QUIC 版本协商使浏览器改走 BBR 流，显著降低网页加载延迟",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = appConfig.allowHTTP3,
+                        onCheckedChange = onSetAllowHTTP3
+                    )
                 }
 
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))

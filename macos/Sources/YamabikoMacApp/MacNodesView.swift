@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import TsubasaCore
 import YamabikoShared
 
 struct MacNodesView: View {
@@ -21,6 +22,22 @@ struct MacNodesView: View {
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                 Spacer()
+                Button {
+                    Task { await state.checkAllNodes() }
+                } label: {
+                    if state.isProbingNodes {
+                        HStack(spacing: 5) {
+                            ProgressView().controlSize(.small)
+                            Text("测速中")
+                        }
+                    } else {
+                        Label("测速", systemImage: "bolt.horizontal.circle")
+                    }
+                }
+                .buttonStyle(.bordered)
+                .tint(.primary)
+                .disabled(state.isProbingNodes || state.config.nodes.isEmpty)
+
                 Button {
                     showImportSheet = true
                 } label: {
@@ -142,6 +159,10 @@ struct MacNodesView: View {
 
             Spacer()
 
+            if let probe = state.nodeProbeResults[node.id] {
+                probeBadge(probe)
+            }
+
             Button("复制链接") {
                 state.copyToClipboard(node.shareURI, toast: "已复制「\(node.name)」分享链接")
             }
@@ -166,6 +187,27 @@ struct MacNodesView: View {
             .controlSize(.small)
         }
         .macCard()
+    }
+
+    private func probeBadge(_ res: NodeProbeResult) -> some View {
+        let (label, color): (String, Color) = {
+            switch res.status {
+            case .reachable:
+                let ms = res.rttMs ?? 0
+                let c: Color = ms < 120 ? .green : (ms < 260 ? .orange : .red)
+                return ("\(ms) ms", c)
+            case .unchecked:
+                return (res.note ?? "未测", .secondary)
+            case .unreachable:
+                return (res.note ?? "超时", .red)
+            }
+        }()
+        return Text(label)
+            .font(.caption2.weight(.semibold).monospacedDigit())
+            .foregroundStyle(color)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(Capsule().fill(color.opacity(0.14)))
     }
 }
 
@@ -303,6 +345,18 @@ private struct MacNodeEditorSheet: View {
         )
     }
 
+    private var alsoTextBinding: Binding<String> {
+        Binding(
+            get: { draft.also.joined(separator: ",") },
+            set: { raw in
+                draft.also = raw
+                    .split(separator: ",")
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+            }
+        )
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text(initialNode == nil ? "添加节点" : "编辑节点").font(.title3.weight(.bold))
@@ -333,6 +387,9 @@ private struct MacNodeEditorSheet: View {
                         Text("随机流").tag("none")
                         Text("TLS").tag("tls")
                     }
+                    Text("v312.25+ 服务端会自动识别客户端伪装，无需单独匹配服务端参数；旧版兼容 QUIC/DTLS 伪装将自动以兼容模式通信。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                     if isMimicSelected {
                         TextField("伪装域名 (SNI，必填，如 www.cloudflare.com)", text: coverDomainBinding)
                     }
@@ -352,6 +409,7 @@ private struct MacNodeEditorSheet: View {
                     }
                     Stepper("多路径并发：\(draft.paths) 路", value: $draft.paths, in: 1...8)
                     TextField("端口跳跃范围（如 15000-15999）", text: $draft.portHop)
+                    TextField("备用地址（also，逗号分隔，可选）", text: alsoTextBinding)
                     if !isMimicSelected {
                         TextField("TLS 域名 (SNI，可选)", text: $draft.tcpSNI)
                     }

@@ -56,6 +56,7 @@ class LocalTCPBridge(
         private const val MAX_RETX_ATTEMPTS = 12
         private const val TIME_WAIT_SEC = 2.0
         private const val IDLE_CONN_SEC = 300.0
+        private const val PENDING_RESET_DRAIN_NANOS = 150_000_000L // 150ms grace for OS to ACK queued reply bytes before RST
 
         private fun seqLT(a: Int, b: Int): Boolean = (a - b) < 0
         private fun seqLE(a: Int, b: Int): Boolean = (a - b) <= 0
@@ -284,6 +285,8 @@ class LocalTCPBridge(
         var hasSackInfo: Boolean = false
         var highestSackedSeq: Int = 0
         var finQueuedToOS: Boolean = false
+        var pendingResetToOS: Boolean = false
+        var pendingResetAtNanos: Long = 0L
 
         val hasTxPending: Boolean get() = txHead < txQueue.size
 
@@ -778,6 +781,17 @@ class LocalTCPBridge(
                         return turnBudget
                     }
                 }
+                if (conn.pendingResetToOS && !conn.hasTxPending) {
+                    out.add(
+                        buildRawRST(
+                            srcIP = conn.key.dstIP, srcPort = conn.key.dstPort,
+                            dstIP = conn.key.srcIP, dstPort = conn.key.srcPort,
+                            seq = conn.sndNxt, ack = conn.rcvNxt, ackFlag = true
+                        )
+                    )
+                    tearDown(conn, resetStream = false)
+                    return turnBudget
+                }
                 if (conn.inRecovery) {
                     if (!conn.hasTxPending || seqGE(conn.sndUna, conn.recoverSeq)) {
                         conn.inRecovery = false
@@ -928,6 +942,7 @@ class LocalTCPBridge(
     }
 
     private fun pumpStreamToOS(conn: TCPConn, now: Long, maxSegs: Int, out: MutableList<ByteArray>): Int {
+        if (conn.pendingResetToOS) return 0
         if ((conn.state != TCPState.ESTABLISHED && conn.state != TCPState.CLOSE_WAIT) || maxSegs <= 0) return 0
         var segsThisTurn = 0
         var lastRemainingReadBytes = 0
@@ -972,6 +987,14 @@ class LocalTCPBridge(
                 }
 
                 is TsubasaStream.NonBlockingReadResult.Error -> {
+                    if (conn.hasTxPending) {
+                        // Ordered RST propagation (`Stream.Cut()` semantics): let the local OS ACK
+                        // already-queued reply segments briefly before emitting RST so tail bytes are not truncated.
+                        conn.pendingResetToOS = true
+                        conn.pendingResetAtNanos = now
+                        conn.stream.setEventObserver(null)
+                        return segsThisTurn
+                    }
                     out.add(
                         buildRawRST(
                             srcIP = conn.key.dstIP, srcPort = conn.key.dstPort,
@@ -1016,6 +1039,17 @@ class LocalTCPBridge(
         val toDrop = ArrayList<TCPConn>()
 
         for (conn in conns.values) {
+            if (conn.pendingResetToOS && (!conn.hasTxPending || (now - conn.pendingResetAtNanos) >= PENDING_RESET_DRAIN_NANOS)) {
+                out.add(
+                    buildRawRST(
+                        srcIP = conn.key.dstIP, srcPort = conn.key.dstPort,
+                        dstIP = conn.key.srcIP, dstPort = conn.key.srcPort,
+                        seq = conn.sndNxt, ack = conn.rcvNxt, ackFlag = true
+                    )
+                )
+                toDrop.add(conn)
+                continue
+            }
             if (conn.state == TCPState.TIME_WAIT) {
                 val at = conn.closedAtNanos
                 if (at != null && (now - at) * 1e-9 >= TIME_WAIT_SEC) {
@@ -1055,7 +1089,7 @@ class LocalTCPBridge(
         }
 
         for (c in toDrop) {
-            tearDown(c, resetStream = c.state != TCPState.TIME_WAIT)
+            tearDown(c, resetStream = c.state != TCPState.TIME_WAIT && !c.pendingResetToOS)
         }
         if (out.isNotEmpty()) {
             deliverBatched(out)
@@ -1071,7 +1105,7 @@ class LocalTCPBridge(
 
         var needFast = false
         for (c in conns.values) {
-            if (c.hasTxPending || c.state == TCPState.TIME_WAIT || c.state == TCPState.SYN_RECEIVED) {
+            if (c.hasTxPending || c.pendingResetToOS || c.state == TCPState.TIME_WAIT || c.state == TCPState.SYN_RECEIVED) {
                 needFast = true
                 break
             }

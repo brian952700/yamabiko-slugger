@@ -26,6 +26,10 @@ pub const FIELD_EVERY: u8 = 0x17;
 pub const FIELD_DECL_LO: u8 = 0x10;
 pub const FIELD_DECL_HI: u8 = 0x17;
 
+/// `FIELD_CARRY` flag bits (`link/fields.go`).
+pub const CARRY_ALONE: u8 = 0x80;
+pub const CARRY_FEW: u8 = 0x40;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum FrameType {
@@ -40,6 +44,10 @@ pub enum FrameType {
     Nack = 0x0D,
     Kem = 0x0E,
     Stream = 0x0F,
+    StreamShort = 0x13,
+    DataShort = 0x14,
+    FecDataShort = 0x15,
+    FecRepairShort = 0x16,
 }
 
 impl FrameType {
@@ -56,7 +64,22 @@ impl FrameType {
             0x0D => Some(Self::Nack),
             0x0E => Some(Self::Kem),
             0x0F => Some(Self::Stream),
+            0x13 => Some(Self::StreamShort),
+            0x14 => Some(Self::DataShort),
+            0x15 => Some(Self::FecDataShort),
+            0x16 => Some(Self::FecRepairShort),
             _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn canonical(self) -> Self {
+        match self {
+            Self::StreamShort => Self::Stream,
+            Self::DataShort => Self::Data,
+            Self::FecDataShort => Self::FecData,
+            Self::FecRepairShort => Self::FecRepair,
+            other => other,
         }
     }
 }
@@ -145,6 +168,7 @@ pub struct HopStatus {
 #[derive(Debug, Clone)]
 pub struct ParsedFrame {
     pub frame_type: FrameType,
+    pub short: bool,
     pub data: Vec<u8>,
     pub seq: u32,
     pub msg_id: u16,
@@ -181,6 +205,7 @@ impl ParsedFrame {
     fn new(frame_type: FrameType) -> Self {
         Self {
             frame_type,
+            short: false,
             data: Vec::new(),
             seq: 0,
             msg_id: 0,
@@ -218,6 +243,12 @@ impl FrameCodec {
     pub const NACK_ENTRY_LEN: usize = 7;
     pub const KEM_HDR: usize = 9;
     pub const STREAM_HDR: usize = 7;
+
+    /// `Cap312` short-form frame headers (no length field, no padding).
+    pub const STREAM_SHORT_HDR: usize = 2;
+    pub const DATA_SHORT_HDR: usize = 4;
+    pub const FEC_DATA_SHORT_HDR: usize = 4;
+    pub const FEC_REPAIR_SHORT_HDR: usize = 5;
 
     /// Length of a `FIELD_REPORT` value (37 bytes: path(1) + ctr(8) + pkts(8) + bytes(8) + recv_at(8) + hold(4)).
     pub const ACK_LEN: usize = 37;
@@ -535,6 +566,45 @@ impl FrameCodec {
         Ok(out)
     }
 
+    pub fn build_stream_short(token: u32, data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(Self::STREAM_SHORT_HDR + data.len());
+        out.push(FrameType::StreamShort as u8);
+        out.push(token as u8);
+        out.extend_from_slice(data);
+        out
+    }
+
+    pub fn build_data_short(data: &[u8], seq: u32) -> Vec<u8> {
+        let mut out = Vec::with_capacity(Self::DATA_SHORT_HDR + data.len());
+        out.push(FrameType::DataShort as u8);
+        out.push((seq >> 16) as u8);
+        out.push((seq >> 8) as u8);
+        out.push(seq as u8);
+        out.extend_from_slice(data);
+        out
+    }
+
+    pub fn build_fec_data_short(gen: u32, idx: u8, inner: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(Self::FEC_DATA_SHORT_HDR + inner.len());
+        out.push(FrameType::FecDataShort as u8);
+        out.push((gen >> 8) as u8);
+        out.push(gen as u8);
+        out.push(idx);
+        out.extend_from_slice(inner);
+        out
+    }
+
+    pub fn build_fec_repair_short(gen: u32, k: u16, idx: u8, coded: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(Self::FEC_REPAIR_SHORT_HDR + coded.len());
+        out.push(FrameType::FecRepairShort as u8);
+        out.push((gen >> 8) as u8);
+        out.push(gen as u8);
+        out.push((k.saturating_sub(1)) as u8);
+        out.push(idx);
+        out.extend_from_slice(coded);
+        out
+    }
+
     /// Parses an inner frame whose leading byte has no flags set.
     pub fn parse(plain: &[u8]) -> Result<ParsedFrame, FrameError> {
         if plain.is_empty() {
@@ -696,6 +766,50 @@ impl FrameCodec {
                 let mut f = ParsedFrame::new(FrameType::Stream);
                 f.token = read_be32(plain, 3);
                 f.data = plain[Self::STREAM_HDR..Self::STREAM_HDR + n].to_vec();
+                Ok(f)
+            }
+            FrameType::StreamShort => {
+                if plain.len() < Self::STREAM_SHORT_HDR {
+                    return Err(FrameError::Truncated);
+                }
+                let mut f = ParsedFrame::new(FrameType::Stream);
+                f.short = true;
+                f.token = plain[1] as u32;
+                f.data = plain[Self::STREAM_SHORT_HDR..].to_vec();
+                Ok(f)
+            }
+            FrameType::DataShort => {
+                if plain.len() < Self::DATA_SHORT_HDR {
+                    return Err(FrameError::Truncated);
+                }
+                let mut f = ParsedFrame::new(FrameType::Data);
+                f.short = true;
+                f.seq = ((plain[1] as u32) << 16) | ((plain[2] as u32) << 8) | (plain[3] as u32);
+                f.data = plain[Self::DATA_SHORT_HDR..].to_vec();
+                Ok(f)
+            }
+            FrameType::FecDataShort => {
+                if plain.len() < Self::FEC_DATA_SHORT_HDR {
+                    return Err(FrameError::Truncated);
+                }
+                let mut f = ParsedFrame::new(FrameType::FecData);
+                f.short = true;
+                f.fec_gen = read_be16(plain, 1) as u32;
+                f.fec_idx = plain[3] as u16;
+                f.data = plain[Self::FEC_DATA_SHORT_HDR..].to_vec();
+                Ok(f)
+            }
+            FrameType::FecRepairShort => {
+                if plain.len() < Self::FEC_REPAIR_SHORT_HDR {
+                    return Err(FrameError::Truncated);
+                }
+                let mut f = ParsedFrame::new(FrameType::FecRepair);
+                f.short = true;
+                f.fec_gen = read_be16(plain, 1) as u32;
+                f.fec_k = (plain[3] as u16) + 1;
+                f.fec_idx = plain[4] as u16;
+                f.fec_e = (plain.len() - Self::FEC_REPAIR_SHORT_HDR) as u16;
+                f.data = plain[Self::FEC_REPAIR_SHORT_HDR..].to_vec();
                 Ok(f)
             }
         }

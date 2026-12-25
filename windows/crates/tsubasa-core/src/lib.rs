@@ -13,12 +13,13 @@ pub mod transport;
 pub mod wire;
 
 pub use crypto::{
-    derive_psk, derive_psk_hex, sha256_hex, DecapsulationKey768, EncapsulationKey768, HybridInit,
-    HybridInitiator, HybridReply, MlkemError, PathJoin, ReplayVerdict, ReplayWindow,
+    derive_psk, derive_psk_hex, packet_path, sha256_hex, DecapsulationKey768, EncapsulationKey768,
+    HybridInit, HybridInitiator, HybridReply, MlkemError, PathJoin, ReplayVerdict, ReplayWindow,
     TsubasaCryptoError, TsubasaInitiator, TsubasaPacketHeader, TsubasaResponder, TsubasaSession,
-    CAP_CARRY, CAP_DATAGRAM, CAP_HOPS, CAP_PQ, CAP_STREAM, CIPHERTEXT_SIZE_768,
-    ENCAPSULATION_KEY_SIZE_768, HYBRID_INIT_MIN, HYBRID_KEM_CIPHER_SIZE, HYBRID_KEM_KEY_SIZE,
-    HYBRID_REPLY_MIN, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, PSK_SIZE,
+    CAPABILITIES, CAP_310, CAP_312, CAP_BACK, CAP_CARRY, CAP_DATAGRAM, CAP_HOPS, CAP_PQ,
+    CAP_STREAM, CIPHERTEXT_SIZE_768, ENCAPSULATION_KEY_SIZE_768, HEADER_SIZE, HYBRID_INIT_MIN,
+    HYBRID_KEM_CIPHER_SIZE, HYBRID_KEM_KEY_SIZE, HYBRID_REPLY_MIN, MIN_PROTOCOL_VERSION,
+    PROTOCOL_VERSION, PSK_SIZE, SHORT_HEADER_SIZE, SHORT_OVERHEAD,
 };
 pub use faketcp::{
     AutoAct, AutoIn, AutoPhase, AutoTick, AutoWire, FakeTcpEndpoint, FakeTcpError, FakeTcpSegment,
@@ -38,11 +39,11 @@ pub use mimic::{
     WireShaper, DATA_OVERHEAD_CLIENT, DATA_OVERHEAD_SERVER, DEFAULT_SHAPE,
 };
 pub use node::{
-    AppConfig, AppearancePreference, NodeConfig, RoutingPolicy, Scorecard, ScorecardEvaluator,
-    ShinkansenLine,
+    parse_also_endpoints, AppConfig, AppearancePreference, NodeConfig, RoutingPolicy, Scorecard,
+    ScorecardEvaluator, ShinkansenLine,
 };
-pub use obfs::{ObfsError, ObfsMode, Obfuscator};
-pub use routing::{IPv4CIDR, PacketDNSInterceptor, Refuser6, SplitRules};
+pub use obfs::{ObfsError, ObfsMode, Obfuscator, ShortObfuscator};
+pub use routing::{no_http3, IPv4CIDR, LinkOnlyFilter, PacketDNSInterceptor, Refuser6, SplitRules};
 pub use stream::{
     LocalTCPBridge, MaxPacketFn, NonBlockingReadResult, PathEstimator, PathProviderFn, PathView,
     ReportingFn, SendBatchFn, SendPacketFn, StreamConfig, StreamConn, StreamError, StreamResume,

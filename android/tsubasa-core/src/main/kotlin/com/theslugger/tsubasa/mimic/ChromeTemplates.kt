@@ -194,7 +194,8 @@ class ServerHello(
             sessionID: ByteArray,
             suite: Int,
             group: Int,
-            keyExchange: ByteArray
+            keyExchange: ByteArray,
+            ticket: Boolean = false
         ): ByteArray {
             if (!ChromeTemplates.isTLS13Suite(suite)) {
                 throw MimicException("mimic: suite 0x%04x is not a TLS 1.3 suite".format(suite))
@@ -213,14 +214,17 @@ class ServerHello(
             ksData[2] = (keyExchange.size ushr 8).toByte()
             ksData[3] = keyExchange.size.toByte()
             System.arraycopy(keyExchange, 0, ksData, 4, keyExchange.size)
+            val exts = ArrayList<TLSExtension>(3)
+            exts.add(TLSExtension(ChromeTemplates.EXT_SUPPORTED_VERSIONS, verData))
+            exts.add(TLSExtension(ChromeTemplates.EXT_KEY_SHARE, ksData))
+            if (ticket) {
+                exts.add(TLSExtension(ChromeTemplates.EXT_PRE_SHARED_KEY, byteArrayOf(0, 0)))
+            }
             val sh = ServerHello(
                 random = random.copyOf(),
                 sessionID = sessionID.copyOf(),
                 suite = suite,
-                extensions = listOf(
-                    TLSExtension(ChromeTemplates.EXT_SUPPORTED_VERSIONS, verData),
-                    TLSExtension(ChromeTemplates.EXT_KEY_SHARE, ksData)
-                )
+                extensions = exts
             )
             return sh.marshal()
         }
@@ -268,7 +272,9 @@ class ClientHelloFill(
     val hybridKey: ByteArray,
     val x25519Key: ByteArray,
     val quicParams: ByteArray = ByteArray(0),
-    val echPayload: ByteArray
+    val echPayload: ByteArray,
+    val ticket: ByteArray? = null,
+    val early: Boolean = false
 )
 
 /**
@@ -305,17 +311,17 @@ class ClientHelloTemplate private constructor(
         if (fill.hybridKey.size != hybridKeyLen) throw MimicException("mimic: HybridKey length mismatch")
         if (fill.sessionID.size != sessionIDLen) throw MimicException("mimic: SessionID length mismatch")
         if (fill.x25519Key.size != x25519KeyLen) throw MimicException("mimic: X25519Key length mismatch")
-        return buildWith(fill, drawOrder(rng), drawReserved(rng))
+        return buildWith(fill, drawOrder(rng), drawReserved(rng), rng)
     }
 
-    internal fun buildWith(fill: ClientHelloFill, order: IntArray, rv: IntArray): ByteArray {
+    internal fun buildWith(fill: ClientHelloFill, order: IntArray, rv: IntArray, rng: Random = Random.Default): ByteArray {
         val suites = cipherSuites.copyOf()
         for (i in suites.indices) {
             if (ChromeTemplates.isGREASE(suites[i])) {
                 suites[i] = rv[ReservedUse.SUITE.ordinal]
             }
         }
-        val outExts = ArrayList<TLSExtension>(order.size)
+        val outExts = ArrayList<TLSExtension>(order.size + 2)
         for (idx in order) {
             val te = exts[idx]
             var typ = te.type
@@ -340,6 +346,13 @@ class ClientHelloTemplate private constructor(
                 }
             }
             outExts.add(TLSExtension(typ, body))
+        }
+        if (fill.early) {
+            val pos = rng.nextInt(outExts.size + 1)
+            outExts.add(pos, TLSExtension(ChromeTemplates.EXT_EARLY_DATA, ByteArray(0)))
+        }
+        if (fill.ticket != null) {
+            outExts.add(TLSExtension(ChromeTemplates.EXT_PRE_SHARED_KEY, ChromeTemplates.offerTicket(fill.ticket)))
         }
         return ClientHello(version, fill.random, fill.sessionID, suites, compression, outExts).marshal()
     }
@@ -522,6 +535,7 @@ object ChromeTemplates {
     const val EXT_ALPN = 16
     const val EXT_PADDING = 21
     const val EXT_PRE_SHARED_KEY = 41
+    const val EXT_EARLY_DATA = 42
     const val EXT_SUPPORTED_VERSIONS = 43
     const val EXT_KEY_SHARE = 51
     const val EXT_QUIC_TRANSPORT_PARAMS = 57
@@ -624,6 +638,35 @@ object ChromeTemplates {
                 throw MimicException("mimic: ServerHello carries unoffered extension ${e.type}")
             }
         }
+    }
+
+    /**
+     * Returns `(ticketLen, tokenLen)` a returning browser offers for `name`
+     * matching `internal/mimic/carrier.go:givenBefore`.
+     */
+    fun givenBefore(name: String): Pair<Int, Int> {
+        val lower = name.trim().lowercase()
+        for (domain in listOf("google.com", "googleapis.com", "gstatic.com", "youtube.com", "ytimg.com")) {
+            if (lower == domain || lower.endsWith(".$domain")) {
+                return (416 + name.length) to 70
+            }
+        }
+        return 192 to 0
+    }
+
+    /** Builds a TLS 1.3 `pre_shared_key` extension body offering one ticket (`template.go:offerTicket`). */
+    fun offerTicket(ticket: ByteArray): ByteArray {
+        val age = TsubasaCrypto.randomBytes(4)
+        val binder = TsubasaCrypto.randomBytes(32)
+        val out = ByteArrayOutputStream(2 + 2 + ticket.size + 4 + 2 + 1 + 32)
+        writeBE16(out, 2 + ticket.size + age.size)
+        writeBE16(out, ticket.size)
+        out.write(ticket)
+        out.write(age)
+        writeBE16(out, 1 + binder.size)
+        out.write(binder.size)
+        out.write(binder)
+        return out.toByteArray()
     }
 
     /** Outer GREASE `encrypted_client_hello` body matching Go `echBody`. */

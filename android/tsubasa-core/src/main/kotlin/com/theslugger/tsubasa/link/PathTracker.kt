@@ -178,6 +178,7 @@ internal class PathSet {
     internal val carry = AtomicInteger(0)
     private val judgeOn = AtomicInteger(0)
     private val heard = Array(TsubasaCrypto.MAX_PATHS) { AtomicBoolean(false) }
+    internal val timedPaths = AtomicInteger(0)
     internal val everyNanos = AtomicLong(0L)
     private var lastEvalNanos: Long = 0L
     private var hasLastEval = false
@@ -258,6 +259,7 @@ internal class PathSet {
         s.unackedSinceNanos.set(0L)
         s.reportedAtNanos.set(System.nanoTime())
         s.dueFromNanos.set(0L)
+        timedPaths.getAndUpdate { it and (1 shl path).inv() }
         onReset(path)
         val cur = active
         if (cur.contains(path) && cur.size > 1) {
@@ -284,6 +286,50 @@ internal class PathSet {
     }
 
     fun pickSteady(): Int = steady.get()
+
+    /**
+     * Returns `(pathIDs, most)` of open, non-dead, timed paths for `StreamConn` multi-path
+     * striping (`link/paths.go:StreamPaths`). Under legacy peers (`!cap312`) or before 2+ paths
+     * are timed, returns only the single steady path.
+     */
+    fun streamPaths(cap312: Boolean): Pair<IntArray, Int> {
+        val st = pickSteady()
+        val timed = timedPaths.get()
+        val out = ArrayList<Int>(4)
+        if (cap312 && (timed and (timed - 1)) != 0) {
+            lock.withLock {
+                for (i in send.indices) {
+                    val s = send[i]
+                    val on = (timed and (1 shl i)) != 0
+                    if (i == st && !on && !s.dead) {
+                        out.clear()
+                        break
+                    }
+                    if (on && s.open && !s.dead) {
+                        out.add(i)
+                    }
+                }
+            }
+        }
+        if (out.isEmpty()) {
+            out.add(st)
+        }
+        val arr = out.toIntArray()
+        val c = carry.get()
+        val most = if (c > 0) c else arr.size
+        return arr to most
+    }
+
+    fun pathBack(path: Int) = lock.withLock {
+        if (path in send.indices) {
+            val s = send[path]
+            s.open = true
+            s.asked = 0
+            s.dead = false
+            s.unackedSinceNanos.set(0L)
+            s.dueFromNanos.set(0L)
+        }
+    }
 
     fun activeIDs(): IntArray = active.copyOf()
 
@@ -382,6 +428,7 @@ internal class PathSet {
         s.unackedSinceNanos.set(0L)
         s.reportedAtNanos.set(nowNanos)
         s.dueFromNanos.set(0L)
+        timedPaths.getAndUpdate { it or (1 shl path) }
         evaluatePaths(estimators, nowNanos)
     }
 

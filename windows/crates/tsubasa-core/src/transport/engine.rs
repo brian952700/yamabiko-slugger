@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
-use crate::crypto::{CAP_STREAM, PSK_SIZE};
+use crate::crypto::{CAP_310, CAP_312, CAP_BACK, CAP_STREAM, PSK_SIZE};
 use crate::link::{
     jittered_duration, HARQConfig, LinkEvent, ReorderBuffer, SizeWindowCalibrator, TsubasaLink,
     REPORT_EVERY,
 };
-use crate::mimic::{MimicDataShaper, WireShaper};
+use crate::mimic::{MimicDataShaper, WireShaper, DEFAULT_SHAPE, EARLY_OVERHEAD};
+use crate::node::parse_also_endpoints;
 use crate::obfs::{ObfsMode, Obfuscator};
 use crate::routing::SplitRules;
 use crate::stream::{
@@ -13,7 +14,9 @@ use crate::stream::{
     TsubasaStream,
 };
 use crate::transport::tcp_tls::TCPTLSStream;
-use crate::transport::udp_multipath::UDPMultiPath;
+use crate::transport::udp_multipath::{
+    UDPMultiPath, CAP_BACK_FLOW_OVER, CAP_BACK_FLOW_SAYS, LOOK_DEFAULT_HOP_S,
+};
 use crate::transport::{
     decode_hex, parse_duration_seconds, parse_port_range, LogsSnapshot, RingLogger, ServerEndpoint,
     TelemetrySnapshot, TsubasaEngineError, TunnelConfig, TunnelStatsSnapshot,
@@ -257,7 +260,7 @@ pub struct TsubasaEngine {
 }
 
 impl TsubasaEngine {
-    pub const ENGINE_VERSION: &'static str = "3.2.0-rust";
+    pub const ENGINE_VERSION: &'static str = "3.3.0-rust";
 
     #[inline]
     fn note_tx_locked(st: &mut CoreState, now: Instant) {
@@ -345,8 +348,15 @@ impl TsubasaEngine {
             .filter(|b| b.len() == PSK_SIZE)
             .ok_or_else(|| TsubasaEngineError::InvalidConfig("psk_hex 必须为 32 字节十六进制字符串".into()))?;
         let hop_range = parse_port_range(&cfg.port_hop)?;
-        let hop_interval = parse_duration_seconds(&cfg.port_hop_interval, 120.0);
+        let default_hop = if cfg.is_look_quic() {
+            LOOK_DEFAULT_HOP_S
+        } else {
+            120.0
+        };
+        let hop_interval = parse_duration_seconds(&cfg.port_hop_interval, default_hop);
         let keepalive_s = parse_duration_seconds(&cfg.keepalive, 25.0);
+        // Handshake-time shaper: legacy long obfs wrapper for standard handshakes (`Cap312`
+        // switches to `.short()` after session capabilities are negotiated in `establish_udp`).
         let shaper: Option<Arc<dyn WireShaper>> = if cfg.is_look_quic() {
             if cfg.effective_look_name().is_empty() {
                 return Err(TsubasaEngineError::InvalidConfig(
@@ -617,14 +627,18 @@ impl TsubasaEngine {
             } else {
                 0.300
             };
-            let init_mss = link.max_stream_payload();
+            let init_mss = link.max_stream_payload_for(token);
             let overhead = link.stream_overhead();
 
             let weak_send = self.self_weak.clone();
+            let weak_send_on = self.self_weak.clone();
             let weak_batch = self.self_weak.clone();
             let weak_mp = self.self_weak.clone();
             let weak_path = self.self_weak.clone();
+            let weak_paths = self.self_weak.clone();
             let weak_rep = self.self_weak.clone();
+            let weak_310 = self.self_weak.clone();
+            let weak_312 = self.self_weak.clone();
             let logger_ref = Arc::clone(&self.logger);
 
             let mut sc_cfg = StreamConfig::new(
@@ -636,15 +650,36 @@ impl TsubasaEngine {
                 Arc::new(move || {
                     weak_mp
                         .upgrade()
-                        .map_or(0, |eng| eng.max_stream_packet())
+                        .map_or(0, |eng| eng.max_stream_packet_for(token))
                 }),
             );
+            sc_cfg.send_on_path = Some(Arc::new(move |path: u8, pkt: &[u8], filler: bool| {
+                weak_send_on
+                    .upgrade()
+                    .is_some_and(|eng| eng.send_stream_packet_on(path, token, pkt, filler))
+            }));
             sc_cfg.path = Arc::new(move || {
                 weak_path
                     .upgrade()
                     .and_then(|eng| eng.current_steady())
                     .unwrap_or_else(|| Arc::new(PathEstimator::new()))
             });
+            sc_cfg.paths = Some(Arc::new(move || {
+                weak_paths
+                    .upgrade()
+                    .map(|eng| eng.current_stream_paths())
+                    .unwrap_or_else(|| (Vec::new(), 1))
+            }));
+            sc_cfg.reads_310 = Some(Arc::new(move || {
+                weak_310
+                    .upgrade()
+                    .is_some_and(|eng| eng.current_link_has(CAP_310 | CAP_312))
+            }));
+            sc_cfg.reads_312 = Some(Arc::new(move || {
+                weak_312
+                    .upgrade()
+                    .is_some_and(|eng| eng.current_link_has(CAP_312))
+            }));
             sc_cfg.overhead = overhead;
             sc_cfg.send_batch = Some(Arc::new(move |pkts: &[Vec<u8>], fillers: &[bool]| {
                 weak_batch
@@ -660,7 +695,11 @@ impl TsubasaEngine {
             sc_cfg.initial_mss = if init_mss > 0 { init_mss } else { 1200 };
             sc_cfg.tail_repair = true;
             sc_cfg.idle_timeout_s = 110.0;
-            sc_cfg.keepalive_s = 20.0;
+            sc_cfg.keepalive_s = if link.has_capability(CAP_BACK) {
+                0.0
+            } else {
+                20.0
+            };
             sc_cfg.log = Some(Arc::new(move |msg: String| logger_ref.log(msg)));
 
             let sc = StreamConn::new(sc_cfg, &self.rt);
@@ -682,12 +721,50 @@ impl TsubasaEngine {
         Some(conn)
     }
 
-    fn max_stream_packet(&self) -> usize {
+    fn max_stream_packet_for(&self, token: u32) -> usize {
         let st = self.state.lock();
-        if !st.running || !matches!(st.transport, ActiveTransport::Udp(_)) {
+        if !st.running {
             return 0;
         }
-        st.link.as_ref().map_or(0, |l| l.max_stream_payload())
+        let ActiveTransport::Udp(ref w) = st.transport else {
+            return 0;
+        };
+        let mut n = st
+            .link
+            .as_ref()
+            .map_or(0, |l| l.max_stream_payload_for(token));
+        if w.is_behind_hello() {
+            if let Some(ref l) = st.link {
+                let extra = l
+                    .current_params()
+                    .max_wire
+                    .saturating_add(EARLY_OVERHEAD)
+                    .saturating_sub(DEFAULT_SHAPE.datagram);
+                n = n.saturating_sub(extra);
+            }
+        }
+        n
+    }
+
+    fn current_link_has(&self, cap: u64) -> bool {
+        let st = self.state.lock();
+        st.running && st.link.as_ref().is_some_and(|l| l.has_capability(cap))
+    }
+
+    fn current_stream_paths(&self) -> (Vec<(u8, Arc<PathEstimator>)>, usize) {
+        let st = self.state.lock();
+        let Some(ref link) = st.link else {
+            return (Vec::new(), 1);
+        };
+        if !st.running {
+            return (Vec::new(), 1);
+        }
+        let (ids, most) = link.stream_paths();
+        let list = ids
+            .into_iter()
+            .map(|id| (id, link.path_estimator(id)))
+            .collect();
+        (list, most)
     }
 
     fn current_steady(&self) -> Option<Arc<PathEstimator>> {
@@ -704,6 +781,33 @@ impl TsubasaEngine {
             l.report_now(again);
             self.arm_active_timers();
         }
+    }
+
+    fn send_stream_packet_on(&self, path: u8, token: u32, pkt: &[u8], filler: bool) -> bool {
+        let now = Instant::now();
+        let (link, wire) = {
+            let mut st = self.state.lock();
+            if !st.running {
+                return false;
+            }
+            let ActiveTransport::Udp(ref w) = st.transport else {
+                return false;
+            };
+            let wire = Arc::clone(w);
+            let Some(ref l) = st.link else {
+                return false;
+            };
+            let link = Arc::clone(l);
+            Self::note_tx_locked(&mut st, now);
+            st.bytes_up = st.bytes_up.wrapping_add(pkt.len() as u64);
+            (link, wire)
+        };
+        let Ok(sealed) = link.encode_stream_on(path, token, pkt, filler) else {
+            return false;
+        };
+        let ok = wire.send(&sealed);
+        self.arm_active_timers();
+        ok
     }
 
     fn send_stream_packet(&self, token: u32, pkt: &[u8], filler: bool) -> bool {
@@ -1017,6 +1121,12 @@ impl TsubasaEngine {
         });
         let look_quic = cfg.is_look_quic();
         let look_name = cfg.effective_look_name().to_string();
+        // CRITICAL: Only negotiate CAP_312 when look is set OR obfs is disabled OR obfs is none/tls.
+        // Legacy obfs=quic/dtls MUST withhold CAP_312 to avoid framing mismatch!
+        let allow_cap312 = look_quic
+            || !cfg.obfs_enabled
+            || ObfsMode::from_wire_name(&cfg.obfs_prefix).supports_cap312();
+        let allow_cap_back = look_quic;
 
         let (session, p0) = UDPMultiPath::dial_path0(
             endpoint,
@@ -1024,6 +1134,8 @@ impl TsubasaEngine {
             shaper.clone(),
             hop_range,
             cfg.enable_pq,
+            allow_cap312,
+            allow_cap_back,
             look_quic,
             &look_name,
             timeout_s,
@@ -1033,6 +1145,50 @@ impl TsubasaEngine {
         let hs_rtt = p0.hs_rtt;
         let rtt_ms = hs_rtt.as_millis() as u64;
         let seeded_rtt = hs_rtt.clamp(Duration::from_millis(20), Duration::from_millis(300));
+        let is_312 = session.has_capability(CAP_312);
+        let is_back = look_quic && session.has_capability(CAP_BACK);
+
+        // Select active post-handshake shaper (switches to `.short()` when CAP_312 is negotiated).
+        let active_shaper: Option<Arc<dyn WireShaper>> = if look_quic {
+            let base = MimicDataShaper::new(psk, true);
+            if is_312 {
+                Some(Arc::new(base.short()))
+            } else {
+                Some(Arc::new(base))
+            }
+        } else if cfg.obfs_enabled && !cfg.is_look_tls() {
+            let mode = ObfsMode::from_wire_name(&cfg.obfs_prefix);
+            let base = Obfuscator::new(psk, mode);
+            if is_312 && mode.supports_cap312() {
+                Some(Arc::new(base.short()))
+            } else {
+                Some(Arc::new(base))
+            }
+        } else {
+            None
+        };
+
+        // Resolve optional `also=` extra server addresses for multi-path UDP.
+        let mut also_addrs = parse_also_endpoints(&cfg.also, endpoint.port).unwrap_or_default();
+        if also_addrs.is_empty() && !cfg.also.trim().is_empty() {
+            for part in cfg.also.split(',') {
+                let item = part.trim();
+                if item.is_empty() {
+                    continue;
+                }
+                let ep_str = if item.contains(':') {
+                    item.to_string()
+                } else {
+                    format!("{item}:{}", endpoint.port)
+                };
+                if let Some(ep_extra) = ServerEndpoint::parse(&ep_str) {
+                    if let Ok(addr) = UDPMultiPath::resolve_endpoint(&ep_extra).await {
+                        also_addrs.push(addr);
+                    }
+                }
+            }
+        }
+        let has_also = !also_addrs.is_empty();
 
         let (saved_win, saved_max_wire) = {
             let st = self.state.lock();
@@ -1054,7 +1210,7 @@ impl TsubasaEngine {
                 link.enable_harq(HARQConfig::default());
             }
         }
-        if let Some(ref sh) = shaper {
+        if let Some(ref sh) = active_shaper {
             link.enable_obfs(sh.overhead());
         }
 
@@ -1063,33 +1219,52 @@ impl TsubasaEngine {
             UDPMultiPath::upgrade_link_udp(
                 &p0.sock,
                 &link,
-                shaper.as_deref(),
+                active_shaper.as_deref(),
                 seeded_rtt,
                 &eff_cancel,
             )
             .await?;
         }
 
+        let me_gone = Arc::downgrade(self);
+        let on_session_gone: Option<Arc<dyn Fn() + Send + Sync>> = if is_back {
+            Some(Arc::new(move || {
+                if let Some(eng) = me_gone.upgrade() {
+                    eng.logger.log("CapBack: server reported session gone (fieldHere=0) -> reconnecting");
+                    eng.trigger_reconnect("CapBack session evicted by server".into(), false, 0);
+                }
+            }))
+        } else {
+            None
+        };
+
         let wire = UDPMultiPath::start_multipath(
             p0,
             link.id(),
             cfg.paths,
-            shaper.clone(),
+            also_addrs,
+            active_shaper.clone(),
             hop_range,
             hop_interval,
             look_quic,
             look_name,
+            is_312,
+            is_back,
             psk.to_vec(),
             eff_cancel,
             &self.rt,
             Arc::clone(&self.logger),
             on_batch,
+            on_session_gone,
         )
         .await;
 
         link.want_reports(REPORT_EVERY);
         if wire.path_count() > 1 {
             link.open_paths(wire.path_count());
+            if has_also {
+                link.say_carry_flags(cfg.paths.min(0x3F), false, true);
+            }
         }
         let addrs = Self::parse_tun_addrs(&cfg.tun_addr);
         if !addrs.is_empty() {
@@ -1193,12 +1368,14 @@ impl TsubasaEngine {
         self.retire_old_transport(old_tr);
 
         self.logger.log(format!(
-            "UDP connected session={} rtt={}ms paths={} look={} obfs={} pq={} maxWire={} streams={}",
+            "UDP connected session={} rtt={}ms paths={} look={} obfs={} cap312={} back={} pq={} maxWire={} streams={}",
             link.id(),
             rtt_ms,
             wire.path_count(),
             if look_quic { "quic" } else { "none" },
             if look_quic { "mimic-9b" } else { &cfg.obfs_prefix },
+            if is_312 { "on" } else { "off" },
+            if is_back { "on" } else { "off" },
             if link.secured() { "ml-kem-768" } else { "off" },
             saved_max_wire,
             if has_streams { "on" } else { "off" }
@@ -1440,7 +1617,7 @@ impl TsubasaEngine {
         let mut saw_data = false;
         let mut saw_stream_answer = false;
         let mut stream_bytes_down = 0u64;
-        let mut stream_packets: Vec<Vec<u8>> = Vec::new();
+        let mut stream_packets: Vec<(u8, Vec<u8>)> = Vec::new();
         let mut to_deliver = Vec::with_capacity(batch.len());
         let mut ordered = Vec::new();
 
@@ -1464,12 +1641,12 @@ impl TsubasaEngine {
                             to_deliver.push(payload);
                         }
                     }
-                    LinkEvent::Stream { token, data } => {
+                    LinkEvent::Stream { token, data, path } => {
                         saw_progress = true;
                         saw_data = true;
                         if stream_conn.is_some() && token == stream_token {
                             stream_bytes_down = stream_bytes_down.wrapping_add(data.len() as u64);
-                            stream_packets.push(data);
+                            stream_packets.push((path, data));
                         }
                     }
                     LinkEvent::FecCfg {
@@ -1512,7 +1689,15 @@ impl TsubasaEngine {
                     LinkEvent::Probe { gen, size } => {
                         saw_progress = true;
                         if let Some(ref cal) = calibrator {
-                            cal.on_probe(gen, size);
+                            if gen == 0 {
+                                // Cap312 passive length-drop recalibration signal (`Lengths`).
+                                self.logger.log(format!(
+                                    "calibrate: peer signaled length-drop near {size}B (round 0) -> recalibrating"
+                                ));
+                                cal.recalibrate_now();
+                            } else {
+                                cal.on_probe(gen, size);
+                            }
                         }
                     }
                     LinkEvent::Reply { datagrams } => {
@@ -1552,7 +1737,7 @@ impl TsubasaEngine {
         }
         if !stream_packets.is_empty() {
             if let Some(sc) = stream_conn {
-                sc.receive_batch(stream_packets);
+                sc.receive_batch_on(stream_packets);
             }
         }
         if is_stream {
@@ -1737,6 +1922,8 @@ impl TsubasaEngine {
         }
 
         // ±30% jittered coarse idle-since-last-TX keepalive tick (UDP only; TCP/TLS uses streamPulse).
+        // Under CapBack (QUIC browser-lifecycle): 27s keepalive while streams are open; when idle
+        // with zero open streams, let UDP flows retire cleanly at 29s instead of sending keepalives!
         if ka_s > 0.0 {
             let me = Arc::clone(self);
             let stop = Arc::clone(&stop_sig);
@@ -1744,11 +1931,13 @@ impl TsubasaEngine {
             self.rt.spawn(async move {
                 let mut cur_period = jittered_duration(base_period);
                 loop {
-                    let rem = {
+                    let (rem, cap_back) = {
                         let st = me.state.lock();
+                        let back = matches!(&st.transport, ActiveTransport::Udp(w) if w.cap_back_active());
+                        let eff_period = if back { CAP_BACK_FLOW_SAYS } else { cur_period };
                         let anchor = st.last_tx.unwrap_or(st.started_at);
                         let elapsed = Instant::now().saturating_duration_since(anchor);
-                        cur_period.saturating_sub(elapsed)
+                        (eff_period.saturating_sub(elapsed), back)
                     };
                     if !rem.is_zero() {
                         tokio::select! {
@@ -1760,24 +1949,52 @@ impl TsubasaEngine {
                     if me.is_stopped() {
                         break;
                     }
-                    let send_ka = {
+                    let action = {
                         let mut st = me.state.lock();
                         if !st.running {
                             break;
                         }
                         let anchor = st.last_tx.unwrap_or(st.started_at);
                         let now = Instant::now();
-                        if now.saturating_duration_since(anchor) >= cur_period {
-                            Self::note_tx_locked(&mut st, now);
-                            Some((st.link.clone(), st.transport.clone()))
+                        let back = matches!(&st.transport, ActiveTransport::Udp(w) if w.cap_back_active());
+                        let eff_period = if back { CAP_BACK_FLOW_SAYS } else { cur_period };
+                        let open_streams = st
+                            .stream_conn
+                            .as_ref()
+                            .filter(|sc| !sc.is_closed())
+                            .map_or(0, |sc| sc.open_stream_count());
+                        if now.saturating_duration_since(anchor) >= eff_period {
+                            if back && open_streams == 0 {
+                                // Browser idle lifecycle: do NOT keepalive an empty QUIC flow!
+                                // Let it retire at 29s while keeping session alive up to 24h.
+                                if now.saturating_duration_since(anchor) >= CAP_BACK_FLOW_OVER {
+                                    if let ActiveTransport::Udp(ref w) = st.transport {
+                                        w.retire_idle_flows();
+                                    }
+                                }
+                                None
+                            } else {
+                                Self::note_tx_locked(&mut st, now);
+                                Some((st.link.clone(), st.transport.clone()))
+                            }
                         } else {
                             None
                         }
                     };
-                    if let Some((Some(l), ActiveTransport::Udp(w))) = send_ka {
+                    if let Some((Some(l), ActiveTransport::Udp(w))) = action {
                         w.send(&l.keepalive());
                         me.arm_active_timers();
-                        cur_period = jittered_duration(base_period);
+                        cur_period = if cap_back {
+                            CAP_BACK_FLOW_SAYS
+                        } else {
+                            jittered_duration(base_period)
+                        };
+                    } else if cap_back {
+                        tokio::select! {
+                            biased;
+                            _ = stop.notified() => break,
+                            _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                        }
                     } else {
                         cur_period = jittered_duration(base_period);
                     }
@@ -1833,7 +2050,16 @@ impl TsubasaEngine {
         for w in link.tell() {
             wire.send(&w);
         }
-        if link.silent() {
+        let vanished = link.take_vanished();
+        if vanished > 0 {
+            if let Some(pkt) = link.encode_probe_recalibrate(vanished) {
+                wire.send(&pkt);
+            }
+            if let Some(cal) = self.state.lock().calibrator.clone() {
+                cal.recalibrate_now();
+            }
+        }
+        if !wire.is_resting() && link.silent() {
             self.on_udp_silent("UDP statistical silence (all paths unanswered)");
             return;
         }
@@ -1993,7 +2219,11 @@ impl TsubasaEngine {
             if !st.running || st.reconnecting {
                 return;
             }
-            if !matches!(st.transport, ActiveTransport::Udp(_)) {
+            let ActiveTransport::Udp(ref wire) = st.transport else {
+                return;
+            };
+            if wire.is_resting() {
+                st.all_dead_since = None;
                 return;
             }
             let (Some(link), Some(cfg), Some(tx), Some(unanswered_since)) = (

@@ -44,6 +44,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.theslugger.tsubasa.transport.NodeProbeResult
 import com.theslugger.tsubasa.transport.ServerEndpoint
 import com.theslugger.yamabiko.data.RuleStatusInfo
 import com.theslugger.yamabiko.model.AppConfig
@@ -73,6 +74,10 @@ fun YamabikoRoot(
     onSetRoutingPolicy: (RoutingPolicy) -> Unit,
     onSetBypassCommonApps: (Boolean) -> Unit,
     onSetAppBypassed: (String, Boolean) -> Unit,
+    onSetAllowHTTP3: (Boolean) -> Unit = {},
+    onProbeNodes: () -> Unit = {},
+    nodeProbeResults: Map<String, NodeProbeResult> = emptyMap(),
+    probingNodes: Boolean = false,
     onRefreshRules: () -> Unit,
     onSetThemeLine: (Int) -> Unit,
     onSetAppearance: (AppearancePreference) -> Unit,
@@ -165,6 +170,9 @@ fun YamabikoRoot(
                 1 -> NodesScreen(
                     appConfig = appConfig,
                     runtime = runtime,
+                    probeResults = nodeProbeResults,
+                    probingNodes = probingNodes,
+                    onProbeNodes = onProbeNodes,
                     onSelectNode = onSelectNode,
                     onUpsertNode = onUpsertNode,
                     onDeleteNode = onDeleteNode
@@ -177,6 +185,7 @@ fun YamabikoRoot(
                     onSetRoutingPolicy = onSetRoutingPolicy,
                     onSetBypassCommonApps = onSetBypassCommonApps,
                     onSetAppBypassed = onSetAppBypassed,
+                    onSetAllowHTTP3 = onSetAllowHTTP3,
                     onRefreshRules = onRefreshRules,
                     onSetThemeLine = onSetThemeLine,
                     onSetAppearance = onSetAppearance,
@@ -238,6 +247,9 @@ private fun DeepLinkImportConfirmDialog(
                             monospace = sni.isNotEmpty()
                         )
                         ImportDetailRow("传输 / 伪装", "${node.transport} · ${node.obfsShortName}")
+                        if (node.also.isNotEmpty()) {
+                            ImportDetailRow("备用地址", node.also.joinToString(", "), monospace = true)
+                        }
                         ImportDetailRow(
                             "后量子加密",
                             if (node.pqEnabled || node.isMimicMode) "ML-KEM-768" else "关闭"

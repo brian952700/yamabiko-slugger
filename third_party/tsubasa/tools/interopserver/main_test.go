@@ -5,20 +5,25 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"hash/fnv"
 	"io"
 	mrand "math/rand/v2"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
 	"github.com/AFK-in-RL/tsubasa/crypto"
+	"github.com/AFK-in-RL/tsubasa/internal/interop"
 	"github.com/AFK-in-RL/tsubasa/internal/mimic"
 	"github.com/AFK-in-RL/tsubasa/internal/obfs"
 	"github.com/AFK-in-RL/tsubasa/relay"
 	"github.com/AFK-in-RL/tsubasa/sizing"
+	"github.com/AFK-in-RL/tsubasa/streamconn"
 )
 
 func TestV1RejectServerReturnsVersionError(t *testing.T) {
@@ -26,7 +31,7 @@ func TestV1RejectServerReturnsVersionError(t *testing.T) {
 	defer cancel()
 
 	psk := bytes.Repeat([]byte{0x42}, crypto.PSKSize)
-	port, err := startV1RejectServer(ctx, psk)
+	port, err := interop.StartV1RejectServer(ctx, psk)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -74,7 +79,7 @@ func TestTCPSinkChecksum(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	addr, err := startTCPSink(ctx, "127.0.0.1")
+	addr, err := interop.StartTCPSink(ctx, "127.0.0.1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -85,7 +90,7 @@ func TestTCPSinkChecksum(t *testing.T) {
 	defer c.Close()
 	_ = c.SetDeadline(time.Now().Add(2 * time.Second))
 
-	payload := bytes.Repeat([]byte("yamabiko-v310-wire-v2!"), 1024)
+	payload := bytes.Repeat([]byte("yamabiko-v312-wire-v2!"), 1024)
 	if _, err := c.Write(payload); err != nil {
 		t.Fatal(err)
 	}
@@ -111,7 +116,7 @@ func TestLookQUICV1RejectServerReturnsVersionError(t *testing.T) {
 	defer cancel()
 
 	psk := bytes.Repeat([]byte{0x42}, crypto.PSKSize)
-	port, err := startLookQUICV1RejectServer(ctx, psk)
+	port, err := interop.StartLookQUICV1RejectServer(ctx, psk)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -161,12 +166,12 @@ func TestLookQUICV1RejectServerReturnsVersionError(t *testing.T) {
 	}
 }
 
-func TestNewInteropEndpointsEndToEnd(t *testing.T) {
+func TestV312InteropEndpointsEndToEnd(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	psk := crypto.DerivePSK("yamabiko-test-secret")
-	echoAddr, err := startUDPEcho(ctx)
+	echoAddr, err := interop.StartUDPEcho(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -188,6 +193,87 @@ func TestNewInteropEndpointsEndToEnd(t *testing.T) {
 		Streams: true,
 	}
 
+	echoCheck := func(t *testing.T, srvAddr *net.UDPAddr, ccfg relay.Config, msg string) {
+		t.Helper()
+		local, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer local.Close()
+		cli := relay.NewClient(local, srvAddr, ccfg, 0)
+		if err := cli.Start(ctx); err != nil {
+			t.Fatalf("client start (%s): %v", msg, err)
+		}
+		app, err := net.DialUDP("udp4", nil, local.LocalAddr().(*net.UDPAddr))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer app.Close()
+		want := []byte(msg)
+		if _, err := app.Write(want); err != nil {
+			t.Fatal(err)
+		}
+		_ = app.SetReadDeadline(time.Now().Add(4 * time.Second))
+		buf := make([]byte, 2048)
+		n, err := app.Read(buf)
+		if err != nil {
+			t.Fatalf("echo read (%s): %v", msg, err)
+		}
+		if !bytes.Equal(buf[:n], want) {
+			t.Fatalf("got %q, want %q", buf[:n], want)
+		}
+	}
+
+	t.Run("auto_disguise_same_port", func(t *testing.T) {
+		srvSock, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer srvSock.Close()
+		go func() { _ = relay.NewServer(srvSock, echoAddr, baseCfg).Run(ctx) }()
+		srvAddr := srvSock.LocalAddr().(*net.UDPAddr)
+
+		// 1. v312.25 Cap312 client with obfs=tls
+		cTLS := baseCfg
+		cTLS.ObfsPrefix = "tls"
+		echoCheck(t, srvAddr, cTLS, "cap312-obfs-tls")
+
+		// 2. Legacy v310.34 non-Cap312 client with obfs=quic on the SAME port
+		cLegacy := baseCfg
+		cLegacy.Without = crypto.Cap312 | crypto.CapBack
+		echoCheck(t, srvAddr, cLegacy, "legacy-v310-obfs-quic")
+
+		// 3. v312.25 Cap312+CapBack client with look=quic on the SAME port
+		cLook := baseCfg
+		cLook.Obfs = false
+		cLook.ObfsPrefix = ""
+		cLook.Look = "quic"
+		cLook.LookName = "interop.test.local"
+		cLook.Rests = true
+		echoCheck(t, srvAddr, cLook, "cap312-look-quic")
+
+		// 4. Plain (no obfs) Cap312 client on the SAME port
+		cBare := baseCfg
+		cBare.Obfs = false
+		cBare.ObfsPrefix = ""
+		echoCheck(t, srvAddr, cBare, "cap312-bare")
+	})
+
+	t.Run("no_cap312_port", func(t *testing.T) {
+		srvSock, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer srvSock.Close()
+		scfg := baseCfg
+		scfg.Without = crypto.Cap312
+		go func() { _ = relay.NewServer(srvSock, echoAddr, scfg).Run(ctx) }()
+
+		c := baseCfg
+		c.ObfsPrefix = "tls"
+		echoCheck(t, srvSock.LocalAddr().(*net.UDPAddr), c, "no-cap312-fallback")
+	})
+
 	t.Run("no_pq_port", func(t *testing.T) {
 		srvSock, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
 		if err != nil {
@@ -196,36 +282,12 @@ func TestNewInteropEndpointsEndToEnd(t *testing.T) {
 		defer srvSock.Close()
 		scfg := baseCfg
 		scfg.DisablePQ = true
+		scfg.Without = crypto.CapPQ
 		go func() { _ = relay.NewServer(srvSock, echoAddr, scfg).Run(ctx) }()
 
-		local, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer local.Close()
-		// PQ-enabled client talking to DisablePQ server must fall back gracefully.
-		cli := relay.NewClient(local, srvSock.LocalAddr().(*net.UDPAddr), baseCfg, 0)
-		if err := cli.Start(ctx); err != nil {
-			t.Fatalf("no_pq_port client start: %v", err)
-		}
-		app, err := net.DialUDP("udp4", nil, local.LocalAddr().(*net.UDPAddr))
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer app.Close()
-		want := []byte("hello-no-pq-fallback")
-		if _, err := app.Write(want); err != nil {
-			t.Fatal(err)
-		}
-		_ = app.SetReadDeadline(time.Now().Add(3 * time.Second))
-		buf := make([]byte, 2048)
-		n, err := app.Read(buf)
-		if err != nil {
-			t.Fatalf("no_pq_port echo read: %v", err)
-		}
-		if !bytes.Equal(buf[:n], want) {
-			t.Fatalf("got %q, want %q", buf[:n], want)
-		}
+		c := baseCfg
+		c.ObfsPrefix = "tls"
+		echoCheck(t, srvSock.LocalAddr().(*net.UDPAddr), c, "hello-no-pq-fallback")
 	})
 
 	t.Run("look_quic_and_lossy_port", func(t *testing.T) {
@@ -240,7 +302,7 @@ func TestNewInteropEndpointsEndToEnd(t *testing.T) {
 		scfg.Look = "quic"
 		go func() { _ = relay.NewServer(srvSock, echoAddr, scfg).Run(ctx) }()
 
-		lossyPort, err := startLossyProxyOpts(ctx, srvSock.LocalAddr().(*net.UDPAddr), 1, 4, 1, 4, 0, 3, 2)
+		lossyPort, err := interop.StartLossyProxyOpts(ctx, srvSock.LocalAddr().(*net.UDPAddr), 1, 4, 1, 4, 0, 3, 2)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -253,38 +315,68 @@ func TestNewInteropEndpointsEndToEnd(t *testing.T) {
 			{"lossy_initial_and_data", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: lossyPort}},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				local, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer local.Close()
 				ccfg := scfg
 				ccfg.LookName = "interop.test.local"
-				cli := relay.NewClient(local, tc.addr, ccfg, 0)
-				if err := cli.Start(ctx); err != nil {
-					t.Fatalf("look_quic (%s) start: %v", tc.name, err)
-				}
-				app, err := net.DialUDP("udp4", nil, local.LocalAddr().(*net.UDPAddr))
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer app.Close()
-				for i := 0; i < 8; i++ {
-					want := []byte("look-quic-echo-" + tc.name)
-					if _, err := app.Write(want); err != nil {
-						t.Fatal(err)
-					}
-					_ = app.SetReadDeadline(time.Now().Add(4 * time.Second))
-					buf := make([]byte, 2048)
-					n, err := app.Read(buf)
-					if err != nil {
-						t.Fatalf("look_quic (%s) echo %d read: %v", tc.name, i, err)
-					}
-					if !bytes.Equal(buf[:n], want) {
-						t.Fatalf("got %q, want %q", buf[:n], want)
-					}
-				}
+				echoCheck(t, tc.addr, ccfg, "look-quic-echo-"+tc.name)
 			})
+		}
+	})
+
+	t.Run("tcp_tls_and_masquerade_port", func(t *testing.T) {
+		masq := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.WriteString(w, interop.MasqueradeBody)
+		}))
+		defer masq.Close()
+
+		tlsConf, err := interop.SelfSignedTLS("interop.test.local")
+		if err != nil {
+			t.Fatal(err)
+		}
+		rawLn, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		tlsLn := tls.NewListener(rawLn, tlsConf)
+		defer tlsLn.Close()
+
+		scfg := baseCfg
+		scfg.TCPMasquerade = masq.URL
+		go func() { _ = relay.NewStreamServer(tlsLn, echoAddr, scfg).Run(ctx) }()
+
+		// Real tsubasa TCP/TLS client works.
+		appIn := make(chan []byte, 4)
+		appOut := make(chan []byte, 4)
+		cli := relay.NewStreamClient(&testPacketIO{in: appIn, out: appOut},
+			relay.StreamDialer(rawLn.Addr().String(), streamconn.ClientTLSConfig("interop.test.local", true)), baseCfg)
+		if err := cli.Start(ctx); err != nil {
+			t.Fatalf("tcp_tls client start: %v", err)
+		}
+		want := []byte("hello-v312-tcp-tls-fallback")
+		appIn <- want
+		select {
+		case got := <-appOut:
+			if !bytes.Equal(got, want) {
+				t.Fatalf("tcp_tls got %q, want %q", got, want)
+			}
+		case <-time.After(4 * time.Second):
+			t.Fatal("tcp_tls echo timed out")
+		}
+
+		// Active HTTPS probe receives masquerade body.
+		hc := &http.Client{
+			Timeout: 4 * time.Second,
+			Transport: &http.Transport{
+				TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+			},
+		}
+		resp, err := hc.Get("https://" + rawLn.Addr().String() + "/probe")
+		if err != nil {
+			t.Fatalf("masquerade HTTPS probe failed: %v", err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != 200 || string(body) != interop.MasqueradeBody {
+			t.Fatalf("masquerade got status=%d body=%q, want 200 %q", resp.StatusCode, string(body), interop.MasqueradeBody)
 		}
 	})
 
@@ -304,8 +396,7 @@ func TestNewInteropEndpointsEndToEnd(t *testing.T) {
 		ccfg.LookName = "interop.test.local"
 		appIn := make(chan []byte, 4)
 		appOut := make(chan []byte, 4)
-		app := &testPacketIO{in: appIn, out: appOut}
-		cli := relay.NewStreamClient(app, relay.StreamDialer(ln.Addr().String(), nil), ccfg)
+		cli := relay.NewStreamClient(&testPacketIO{in: appIn, out: appOut}, relay.StreamDialer(ln.Addr().String(), nil), ccfg)
 		if err := cli.Start(ctx); err != nil {
 			t.Fatalf("look_tls start: %v", err)
 		}

@@ -361,8 +361,9 @@ jobs:
               CODE_SIGN_IDENTITY=""
 
             WORK="$RUNNER_TEMP/unsigned-ipa"
-            rm -rf "$WORK"
-            mkdir -p "$WORK/Payload"
+            ENT_WORK="$RUNNER_TEMP/unsigned-entitlements"
+            rm -rf "$WORK" "$ENT_WORK"
+            mkdir -p "$WORK/Payload" "$ENT_WORK"
             cp -R "$ARCHIVE_PATH/Products/Applications/Yamabiko.app" "$WORK/Payload/"
             for doc in LICENSE NOTICE THIRD_PARTY_NOTICES.md; do
               if [ ! -f "$doc" ]; then
@@ -374,9 +375,30 @@ jobs:
             if [ -d "$WORK/Payload/Yamabiko.app/Frameworks" ]; then
               find "$WORK/Payload/Yamabiko.app/Frameworks" -maxdepth 1 \( -name "*.framework" -o -name "*.dylib" \) -exec codesign --force --sign - {} \;
             fi
-            codesign --force --sign - --entitlements ios/Extension/PacketTunnel.entitlements "$WORK/Payload/Yamabiko.app/PlugIns/PacketTunnel.appex"
-            codesign --force --sign - --entitlements ios/App/Yamabiko.entitlements "$WORK/Payload/Yamabiko.app"
+            # Stamp TrollStore IPC entitlements (application-identifier & team-identifier, matching
+            # upstream AFK-in-RL/yamabiko v312.25 mobile/vpn/pack.sh) into temporary plists so
+            # NETunnelProviderSession.sendProviderMessage works under TrollStore while keeping
+            # committed ios/{App,Extension}/*.entitlements clean for App Store / Ad-Hoc builds.
+            TROLL_TEAM="TROLLTROLL"
+            stamp_unsigned_entitlements() {
+              local src_ent="$1"
+              local bundle="$2"
+              local dst_ent="$3"
+              local bid
+              bid="$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$bundle/Info.plist")"
+              cp "$src_ent" "$dst_ent"
+              /usr/libexec/PlistBuddy -c "Delete :application-identifier" "$dst_ent" 2>/dev/null || true
+              /usr/libexec/PlistBuddy -c "Delete :com.apple.developer.team-identifier" "$dst_ent" 2>/dev/null || true
+              /usr/libexec/PlistBuddy \
+                -c "Add :application-identifier string ${TROLL_TEAM}.${bid}" \
+                -c "Add :com.apple.developer.team-identifier string ${TROLL_TEAM}" \
+                "$dst_ent"
+              codesign --force --sign - --entitlements "$dst_ent" "$bundle"
+            }
+            stamp_unsigned_entitlements ios/Extension/PacketTunnel.entitlements "$WORK/Payload/Yamabiko.app/PlugIns/PacketTunnel.appex" "$ENT_WORK/PacketTunnel.entitlements"
+            stamp_unsigned_entitlements ios/App/Yamabiko.entitlements "$WORK/Payload/Yamabiko.app" "$ENT_WORK/Yamabiko.entitlements"
             (cd "$WORK" && ditto -c -k --sequesterRsrc --keepParent Payload "$(cd "$GITHUB_WORKSPACE/$OUT_DIR" && pwd)/Yamabiko-iOS-v${APP_VERSION}-unsigned-b${BUILD_NUM}.ipa")
+            rm -rf "$ENT_WORK"
           fi
 
       - name: Verify built iOS IPA sizes & signature status
@@ -405,9 +427,27 @@ jobs:
             for doc in LICENSE NOTICE THIRD_PARTY_NOTICES.md; do
               test -s "$APP/$doc"
             done
-            codesign -d --entitlements - --xml "$APP" 2>&1 | grep -Fq "packet-tunnel-provider"
-            codesign -d --entitlements - --xml "$EXT" 2>&1 | grep -Fq "packet-tunnel-provider"
-            echo "Unsigned/ad-hoc IPA legal notices and packet-tunnel-provider entitlements verified."
+            APP_BID="$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Info.plist")"
+            EXT_BID="$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$EXT/Info.plist")"
+            APP_ENT="$(codesign -d --entitlements - --xml "$APP" 2>&1)"
+            EXT_ENT="$(codesign -d --entitlements - --xml "$EXT" 2>&1)"
+            for expected in \
+              "packet-tunnel-provider" \
+              "<key>application-identifier</key>" \
+              "<string>TROLLTROLL.${APP_BID}</string>" \
+              "<key>com.apple.developer.team-identifier</key>" \
+              "<string>TROLLTROLL</string>"; do
+              printf '%s\n' "$APP_ENT" | grep -F "$expected" >/dev/null || { echo "ERROR: Yamabiko.app missing entitlement: $expected" >&2; exit 1; }
+            done
+            for expected in \
+              "packet-tunnel-provider" \
+              "<key>application-identifier</key>" \
+              "<string>TROLLTROLL.${EXT_BID}</string>" \
+              "<key>com.apple.developer.team-identifier</key>" \
+              "<string>TROLLTROLL</string>"; do
+              printf '%s\n' "$EXT_ENT" | grep -F "$expected" >/dev/null || { echo "ERROR: PacketTunnel.appex missing entitlement: $expected" >&2; exit 1; }
+            done
+            echo "Unsigned/ad-hoc IPA legal notices, packet-tunnel-provider, and TrollStore IPC entitlements verified."
           fi
           rm -rf "$TMP"
 

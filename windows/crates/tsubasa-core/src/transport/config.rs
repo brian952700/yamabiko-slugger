@@ -62,6 +62,10 @@ pub struct TunnelConfig {
     pub enable_pq: bool,
     #[serde(default)]
     pub fake_tcp_port: u16,
+    #[serde(default)]
+    pub also: String,
+    #[serde(default)]
+    pub allow_http3: bool,
 }
 
 fn default_tun_addr() -> String { "10.9.0.42/24".into() }
@@ -72,7 +76,7 @@ fn default_paths() -> usize { 4 }
 fn default_true() -> bool { true }
 fn default_obfs_prefix() -> String { "quic".into() }
 fn default_fec_gen() -> usize { 16 }
-fn default_fec_min() -> usize { 1 }
+fn default_fec_min() -> usize { 0 }
 fn default_fec_max() -> usize { 4 }
 fn default_fec_target() -> f64 { 0.001 }
 fn default_keepalive() -> String { "25s".into() }
@@ -111,6 +115,8 @@ impl fmt::Debug for TunnelConfig {
             .field("look_name", &self.look_name)
             .field("enable_pq", &self.enable_pq)
             .field("fake_tcp_port", &self.fake_tcp_port)
+            .field("also", &self.also)
+            .field("allow_http3", &self.allow_http3)
             .finish()
     }
 }
@@ -273,6 +279,10 @@ pub fn parse_duration_seconds(raw: &str, default_secs: f64) -> f64 {
     } else if let Some(v) = s.strip_suffix('m') {
         if let Ok(n) = v.parse::<f64>() {
             return n * 60.0;
+        }
+    } else if let Some(v) = s.strip_suffix('h') {
+        if let Ok(n) = v.parse::<f64>() {
+            return n * 3600.0;
         }
     } else if let Ok(n) = s.parse::<f64>() {
         return n;

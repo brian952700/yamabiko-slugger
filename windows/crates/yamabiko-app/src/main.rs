@@ -10,10 +10,36 @@ use gpui::{
     prelude::*, px, size, App, AsyncApp, Bounds, QuitMode, TitlebarOptions, WindowBounds,
     WindowHandle, WindowOptions,
 };
-use std::sync::{mpsc, Arc};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
+use tokio::sync::mpsc::{self, UnboundedReceiver};
 use ui::YamabikoRoot;
 use win_platform::TrayCommand;
+
+enum WaitEvent {
+    Tray(Option<TrayCommand>),
+    Tick,
+}
+
+async fn wait_tray_or_timer(
+    rx: &mut UnboundedReceiver<TrayCommand>,
+    timer: impl Future<Output = ()>,
+) -> WaitEvent {
+    let mut timer = Box::pin(timer);
+    std::future::poll_fn(|cx| {
+        if let Poll::Ready(cmd) = rx.poll_recv(cx) {
+            return Poll::Ready(WaitEvent::Tray(cmd));
+        }
+        if let Poll::Ready(()) = Pin::as_mut(&mut timer).poll(cx) {
+            return Poll::Ready(WaitEvent::Tick);
+        }
+        Poll::Pending
+    })
+    .await
+}
 
 async fn open_main_window(
     backend: Arc<Backend>,
@@ -51,7 +77,7 @@ fn main() {
     };
 
     let backend = Backend::new();
-    let (tray_tx, tray_rx) = mpsc::channel::<TrayCommand>();
+    let (tray_tx, mut tray_rx) = mpsc::unbounded_channel::<TrayCommand>();
     win_platform::start_tray_thread(tray_tx);
 
     let backend_quit = Arc::clone(&backend);
@@ -78,14 +104,29 @@ fn main() {
 
         cx.spawn(async move |cx: &mut AsyncApp| {
             let mut active_window = open_main_window(Arc::clone(&backend_poll), cx).await;
+            backend_poll.set_window_visible(active_window.is_some());
 
             loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(400))
-                    .await;
+                // Zero hidden-window wakeups: when minimized/closed to tray, sleep strictly on
+                // the async tray channel with ZERO timers; only poll UI snapshot at 400ms while
+                // the window is actually visible.
+                let first_cmd = if active_window.is_some() {
+                    let timer = cx.background_executor().timer(Duration::from_millis(400));
+                    match wait_tray_or_timer(&mut tray_rx, timer).await {
+                        WaitEvent::Tray(Some(cmd)) => Some(cmd),
+                        WaitEvent::Tray(None) => return,
+                        WaitEvent::Tick => None,
+                    }
+                } else {
+                    match tray_rx.recv().await {
+                        Some(cmd) => Some(cmd),
+                        None => return,
+                    }
+                };
 
-                // Process system tray commands
-                while let Ok(cmd) = tray_rx.try_recv() {
+                // Process initial + any queued system tray commands
+                let mut pending = first_cmd;
+                while let Some(cmd) = pending {
                     match cmd {
                         TrayCommand::OpenWindow => {
                             let alive = active_window.as_ref().is_some_and(|h| {
@@ -95,9 +136,11 @@ fn main() {
                             });
                             if alive {
                                 let _ = cx.update(|cx| cx.activate(true));
+                                backend_poll.set_window_visible(true);
                             } else {
                                 active_window =
                                     open_main_window(Arc::clone(&backend_poll), cx).await;
+                                backend_poll.set_window_visible(active_window.is_some());
                             }
                         }
                         TrayCommand::ToggleConnection => {
@@ -109,9 +152,10 @@ fn main() {
                             return;
                         }
                     }
+                    pending = tray_rx.try_recv().ok();
                 }
 
-                // Refresh UI snapshot if main window is open
+                // Refresh UI snapshot if main window is open; on close/hide, pause polling & trim working set.
                 if let Some(ref handle) = active_window {
                     let ok = cx.update(|cx| {
                         handle
@@ -120,6 +164,7 @@ fn main() {
                     });
                     if !ok {
                         active_window = None;
+                        backend_poll.set_window_visible(false);
                     }
                 }
             }

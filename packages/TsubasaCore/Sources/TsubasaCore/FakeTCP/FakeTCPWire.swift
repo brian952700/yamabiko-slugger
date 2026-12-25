@@ -157,8 +157,42 @@ public enum FakeTCPWire {
         return Data(b)
     }
 
+    /// Length of a TLS ApplicationData record (`0x17 0x03 0x03 len16`) at the start of `data`, or `0` if none.
+    /// Matching `third_party/tsubasa/internal/faketcp/faketcp.go:record`.
+    public static func tlsRecordLength(_ data: Data) -> Int {
+        guard data.count >= 5 else { return 0 }
+        let base = data.startIndex
+        guard data[base] == 0x17, data[base + 1] == 0x03, data[base + 2] == 0x03 else {
+            return 0
+        }
+        return 5 + ((Int(data[base + 3]) << 8) | Int(data[base + 4]))
+    }
+
+    /// Splits a GRO/LRO-coalesced Fake-TCP payload consisting of back-to-back TLS ApplicationData
+    /// records (`0x17 0x03 0x03 len16`) back into individual wire records (`faketcp.go:cut`).
+    public static func cutCoalesced(_ data: Data) -> [Data] {
+        var remaining = data
+        var out: [Data] = []
+        while !remaining.isEmpty {
+            let n = tlsRecordLength(remaining)
+            if n > 0 && n < remaining.count {
+                let split = remaining.startIndex.advanced(by: n)
+                out.append(Data(remaining[remaining.startIndex..<split]))
+                remaining = remaining[split..<remaining.endIndex]
+            } else {
+                out.append(Data(remaining))
+                break
+            }
+        }
+        return out
+    }
+
     /// Parses and verifies an IPv4 + TCP packet.
     public static func parsePacket(_ raw: Data) throws -> FakeTCPSegment {
+        try parsePacket(raw, verifyChecksum: true)
+    }
+
+    static func parsePacket(_ raw: Data, verifyChecksum: Bool) throws -> FakeTCPSegment {
         let b = Array(raw)
         guard b.count >= FakeTCPConstants.ipv4HdrLen else { throw FakeTCPError.shortPacket }
         guard (b[0] >> 4) == 4 && b[9] == 6 else { throw FakeTCPError.notTCP }
@@ -178,8 +212,10 @@ public enum FakeTCPWire {
 
         let srcIP = (b[12], b[13], b[14], b[15])
         let dstIP = (b[16], b[17], b[18], b[19])
-        guard tcpChecksum(src: srcIP, dst: dstIP, tcpSegment: t) == 0 else {
-            throw FakeTCPError.badChecksum
+        if verifyChecksum {
+            guard tcpChecksum(src: srcIP, dst: dstIP, tcpSegment: t) == 0 else {
+                throw FakeTCPError.badChecksum
+            }
         }
 
         let ti = t.startIndex
@@ -358,12 +394,44 @@ public final class FakeTCPEndpoint: @unchecked Sendable {
         }
     }
 
+    /// Wraps a batch of datagrams into consecutive TCP segments (`faketcp/conn.go:seal`).
+    /// When `joined == true` (`Cap312` TLS-record uncoalescing), omits `PSH` on interior segments
+    /// (`i < data.count - 1`) that are self-delimiting TLS records (`0x17 0x03 0x03 len16`), setting
+    /// `ACK|PSH` only on the last segment or non-TLS-record segments.
+    public func sealBatch(_ data: [Data], joined: Bool = false) -> [Data] {
+        guard !data.isEmpty else { return [] }
+        return lock.withLock { m in
+            guard m.st == .established else { return [] }
+            var out: [Data] = []
+            out.reserveCapacity(data.count)
+            let lastIdx = data.count - 1
+            for (i, d) in data.enumerated() {
+                guard d.count <= FakeTCPConstants.maxPayload else { continue }
+                let elidePSH = joined && i < lastIdx && FakeTCPWire.tlsRecordLength(d) == d.count
+                let flags: UInt8 = elidePSH
+                    ? FakeTCPConstants.flagACK
+                    : (FakeTCPConstants.flagACK | FakeTCPConstants.flagPSH)
+                if let pkt = makeSegmentLocked(&m, flags: flags, payload: d) {
+                    out.append(pkt)
+                    m.sndSeq &+= UInt32(d.count)
+                }
+            }
+            return out
+        }
+    }
+
     /// Processes an inbound IPv4/TCP packet, returning any control replies and recovered payloads.
     public func onPacket(_ raw: Data) -> (send: [Data], deliver: [Data]) {
-        guard let s = try? FakeTCPWire.parsePacket(raw) else {
+        guard let s = try? FakeTCPWire.parsePacket(raw, verifyChecksum: false) else {
             return ([], [])
         }
         return lock.withLock { m in
+            let needsChecksum = (m.st != .established) || ((s.flags & (FakeTCPConstants.flagSYN | FakeTCPConstants.flagRST)) != 0)
+            if needsChecksum {
+                guard (try? FakeTCPWire.parsePacket(raw, verifyChecksum: true)) != nil else {
+                    return ([], [])
+                }
+            }
             if (s.flags & FakeTCPConstants.flagRST) != 0 {
                 return (handleResetLocked(&m, seg: s), [])
             }

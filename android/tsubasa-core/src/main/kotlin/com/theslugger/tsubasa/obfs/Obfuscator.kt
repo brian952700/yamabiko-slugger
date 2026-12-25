@@ -64,6 +64,20 @@ class Obfuscator(psk: ByteArray, initialMode: ObfsMode = ObfsMode.QUIC) : WireSh
         get() = modeRef.get()
         set(value) = modeRef.set(value)
 
+    /** Returns an [ObfuscatorShort] sharing this obfuscator's key & mode for `Cap312` short-header packets. */
+    fun short(): ObfuscatorShort = ObfuscatorShort(this)
+
+    /** Masks the first 8 bytes (`ShortHeader`) using `AES-256(key, sealed[0..12] || 0x00000000)`. */
+    internal fun maskShortHeader(pkt: ByteArray, offset: Int): ByteArray {
+        val iv = ByteArray(16)
+        System.arraycopy(pkt, offset + ObfuscatorShort.HEAD_LEN, iv, 0, NONCE_LEN)
+        val cipher = ctrCipherTL.get()
+        cipher.init(Cipher.ENCRYPT_MODE, keySpec, IvParameterSpec(iv))
+        val out = ByteArray(ObfuscatorShort.HEAD_LEN)
+        cipher.doFinal(pkt, offset, ObfuscatorShort.HEAD_LEN, out, 0)
+        return out
+    }
+
     override fun wrap(pkt: ByteArray): ByteArray {
         val cur = modeRef.get()
         val out = ByteArray(OVERHEAD + pkt.size)
@@ -141,5 +155,85 @@ class Obfuscator(psk: ByteArray, initialMode: ObfsMode = ObfsMode.QUIC) : WireSh
         val cipher = ctrCipherTL.get()
         cipher.init(Cipher.ENCRYPT_MODE, keySpec, IvParameterSpec(iv))
         cipher.doFinal(src, srcOff, len, dst, dstOff)
+    }
+}
+
+/**
+ * Zero-overhead (plain) / 5-byte (TLS) header-only obfuscator for `Cap312` 8-byte short-header
+ * packets, matching `third_party/tsubasa/internal/obfs/short.go` bit-for-bit.
+ *
+ * **Interop Note**: `behind()` ONLY strips TLS ApplicationData (`0x17 0x03 0x03 len16`) prefixes,
+ * NOT legacy `obfs=quic` or `obfs=dtls` prefixes! Callers MUST withhold `Cap312` when legacy
+ * `obfs=quic`/`dtls` is active so the server falls back to 17-byte [Obfuscator].
+ */
+class ObfuscatorShort internal constructor(private val base: Obfuscator) : WireShaper {
+    companion object {
+        const val HEAD_LEN = 8
+        const val LEAST_SHORT = HEAD_LEN + 16 // 24
+    }
+
+    override val overhead: Int
+        get() = if (base.mode == ObfsMode.TLS) Obfuscator.PREFIX_LEN else 0
+
+    override fun wrap(pkt: ByteArray): ByteArray {
+        require(pkt.size >= LEAST_SHORT) { "obfs: short packet shorter than header and tag" }
+        val maskedHead = base.maskShortHeader(pkt, 0)
+        val tls = base.mode == ObfsMode.TLS
+        val extra = if (tls) Obfuscator.PREFIX_LEN else 0
+        val out = ByteArray(extra + pkt.size)
+        if (tls) {
+            out[0] = 0x17
+            out[1] = 0x03
+            out[2] = 0x03
+            out[3] = (pkt.size ushr 8).toByte()
+            out[4] = pkt.size.toByte()
+        }
+        System.arraycopy(maskedHead, 0, out, extra, HEAD_LEN)
+        System.arraycopy(pkt, HEAD_LEN, out, extra + HEAD_LEN, pkt.size - HEAD_LEN)
+        return out
+    }
+
+    override fun unwrap(pkt: ByteArray, offset: Int, length: Int): ByteArray? {
+        var off = offset
+        var len = length
+        if (len > Obfuscator.PREFIX_LEN &&
+            pkt[off] == 0x17.toByte() &&
+            pkt[off + 1] == 0x03.toByte() &&
+            pkt[off + 2] == 0x03.toByte()
+        ) {
+            val rlen = ((pkt[off + 3].toInt() and 0xFF) shl 8) or (pkt[off + 4].toInt() and 0xFF)
+            if (rlen == len - Obfuscator.PREFIX_LEN) {
+                off += Obfuscator.PREFIX_LEN
+                len -= Obfuscator.PREFIX_LEN
+            }
+        }
+        if (len < LEAST_SHORT) return null
+        val unmaskedHead = base.maskShortHeader(pkt, off)
+        val out = ByteArray(len)
+        System.arraycopy(unmaskedHead, 0, out, 0, HEAD_LEN)
+        System.arraycopy(pkt, off + HEAD_LEN, out, HEAD_LEN, len - HEAD_LEN)
+        return out
+    }
+
+    fun peekSID(pkt: ByteArray, offset: Int = 0, length: Int = pkt.size - offset): Long? {
+        var off = offset
+        var len = length
+        if (len > Obfuscator.PREFIX_LEN &&
+            pkt[off] == 0x17.toByte() &&
+            pkt[off + 1] == 0x03.toByte() &&
+            pkt[off + 2] == 0x03.toByte()
+        ) {
+            val rlen = ((pkt[off + 3].toInt() and 0xFF) shl 8) or (pkt[off + 4].toInt() and 0xFF)
+            if (rlen == len - Obfuscator.PREFIX_LEN) {
+                off += Obfuscator.PREFIX_LEN
+                len -= Obfuscator.PREFIX_LEN
+            }
+        }
+        if (len < LEAST_SHORT) return null
+        val head = base.maskShortHeader(pkt, off)
+        return ((head[0].toLong() and 0xFFL) shl 24) or
+            ((head[1].toLong() and 0xFFL) shl 16) or
+            ((head[2].toLong() and 0xFFL) shl 8) or
+            (head[3].toLong() and 0xFFL)
     }
 }

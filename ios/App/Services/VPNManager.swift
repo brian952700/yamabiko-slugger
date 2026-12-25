@@ -1,6 +1,7 @@
 import Foundation
 import NetworkExtension
 import Observation
+import os
 import SwiftUI
 import TsubasaCore
 import YamabikoShared
@@ -32,6 +33,8 @@ final class VPNManager {
     var connectedDate: Date?
     var isBusy: Bool = false
     var toastMessage: String?
+    var isExtensionSilent: Bool = false
+    var lastDisconnectProblem: String?
 
     // Live telemetry & derived visualizations
     var telemetry: TelemetrySnapshot?
@@ -51,11 +54,16 @@ final class VPNManager {
     var ruleCount: Int = SplitRules.shared.cidrCount
     var isUpdatingRules: Bool = false
 
+    // Batch node reachability & RTT probe results
+    var nodeProbeResults: [String: NodeProbeResult] = [:]
+    var isProbingNodes: Bool = false
+
     // Internal caches
     @ObservationIgnored private var manager: NETunnelProviderManager?
     @ObservationIgnored private var pskCache: [String: String] = [:]
     @ObservationIgnored private var statusObserver: NSObjectProtocol?
     @ObservationIgnored private var telemetryTask: Task<Void, Never>?
+    @ObservationIgnored private var silenceWatchTask: Task<Void, Never>?
     @ObservationIgnored private var toastTask: Task<Void, Never>?
     @ObservationIgnored private var scorecardSamples: [ScorecardSample] = []
     @ObservationIgnored private var lastBytesDown: UInt64 = 0
@@ -63,6 +71,8 @@ final class VPNManager {
     @ObservationIgnored private var lastSampleDate: Date?
     @ObservationIgnored private var isSceneActive: Bool = true
     @ObservationIgnored private var expectingTunnelStart: Bool = false
+    @ObservationIgnored private var userInitiatedDisconnect: Bool = false
+    @ObservationIgnored private var consecutiveIPCFailures: Int = 0
     @ObservationIgnored private let configURL: URL
     @ObservationIgnored private let rulesCacheURL: URL
 
@@ -187,7 +197,8 @@ final class VPNManager {
             pskHex: pskHex,
             deviceTunAddr: config.deviceTunAddr,
             routingPolicy: config.routingPolicy,
-            strictPrivacyDNS: config.strictPrivacyDNS
+            strictPrivacyDNS: config.strictPrivacyDNS,
+            allowHTTP3: config.allowHTTP3
         )
         guard let payloadData = try? JSONEncoder().encode(tunnelCfg),
               let payloadJSON = String(data: payloadData, encoding: .utf8) else {
@@ -200,6 +211,7 @@ final class VPNManager {
             // If a tunnel is already running (e.g. seamless node switch or policy switch),
             // cleanly stop and await `.disconnected` before starting the new configuration.
             if mgr.connection.status != .disconnected && mgr.connection.status != .invalid {
+                userInitiatedDisconnect = true
                 mgr.connection.stopVPNTunnel()
                 let deadline = Date().addingTimeInterval(3.0)
                 while Date() < deadline {
@@ -225,6 +237,9 @@ final class VPNManager {
             try await mgr.loadFromPreferences()
 
             resetMetricsBuffers()
+            isExtensionSilent = false
+            lastDisconnectProblem = nil
+            userInitiatedDisconnect = false
             expectingTunnelStart = true
             try mgr.connection.startVPNTunnel()
             syncStatusFromCachedManager()
@@ -241,6 +256,11 @@ final class VPNManager {
         defer { isBusy = false }
 
         expectingTunnelStart = false
+        userInitiatedDisconnect = true
+        isExtensionSilent = false
+        lastDisconnectProblem = nil
+        silenceWatchTask?.cancel()
+        silenceWatchTask = nil
         manager?.connection.stopVPNTunnel()
         syncStatusFromCachedManager()
         resetMetricsBuffers()
@@ -255,6 +275,69 @@ final class VPNManager {
         if isConnectedOrConnecting, let node = activeNode {
             await connect(node: node)
         }
+    }
+
+    func setAllowHTTP3(_ allow: Bool) async {
+        guard config.allowHTTP3 != allow else { return }
+        config.allowHTTP3 = allow
+        saveConfig()
+        showToast(allow ? "已允许 HTTP/3 (QUIC)" : "已关闭 HTTP/3（改走 BBR Streams 加速）")
+
+        if isConnectedOrConnecting, let node = activeNode {
+            await connect(node: node)
+        }
+    }
+
+    /// Direct non-root-safe UDP/TCP batch RTT probe across all saved nodes (never arms Fake-TCP).
+    func checkAllNodes() async {
+        guard !isProbingNodes else { return }
+        let nodes = config.nodes
+        guard !nodes.isEmpty else {
+            showToast("没有可测速的节点")
+            return
+        }
+        isProbingNodes = true
+        defer { isProbingNodes = false }
+
+        var targets: [NodeProbeTarget] = []
+        targets.reserveCapacity(nodes.count)
+        for n in nodes {
+            let pw = n.password.trimmingCharacters(in: .whitespacesAndNewlines)
+            var pskHex = ""
+            if !pw.isEmpty {
+                if let cached = pskCache[pw] {
+                    pskHex = cached
+                } else {
+                    let derived = await Task.detached(priority: .utility) {
+                        Argon2id.derivePSKHex(password: pw)
+                    }.value
+                    pskCache[pw] = derived
+                    pskHex = derived
+                }
+            }
+            targets.append(NodeProbeTarget(
+                id: n.id,
+                name: n.name,
+                server: n.server,
+                pskHex: pskHex,
+                transport: n.transport,
+                look: n.look,
+                lookName: n.lookName,
+                obfsEnabled: n.obfsEnabled,
+                obfsPrefix: n.obfsPrefix,
+                tcpSNI: n.tcpSNI
+            ))
+        }
+
+        let results = await TsubasaNodeProbe.probeBatch(targets, timeoutSeconds: 3.0)
+        var map = nodeProbeResults
+        var okCount = 0
+        for r in results {
+            map[r.id] = r
+            if r.status == .reachable { okCount += 1 }
+        }
+        nodeProbeResults = map
+        showToast("测速完成：\(okCount)/\(results.count) 个节点可达")
     }
 
     /// Selects a node and seamlessly switches the active VPN tunnel if already connected.
@@ -341,6 +424,9 @@ final class VPNManager {
         node.look = node.look.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         node.lookName = node.lookName.trimmingCharacters(in: .whitespacesAndNewlines)
         node.portHop = node.portHop.trimmingCharacters(in: .whitespacesAndNewlines)
+        node.also = node.also
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
 
         guard ServerEndpoint.parse(node.server) != nil else {
             throw NSError(domain: "Yamabiko", code: 10, userInfo: [NSLocalizedDescriptionKey: "服务器地址必须为 主机:端口"])
@@ -436,10 +522,16 @@ final class VPNManager {
               vpnStatus == .connected || vpnStatus == .connecting || vpnStatus == .reasserting else {
             return
         }
-        guard let data = await sendProviderMessage(session: session, payload: Data("status".utf8)),
+        guard let data = await sendProviderMessage(session: session, payload: Data("status".utf8), timeoutSeconds: 3.5),
               let snap = try? JSONDecoder().decode(TelemetrySnapshot.self, from: data) else {
+            consecutiveIPCFailures += 1
+            if vpnStatus == .connected && consecutiveIPCFailures >= 2 {
+                isExtensionSilent = true
+            }
             return
         }
+        consecutiveIPCFailures = 0
+        isExtensionSilent = false
         telemetry = snap
         logSeq = snap.logSeq
         logCap = snap.logCap
@@ -526,16 +618,41 @@ final class VPNManager {
                 self.syncStatusFromCachedManager()
                 if self.vpnStatus == .connected {
                     self.expectingTunnelStart = false
+                    self.userInitiatedDisconnect = false
+                    self.lastDisconnectProblem = nil
+                    self.consecutiveIPCFailures = 0
+                    self.silenceWatchTask?.cancel()
+                    self.silenceWatchTask = Task { [weak self] in
+                        try? await Task.sleep(for: .seconds(5))
+                        guard let self, !Task.isCancelled, self.vpnStatus == .connected else { return }
+                        if self.telemetry == nil {
+                            self.isExtensionSilent = true
+                        }
+                    }
                 }
                 if self.isConnectedOrConnecting {
                     self.startTelemetryLoopIfNeeded()
                 } else {
                     self.telemetryTask?.cancel()
                     self.telemetryTask = nil
+                    self.silenceWatchTask?.cancel()
+                    self.silenceWatchTask = nil
+                    self.isExtensionSilent = false
                     if self.vpnStatus == .disconnected {
                         self.resetMetricsBuffers()
-                        if self.expectingTunnelStart || prevStatus == .connecting || prevStatus == .reasserting {
-                            self.expectingTunnelStart = false
+                        let wasUserStop = self.userInitiatedDisconnect
+                        self.userInitiatedDisconnect = false
+                        // Surface disconnect/Jetsam errors on unexpected transitions from
+                        // `.connected`, `.connecting`, or `.reasserting` (guarding against
+                        // user-initiated stop and `.invalid`).
+                        let unexpectedDrop = !wasUserStop && (
+                            self.expectingTunnelStart
+                                || prevStatus == .connected
+                                || prevStatus == .connecting
+                                || prevStatus == .reasserting
+                        )
+                        self.expectingTunnelStart = false
+                        if unexpectedDrop && prevStatus != .invalid {
                             await self.surfaceLastDisconnectErrorIfAny()
                         }
                     }
@@ -587,16 +704,26 @@ final class VPNManager {
     }
 
     private func surfaceLastDisconnectErrorIfAny() async {
-        guard let conn = manager?.connection else { return }
+        guard let conn = manager?.connection, conn.status != .invalid else { return }
         let err: Error? = await withCheckedContinuation { continuation in
             conn.fetchLastDisconnectError { error in
                 continuation.resume(returning: error)
             }
         }
         guard let err else { return }
-        let msg = err.localizedDescription
-        guard !msg.isEmpty else { return }
-        showToast(Self.formatConnectionError(msg))
+        let nsErr = err as NSError
+        let formatted: String
+        if nsErr.domain == NEVPNConnectionErrorDomain && nsErr.code == NEVPNConnectionError.pluginFailed.rawValue {
+            formatted = "系统已终止隧道扩展：通常因内存超出限制（Jetsam）或扩展意外崩溃。"
+        } else {
+            let msg = err.localizedDescription
+            guard !msg.isEmpty else { return }
+            formatted = Self.formatConnectionError(msg)
+        }
+        if vpnStatus == .disconnected {
+            lastDisconnectProblem = formatted
+            showToast(formatted)
+        }
     }
 
     private static func formatConnectionError(_ raw: String) -> String {
@@ -611,14 +738,32 @@ final class VPNManager {
         return "连接失败：\(raw)"
     }
 
-    private func sendProviderMessage(session: NETunnelProviderSession, payload: Data) async -> Data? {
+    private func sendProviderMessage(
+        session: NETunnelProviderSession,
+        payload: Data,
+        timeoutSeconds: Double = 4.0
+    ) async -> Data? {
         await withCheckedContinuation { continuation in
+            let doneLock = OSAllocatedUnfairLock(initialState: false)
+            @Sendable func finish(_ value: Data?) {
+                let first = doneLock.withLock { done -> Bool in
+                    if done { return false }
+                    done = true
+                    return true
+                }
+                if first {
+                    continuation.resume(returning: value)
+                }
+            }
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeoutSeconds) {
+                finish(nil)
+            }
             do {
                 try session.sendProviderMessage(payload) { response in
-                    continuation.resume(returning: response)
+                    finish(response)
                 }
             } catch {
-                continuation.resume(returning: nil)
+                finish(nil)
             }
         }
     }

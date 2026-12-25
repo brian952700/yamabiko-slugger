@@ -34,6 +34,8 @@ class MimicClientHandshake private constructor(
     private val psk: ByteArray,
     private val datagramSize: Int,
     private val dcid: ByteArray,
+    private val token: ByteArray,
+    private val returns: Boolean,
     private val hello: ByteArray,
     private val ch: ClientHello,
     private val x25519: ByteArray,
@@ -62,6 +64,7 @@ class MimicClientHandshake private constructor(
             serverName: String,
             caps: Long = TsubasaCrypto.CAPABILITIES,
             pathJoin: PathJoin? = null,
+            returns: Boolean = false,
             datagramSize: Int = DEFAULT_DATAGRAM_SIZE,
             rng: Random = Random.Default,
             tmpl: ClientHelloTemplate = ChromeTemplates.chromeQUIC
@@ -73,6 +76,16 @@ class MimicClientHandshake private constructor(
             val enc = TsubasaCrypto.randomBytes(32)
             val cfg = TsubasaCrypto.randomBytes(1)[0]
             val dcid = TsubasaCrypto.randomBytes(8)
+            val ticket: ByteArray?
+            val token: ByteArray
+            if (returns) {
+                val (ticketLen, tokenLen) = ChromeTemplates.givenBefore(serverName)
+                ticket = TsubasaCrypto.randomBytes(ticketLen)
+                token = if (tokenLen > 0) TsubasaCrypto.randomBytes(tokenLen) else ByteArray(0)
+            } else {
+                ticket = null
+                token = ByteArray(0)
+            }
 
             val echPayload = ChromeTemplates.echBody(cfg, enc, TsubasaCrypto.concat(init.nonce, init.sealed))
             val hybridKey = TsubasaCrypto.concat(init.kemKey, init.x25519)
@@ -84,12 +97,14 @@ class MimicClientHandshake private constructor(
                     hybridKey = hybridKey,
                     x25519Key = init.x25519,
                     quicParams = ChromeTemplates.chromeTransportParams(rng),
-                    echPayload = echPayload
+                    echPayload = echPayload,
+                    ticket = ticket,
+                    early = returns
                 ),
                 rng
             )
             val (ch, _) = ClientHello.parse(hello)
-            val c = MimicClientHandshake(psk, datagramSize, dcid, hello, ch, init.x25519, hi, rng)
+            val c = MimicClientHandshake(psk, datagramSize, dcid, token, returns, hello, ch, init.x25519, hi, rng)
             val flight = c.resend()
             return c to flight
         }
@@ -212,11 +227,22 @@ class MimicClientHandshake private constructor(
             scid = ByteArray(0),
             datagramSize = datagramSize,
             firstPacket = nextPN,
-            rng = rng
+            rng = rng,
+            token = token
         )
         nextPN += flight.size.toLong()
         return flight
     }
+
+    /** Wraps `pkt` as a QUIC v1 0-RTT early-data packet (`0xd0`) going behind this returning ClientHello. */
+    fun early(shaper: MimicDataShaper, pkt: ByteArray): ByteArray = shaper.wrapEarly(dcid, pkt)
+
+    /** Returns a per-flow [MimicDataShaper] bound to `flowID(psk, x25519)` for `CapBack` returning flows. */
+    fun shaper(short: Boolean = false): MimicDataShaper =
+        MimicDataShaper(psk = psk, client = true, short = short, flow = MimicDataShaper.flowID(psk, x25519))
+
+    /** True if the server answered that it no longer holds the session named in `PathJoin(back=true)`. */
+    val gone: Boolean get() = hybrid.gone
 
     /**
      * Feeds one server datagram (possibly coalescing multiple packets).

@@ -35,20 +35,31 @@ final class FakeTCPTransport: FakeTCPWireBackend, @unchecked Sendable {
     /// Ref-counted macOS `pf` anchor + token guard. NEVER flushes the main `pf` ruleset.
     private struct PFLease: Sendable {
         let id: UUID
-        let anchor: String
-        let token: String?
+        let localPort: UInt16
+        let remoteIPStr: String
+        let remotePort: UInt16
+
+        var ruleLine: String {
+            "block drop out quick proto tcp from any port \(localPort) to \(remoteIPStr) port \(remotePort) flags R/R"
+        }
     }
 
     private struct ActiveRegistry {
         var transports: [ObjectIdentifier: FakeTCPTransport] = [:]
         var pfLeases: [UUID: PFLease] = [:]
+        var pfActiveAnchor: String = "com.yamabiko.faketcp"
+        var pfEnableToken: String? = nil
+        var pfLogger: RingLogger? = nil
+        var pfWatchdogTimer: DispatchSourceTimer? = nil
+        var pfBurstGeneration: UInt64 = 0
     }
     private static let registryLock = OSAllocatedUnfairLock(initialState: ActiveRegistry())
+    private static let pfQueue = DispatchQueue(label: "com.yamabiko.daemon.faketcp.pf", qos: .utility)
 
     /// Returns a `FakeTCPDialer` ONLY when running as root (`geteuid() == 0`).
     static func makeDialerIfRoot() -> FakeTCPDialer? {
         guard geteuid() == 0 else { return nil }
-        return { endpoint, psk, look, lookName, obfsEnabled, obfsPrefix, pqEnabled, timeoutSeconds, isCancelled, ioQueue, logger, makeLink, onDatagramBatch in
+        return { endpoint, psk, look, lookName, obfsEnabled, obfsPrefix, pqEnabled, timeoutSeconds, isCancelled, ioQueue, logger, makeLink, onDatagramBatch, onDisconnect in
             try FakeTCPTransport.dialAndHandshake(
                 endpoint: endpoint,
                 psk: psk,
@@ -62,32 +73,87 @@ final class FakeTCPTransport: FakeTCPWireBackend, @unchecked Sendable {
                 ioQueue: ioQueue,
                 logger: logger,
                 makeLink: makeLink,
-                onDatagramBatch: onDatagramBatch
+                onDatagramBatch: onDatagramBatch,
+                onDisconnect: onDisconnect
             )
+        }
+    }
+
+    /// Verifies that PF is enabled, our anchor is attached, and all active Fake-TCP RST-drop rules
+    /// are still present; immediately re-arms them if externally flushed (e.g. by Sangfor aTrust).
+    @discardableResult
+    static func ensurePFRSTDropArmed(trigger: String = "manual", logger: RingLogger? = nil) -> Bool {
+        pfQueue.sync {
+            rearmPFRSTDropIfNeededOnPFQueue(trigger: trigger, loggerOverride: logger)
+        }
+    }
+
+    /// Schedules a short post-TUN PF verification burst (`+300ms, +800ms, +1500ms, +2500ms, +4000ms`)
+    /// right after `UTUNDevice.setGlobalTUN(...)` mutates DNS, ONLY while at least one Fake-TCP
+    /// transport is active (strictly zero dispatches / zero timers when idle or on UDP/TCP).
+    static func schedulePostTUNPFRearmBurst() {
+        let gen: UInt64? = registryLock.withLock { reg in
+            guard !reg.pfLeases.isEmpty else { return nil }
+            reg.pfBurstGeneration &+= 1
+            return reg.pfBurstGeneration
+        }
+        guard let gen else { return }
+
+        for delayMs in [300, 800, 1500, 2500, 4000] {
+            pfQueue.asyncAfter(deadline: .now() + .milliseconds(delayMs)) {
+                let stillValid = registryLock.withLock { reg in
+                    reg.pfBurstGeneration == gen && !reg.pfLeases.isEmpty
+                }
+                guard stillValid else { return }
+                _ = rearmPFRSTDropIfNeededOnPFQueue(trigger: "post-tun+\(delayMs)ms", loggerOverride: nil)
+            }
         }
     }
 
     /// Cleanly tears down all active Fake-TCP transports and `pf` anchor leases
     /// (called on `DaemonController.disconnect()` and `SIGINT`/`SIGTERM`).
     static func cleanupAllActive() {
-        let (transports, orphanLeases) = registryLock.withLock { reg -> ([FakeTCPTransport], [PFLease]) in
-            let ts = Array(reg.transports.values)
-            let leases = Array(reg.pfLeases.values)
-            reg.transports.removeAll()
-            reg.pfLeases.removeAll()
-            return (ts, leases)
+        let transports = registryLock.withLock { reg -> [FakeTCPTransport] in
+            Array(reg.transports.values)
         }
         for t in transports {
             t.close()
         }
-        for lease in orphanLeases {
-            releasePFLease(lease)
+        pfQueue.sync {
+            let (anchor, token, timer, hadLeases) = registryLock.withLock { reg -> (String, String?, DispatchSourceTimer?, Bool) in
+                let a = reg.pfActiveAnchor
+                let tok = reg.pfEnableToken
+                let tmr = reg.pfWatchdogTimer
+                let had = !reg.pfLeases.isEmpty
+                reg.transports.removeAll()
+                reg.pfLeases.removeAll()
+                reg.pfEnableToken = nil
+                reg.pfLogger = nil
+                reg.pfWatchdogTimer = nil
+                reg.pfBurstGeneration &+= 1
+                return (a, tok, tmr, had)
+            }
+            timer?.cancel()
+            if hadLeases || token != nil {
+                _ = runPF(["-a", anchor, "-F", "rules"], stdin: nil)
+                if let token, !token.isEmpty {
+                    _ = runPF(["-X", token], stdin: nil)
+                }
+            }
         }
     }
 
     // MARK: - Instance Properties
 
-    let shaperOverhead: Int
+    var shaperOverhead: Int {
+        shaperLock.withLock { $0.shaper?.overhead ?? 0 }
+    }
+
+    private struct ShaperState {
+        var shaper: (any WireShaper)?
+        var joined: Bool = false
+    }
+    private let shaperLock: OSAllocatedUnfairLock<ShaperState>
 
     private let rawFD: Int32
     private let bpfFD: Int32
@@ -95,17 +161,22 @@ final class FakeTCPTransport: FakeTCPWireBackend, @unchecked Sendable {
     private let wakeWriteFD: Int32
     private let bpfBufLen: Int
     private let dlt: UInt32
+    private let localPort: UInt16
+    private let remoteStr: String
+    private let remotePort: UInt16
     private let remoteSockAddr: sockaddr_in
     private let endpoint: FakeTCPEndpoint
-    private let shaper: (any WireShaper)?
     private let ioQueue: DispatchQueue
-    private let pfLease: PFLease?
+    private let logger: RingLogger
+    private let pfLeaseID: UUID?
 
     private struct DeliveryState {
         var closed: Bool = false
+        var disconnectFired: Bool = false
         var handshakeMode: Bool = true
         var handshakeInbox: [Data] = []
         var onDatagramBatch: (@Sendable ([Data]) -> Void)?
+        var onDisconnect: (@Sendable (String) -> Void)?
     }
     private let deliveryLock = OSAllocatedUnfairLock(initialState: DeliveryState())
     private let handshakeSem = DispatchSemaphore(value: 0)
@@ -117,12 +188,17 @@ final class FakeTCPTransport: FakeTCPWireBackend, @unchecked Sendable {
         wakeWriteFD: Int32,
         bpfBufLen: Int,
         dlt: UInt32,
+        localPort: UInt16,
+        remoteStr: String,
+        remotePort: UInt16,
         remoteSockAddr: sockaddr_in,
         endpoint: FakeTCPEndpoint,
         shaper: (any WireShaper)?,
         ioQueue: DispatchQueue,
-        pfLease: PFLease?,
-        onDatagramBatch: @escaping @Sendable ([Data]) -> Void
+        logger: RingLogger,
+        pfLeaseID: UUID?,
+        onDatagramBatch: @escaping @Sendable ([Data]) -> Void,
+        onDisconnect: @escaping @Sendable (String) -> Void
     ) {
         self.rawFD = rawFD
         self.bpfFD = bpfFD
@@ -130,13 +206,19 @@ final class FakeTCPTransport: FakeTCPWireBackend, @unchecked Sendable {
         self.wakeWriteFD = wakeWriteFD
         self.bpfBufLen = bpfBufLen
         self.dlt = dlt
+        self.localPort = localPort
+        self.remoteStr = remoteStr
+        self.remotePort = remotePort
         self.remoteSockAddr = remoteSockAddr
         self.endpoint = endpoint
-        self.shaper = shaper
-        self.shaperOverhead = shaper?.overhead ?? 0
+        self.shaperLock = OSAllocatedUnfairLock(initialState: ShaperState(shaper: shaper, joined: false))
         self.ioQueue = ioQueue
-        self.pfLease = pfLease
-        self.deliveryLock.withLock { $0.onDatagramBatch = onDatagramBatch }
+        self.logger = logger
+        self.pfLeaseID = pfLeaseID
+        self.deliveryLock.withLock { st in
+            st.onDatagramBatch = onDatagramBatch
+            st.onDisconnect = onDisconnect
+        }
 
         Self.registryLock.withLock { reg in
             reg.transports[ObjectIdentifier(self)] = self
@@ -148,41 +230,122 @@ final class FakeTCPTransport: FakeTCPWireBackend, @unchecked Sendable {
     @discardableResult
     func send(_ sealed: Data) -> Bool {
         if deliveryLock.withLock({ $0.closed }) { return false }
-        let wire = shaper?.wrap(sealed) ?? sealed
+        let activeShaper = shaperLock.withLock { $0.shaper }
+        let wire = activeShaper?.wrap(sealed) ?? sealed
         guard wire.count <= FakeTCPConstants.maxPayload else { return false }
-        guard let pkt = endpoint.seal(wire) else { return false }
+        guard let pkt = endpoint.seal(wire) else {
+            if endpoint.isClosed {
+                handlePeerReset(reason: "Fake-TCP reset (RST)")
+            }
+            return false
+        }
         return sendRawIPv4(pkt)
     }
 
     @discardableResult
     func sendBatch(_ sealedBatch: [Data]) -> Bool {
         if deliveryLock.withLock({ $0.closed }) { return false }
-        var ok = true
+        guard !sealedBatch.isEmpty else { return true }
+        let (activeShaper, joined) = shaperLock.withLock { ($0.shaper, $0.joined) }
+        var wires: [Data] = []
+        wires.reserveCapacity(sealedBatch.count)
         for sealed in sealedBatch {
-            if !send(sealed) { ok = false }
+            let wire = activeShaper?.wrap(sealed) ?? sealed
+            if wire.count <= FakeTCPConstants.maxPayload {
+                wires.append(wire)
+            }
+        }
+        guard !wires.isEmpty else { return true }
+        let pkts = endpoint.sealBatch(wires, joined: joined)
+        if pkts.isEmpty {
+            if endpoint.isClosed {
+                handlePeerReset(reason: "Fake-TCP reset (RST)")
+            }
+            return false
+        }
+        var ok = true
+        for pkt in pkts {
+            if !sendRawIPv4(pkt) {
+                ok = false
+                if deliveryLock.withLock({ $0.closed }) { break }
+            }
         }
         return ok
+    }
+
+    /// Upgrades the active shaper to `Cap312` short-header mode and enables TLS-record
+    /// PSH-elision / RX uncoalescing when the negotiated session supports `Cap312`.
+    private func upgradeForSession(_ session: TsubasaSession) {
+        guard session.hasCapability(TsubasaCrypto.cap312) else { return }
+        shaperLock.withLock { st in
+            if let rec = st.shaper as? FakeTCPRecordShaper {
+                st.shaper = rec.short()
+                st.joined = true
+            } else if let obfs = st.shaper as? Obfuscator, obfs.supportsCap312 {
+                let shortObfs = obfs.short()
+                st.shaper = shortObfs
+                st.joined = (obfs.mode == .tls)
+            }
+        }
     }
 
     func close() {
         let shouldClose = deliveryLock.withLock { st -> Bool in
             if st.closed { return false }
             st.closed = true
+            st.disconnectFired = true // Intentional close MUST NEVER fire onDisconnect
             st.onDatagramBatch = nil
+            st.onDisconnect = nil
             st.handshakeInbox.removeAll()
             return true
         }
         guard shouldClose else { return }
 
-        let leaseToRelease: PFLease? = Self.registryLock.withLock { reg in
-            reg.transports.removeValue(forKey: ObjectIdentifier(self))
-            if let lease = self.pfLease {
-                return reg.pfLeases.removeValue(forKey: lease.id)
+        teardownTransportResources(sendRST: true, syncPFRelease: true)
+    }
+
+    private func handlePeerReset(reason: String) {
+        enum ResetAction {
+            case ignore
+            case abortHandshake
+            case disconnect((@Sendable (String) -> Void)?)
+        }
+        let action: ResetAction = deliveryLock.withLock { st in
+            if st.closed || st.disconnectFired { return .ignore }
+            if st.handshakeMode {
+                st.disconnectFired = true
+                return .abortHandshake
             }
-            return nil
+            st.closed = true
+            st.disconnectFired = true
+            let cb = st.onDisconnect
+            st.onDatagramBatch = nil
+            st.onDisconnect = nil
+            st.handshakeInbox.removeAll()
+            return .disconnect(cb)
         }
 
-        if let rst = endpoint.reset() {
+        switch action {
+        case .ignore:
+            return
+        case .abortHandshake:
+            logger.log("Fake-TCP peer/path reset (RST) during handshake localPort=\(localPort) -> \(remoteStr):\(remotePort)")
+            handshakeSem.signal()
+        case .disconnect(let cb):
+            logger.log("Fake-TCP peer/path reset (RST) localPort=\(localPort) -> \(remoteStr):\(remotePort) (\(reason))")
+            teardownTransportResources(sendRST: false, syncPFRelease: false)
+            if let cb {
+                ioQueue.async { cb(reason) }
+            }
+        }
+    }
+
+    private func teardownTransportResources(sendRST: Bool, syncPFRelease: Bool) {
+        Self.registryLock.withLock { reg in
+            _ = reg.transports.removeValue(forKey: ObjectIdentifier(self))
+        }
+
+        if sendRST, let rst = endpoint.reset() {
             _ = sendRawIPv4(rst)
         }
         var byte: UInt8 = 1
@@ -192,8 +355,8 @@ final class FakeTCPTransport: FakeTCPWireBackend, @unchecked Sendable {
         Darwin.close(rawFD)
         Darwin.close(wakeWriteFD)
 
-        if let lease = leaseToRelease {
-            Self.releasePFLease(lease)
+        if let leaseID = pfLeaseID {
+            Self.releasePFLease(id: leaseID, synchronous: syncPFRelease)
         }
     }
 
@@ -212,13 +375,15 @@ final class FakeTCPTransport: FakeTCPWireBackend, @unchecked Sendable {
         ioQueue: DispatchQueue,
         logger: RingLogger,
         makeLink: (TsubasaSession, Int) throws -> TsubasaLink,
-        onDatagramBatch: @escaping @Sendable ([Data]) -> Void
+        onDatagramBatch: @escaping @Sendable ([Data]) -> Void,
+        onDisconnect: @escaping @Sendable (String) -> Void
     ) throws -> (link: TsubasaLink, wire: FakeTCPTransport, rttMs: Int) {
         guard geteuid() == 0 else {
             throw FakeTCPError.unsupported("Fake-TCP requires root privileges on macOS")
         }
 
         let remoteIP = try resolveIPv4(host: serverEndpoint.host)
+        let remoteStr = formatIPv4(remoteIP)
         let remotePort = serverEndpoint.port
         let localIP = try discoverLocalEgressIPv4(remoteIP: remoteIP, remotePort: remotePort)
         let ifaceName = try discoverInterfaceName(for: localIP)
@@ -232,7 +397,9 @@ final class FakeTCPTransport: FakeTCPWireBackend, @unchecked Sendable {
 
         let isn: UInt32 = FakeTCPSynToken.makeISN(psk: psk, lookEnabled: useSegLook)
 
-        let pfLease = try installPFRSTDrop(localPort: localPort, remoteIP: remoteIP, remotePort: remotePort, logger: logger)
+        // Ensure PF RST-drop anchor & rules are freshly armed before dialing this ephemeral port.
+        _ = ensurePFRSTDropArmed(trigger: "pre-dial", logger: logger)
+        let pfLeaseID = try installPFRSTDrop(localPort: localPort, remoteIP: remoteIP, remotePort: remotePort, logger: logger)
 
         var rawFD: Int32 = -1
         var bpfFD: Int32 = -1
@@ -244,10 +411,7 @@ final class FakeTCPTransport: FakeTCPWireBackend, @unchecked Sendable {
                 if bpfFD >= 0 { Darwin.close(bpfFD) }
                 if wakeFDs[0] >= 0 { Darwin.close(wakeFDs[0]) }
                 if wakeFDs[1] >= 0 { Darwin.close(wakeFDs[1]) }
-                let popped = registryLock.withLock { $0.pfLeases.removeValue(forKey: pfLease.id) }
-                if let popped {
-                    releasePFLease(popped)
-                }
+                releasePFLease(id: pfLeaseID, synchronous: true)
             }
         }
 
@@ -308,12 +472,17 @@ final class FakeTCPTransport: FakeTCPWireBackend, @unchecked Sendable {
             wakeWriteFD: wakeFDs[1],
             bpfBufLen: bpfBufLen,
             dlt: dlt,
+            localPort: localPort,
+            remoteStr: remoteStr,
+            remotePort: remotePort,
             remoteSockAddr: sin,
             endpoint: ep,
             shaper: shaper,
             ioQueue: ioQueue,
-            pfLease: pfLease,
-            onDatagramBatch: onDatagramBatch
+            logger: logger,
+            pfLeaseID: pfLeaseID,
+            onDatagramBatch: onDatagramBatch,
+            onDisconnect: onDisconnect
         )
         succeeded = true
 
@@ -324,16 +493,19 @@ final class FakeTCPTransport: FakeTCPWireBackend, @unchecked Sendable {
             let deadline = ContinuousClock.now + .milliseconds(Int64(max(1.0, timeoutSeconds) * 1000.0))
 
             // 3. Complete 3-way Fake-TCP handshake (SYN every 300ms until SYN+ACK -> ACK).
-            while ContinuousClock.now < deadline && !isCancelled() {
+            while ContinuousClock.now < deadline && !isCancelled() && !ep.isClosed {
                 if let syn = ep.open() {
                     _ = transport.sendRawIPv4(syn)
                 }
                 let stepEnd = min(deadline, ContinuousClock.now + .milliseconds(300))
                 while ContinuousClock.now < stepEnd && !isCancelled() {
-                    if ep.isEstablished { break }
+                    if ep.isEstablished || ep.isClosed { break }
                     Thread.sleep(forTimeInterval: 0.005)
                 }
-                if ep.isEstablished { break }
+                if ep.isEstablished || ep.isClosed { break }
+            }
+            if ep.isClosed {
+                throw FakeTCPError.unsupported("Fake-TCP reset (RST) during handshake")
             }
             guard ep.isEstablished else {
                 throw FakeTCPError.unsupported("handshake timed out (path may block TCP)")
@@ -360,17 +532,22 @@ final class FakeTCPTransport: FakeTCPWireBackend, @unchecked Sendable {
             }
 
             let link = try makeLink(session, rttMs)
+            transport.upgradeForSession(session)
+            let activeShaper = transport.shaperLock.withLock { $0.shaper }
+            link.setObfsOverhead(activeShaper?.overhead ?? 0)
             if link.isPQPending {
                 try transport.performPQUpgrade(
                     link: link,
-                    shaper: shaper,
+                    shaper: activeShaper,
                     rttMs: rttMs,
                     isCancelled: isCancelled
                 )
             }
 
             // 5. Switch BPF reader from handshake queue to steady-state datagram delivery.
-            transport.activateSteadyStateDelivery()
+            guard transport.activateSteadyStateDelivery() else {
+                throw FakeTCPError.unsupported("Fake-TCP reset (RST) during handshake")
+            }
             return (link, transport, rttMs)
         } catch {
             transport.close()
@@ -394,7 +571,7 @@ final class FakeTCPTransport: FakeTCPWireBackend, @unchecked Sendable {
             }) {
                 return next
             }
-            if deliveryLock.withLock({ $0.closed }) { return nil }
+            if deliveryLock.withLock({ $0.closed }) || endpoint.isClosed { return nil }
             let now: ContinuousClock.Instant = .now
             if now >= deadline { return nil }
             let rem = deadline - now
@@ -415,7 +592,7 @@ final class FakeTCPTransport: FakeTCPWireBackend, @unchecked Sendable {
 
         var waitMs: Int64 = 300
         var nextResend = t0 + .milliseconds(waitMs)
-        while ContinuousClock.now < deadline && !isCancelled() {
+        while ContinuousClock.now < deadline && !isCancelled() && !endpoint.isClosed {
             let stepLimit = min(deadline, nextResend)
             if let seg = waitHandshakeSegment(until: stepLimit) {
                 if let sess = try client.receive(seg) {
@@ -423,11 +600,16 @@ final class FakeTCPTransport: FakeTCPWireBackend, @unchecked Sendable {
                     _ = sendPlainSegment(client.finished())
                     return (sess, rttMs)
                 }
+            } else if endpoint.isClosed {
+                throw FakeTCPError.unsupported("Fake-TCP reset (RST) during TLS segment handshake")
             } else if ContinuousClock.now >= nextResend && ContinuousClock.now < deadline {
                 for s in client.helloSegments { _ = sendPlainSegment(s) }
                 waitMs = min(waitMs * 2, 2400)
                 nextResend = ContinuousClock.now + .milliseconds(waitMs)
             }
+        }
+        if endpoint.isClosed {
+            throw FakeTCPError.unsupported("Fake-TCP reset (RST) during TLS segment handshake")
         }
         throw FakeTCPError.unsupported("TLS segment handshake timed out")
     }
@@ -439,9 +621,20 @@ final class FakeTCPTransport: FakeTCPWireBackend, @unchecked Sendable {
         deadline: ContinuousClock.Instant,
         isCancelled: () -> Bool
     ) throws -> (TsubasaSession, Int) {
-        var caps = TsubasaCrypto.capStream | TsubasaCrypto.capDatagram
+        var caps = TsubasaCrypto.capStream | TsubasaCrypto.capDatagram | TsubasaCrypto.cap310
         if pqEnabled {
             caps |= TsubasaCrypto.capPQ
+        }
+        // Only negotiate Cap312 when obfs is off or uses plain/tls (`obfs.Short` compatible);
+        // withhold Cap312 for legacy obfs=quic/dtls so v312.25 servers use legacy obfs seamlessly.
+        let canCap312: Bool
+        if let obfs = shaper as? Obfuscator {
+            canCap312 = obfs.supportsCap312
+        } else {
+            canCap312 = true
+        }
+        if canCap312 {
+            caps |= TsubasaCrypto.cap312
         }
         let initiator = try TsubasaInitiator(psk: psk, caps: caps)
         let hello = try initiator.makeHello()
@@ -450,7 +643,7 @@ final class FakeTCPTransport: FakeTCPWireBackend, @unchecked Sendable {
         _ = sendPlainSegment(wireHello)
 
         var nextResend = t0 + .milliseconds(400)
-        while ContinuousClock.now < deadline && !isCancelled() {
+        while ContinuousClock.now < deadline && !isCancelled() && !endpoint.isClosed {
             let stepLimit = min(deadline, nextResend)
             if let rawSeg = waitHandshakeSegment(until: stepLimit) {
                 let inner: Data
@@ -469,10 +662,15 @@ final class FakeTCPTransport: FakeTCPWireBackend, @unchecked Sendable {
                 } catch {
                     continue
                 }
+            } else if endpoint.isClosed {
+                throw FakeTCPError.unsupported("Fake-TCP reset (RST) during handshake")
             } else if ContinuousClock.now >= nextResend && ContinuousClock.now < deadline {
                 _ = sendPlainSegment(wireHello)
                 nextResend = ContinuousClock.now + .milliseconds(400)
             }
+        }
+        if endpoint.isClosed {
+            throw FakeTCPError.unsupported("Fake-TCP reset (RST) during handshake")
         }
         throw FakeTCPError.unsupported("Fake-TCP handshake timed out")
     }
@@ -491,7 +689,7 @@ final class FakeTCPTransport: FakeTCPWireBackend, @unchecked Sendable {
         var waitSec = max(0.05, min(2.0, Double(max(rttMs, 10)) / 1000.0 * 1.5))
         var nextTick = ContinuousClock.now + .milliseconds(Int64(waitSec * 1000.0))
 
-        while link.isPQPending && ContinuousClock.now < deadline && !isCancelled() {
+        while link.isPQPending && ContinuousClock.now < deadline && !isCancelled() && !endpoint.isClosed {
             let stepLimit = min(deadline, nextTick)
             if let rawSeg = waitHandshakeSegment(until: stepLimit) {
                 let inner: Data
@@ -510,6 +708,8 @@ final class FakeTCPTransport: FakeTCPWireBackend, @unchecked Sendable {
                         }
                     }
                 }
+            } else if endpoint.isClosed {
+                throw FakeTCPError.unsupported("Fake-TCP reset (RST) during PQ upgrade")
             } else if ContinuousClock.now >= nextTick && link.isPQPending {
                 let more = link.pqTick()
                 for f in more {
@@ -519,6 +719,9 @@ final class FakeTCPTransport: FakeTCPWireBackend, @unchecked Sendable {
                 nextTick = ContinuousClock.now + .milliseconds(Int64(waitSec * 1000.0))
             }
         }
+        if endpoint.isClosed {
+            throw FakeTCPError.unsupported("Fake-TCP reset (RST) during PQ upgrade")
+        }
         if let err = link.pqError() {
             throw err
         }
@@ -527,27 +730,36 @@ final class FakeTCPTransport: FakeTCPWireBackend, @unchecked Sendable {
         }
     }
 
-    private func activateSteadyStateDelivery() {
-        let (pending, cb) = deliveryLock.withLock { st -> ([Data], (@Sendable ([Data]) -> Void)?) in
+    private func activateSteadyStateDelivery() -> Bool {
+        let (ok, pending, cb) = deliveryLock.withLock { st -> (Bool, [Data], (@Sendable ([Data]) -> Void)?) in
+            if st.closed || endpoint.isClosed {
+                return (false, [], nil)
+            }
             st.handshakeMode = false
             let leftovers = st.handshakeInbox
             st.handshakeInbox.removeAll()
-            return (leftovers, st.onDatagramBatch)
+            return (true, leftovers, st.onDatagramBatch)
         }
-        guard !pending.isEmpty, let cb else { return }
+        guard ok else { return false }
+        guard !pending.isEmpty, let cb else { return true }
         var unwrapped: [Data] = []
         unwrapped.reserveCapacity(pending.count)
+        let (activeShaper, joined) = shaperLock.withLock { ($0.shaper, $0.joined) }
         for seg in pending {
-            if let shp = shaper {
-                if let inner = try? shp.unwrap(seg) { unwrapped.append(inner) }
-            } else {
-                unwrapped.append(seg)
+            let pieces = joined ? FakeTCPWire.cutCoalesced(seg) : [seg]
+            for piece in pieces {
+                if let shp = activeShaper {
+                    if let inner = try? shp.unwrap(piece) { unwrapped.append(inner) }
+                } else {
+                    unwrapped.append(piece)
+                }
             }
         }
         if !unwrapped.isEmpty {
             let batch = unwrapped
             ioQueue.async { cb(batch) }
         }
+        return true
     }
 
     // MARK: - XNU Raw IPv4 TX & BPF RX Loop
@@ -624,10 +836,13 @@ final class FakeTCPTransport: FakeTCPWireBackend, @unchecked Sendable {
                 Darwin.read(bpfFD, raw.baseAddress, raw.count)
             }
             if n <= 0 {
-                if n < 0 && (errno == EINTR || errno == EAGAIN) { continue }
+                let err = errno
+                if n < 0 && (err == EINTR || err == EAGAIN) { continue }
+                handlePeerReset(reason: "Fake-TCP BPF read closed (errno=\(err))")
                 break
             }
 
+            var peerReset = false
             autoreleasepool {
                 var offset = 0
                 var steadyBatch: [Data] = []
@@ -652,6 +867,11 @@ final class FakeTCPTransport: FakeTCPWireBackend, @unchecked Sendable {
                         for ctrl in toSend {
                             _ = sendRawIPv4(ctrl)
                         }
+                        if endpoint.isClosed {
+                            peerReset = true
+                            handlePeerReset(reason: "Fake-TCP reset (RST)")
+                            break
+                        }
                         if !delivered.isEmpty {
                             let isHS = deliveryLock.withLock { st -> Bool in
                                 if st.handshakeMode {
@@ -663,13 +883,17 @@ final class FakeTCPTransport: FakeTCPWireBackend, @unchecked Sendable {
                             if isHS {
                                 hsDelivered = true
                             } else {
+                                let (activeShaper, joined) = shaperLock.withLock { ($0.shaper, $0.joined) }
                                 for d in delivered {
-                                    if let shp = shaper {
-                                        if let inner = try? shp.unwrap(d) {
-                                            steadyBatch.append(inner)
+                                    let pieces = joined ? FakeTCPWire.cutCoalesced(d) : [d]
+                                    for piece in pieces {
+                                        if let shp = activeShaper {
+                                            if let inner = try? shp.unwrap(piece) {
+                                                steadyBatch.append(inner)
+                                            }
+                                        } else {
+                                            steadyBatch.append(piece)
                                         }
-                                    } else {
-                                        steadyBatch.append(d)
                                     }
                                 }
                             }
@@ -684,7 +908,7 @@ final class FakeTCPTransport: FakeTCPWireBackend, @unchecked Sendable {
                 if hsDelivered {
                     handshakeSem.signal()
                 }
-                if !steadyBatch.isEmpty {
+                if !steadyBatch.isEmpty && !peerReset {
                     let cb = deliveryLock.withLock { $0.closed ? nil : $0.onDatagramBatch }
                     if let cb {
                         let batch = steadyBatch
@@ -692,6 +916,7 @@ final class FakeTCPTransport: FakeTCPWireBackend, @unchecked Sendable {
                     }
                 }
             }
+            if peerReset { break }
         }
     }
 
@@ -840,49 +1065,219 @@ final class FakeTCPTransport: FakeTCPWireBackend, @unchecked Sendable {
         remoteIP: UInt32,
         remotePort: UInt16,
         logger: RingLogger
-    ) throws -> PFLease {
+    ) throws -> UUID {
         let remoteStr = formatIPv4(remoteIP)
-        // Determine whether `anchor "com.apple/*"` is active in current PF filter rules;
-        // if so, nest under `com.apple/yamabiko.faketcp` with zero main-ruleset modification.
+        let lease = PFLease(
+            id: UUID(),
+            localPort: localPort,
+            remoteIPStr: remoteStr,
+            remotePort: remotePort
+        )
+        return try pfQueue.sync {
+            let (allLeases, prevToken) = registryLock.withLock { reg -> ([PFLease], String?) in
+                reg.pfLeases[lease.id] = lease
+                reg.pfLogger = logger
+                return (Array(reg.pfLeases.values), reg.pfEnableToken)
+            }
+
+            let info = runPF(["-s", "info"], stdin: nil)
+            let pfWasEnabled = (info.code == 0) && info.out.contains("Status: Enabled")
+            let sr = runPF(["-sr"], stdin: nil)
+            let useAppleAnchor = sr.out.contains("anchor \"com.apple/*\"")
+            let anchorRefPresent = useAppleAnchor || sr.out.contains("anchor \"com.yamabiko.faketcp\"")
+            let anchor = attachAnchorIfNeeded(srOut: sr.out, logger: logger)
+
+            let combinedRules = allLeases.map(\.ruleLine).joined(separator: "\n") + "\n"
+            let load = runPF(["-a", anchor, "-f", "-"], stdin: combinedRules)
+            guard load.code == 0 else {
+                _ = registryLock.withLock { $0.pfLeases.removeValue(forKey: lease.id) }
+                throw FakeTCPError.unsupported("pfctl -a \(anchor) failed: \(load.err.trimmingCharacters(in: .whitespacesAndNewlines))")
+            }
+
+            // Acquire Apple ref-counted PF enable token (`pfctl -E`) if we don't hold one or PF/anchor was externally flushed.
+            var activeToken = prevToken
+            if !pfWasEnabled || !anchorRefPresent || activeToken == nil {
+                let enable = runPF(["-E"], stdin: nil)
+                if let tok = parsePFToken(enable.err) ?? parsePFToken(enable.out) {
+                    activeToken = tok
+                }
+            }
+
+            let finalToken = activeToken
+            registryLock.withLock { reg in
+                reg.pfActiveAnchor = anchor
+                reg.pfEnableToken = finalToken
+            }
+            ensurePFWatchdogRunningOnPFQueue()
+            logger.log("Fake-TCP pf RST-drop armed on anchor=\(anchor) localPort=\(localPort) -> \(remoteStr):\(remotePort)")
+            return lease.id
+        }
+    }
+
+    /// Checks whether PF is enabled, our anchor is attached in the main filter ruleset, and every
+    /// active Fake-TCP lease's RST-drop rule is present inside our anchor; immediately re-arms
+    /// without flushing unrelated rules if externally wiped (e.g. Sangfor `aTrustXtunnel`).
+    @discardableResult
+    private static func rearmPFRSTDropIfNeededOnPFQueue(trigger: String, loggerOverride: RingLogger?) -> Bool {
+        let (leases, storedLogger, prevToken) = registryLock.withLock { reg -> ([PFLease], RingLogger?, String?) in
+            (Array(reg.pfLeases.values), reg.pfLogger, reg.pfEnableToken)
+        }
+        guard !leases.isEmpty else { return false }
+        let log = loggerOverride ?? storedLogger
+
+        let info = runPF(["-s", "info"], stdin: nil)
+        let pfEnabled = (info.code == 0) && info.out.contains("Status: Enabled")
         let sr = runPF(["-sr"], stdin: nil)
-        let anchor: String
-        if sr.out.contains("anchor \"com.apple/*\"") {
-            anchor = "com.apple/yamabiko.faketcp"
+        let useAppleAnchor = sr.out.contains("anchor \"com.apple/*\"")
+        let expectedAnchor = useAppleAnchor ? "com.apple/yamabiko.faketcp" : "com.yamabiko.faketcp"
+        let anchorRefPresent = useAppleAnchor || sr.out.contains("anchor \"com.yamabiko.faketcp\"")
+
+        let anchorSR = runPF(["-a", expectedAnchor, "-sr"], stdin: nil)
+        let allRulesPresent = (anchorSR.code == 0) && leases.allSatisfy { lease in
+            pfRulesContain(
+                output: anchorSR.out,
+                localPort: lease.localPort,
+                remoteIP: lease.remoteIPStr,
+                remotePort: lease.remotePort
+            )
+        }
+
+        if pfEnabled && anchorRefPresent && allRulesPresent {
+            return false
+        }
+
+        let anchor = attachAnchorIfNeeded(srOut: sr.out, logger: log)
+        let combinedRules = leases.map(\.ruleLine).joined(separator: "\n") + "\n"
+        let load = runPF(["-a", anchor, "-f", "-"], stdin: combinedRules)
+        if load.code != 0 {
+            log?.log("Fake-TCP pf RST-drop re-arm failed (trigger=\(trigger)): \(load.err.trimmingCharacters(in: .whitespacesAndNewlines))")
+            return false
+        }
+
+        // Re-acquire PF enable token whenever PF was disabled or the main ruleset was externally flushed.
+        var newToken = prevToken
+        if !pfEnabled || !anchorRefPresent || newToken == nil {
+            let enable = runPF(["-E"], stdin: nil)
+            if let tok = parsePFToken(enable.err) ?? parsePFToken(enable.out) {
+                newToken = tok
+            }
+        }
+        let finalToken = newToken
+        registryLock.withLock { reg in
+            reg.pfActiveAnchor = anchor
+            reg.pfEnableToken = finalToken
+        }
+        log?.log("Fake-TCP pf RST-drop re-armed after external flush (trigger=\(trigger) pfWasEnabled=\(pfEnabled) anchorPresent=\(anchorRefPresent) rulesPresent=\(allRulesPresent) anchor=\(anchor) rules=\(leases.count))")
+        return true
+    }
+
+    private static func attachAnchorIfNeeded(srOut: String, logger: RingLogger?) -> String {
+        if srOut.contains("anchor \"com.apple/*\"") {
+            return "com.apple/yamabiko.faketcp"
+        }
+        let anchor = "com.yamabiko.faketcp"
+        if !srOut.contains("anchor \"com.yamabiko.faketcp\"") {
+            // Append anchor reference using `-R` (filter rules only, preserving all existing rules verbatim; NEVER flushes main ruleset!).
+            var updatedFilterRules = srOut.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !updatedFilterRules.isEmpty { updatedFilterRules += "\n" }
+            updatedFilterRules += "anchor \"com.yamabiko.faketcp\"\n"
+            let attach = runPF(["-R", "-f", "-"], stdin: updatedFilterRules)
+            if attach.code != 0 {
+                logger?.log("pfctl -R anchor attach warning: \(attach.err.trimmingCharacters(in: .whitespacesAndNewlines))")
+            }
+        }
+        return anchor
+    }
+
+    /// Starts the 2s PF anti-flush watchdog strictly while at least one Fake-TCP lease is active.
+    private static func ensurePFWatchdogRunningOnPFQueue() {
+        let needsStart = registryLock.withLock { reg -> Bool in
+            !reg.pfLeases.isEmpty && reg.pfWatchdogTimer == nil
+        }
+        guard needsStart else { return }
+
+        let timer = DispatchSource.makeTimerSource(queue: pfQueue)
+        timer.schedule(deadline: .now() + .seconds(2), repeating: .seconds(2), leeway: .milliseconds(250))
+        timer.setEventHandler {
+            let hasActive = registryLock.withLock { !$0.pfLeases.isEmpty }
+            guard hasActive else {
+                let stale = registryLock.withLock { reg -> DispatchSourceTimer? in
+                    let t = reg.pfWatchdogTimer
+                    reg.pfWatchdogTimer = nil
+                    return t
+                }
+                stale?.cancel()
+                return
+            }
+            _ = rearmPFRSTDropIfNeededOnPFQueue(trigger: "watchdog", loggerOverride: nil)
+        }
+        let installed = registryLock.withLock { reg -> Bool in
+            guard !reg.pfLeases.isEmpty, reg.pfWatchdogTimer == nil else { return false }
+            reg.pfWatchdogTimer = timer
+            return true
+        }
+        if installed {
+            timer.resume()
         } else {
-            anchor = "com.yamabiko.faketcp"
-            if !sr.out.contains("anchor \"com.yamabiko.faketcp\"") {
-                // Append anchor reference using `-R` (filter rules only, preserving all existing rules verbatim; NEVER flushes main ruleset!).
-                var updatedFilterRules = sr.out.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !updatedFilterRules.isEmpty { updatedFilterRules += "\n" }
-                updatedFilterRules += "anchor \"com.yamabiko.faketcp\"\n"
-                let attach = runPF(["-R", "-f", "-"], stdin: updatedFilterRules)
-                if attach.code != 0 {
-                    logger.log("pfctl -R anchor attach warning: \(attach.err.trimmingCharacters(in: .whitespacesAndNewlines))")
+            timer.cancel()
+        }
+    }
+
+    private static func releasePFLease(id: UUID, synchronous: Bool) {
+        let work = {
+            let (remaining, anchor, tokenToRelease, timerToCancel) = registryLock.withLock { reg -> ([PFLease], String, String?, DispatchSourceTimer?) in
+                _ = reg.pfLeases.removeValue(forKey: id)
+                let rem = Array(reg.pfLeases.values)
+                let a = reg.pfActiveAnchor
+                if rem.isEmpty {
+                    let tok = reg.pfEnableToken
+                    let tmr = reg.pfWatchdogTimer
+                    reg.pfEnableToken = nil
+                    reg.pfWatchdogTimer = nil
+                    reg.pfLogger = nil
+                    reg.pfBurstGeneration &+= 1
+                    return ([], a, tok, tmr)
+                }
+                return (rem, a, nil, nil)
+            }
+            timerToCancel?.cancel()
+
+            if !remaining.isEmpty {
+                // Keep remaining make-before-break Fake-TCP leases armed; never flush another live session's rule!
+                let combinedRules = remaining.map(\.ruleLine).joined(separator: "\n") + "\n"
+                _ = runPF(["-a", anchor, "-f", "-"], stdin: combinedRules)
+            } else {
+                // Last Fake-TCP transport closed: flush ONLY our anchor and release our PF enable token (0 Hz idle!).
+                _ = runPF(["-a", anchor, "-F", "rules"], stdin: nil)
+                if let token = tokenToRelease, !token.isEmpty {
+                    _ = runPF(["-X", token], stdin: nil)
                 }
             }
         }
-
-        let rule = "block drop out quick proto tcp from any port \(localPort) to \(remoteStr) port \(remotePort) flags R/R\n"
-        let load = runPF(["-a", anchor, "-f", "-"], stdin: rule)
-        guard load.code == 0 else {
-            throw FakeTCPError.unsupported("pfctl -a \(anchor) failed: \(load.err.trimmingCharacters(in: .whitespacesAndNewlines))")
+        if synchronous {
+            pfQueue.sync(execute: work)
+        } else {
+            pfQueue.async(execute: work)
         }
-
-        // Acquire Apple ref-counted PF enable token (`pfctl -E`), paired with `pfctl -X <token>` on teardown.
-        let enable = runPF(["-E"], stdin: nil)
-        let token = parsePFToken(enable.err) ?? parsePFToken(enable.out)
-        let lease = PFLease(id: UUID(), anchor: anchor, token: token)
-        registryLock.withLock { $0.pfLeases[lease.id] = lease }
-        logger.log("Fake-TCP pf RST-drop armed on anchor=\(anchor) localPort=\(localPort) -> \(remoteStr):\(remotePort)")
-        return lease
     }
 
-    private static func releasePFLease(_ lease: PFLease) {
-        // Flush ONLY our anchor's rules — NEVER flush the main PF ruleset!
-        _ = runPF(["-a", lease.anchor, "-F", "rules"], stdin: nil)
-        if let token = lease.token, !token.isEmpty {
-            _ = runPF(["-X", token], stdin: nil)
+    private static func pfRulesContain(output: String, localPort: UInt16, remoteIP: String, remotePort: UInt16) -> Bool {
+        let localNeedleEq = "from any port = \(localPort) "
+        let localNeedleRaw = "from any port \(localPort) "
+        let remoteNeedleEq = "to \(remoteIP) port = \(remotePort) "
+        let remoteNeedleRaw = "to \(remoteIP) port \(remotePort) "
+        for line in output.components(separatedBy: .newlines) {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard trimmed.hasPrefix("block drop out"),
+                  trimmed.contains("proto tcp"),
+                  trimmed.contains("flags R/R"),
+                  (trimmed.contains(localNeedleEq) || trimmed.contains(localNeedleRaw)),
+                  (trimmed.contains(remoteNeedleEq) || trimmed.contains(remoteNeedleRaw)) else {
+                continue
+            }
+            return true
         }
+        return false
     }
 
     private static func parsePFToken(_ text: String) -> String? {

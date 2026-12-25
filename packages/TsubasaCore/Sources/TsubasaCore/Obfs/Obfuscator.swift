@@ -51,6 +51,7 @@ public final class Obfuscator: WireShaper, @unchecked Sendable {
     }
 
     private let keyBytes: [UInt8]
+    private let shortBlockCipher: AESBlockCipher
     private let cidMask: (UInt8, UInt8, UInt8, UInt8)
     private let modeLock: OSAllocatedUnfairLock<ObfsMode>
     private let cryptorPool = OSAllocatedUnfairLock<[CryptorBox]>(initialState: [])
@@ -58,8 +59,9 @@ public final class Obfuscator: WireShaper, @unchecked Sendable {
     public init(psk: Data, mode: ObfsMode = .quic) {
         var keyInput = Data("tsubasa-obfs-v1\0".utf8)
         keyInput.append(psk)
-        let keyHash = SHA256.hash(data: keyInput)
+        let keyHash = Data(SHA256.hash(data: keyInput))
         self.keyBytes = Array(keyHash)
+        self.shortBlockCipher = AESBlockCipher(key: keyHash)
 
         var cidInput = Data("tsubasa-cid-v1\0".utf8)
         cidInput.append(psk)
@@ -71,6 +73,29 @@ public final class Obfuscator: WireShaper, @unchecked Sendable {
     public var mode: ObfsMode {
         get { modeLock.withLock { $0 } }
         set { modeLock.withLock { $0 = newValue } }
+    }
+
+    /// Returns `true` when this obfuscator mode is compatible with `Cap312` `obfs.Short`
+    /// (`none`/`plain` = 0B overhead, `tls` = 5B TLS record header).
+    /// Legacy `quic`/`dtls` prefix modes MUST withhold `Cap312` so `v312.25` servers use legacy `obfs.Obfuscator`.
+    public var supportsCap312: Bool {
+        let m = mode
+        return m == .plain || m == .tls
+    }
+
+    /// Returns a `ShortObfuscator` sharing this obfuscator's key and mode (`third_party/tsubasa/internal/obfs/short.go`).
+    public func short() -> ShortObfuscator {
+        ShortObfuscator(parent: self)
+    }
+
+    /// Computes the first 8 mask bytes of `AES-256-ECB(obfsKey, sample12 || 0x00000000)`
+    /// (identical to `cipher.NewCTR(aes256, sample12 || 0x00000000).XORKeyStream` block 0).
+    fileprivate func shortHeaderMask(sample12: UnsafePointer<UInt8>) -> [UInt8] {
+        var block = [UInt8](repeating: 0, count: 16)
+        for i in 0..<Self.nonceLen {
+            block[i] = sample12[i]
+        }
+        return shortBlockCipher.encryptBlock(block)
     }
 
     /// Wraps an inner wire datagram into an obfuscated UDP payload.
@@ -215,5 +240,97 @@ public final class Obfuscator: WireShaper, @unchecked Sendable {
                 pool.append(box)
             }
         }
+    }
+}
+
+/// `Cap312` zero/five-byte short-header obfuscator matching `third_party/tsubasa/internal/obfs/short.go` bit-for-bit.
+///
+/// Masks ONLY the 8-byte `ShortHeader` by XORing with `AES-256(obfsKey, sealed[0..<12] || 0x00000000)[0..<8]`.
+/// - `ModePlain`: 0 bytes overhead.
+/// - `ModeTLS`: 5 bytes overhead (`0x17 0x03 0x03 len16`).
+public final class ShortObfuscator: WireShaper, @unchecked Sendable {
+    public static let headLen = TsubasaCrypto.shortHeader // 8
+    public static let leastShort = headLen + 16           // 24
+
+    private let parent: Obfuscator
+
+    fileprivate init(parent: Obfuscator) {
+        self.parent = parent
+    }
+
+    public var overhead: Int {
+        parent.mode == .tls ? Obfuscator.prefixLen : 0
+    }
+
+    public func wrap(_ pkt: Data) -> Data {
+        precondition(pkt.count >= Self.leastShort, "obfs.Short: packet shorter than header+tag")
+        let addTLS = (parent.mode == .tls)
+        let prefix = addTLS ? Obfuscator.prefixLen : 0
+        var out = Data(count: prefix + pkt.count)
+        let pktCount = pkt.count
+        out.withUnsafeMutableBytes { outRaw in
+            guard let dst = outRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            if addTLS {
+                dst[0] = 0x17
+                dst[1] = 0x03
+                dst[2] = 0x03
+                dst[3] = UInt8(truncatingIfNeeded: pktCount >> 8)
+                dst[4] = UInt8(truncatingIfNeeded: pktCount)
+            }
+            pkt.withUnsafeBytes { srcRaw in
+                guard let src = srcRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                let bodyDst = dst.advanced(by: prefix)
+                memcpy(bodyDst, src, pktCount)
+                let mask = parent.shortHeaderMask(sample12: bodyDst.advanced(by: Self.headLen))
+                for i in 0..<Self.headLen {
+                    bodyDst[i] ^= mask[i]
+                }
+            }
+        }
+        return out
+    }
+
+    public func unwrap(_ pkt: Data) throws -> Data {
+        let stripped = Self.behind(pkt)
+        guard stripped.count >= Self.leastShort else {
+            throw ObfsError.shortDatagram
+        }
+        var out = Data(stripped)
+        out.withUnsafeMutableBytes { raw in
+            guard let p = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            let mask = parent.shortHeaderMask(sample12: p.advanced(by: Self.headLen))
+            for i in 0..<Self.headLen {
+                p[i] ^= mask[i]
+            }
+        }
+        return out
+    }
+
+    public func peekSID(_ pkt: Data) -> UInt32? {
+        let stripped = Self.behind(pkt)
+        guard stripped.count >= Self.leastShort else { return nil }
+        return stripped.withUnsafeBytes { raw -> UInt32? in
+            guard let p = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return nil }
+            let mask = parent.shortHeaderMask(sample12: p.advanced(by: Self.headLen))
+            let b0 = UInt32(p[0] ^ mask[0]) << 24
+            let b1 = UInt32(p[1] ^ mask[1]) << 16
+            let b2 = UInt32(p[2] ^ mask[2]) << 8
+            let b3 = UInt32(p[3] ^ mask[3])
+            return b0 | b1 | b2 | b3
+        }
+    }
+
+    /// Strips a leading 5-byte TLS ApplicationData record header (`0x17 0x03 0x03 len16`)
+    /// matching Go `obfs.behind`.
+    public static func behind(_ pkt: Data) -> Data {
+        guard pkt.count > Obfuscator.prefixLen else { return pkt }
+        let base = pkt.startIndex
+        if pkt[base] == 0x17 && pkt[base + 1] == 0x03 && pkt[base + 2] == 0x03 {
+            let rlen = (Int(pkt[base + 3]) << 8) | Int(pkt[base + 4])
+            if rlen == pkt.count - Obfuscator.prefixLen {
+                return Data(pkt[(base + Obfuscator.prefixLen)..<pkt.endIndex])
+            }
+        }
+        return pkt
     }
 }

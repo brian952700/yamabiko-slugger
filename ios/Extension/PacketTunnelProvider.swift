@@ -31,6 +31,9 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     private let stoppingLock = OSAllocatedUnfairLock<Bool>(initialState: false)
     private let dnsInterceptorLock = OSAllocatedUnfairLock<PacketDNSInterceptor?>(initialState: nil)
+    private let dataplaneFilterLock = OSAllocatedUnfairLock<(linkOnly: LinkOnlyFilter, allowHTTP3: Bool)>(
+        initialState: (LinkOnlyFilter(tunAddrCIDR: "10.9.0.42/24"), false)
+    )
     private var pathObservation: NSKeyValueObservation?
     private var nwPathMonitor: NWPathMonitor?
     private var lastNWPathSig: String = ""
@@ -81,6 +84,10 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                     }
                     prevInt?.stop()
 
+                    self.dataplaneFilterLock.withLock {
+                        $0 = (LinkOnlyFilter(tunAddrCIDR: config.tunAddr), config.allowHTTP3)
+                    }
+
                     if config.isRuleMode {
                         let vdns = SplitRules.virtualDNSIP(for: config.tunAddr)
                         let remoteDNS = config.dns.first ?? "1.1.1.1"
@@ -88,7 +95,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                             virtualDNS: vdns,
                             remoteDNS: remoteDNS,
                             strictPrivacyDNS: config.strictPrivacyDNS,
-                            suppressHTTPSSVCB: true,
+                            suppressHTTPSSVCB: !config.allowHTTP3,
                             sendToTunnel: { [weak self] pkt in
                                 self?.engine.pushPackets([pkt])
                             },
@@ -190,18 +197,30 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             guard !stopping else { return }
 
             autoreleasepool {
+                let (linkOnly, allowHTTP3) = self.dataplaneFilterLock.withLock { $0 }
+                let refuseHTTP3 = !allowHTTP3 && self.engine.streamsAvailable
                 var ipv4: [Data] = []
+                var vnReplies4: [Data] = []
                 var ipv6Rejects: [Data] = []
                 ipv4.reserveCapacity(packets.count)
                 for i in 0..<packets.count {
+                    let pkt = packets[i]
+                    guard linkOnly.shouldForwardOutbound(pkt) else { continue }
                     let proto = protocols[i].int32Value
                     if proto == AF_INET {
-                        ipv4.append(packets[i])
+                        if refuseHTTP3, let vn = HTTP3Refuser.refuse(pkt) {
+                            vnReplies4.append(vn)
+                        } else {
+                            ipv4.append(pkt)
+                        }
                     } else if proto == AF_INET6 {
-                        if let reply = self.refuser6.refuse(packets[i]) {
+                        if let reply = self.refuser6.refuse(pkt) {
                             ipv6Rejects.append(reply)
                         }
                     }
+                }
+                if !vnReplies4.isEmpty {
+                    self.writePacketsToFlow(vnReplies4)
                 }
                 if !ipv6Rejects.isEmpty {
                     let protos = Array(repeating: NSNumber(value: AF_INET6), count: ipv6Rejects.count)
@@ -323,6 +342,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             (0xA9FE_0000, 16), // 169.254.0.0/16
             (0xAC10_0000, 12), // 172.16.0.0/12
             (0xC0A8_0000, 16), // 192.168.0.0/16
+            (0xE000_0000, 4),  // 224.0.0.0/4 multicast (linkOnly)
         ]
         var excluded: [NEIPv4Route] = []
         for (lanNet, lanPrefix) in privateLANs {

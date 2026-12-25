@@ -26,13 +26,15 @@ public struct RepairMeta: Equatable, Sendable {
     public let e: UInt16
     public let seed: UInt32
     public let mixed: Bool
+    public let r: Int
 
-    public init(gen: UInt32, k: UInt16, e: UInt16, seed: UInt32, mixed: Bool = false) {
+    public init(gen: UInt32, k: UInt16, e: UInt16, seed: UInt32, mixed: Bool = false, r: Int = 0) {
         self.gen = gen
         self.k = k
         self.e = e
         self.seed = seed
         self.mixed = mixed
+        self.r = r
     }
 }
 
@@ -550,7 +552,7 @@ public final class FECEncoder {
                 }
             }
         }
-        return (RepairMeta(gen: gen, k: UInt16(k), e: UInt16(e), seed: seed, mixed: mixed), c)
+        return (RepairMeta(gen: gen, k: UInt16(k), e: UInt16(e), seed: seed, mixed: mixed, r: r), c)
     }
 }
 

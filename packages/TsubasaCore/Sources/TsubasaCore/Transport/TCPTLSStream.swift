@@ -282,7 +282,7 @@ final class TCPTLSStream: @unchecked Sendable {
             hsResult = try MimicTLSClient.handshake(
                 psk: psk,
                 serverName: serverName,
-                caps: TsubasaCrypto.capPQ,
+                caps: TsubasaCrypto.capPQ | TsubasaCrypto.cap310 | TsubasaCrypto.cap312,
                 writeAll: { data in
                     try syncSendRaw(conn: conn, data: data, timeout: handshakeTimeoutSeconds)
                 },
@@ -336,7 +336,8 @@ final class TCPTLSStream: @unchecked Sendable {
         let initiator: TsubasaInitiator
         let hello: Data
         do {
-            initiator = try TsubasaInitiator(psk: psk, caps: pqEnabled ? TsubasaCrypto.capPQ : 0)
+            let streamCaps: UInt64 = (pqEnabled ? TsubasaCrypto.capPQ : 0) | TsubasaCrypto.cap310 | TsubasaCrypto.cap312
+            initiator = try TsubasaInitiator(psk: psk, caps: streamCaps)
             hello = try initiator.makeHello()
         } catch {
             conn.cancel()

@@ -2,9 +2,9 @@
 
 use crate::fec::FECBlock;
 pub use crate::stream::bbr::binom_row;
-use crate::stream::bbr::{too_few, too_many};
+use crate::stream::bbr::{too_few, too_many, PathView, START_GAIN};
 use std::collections::VecDeque;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 // MARK: - Stripe Constants (100% aligned with `internal/stream/stripe.go`)
 
@@ -12,6 +12,9 @@ pub const STRIPE_MIN: usize = 64;
 pub const STRIPE_MAX: usize = 256;
 pub const MAX_STRIPE_SPAN: u64 = 4 * (STRIPE_MAX as u64); // 1024
 pub const STRIPE_QUIET: Duration = Duration::from_millis(2);
+pub const BRIEF_SPAN: Duration = Duration::from_millis(8);
+pub const DATAGRAM_LIFE: Duration = Duration::from_secs(1);
+pub const SPELL_SPAN: Duration = Duration::from_secs(10);
 pub const BULK: f64 = 0.5;
 pub const SURE: f64 = 0.97;
 pub const DOUBT: f64 = 1.0 - SURE;
@@ -103,9 +106,9 @@ impl LossShare {
     }
 }
 
-// MARK: - Binomial Tail Coverage (`covered`)
+// MARK: - Binomial Tail Coverage (`covered`, `coveredCut`, `coveredSpells`)
 
-pub fn covered(p: f64, need: isize, srcs: usize, reps: usize) -> f64 {
+pub fn covered_cut(p: f64, cut: usize, need: isize, srcs: usize, reps: usize) -> f64 {
     if need <= 0 && srcs == 0 {
         return 1.0;
     }
@@ -136,13 +139,299 @@ pub fn covered(p: f64, need: isize, srcs: usize, reps: usize) -> f64 {
     if srcs == 0 {
         return at(need);
     }
+    let c = cut.max(1) as isize;
     let mut chance = 0.0;
     for (y, py) in binom_row(srcs, p).into_iter().enumerate() {
         if py > 0.0 {
-            chance += py * at(need + 2 * (y as isize));
+            chance += py * at(need + c * (y as isize));
         }
     }
     chance
+}
+
+pub fn covered(p: f64, need: isize, srcs: usize, reps: usize) -> f64 {
+    covered_cut(p, 2, need, srcs, reps)
+}
+
+/// Spell-aware binomial coverage (`brief.go:coveredSpells`): `p` is long-run loss, `q` is conditional loss during spells.
+pub fn covered_spells(p: f64, q: f64, cut: usize, need: isize, srcs: usize, reps: usize) -> f64 {
+    if need > 0 || q <= 0.0 {
+        return covered_cut(q.max(p), cut, need, srcs, reps);
+    }
+    let eff_q = q.max(p);
+    1.0 - (p / eff_q) * (1.0 - covered_cut(eff_q, cut, 0, srcs, reps))
+}
+
+/// Decaying 10-second spell-loss estimator (`brief.go:spells`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Spells {
+    pub n: f64,
+    pub lost: f64,
+    pub at: Option<Instant>,
+}
+
+impl Spells {
+    pub fn add(&mut self, n: f64, lost: f64, now: Instant) {
+        if let Some(prev) = self.at {
+            let dt = now.saturating_duration_since(prev).as_secs_f64();
+            let k = (-dt / SPELL_SPAN.as_secs_f64()).exp();
+            self.n *= k;
+            self.lost *= k;
+        }
+        self.n += n;
+        self.lost += lost;
+        self.at = Some(now);
+    }
+
+    pub fn share(&self) -> f64 {
+        if self.n <= 0.0 {
+            0.0
+        } else {
+            (self.lost / self.n).min(MAX_LOSS)
+        }
+    }
+}
+
+// MARK: - Haste Burst Pacing (`internal/stream/haste.go`)
+
+#[derive(Debug, Clone, Copy)]
+struct FaredBurst {
+    speed: f64,
+    lost: f64,
+    bytes: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct Haste {
+    pub rate: f64,
+    held: bool,
+    after: usize,
+    well: usize,
+    ill: usize,
+    again: f64,
+    past: Vec<FaredBurst>,
+
+    pub on: bool,
+    over: bool,
+    more: bool,
+    pub pace: f64,
+    at: Option<Instant>,
+    last: Option<Instant>,
+    n: usize,
+    bytes: usize,
+    trail: usize,
+    behind: usize,
+    told: usize,
+    gone: f64,
+    queue: Option<Duration>,
+}
+
+impl Default for Haste {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Haste {
+    pub const FIRST_BURST: usize = 256 << 10;
+    const HASTE_MORE: f64 = 1.25;
+    const HASTE_WHOLE: f64 = 1.0 / Self::HASTE_MORE;
+    const HASTE_PACKETS: usize = 10;
+    const HASTE_BRIEF: u32 = 32;
+    const HASTE_BURSTS: usize = 16;
+
+    pub fn new() -> Self {
+        Self {
+            rate: 0.0,
+            held: false,
+            after: 0,
+            well: 0,
+            ill: 0,
+            again: 0.0,
+            past: Vec::new(),
+            on: false,
+            over: false,
+            more: false,
+            pace: 0.0,
+            at: None,
+            last: None,
+            n: 0,
+            bytes: 0,
+            trail: 0,
+            behind: 0,
+            told: 0,
+            gone: 0.0,
+            queue: None,
+        }
+    }
+
+    pub fn begin(&mut self, rate: f64, first: f64, now: Instant) {
+        self.on = true;
+        self.over = false;
+        self.more = false;
+        self.at = Some(now);
+        self.last = Some(now);
+        self.n = 0;
+        self.bytes = 0;
+        self.trail = 0;
+        self.behind = 0;
+        self.told = 0;
+        self.gone = 0.0;
+        self.queue = None;
+
+        self.pace = self.rate;
+        if self.rate == 0.0 {
+            self.pace = rate.max(first);
+        } else if self.again > 0.0 {
+            self.pace = self.again;
+            self.more = true;
+        } else if !self.held {
+            self.pace = rate.max(START_GAIN * self.rate);
+            self.more = true;
+        } else if self.well >= self.after {
+            self.pace = Self::HASTE_MORE * self.rate;
+            self.more = true;
+        }
+    }
+
+    pub fn sent(&mut self, size: usize, data: bool, now: Instant) {
+        if !self.on {
+            return;
+        }
+        self.trail += 1;
+        self.behind += size;
+        if data {
+            self.n += self.trail;
+            self.bytes += self.behind;
+            self.last = Some(now);
+            self.trail = 0;
+            self.behind = 0;
+        }
+    }
+
+    pub fn fates(&mut self, n: usize, lost: usize, v: &PathView) {
+        if !self.on || self.told >= self.n || n == 0 {
+            return;
+        }
+        if self.queue.is_none() {
+            self.queue = Some(v.queue);
+        }
+        let of = n.min(self.n - self.told);
+        self.told += of;
+        self.gone += (lost as f64) * (of as f64) / (n as f64);
+        self.judge(v);
+    }
+
+    pub fn end(&mut self, v: &PathView) {
+        if self.on && !self.over {
+            self.over = true;
+            self.judge(v);
+        }
+    }
+
+    fn judge(&mut self, v: &PathView) {
+        if !self.on || !self.over || self.told < self.n {
+            return;
+        }
+        self.on = false;
+        let n_f = (self.n.max(1)) as f64;
+        let came_bytes = (self.bytes as f64) * (n_f - self.gone) / n_f;
+        if came_bytes < (Self::HASTE_PACKETS * v.mss.max(1200)) as f64 {
+            return;
+        }
+        let dt = self
+            .last
+            .zip(self.at)
+            .map_or(Duration::ZERO, |(l, a)| l.saturating_duration_since(a));
+        let pace_dur = if self.pace > 0.0 {
+            Duration::from_secs_f64((self.bytes as f64) / self.pace)
+        } else {
+            Duration::from_millis(1)
+        };
+        let took = dt.max(pace_dur).max(Duration::from_micros(1));
+        let went = (self.bytes as f64) / took.as_secs_f64();
+        let share = self.gone / n_f;
+        let own = self.own(went, share);
+        self.past.push(FaredBurst {
+            speed: went,
+            lost: share,
+            bytes: self.bytes,
+        });
+        if self.past.len() > Self::HASTE_BURSTS {
+            self.past.remove(0);
+        }
+        let q0 = self.queue.unwrap_or(Duration::ZERO);
+        let raw_grew = v.queue.saturating_sub(q0);
+        let grew = if raw_grew < Duration::from_millis(1).max(took / 4) {
+            Duration::ZERO
+        } else {
+            raw_grew
+        };
+        let through = ((1.0 - share) / (1.0 - own.min(MAX_LOSS)).max(1e-6)).min(1.0)
+            * (took.as_secs_f64() / (took + grew).as_secs_f64());
+        let came = (went * through).max(v.bandwidth);
+        let whole = through >= Self::HASTE_WHOLE;
+        let brief = !v.srtt.is_zero() && took < v.srtt / Self::HASTE_BRIEF;
+        if whole && went < Self::HASTE_WHOLE * self.pace {
+            return;
+        }
+        if whole {
+            self.ill = 0;
+        } else {
+            self.ill += 1;
+        }
+        if !self.held && whole {
+            self.again = 0.0;
+            if !brief {
+                self.rate = came;
+            } else if self.rate == 0.0 {
+                self.rate = came / START_GAIN;
+            }
+        } else if !self.held && self.ill < 2 {
+            self.again = self.pace;
+        } else if !self.held {
+            self.held = true;
+            self.after = 1;
+            self.set_rate(came);
+        } else if self.more && whole && came > self.rate * (1.0 + Self::HASTE_MORE) / 2.0 {
+            self.after = 1;
+            self.set_rate(came);
+        } else if self.more {
+            self.after = (2 * self.after).min(64);
+            self.well = 0;
+            self.ill = 0;
+        } else if self.ill > 2 || (self.ill > 1 && self.well == 0) {
+            self.set_rate(came);
+        } else if whole && !brief {
+            self.well += 1;
+        }
+    }
+
+    fn set_rate(&mut self, rate: f64) {
+        self.rate = rate;
+        self.again = 0.0;
+        self.well = 0;
+        self.ill = 0;
+    }
+
+    fn own(&self, speed: f64, share: f64) -> f64 {
+        let mut slower = 1.0f64;
+        let mut faster = 1.0f64;
+        for b in &self.past {
+            if b.speed * Self::HASTE_MORE <= speed {
+                slower = slower.min(b.lost);
+            } else if b.speed >= speed * Self::HASTE_MORE && b.bytes >= self.bytes {
+                faster = faster.min(b.lost);
+            }
+        }
+        if faster < 1.0 && share >= Self::HASTE_WHOLE * faster {
+            return share;
+        }
+        if slower < 1.0 {
+            return slower;
+        }
+        0.0
+    }
 }
 
 // MARK: - Sender Stripe Record (`stripe.go:300`)
@@ -166,9 +455,17 @@ pub struct Stripe {
     pub first: u64,
     pub span: u64,
     pub k: usize,
+    pub on_path: u8,
+    pub brief: bool,
+    pub uncut: bool,
+    pub began: Instant,
+    pub longest: usize,
+    pub ride_by: Option<Instant>,
+    pub crowded: bool,
     pub members: Vec<StripeMember>,
     pub size: usize,
     pub reps: Vec<u64>, // packet numbers of repairs sent for this stripe, in ascending order
+    pub rep_paths: Vec<u8>,
     pub heard: usize,
     pub closed: bool,
     pub done: bool,
@@ -194,13 +491,25 @@ pub struct Stripe {
 
 impl Stripe {
     pub fn new(first: u64) -> Self {
+        Self::new_on(first, 0, false, Instant::now())
+    }
+
+    pub fn new_on(first: u64, on_path: u8, brief: bool, now: Instant) -> Self {
         Self {
             first,
             span: 0,
             k: 0,
+            on_path,
+            brief,
+            uncut: false,
+            began: now,
+            longest: 0,
+            ride_by: None,
+            crowded: false,
             members: Vec::new(),
             size: 0,
             reps: Vec::new(),
+            rep_paths: Vec::new(),
             heard: 0,
             closed: false,
             done: false,
@@ -222,13 +531,22 @@ impl Stripe {
     }
 
     #[inline]
+    pub fn cut(&self) -> usize {
+        if self.uncut {
+            1
+        } else {
+            2
+        }
+    }
+
+    #[inline]
     pub fn missing(&self) -> usize {
         self.k.saturating_sub(self.fly + self.got)
     }
 
     #[inline]
     pub fn need(&self) -> isize {
-        2 * (self.missing() as isize) - (self.rep_got as isize)
+        (self.cut() as isize) * (self.missing() as isize) - (self.rep_got as isize)
     }
 
     #[inline]
@@ -352,6 +670,8 @@ pub struct RecvSet {
     pub e: usize,
     pub got: usize,
     pub whole: bool,
+    pub brief: bool,
+    pub uncut: bool,
     pub repairs: Vec<RecvRepair>,
 }
 
@@ -364,7 +684,18 @@ impl RecvSet {
             e: 0,
             got: 0,
             whole: false,
+            brief: false,
+            uncut: false,
             repairs: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub fn cut(&self) -> usize {
+        if self.uncut {
+            1
+        } else {
+            2
         }
     }
 }

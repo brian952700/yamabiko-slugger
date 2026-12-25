@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
+use crate::fec::FECEncoder;
 use crate::stream::stripe::{MEMBER_ROOM, REPAIR_HEADER, STRIPE_MAX};
-use crate::stream::tally::{HeldStripe, Tally, MAX_STRIPES_NAMED};
+use crate::stream::tally::{HeldStripe, Tally, STRIPES_ALL};
 use std::collections::VecDeque;
 
-// MARK: - Wire v2 Stream Framing (`tsubasa/internal/stream/wire.go`)
+// MARK: - Wire v2 / v312 Stream Framing (`tsubasa/internal/stream/wire.go`)
 //
 // Packet layout:
 //   packet = [ 0x00 | n uv | report[n] ] [ pn uv | below uv | frame... ]
-//   report = TALLY (0x0D) | GONE (0x0F)
+//   report = TALLY (0x0D) | GONE (0x0F) | AGAIN (0x12) | WAYS (0x13) | COPY (0x15)
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -25,6 +26,15 @@ pub enum StreamFrameType {
     Tally = 0x0D,
     Windows = 0x0E,
     Gone = 0x0F,
+    // v312 (`Cap312`) frames:
+    BriefMember = 0x10,
+    BriefRepair = 0x11,
+    Again = 0x12,
+    Ways = 0x13,
+    WholeRepair = 0x14,
+    Copy = 0x15,
+    Last = 0x18,
+    LastRepair = 0x1C,
 }
 
 impl StreamFrameType {
@@ -43,17 +53,32 @@ impl StreamFrameType {
             0x0D => Some(Self::Tally),
             0x0E => Some(Self::Windows),
             0x0F => Some(Self::Gone),
+            0x10 => Some(Self::BriefMember),
+            0x11 => Some(Self::BriefRepair),
+            0x12 => Some(Self::Again),
+            0x13 => Some(Self::Ways),
+            0x14 => Some(Self::WholeRepair),
+            0x15 => Some(Self::Copy),
+            0x18..=0x1B => Some(Self::Last),
+            0x1C..=0x1F => Some(Self::LastRepair),
             _ => None,
         }
     }
 
     #[inline]
     pub fn is_report(self) -> bool {
-        matches!(self, Self::Tally | Self::Gone)
+        matches!(
+            self,
+            Self::Tally | Self::Gone | Self::Again | Self::Ways | Self::Copy
+        )
     }
 }
 
 pub const FLAG_FIN: u8 = 0x01;
+pub const FLAG_UNCUT: u8 = 0x01;
+pub const FLAG_BRIEF: u8 = 0x02;
+pub const LAST_TAIL: usize = 3; // index u8 | off u16
+pub const LAST_MORE: usize = 1 + 2 + MEMBER_ROOM - LAST_TAIL;
 pub const STREAM_FRAME_OVERHEAD: usize = 1 + 1 + 10 + 10 + 10; // 32 bytes worst-case
 pub const STREAM_REPAIR_HEADER: usize = REPAIR_HEADER;
 pub const STREAM_MEMBER_ROOM: usize = MEMBER_ROOM;
@@ -61,6 +86,8 @@ pub const STREAM_MEMBER_ROOM: usize = MEMBER_ROOM;
 #[derive(Debug, Clone)]
 pub struct StreamWireFrame {
     pub frame_type: StreamFrameType,
+    pub brief: bool,
+    pub uncut: bool,
     pub id: u64,
     pub off: u64,
     pub fin: bool,
@@ -76,6 +103,8 @@ impl StreamWireFrame {
     pub fn new(frame_type: StreamFrameType) -> Self {
         Self {
             frame_type,
+            brief: false,
+            uncut: false,
             id: 0,
             off: 0,
             fin: false,
@@ -183,9 +212,124 @@ impl StreamWireCodec {
     }
 
     pub fn append_member(out: &mut Vec<u8>, index: usize, off: u64) {
-        out.push(StreamFrameType::Member as u8);
+        Self::append_member_ex(out, index, false, off);
+    }
+
+    pub fn append_member_ex(out: &mut Vec<u8>, index: usize, brief: bool, off: u64) {
+        let typ = if brief {
+            StreamFrameType::BriefMember as u8
+        } else {
+            StreamFrameType::Member as u8
+        };
+        out.push(typ);
         Self::append_uvarint(out, index as u64);
         Self::append_uvarint(out, off);
+    }
+
+    /// Starts a compact `fLast` (`0x18..=0x1B`) STREAM+MEMBER frame; returns its byte offset in `out` for `end_last`.
+    pub fn append_last(out: &mut Vec<u8>, id: u64, off: u64, fin: bool) -> usize {
+        let at = out.len();
+        let mut typ = StreamFrameType::Last as u8;
+        if fin {
+            typ |= FLAG_FIN;
+        }
+        out.push(typ);
+        Self::append_uvarint(out, id);
+        Self::append_uvarint(out, off);
+        at
+    }
+
+    /// Finishes an `fLast` frame started at `at` by appending the 3-byte member tail (`index u8 | off u16`).
+    pub fn end_last(out: &mut Vec<u8>, at: usize, index: usize, brief: bool, off: u64) {
+        if brief {
+            out[at] |= FLAG_BRIEF;
+        }
+        out.push(index as u8);
+        out.extend_from_slice(&(off as u16).to_be_bytes());
+    }
+
+    #[inline]
+    pub fn append_again(out: &mut Vec<u8>, thousandths: u64) {
+        out.push(StreamFrameType::Again as u8);
+        Self::append_uvarint(out, thousandths);
+    }
+
+    #[inline]
+    pub fn append_copy(out: &mut Vec<u8>) {
+        out.push(StreamFrameType::Copy as u8);
+    }
+
+    #[inline]
+    pub fn stream_head(id: u64, off: u64, n: usize) -> usize {
+        2 + Self::uv_len(id) + Self::uv_len(off) + Self::uv_len(n as u64)
+    }
+
+    #[inline]
+    pub fn repair_head(first: u64, shorts: bool) -> usize {
+        if shorts {
+            1 + 3 + 2 + 1 + 2 + 2
+        } else {
+            1 + Self::uv_len(first) + 2 + 2 + 4 + 2 + 2
+        }
+    }
+
+    /// Appends a compact `fLastRepair` (`0x1C..=0x1F`) frame (`back u24 | span u16 | k-1 u8 | r u16 | coded`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_last_repair(
+        out: &mut Vec<u8>,
+        back: u64,
+        span: u64,
+        k: usize,
+        brief: bool,
+        uncut: bool,
+        r: usize,
+        coded: &[u8],
+    ) {
+        let mut typ = StreamFrameType::LastRepair as u8;
+        if brief {
+            typ |= FLAG_BRIEF;
+        }
+        if uncut {
+            typ |= FLAG_UNCUT;
+        }
+        out.push(typ);
+        out.push((back >> 16) as u8);
+        out.push((back >> 8) as u8);
+        out.push(back as u8);
+        out.extend_from_slice(&(span as u16).to_be_bytes());
+        out.push((k.saturating_sub(1)) as u8);
+        out.extend_from_slice(&(r as u16).to_be_bytes());
+        out.extend_from_slice(coded);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_repair_ex(
+        out: &mut Vec<u8>,
+        first: u64,
+        span: u64,
+        k: usize,
+        brief: bool,
+        uncut: bool,
+        r: usize,
+        coded: &[u8],
+    ) {
+        let (typ, n) = if brief {
+            (
+                StreamFrameType::BriefRepair as u8,
+                ((k as u64) << 1) | u64::from(uncut),
+            )
+        } else if uncut {
+            (StreamFrameType::WholeRepair as u8, k as u64)
+        } else {
+            (StreamFrameType::Repair as u8, k as u64)
+        };
+        out.push(typ);
+        Self::append_uvarint(out, first);
+        Self::append_uvarint(out, span);
+        Self::append_uvarint(out, n);
+        Self::append_be32(out, FECEncoder::repair_seed(0, r));
+        Self::append_uvarint(out, coded.len() as u64);
+        out.extend_from_slice(coded);
     }
 
     pub fn append_repair(
@@ -281,7 +425,7 @@ impl StreamWireCodec {
             if end > pkt.len() {
                 return None;
             }
-            parse_frames(&pkt[idx..end], out, true)?;
+            parse_frames(&pkt[idx..end], 0, out, true)?;
             idx = end;
             if idx == pkt.len() {
                 return Some((0, 0));
@@ -292,12 +436,12 @@ impl StreamWireCodec {
         if pn == 0 {
             return None;
         }
-        parse_frames(&pkt[idx..], out, false)?;
+        parse_frames(&pkt[idx..], pn, out, false)?;
         Some((pn, below))
     }
 }
 
-fn parse_frames(buf: &[u8], out: &mut Vec<StreamWireFrame>, reports: bool) -> Option<()> {
+fn parse_frames(buf: &[u8], pn: u64, out: &mut Vec<StreamWireFrame>, reports: bool) -> Option<()> {
     let mut idx = 0usize;
     while idx < buf.len() {
         let typ_byte = read_byte(buf, &mut idx)?;
@@ -329,7 +473,19 @@ fn parse_frames(buf: &[u8], out: &mut Vec<StreamWireFrame>, reports: bool) -> Op
                 let raw = read_bytes(buf, &mut idx, n)?;
                 f.addr = String::from_utf8(raw).ok()?;
             }
-            StreamFrameType::Ping | StreamFrameType::Gone => {}
+            StreamFrameType::Ping | StreamFrameType::Gone | StreamFrameType::Copy => {}
+            StreamFrameType::Again => {
+                f.id = read_uvarint(buf, &mut idx)?;
+            }
+            StreamFrameType::Ways => {
+                let start = idx;
+                let count = read_uvarint(buf, &mut idx)?;
+                for _ in 0..count {
+                    let _path = read_byte(buf, &mut idx)?;
+                    let _short = read_uvarint(buf, &mut idx)?;
+                }
+                f.data = buf[start..idx].to_vec();
+            }
             StreamFrameType::Tally => {
                 f.tally = Some(read_tally(buf, &mut idx)?);
             }
@@ -343,18 +499,65 @@ fn parse_frames(buf: &[u8], out: &mut Vec<StreamWireFrame>, reports: bool) -> Op
                 let n = usize::try_from(read_uvarint(buf, &mut idx)?).ok()?;
                 f.data = read_bytes(buf, &mut idx, n)?;
             }
-            StreamFrameType::Member => {
+            StreamFrameType::Member | StreamFrameType::BriefMember => {
+                f.frame_type = StreamFrameType::Member;
+                f.brief = typ == StreamFrameType::BriefMember;
                 f.id = read_uvarint(buf, &mut idx)?;
                 f.off = read_uvarint(buf, &mut idx)?;
             }
-            StreamFrameType::Repair => {
+            StreamFrameType::Repair
+            | StreamFrameType::BriefRepair
+            | StreamFrameType::WholeRepair => {
+                f.frame_type = StreamFrameType::Repair;
+                f.brief = typ == StreamFrameType::BriefRepair;
+                f.uncut = typ == StreamFrameType::WholeRepair;
                 f.off = read_uvarint(buf, &mut idx)?;
                 f.max = read_uvarint(buf, &mut idx)?;
-                f.id = read_uvarint(buf, &mut idx)?;
+                let n_or_k = read_uvarint(buf, &mut idx)?;
+                if f.brief {
+                    f.uncut = (n_or_k & 1) != 0;
+                    f.id = n_or_k >> 1;
+                } else {
+                    f.id = n_or_k;
+                }
                 f.seed = read_be32(buf, &mut idx)?;
                 let raw_len = read_uvarint(buf, &mut idx)?;
                 let clamped = raw_len.min(1 << 16) as usize;
                 f.data = read_bytes(buf, &mut idx, clamped)?;
+            }
+            StreamFrameType::Last => {
+                let brief = (typ_byte & FLAG_BRIEF) != 0;
+                f.frame_type = StreamFrameType::Stream;
+                f.fin = (typ_byte & FLAG_FIN) != 0;
+                f.id = read_uvarint(buf, &mut idx)?;
+                f.off = read_uvarint(buf, &mut idx)?;
+                let rem = buf.len().checked_sub(idx)?;
+                if rem < LAST_TAIL {
+                    return None;
+                }
+                let data_len = rem - LAST_TAIL;
+                f.data = read_bytes(buf, &mut idx, data_len)?;
+                let tail = read_bytes(buf, &mut idx, LAST_TAIL)?;
+                out.push(f);
+                let mut m = StreamWireFrame::new(StreamFrameType::Member);
+                m.brief = brief;
+                m.id = tail[0] as u64;
+                m.off = u16::from_be_bytes([tail[1], tail[2]]) as u64;
+                f = m;
+            }
+            StreamFrameType::LastRepair => {
+                f.brief = (typ_byte & FLAG_BRIEF) != 0;
+                f.uncut = (typ_byte & FLAG_UNCUT) != 0;
+                f.frame_type = StreamFrameType::Repair;
+                let h = read_bytes(buf, &mut idx, 8)?;
+                let back = ((h[0] as u64) << 16) | ((h[1] as u64) << 8) | (h[2] as u64);
+                f.off = pn.saturating_sub(back);
+                f.max = u16::from_be_bytes([h[3], h[4]]) as u64;
+                f.id = (h[5] as u64) + 1;
+                let r = u16::from_be_bytes([h[6], h[7]]) as usize;
+                f.seed = FECEncoder::repair_seed(0, r);
+                let rem = buf.len() - idx;
+                f.data = read_bytes(buf, &mut idx, rem)?;
             }
         }
         out.push(f);
@@ -370,7 +573,7 @@ fn read_tally(buf: &[u8], idx: &mut usize) -> Option<Tally> {
     let largest_plus_one = largest.checked_add(1)?;
     if settled_off > largest_plus_one
         || next_off > largest_plus_one
-        || (n >> 1) > (MAX_STRIPES_NAMED as u64)
+        || (n >> 1) > (STRIPES_ALL as u64)
     {
         return None;
     }
@@ -720,5 +923,103 @@ mod tests {
         let mut bad_rep = Vec::new();
         StreamWireCodec::report_part(&mut bad_rep, &[StreamFrameType::Ping as u8]);
         assert!(StreamWireCodec::parse_packet(&bad_rep).is_none());
+    }
+
+    #[test]
+    fn v312_frames_last_repair_brief_again_ways_copy_and_400_stripes() {
+        // 1. Report-half v312 frames: Tally (with >32 stripes up to 400) + Again + Ways + Copy
+        let mut stripes = Vec::new();
+        for i in 0..40usize {
+            stripes.push(HeldStripe {
+                first: 100 + (i as u64) * 4,
+                whole: i % 2 == 0,
+                packets: 3,
+                repairs: 1,
+            });
+        }
+        let tally = Tally {
+            largest: 500,
+            settled: 490,
+            next: 100,
+            stripes,
+            more: false,
+        };
+        let mut rep = Vec::new();
+        StreamWireCodec::append_tally(&mut rep, &tally);
+        StreamWireCodec::append_again(&mut rep, 375);
+        // fWays with 2 paths
+        rep.push(StreamFrameType::Ways as u8);
+        StreamWireCodec::append_uvarint(&mut rep, 2);
+        rep.push(0);
+        StreamWireCodec::append_uvarint(&mut rep, 5);
+        rep.push(1);
+        StreamWireCodec::append_uvarint(&mut rep, 12);
+        StreamWireCodec::append_copy(&mut rep);
+
+        // 2. Body-half fLast (FIN + brief)
+        let mut pkt = Vec::new();
+        StreamWireCodec::report_part(&mut pkt, &rep);
+        StreamWireCodec::append_uvarint(&mut pkt, 505);
+        StreamWireCodec::append_uvarint(&mut pkt, 5);
+        let at = StreamWireCodec::append_last(&mut pkt, 7, 1024, true);
+        pkt.extend_from_slice(b"compact-last-stream-payload");
+        StreamWireCodec::end_last(&mut pkt, at, 3, true, 12);
+
+        let (pn, below, frames) = StreamWireCodec::parse_packet(&pkt).expect("parse v312 last");
+        assert_eq!(pn, 505);
+        assert_eq!(below, 5);
+        assert_eq!(frames.len(), 6);
+        assert_eq!(frames[0].tally.as_ref().unwrap().stripes.len(), 40);
+        assert_eq!(frames[1].frame_type, StreamFrameType::Again);
+        assert_eq!(frames[1].id, 375);
+        assert_eq!(frames[2].frame_type, StreamFrameType::Ways);
+        assert_eq!(frames[3].frame_type, StreamFrameType::Copy);
+        assert_eq!(frames[4].frame_type, StreamFrameType::Stream);
+        assert!(frames[4].fin);
+        assert_eq!(frames[4].id, 7);
+        assert_eq!(frames[4].off, 1024);
+        assert_eq!(frames[4].data, b"compact-last-stream-payload");
+        assert_eq!(frames[5].frame_type, StreamFrameType::Member);
+        assert!(frames[5].brief);
+        assert_eq!(frames[5].id, 3);
+        assert_eq!(frames[5].off, 12);
+
+        // 3. Body-half fLastRepair (uncut + brief)
+        let mut pkt2 = Vec::new();
+        StreamWireCodec::append_uvarint(&mut pkt2, 520);
+        StreamWireCodec::append_uvarint(&mut pkt2, 20);
+        StreamWireCodec::append_last_repair(&mut pkt2, 15, 9, 6, true, true, 4, b"coded-sym");
+        let (pn2, _, f2) = StreamWireCodec::parse_packet(&pkt2).expect("parse last_repair");
+        assert_eq!(pn2, 520);
+        assert_eq!(f2.len(), 1);
+        assert_eq!(f2[0].frame_type, StreamFrameType::Repair);
+        assert!(f2[0].brief);
+        assert!(f2[0].uncut);
+        assert_eq!(f2[0].off, 505); // 520 - 15
+        assert_eq!(f2[0].max, 9);
+        assert_eq!(f2[0].id, 6);
+        assert_eq!(f2[0].seed, FECEncoder::repair_seed(0, 4));
+        assert_eq!(f2[0].data, b"coded-sym");
+
+        // 4. Body-half fWholeRepair, fBriefRepair, fBriefMember
+        let mut pkt3 = Vec::new();
+        StreamWireCodec::append_uvarint(&mut pkt3, 600);
+        StreamWireCodec::append_uvarint(&mut pkt3, 10);
+        StreamWireCodec::append_repair_ex(&mut pkt3, 590, 5, 4, false, true, 1, b"whole");
+        StreamWireCodec::append_repair_ex(&mut pkt3, 592, 3, 2, true, true, 2, b"brief-u");
+        StreamWireCodec::append_member_ex(&mut pkt3, 1, true, 8);
+        let (_, _, f3) = StreamWireCodec::parse_packet(&pkt3).expect("parse ex repairs");
+        assert_eq!(f3.len(), 3);
+        assert!(f3[0].uncut && !f3[0].brief && f3[0].id == 4 && f3[0].data == b"whole");
+        assert!(f3[1].uncut && f3[1].brief && f3[1].id == 2 && f3[1].data == b"brief-u");
+        assert_eq!(f3[2].frame_type, StreamFrameType::Member);
+        assert!(f3[2].brief && f3[2].id == 1 && f3[2].off == 8);
+
+        // 5. Wrong-half check for v312 report frames (Again/Ways/Copy cannot be in body).
+        let mut bad = Vec::new();
+        StreamWireCodec::append_uvarint(&mut bad, 1);
+        StreamWireCodec::append_uvarint(&mut bad, 0);
+        StreamWireCodec::append_again(&mut bad, 100);
+        assert!(StreamWireCodec::parse_packet(&bad).is_none());
     }
 }

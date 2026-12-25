@@ -172,6 +172,10 @@ class NodeStore(context: Context) {
         update { cfg -> cfg.copy(bypassCommonApps = enabled) }
     }
 
+    fun setAllowHTTP3(enabled: Boolean) {
+        update { cfg -> cfg.copy(allowHTTP3 = enabled) }
+    }
+
     fun setAppBypassed(pkg: String, bypassed: Boolean) {
         update { cfg ->
             val isPreset = CommonBypassApps.packages.contains(pkg)

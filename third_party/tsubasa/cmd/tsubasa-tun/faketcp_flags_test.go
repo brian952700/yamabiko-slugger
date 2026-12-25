@@ -12,21 +12,24 @@ func TestValidateFakeTCPListenFlags(t *testing.T) {
 		name          string
 		mode          string
 		transport     string
+		listen        string
 		tcpListen     string
 		faketcpListen string
 	}{
-		{"empty_udp", "server", "udp", ":15300", ""},
-		{"upstream_auto_preserved", "server", "auto", "", ""},
-		{"upstream_faketcp_preserved", "server", "faketcp", "", ""},
-		{"triple_distinct_port", "server", "udp", ":15300", ":15301"},
-		{"triple_distinct_range", "server", "udp", ":15300", ":15400-15463"},
-		{"triple_ipv4_host", "server", "udp", "0.0.0.0:443", "0.0.0.0:15301"},
-		{"dual_udp_faketcp_distinct", "server", "udp", "", ":15301"},
-		{"client_ignores_faketcp_listen", "client", "udp", "", ":15301"},
+		{"empty_udp", "server", "udp", ":15300", ":15300", ""},
+		{"upstream_auto_preserved", "server", "auto", ":15300", "", ""},
+		{"upstream_auto_with_distinct_tcp", "server", "auto", ":15300", ":443", ""},
+		{"upstream_faketcp_preserved", "server", "faketcp", ":443", "", ""},
+		{"triple_distinct_port", "server", "udp", ":15300", ":15300", ":15301"},
+		{"triple_distinct_range", "server", "udp", ":15300", ":15300", ":15400-15463"},
+		{"triple_ipv4_host", "server", "udp", ":15300", "0.0.0.0:443", "0.0.0.0:15301"},
+		{"triple_ipv6_host", "server", "udp", ":15300", ":15300", "[::1]:15301"},
+		{"dual_udp_faketcp_distinct", "server", "udp", ":15300", "", ":15301"},
+		{"client_ignores_faketcp_listen", "client", "udp", ":15300", "", ":15301"},
 	}
 	for _, tc := range okCases {
 		t.Run(tc.name, func(t *testing.T) {
-			if err := validateTransportFlags(tc.mode, tc.transport, tc.tcpListen); err != nil {
+			if err := validateTransportFlags(tc.mode, tc.transport, tc.listen, tc.tcpListen); err != nil {
 				t.Fatalf("validateTransportFlags failed: %v", err)
 			}
 			if err := validateFakeTCPListenFlags(tc.mode, tc.transport, tc.tcpListen, tc.faketcpListen); err != nil {
@@ -34,6 +37,13 @@ func TestValidateFakeTCPListenFlags(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("auto_overlaps_tcp_listen", func(t *testing.T) {
+		err := validateTransportFlags("server", "auto", ":15300", ":15300")
+		if err == nil || !strings.Contains(err.Error(), "overlaps") {
+			t.Fatalf("err = %v, want overlaps error", err)
+		}
+	})
 
 	errCases := []struct {
 		name          string
@@ -51,7 +61,6 @@ func TestValidateFakeTCPListenFlags(t *testing.T) {
 		{"range_too_wide", "udp", ":15300", ":15400-15464", "exceeds maximum of 64"},
 		{"port_zero", "udp", ":15300", ":0", "1..65535"},
 		{"reversed_range", "udp", ":15300", ":15410-15400", "FIRST-LAST"},
-		{"ipv6_rejected", "udp", ":15300", "[::1]:15301", "IPv4 only"},
 		{"malformed", "udp", ":15300", "notaport", "invalid -faketcp-listen"},
 	}
 	for _, tc := range errCases {

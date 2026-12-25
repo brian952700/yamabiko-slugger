@@ -365,17 +365,20 @@ public enum QUICInitialAssembler {
         room - chaffReserve
     }
 
-    public static func initialHeaderOverhead(dcidLen: Int, scidLen: Int) -> Int {
-        1 + 4 + 1 + dcidLen + 1 + scidLen + 1 + 2 + 1
+    public static func initialHeaderOverhead(dcidLen: Int, scidLen: Int, tokenLen: Int = 0) -> Int {
+        1 + 4 + 1 + dcidLen + 1 + scidLen + QUICVarint.encodedLength(UInt64(tokenLen)) + tokenLen + 2 + 1
     }
 
-    public static func buildInitialHeader(dcid: Data, scid: Data, payloadLen: Int, pn: UInt64) -> Data {
+    public static func buildInitialHeader(dcid: Data, scid: Data, token: Data = Data(), payloadLen: Int, pn: UInt64) -> Data {
         var h: [UInt8] = [0xC0, 0, 0, 0, 1]
         h.append(UInt8(dcid.count))
         h.append(contentsOf: dcid)
         h.append(UInt8(scid.count))
         h.append(contentsOf: scid)
-        h.append(0) // token len 0
+        QUICVarint.append(&h, UInt64(token.count))
+        if !token.isEmpty {
+            h.append(contentsOf: token)
+        }
         QUICVarint.append(&h, UInt64(payloadLen), size: 2)
         h.append(UInt8(truncatingIfNeeded: pn))
         return Data(h)
@@ -436,6 +439,7 @@ public enum QUICInitialAssembler {
         hello: Data,
         dcid: Data,
         scid: Data = Data(),
+        token: Data = Data(),
         datagramSize: Int = MimicConstants.defaultDatagramSize,
         firstPacket: UInt64 = 1,
         useChaff: Bool = true
@@ -446,7 +450,7 @@ public enum QUICInitialAssembler {
         guard dcid.count <= 20 && scid.count <= 20 else {
             throw MimicError.protocolError("CID too long")
         }
-        let overhead = initialHeaderOverhead(dcidLen: dcid.count, scidLen: scid.count)
+        let overhead = initialHeaderOverhead(dcidLen: dcid.count, scidLen: scid.count, tokenLen: token.count)
         let room = datagramSize - overhead - 16
         guard room >= 64 else {
             throw MimicError.protocolError("DatagramSize too small")
@@ -484,7 +488,7 @@ public enum QUICInitialAssembler {
                 }
                 frames = Data(f)
             }
-            let hdr = buildInitialHeader(dcid: dcid, scid: scid, payloadLen: 1 + frames.count + 16, pn: pn)
+            let hdr = buildInitialHeader(dcid: dcid, scid: scid, token: token, payloadLen: 1 + frames.count + 16, pn: pn)
             let pkt = try secrets.client.seal(header: hdr, pnLen: 1, pn: pn, payload: frames)
             guard pkt.count == datagramSize else {
                 throw MimicError.protocolError("assembled datagram size mismatch")

@@ -8,7 +8,7 @@ struct SettingsView: View {
     @State private var themeHaptic = 0
 
     private var appVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.2.0"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.3.0"
     }
 
     var body: some View {
@@ -50,6 +50,20 @@ struct SettingsView: View {
                         }
                         .disabled(vpn.isUpdatingRules)
                     }
+
+                    Toggle(isOn: Binding(
+                        get: { vpn.config.allowHTTP3 },
+                        set: { allow in Task { await vpn.setAllowHTTP3(allow) } }
+                    )) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("允许 HTTP/3 (QUIC)")
+                                .font(.subheadline)
+                            Text("默认关闭，引导浏览器改走 BBR Streams 加速网页加载")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .disabled(vpn.isBusy)
                 } header: {
                     Text("分流策略")
                 } footer: {

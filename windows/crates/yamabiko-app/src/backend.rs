@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::process::Child;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tsubasa_core::{
@@ -134,6 +135,45 @@ pub struct ThroughputSample {
     pub up_mbps: f64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NodeProbeState {
+    Checking,
+    Ok(u64),
+    Unchecked,
+    Timeout,
+}
+
+#[derive(Debug, Serialize)]
+struct NodeCheckItemDTO {
+    id: String,
+    name: String,
+    server: String,
+    psk_hex: String,
+    transport: String,
+    look: String,
+    look_name: String,
+    tcp_sni: String,
+    obfs_enabled: bool,
+    obfs_prefix: String,
+    enable_pq: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct NodeCheckResultDTO {
+    id: String,
+    status: String,
+    #[serde(default)]
+    rtt_ms: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DaemonNodeCheckRespDTO {
+    #[allow(dead_code)]
+    ok: bool,
+    #[serde(default)]
+    results: Vec<NodeCheckResultDTO>,
+}
+
 #[derive(Debug, Clone)]
 pub struct UiSnapshot {
     pub config: AppConfig,
@@ -154,6 +194,8 @@ pub struct UiSnapshot {
     pub rule_version: String,
     pub rule_count: usize,
     pub is_updating_rules: bool,
+    pub is_checking_nodes: bool,
+    pub node_probes: HashMap<String, NodeProbeState>,
     pub toast: Option<String>,
     pub version_error: Option<String>,
 }
@@ -181,6 +223,8 @@ struct SharedState {
     rule_version: String,
     rule_count: usize,
     is_updating_rules: bool,
+    is_checking_nodes: bool,
+    node_probes: HashMap<String, NodeProbeState>,
     toast: Option<(String, Instant, Duration)>,
     version_error: Option<String>,
     psk_cache: HashMap<String, String>,
@@ -192,6 +236,8 @@ pub struct Backend {
     rt: tokio::runtime::Runtime,
     http: reqwest::Client,
     state: Arc<Mutex<SharedState>>,
+    window_visible: Arc<AtomicBool>,
+    vis_notify: Arc<tokio::sync::Notify>,
     config_path: PathBuf,
     prefs_path: PathBuf,
     rules_cache_path: PathBuf,
@@ -258,6 +304,8 @@ impl Backend {
             rule_version: SplitRules::shared().rule_version(),
             rule_count: SplitRules::shared().cidr_count(),
             is_updating_rules: false,
+            is_checking_nodes: false,
+            node_probes: HashMap::new(),
             toast: None,
             version_error: None,
             psk_cache: HashMap::new(),
@@ -265,31 +313,64 @@ impl Backend {
             poll_failures: 0,
         }));
 
+        let window_visible = Arc::new(AtomicBool::new(true));
+        let vis_notify = Arc::new(tokio::sync::Notify::new());
+
         let backend = Arc::new(Self {
             rt,
             http,
             state,
+            window_visible,
+            vis_notify,
             config_path,
             prefs_path,
             rules_cache_path,
         });
 
-        // Start 1 Hz telemetry poller + 7-day auto rule updater
+        // Start visibility-gated 1 Hz telemetry poller + 7-day auto rule updater.
+        // When hidden/minimized to tray, 1 Hz /status polling pauses completely (0 Hz idle).
         let b_poll = Arc::clone(&backend);
         backend.rt.spawn(async move {
             b_poll.auto_refresh_rules_if_needed().await;
         });
         let b_loop = Arc::clone(&backend);
         backend.rt.spawn(async move {
-            let mut iv = tokio::time::interval(Duration::from_secs(1));
-            iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
-                iv.tick().await;
+                if !b_loop.window_visible.load(Ordering::Acquire) {
+                    let notified = b_loop.vis_notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if !b_loop.window_visible.load(Ordering::Acquire) {
+                        notified.await;
+                        continue;
+                    }
+                }
                 b_loop.poll_once().await;
+                let notified = b_loop.vis_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                tokio::select! {
+                    biased;
+                    _ = notified => {}
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                }
             }
         });
 
         backend
+    }
+
+    /// Updates UI visibility state: pauses 1 Hz `/status` polling and trims process working set
+    /// when hidden to tray; resumes immediate telemetry refresh when reopened.
+    pub fn set_window_visible(&self, visible: bool) {
+        let prev = self.window_visible.swap(visible, Ordering::AcqRel);
+        if visible {
+            if !prev {
+                self.vis_notify.notify_waiters();
+            }
+        } else {
+            win_platform::trim_working_set();
+        }
     }
 
     pub fn snapshot(&self) -> UiSnapshot {
@@ -317,6 +398,8 @@ impl Backend {
             rule_version: st.rule_version.clone(),
             rule_count: st.rule_count,
             is_updating_rules: st.is_updating_rules,
+            is_checking_nodes: st.is_checking_nodes,
+            node_probes: st.node_probes.clone(),
             toast: st.toast.as_ref().map(|(m, _, _)| m.clone()),
             version_error: st.version_error.clone(),
         }
@@ -365,6 +448,151 @@ impl Backend {
         self.save_config();
     }
 
+    pub fn set_allow_http3(&self, allow: bool) {
+        let was_connected = {
+            let mut st = self.state.lock();
+            st.config.allow_http3 = allow;
+            st.is_connected && st.prefs.routing_mode == WinRoutingMode::Tun
+        };
+        self.save_config();
+        if was_connected {
+            self.show_toast(if allow {
+                "已允许 HTTP/3（重新连接 TUN 后生效）"
+            } else {
+                "已引导 HTTP/3 回落至可靠流（重新连接 TUN 后生效）"
+            });
+        } else {
+            self.show_toast(if allow {
+                "已允许 HTTP/3 (QUIC) 直通"
+            } else {
+                "已启用 HTTP/3 回落引导（默认推荐）"
+            });
+        }
+    }
+
+    pub fn trigger_check_nodes(self: &Arc<Self>) {
+        let nodes = {
+            let mut st = self.state.lock();
+            if st.is_checking_nodes {
+                return;
+            }
+            if st.config.nodes.is_empty() {
+                st.toast = Some((
+                    "暂无节点可检测".into(),
+                    Instant::now(),
+                    Duration::from_secs(3),
+                ));
+                return;
+            }
+            st.is_checking_nodes = true;
+            let nodes = st.config.nodes.clone();
+            for n in &nodes {
+                st.node_probes.insert(n.id.clone(), NodeProbeState::Checking);
+            }
+            nodes
+        };
+        let me = Arc::clone(self);
+        self.rt.spawn(async move {
+            me.check_nodes_async(nodes).await;
+        });
+    }
+
+    async fn check_nodes_async(&self, nodes: Vec<NodeConfig>) {
+        struct CheckGuard<'a>(&'a Mutex<SharedState>);
+        impl Drop for CheckGuard<'_> {
+            fn drop(&mut self) {
+                self.0.lock().is_checking_nodes = false;
+            }
+        }
+        let _guard = CheckGuard(&self.state);
+
+        // Always use a running daemon (preferring Service if running, else zero-UAC user daemon).
+        // Never triggers UAC and never loads WinDivert.dll.
+        let port = match self.ensure_daemon_for_mode(WinRoutingMode::Proxy).await {
+            Ok(p) => p,
+            Err(e) => {
+                let mut st = self.state.lock();
+                for n in &nodes {
+                    st.node_probes.insert(n.id.clone(), NodeProbeState::Unchecked);
+                }
+                drop(st);
+                self.show_toast(format!("检测失败：{e}"));
+                return;
+            }
+        };
+
+        // Pre-derive PSK hex using our cache so daemon probes immediately without blocking.
+        let mut items = Vec::with_capacity(nodes.len());
+        for n in &nodes {
+            let psk_hex = if n.password.trim().is_empty() {
+                String::new()
+            } else {
+                let cached = self.state.lock().psk_cache.get(&n.password).cloned();
+                if let Some(h) = cached {
+                    h
+                } else {
+                    let pw = n.password.clone();
+                    let h = tokio::task::spawn_blocking(move || derive_psk_hex(&pw))
+                        .await
+                        .unwrap_or_default();
+                    self.state
+                        .lock()
+                        .psk_cache
+                        .insert(n.password.clone(), h.clone());
+                    h
+                }
+            };
+            items.push(NodeCheckItemDTO {
+                id: n.id.clone(),
+                name: n.name.clone(),
+                server: n.server.clone(),
+                psk_hex,
+                transport: n.transport.clone(),
+                look: n.look.clone(),
+                look_name: n.look_name.clone(),
+                tcp_sni: n.tcp_sni.clone(),
+                obfs_enabled: n.obfs_enabled,
+                obfs_prefix: n.obfs_prefix.clone(),
+                enable_pq: n.enable_pq,
+            });
+        }
+
+        let body = serde_json::json!({ "nodes": items });
+        match self
+            .authed_post(port, "/nodes/check")
+            .timeout(Duration::from_secs(10))
+            .json(&body)
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => {
+                if let Ok(dto) = resp.json::<DaemonNodeCheckRespDTO>().await {
+                    let mut ok_cnt = 0usize;
+                    let mut st = self.state.lock();
+                    for r in dto.results {
+                        let state = match r.status.as_str() {
+                            "ok" => {
+                                ok_cnt += 1;
+                                NodeProbeState::Ok(r.rtt_ms.unwrap_or(1))
+                            }
+                            "unchecked" => NodeProbeState::Unchecked,
+                            _ => NodeProbeState::Timeout,
+                        };
+                        st.node_probes.insert(r.id, state);
+                    }
+                    drop(st);
+                    self.show_toast(format!("延迟检测完成：{ok_cnt}/{} 可达", nodes.len()));
+                }
+            }
+            Ok(resp) => {
+                self.show_toast(format!("检测失败（HTTP {}）", resp.status().as_u16()));
+            }
+            Err(e) => {
+                self.show_toast(format!("检测失败：{e}"));
+            }
+        }
+    }
+
     pub fn import_node(&self, raw: &str, custom_name: &str) -> Result<NodeConfig, String> {
         let node = NodeConfig::parse_import(raw, custom_name)?;
         {
@@ -383,6 +611,7 @@ impl Backend {
         node.name = node.name.trim().to_string();
         node.tcp_sni = node.tcp_sni.trim().to_string();
         node.port_hop = node.port_hop.trim().to_string();
+        node.also = node.also.trim().to_string();
         node.look = node.look.trim().to_ascii_lowercase();
         node.look_name = node.look_name.trim().to_string();
         node.transport = node.transport.trim().to_ascii_lowercase();
@@ -735,7 +964,7 @@ impl Backend {
     }
 
     async fn connect_async(&self, override_node: Option<NodeConfig>) {
-        let (node, mode, policy, device_tun_addr, prev_port, was_connected) = {
+        let (node, mode, policy, device_tun_addr, allow_http3, prev_port, was_connected) = {
             let mut st = self.state.lock();
             if st.is_busy {
                 return;
@@ -755,6 +984,7 @@ impl Backend {
                 st.prefs.routing_mode,
                 st.config.routing_policy,
                 st.config.device_tun_addr.clone(),
+                st.config.allow_http3,
                 st.active_daemon_port,
                 st.is_connected,
             )
@@ -801,7 +1031,8 @@ impl Backend {
             h
         };
 
-        let tunnel_cfg = node.to_tunnel_config(psk_hex, &device_tun_addr, policy);
+        let mut tunnel_cfg = node.to_tunnel_config(psk_hex, &device_tun_addr, policy);
+        tunnel_cfg.allow_http3 = allow_http3;
         let mut req_body = DaemonConnectDTO {
             tunnel: tunnel_cfg,
             mode: mode.as_str().to_string(),
@@ -844,6 +1075,10 @@ impl Backend {
                 } else {
                     let _ = win_platform::set_system_proxy(false, bound_http_port);
                 }
+                self.rt.spawn(async {
+                    tokio::time::sleep(Duration::from_secs(15)).await;
+                    win_platform::trim_working_set();
+                });
                 self.show_toast(format!("已连接到「{}」", node.name));
             }
             Err(err_msg) => {
