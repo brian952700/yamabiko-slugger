@@ -299,10 +299,7 @@ validate_tun_addr() {
             (( 10#${o1} <= 255 && 10#${o2} <= 255 && 10#${o3} <= 255 && 10#${o4} <= 255 && 10#${pfx} >= 1 && 10#${pfx} <= 32 )) || return 1
         elif [[ "${part}" == *:* ]]; then
             if command -v python3 >/dev/null 2>&1; then
-                python3 - "${part}" <<'PY' >/dev/null 2>&1 || return 1
-import ipaddress, sys
-ipaddress.ip_interface(sys.argv[1])
-PY
+                python3 -c 'import ipaddress, sys; ipaddress.ip_interface(sys.argv[1])' "${part}" >/dev/null 2>&1 || return 1
             else
                 [[ "${part}" =~ ^[0-9a-fA-F:]+/([0-9]{1,3})$ ]] || return 1
                 (( 10#${BASH_REMATCH[1]} >= 1 && 10#${BASH_REMATCH[1]} <= 128 )) || return 1
@@ -740,94 +737,65 @@ ensure_go() {
     fi
 
     ensure_work_tmp_dir
-    local arch dl_json dl_meta go_ver filename expected_sha tgz_url tmp_tgz actual_sha
+    local arch dl_url dl_json_file dl_meta_file dl_meta go_ver filename expected_sha tgz_url tmp_tgz actual_sha
     arch="$(detect_arch)"
+    dl_json_file="${WORK_TMP_DIR}/go-dl.json"
+    dl_meta_file="${WORK_TMP_DIR}/go-dl.meta"
 
     info "从 go.dev/dl/?mode=json 查询 Go 工具链版本与 SHA-256 校验和 (${arch}, >= ${min_ver})..."
-    dl_json="$(curl -fsSL --retry 3 --retry-delay 2 --max-time 15 "https://go.dev/dl/?mode=json" 2>/dev/null || true)"
     dl_meta=""
-    if [[ -n "${dl_json}" ]]; then
-        dl_meta="$(printf '%s' "${dl_json}" | python3 - "${min_ver}" "${arch}" <<'PY' 2>/dev/null || true
-import json, re, sys
-
-min_ver_str, arch = sys.argv[1], sys.argv[2]
-
-def parse_ver(v):
-    v = v.lstrip("go")
-    m = re.match(r"^(\d+)\.(\d+)(?:\.(\d+))?$", v)
-    return tuple(int(x or 0) for x in m.groups()) if m else None
-
-min_tuple = parse_ver(min_ver_str)
-if min_tuple is None:
-    sys.exit(2)
-
-releases = json.load(sys.stdin)
-candidates = []
-for rel in releases:
-    if not rel.get("stable"):
-        continue
-    ver = rel.get("version", "")
-    vt = parse_ver(ver)
-    if vt is None or vt < min_tuple:
-        continue
-    for f in rel.get("files", []):
-        if f.get("os") == "linux" and f.get("arch") == arch and f.get("kind") == "archive":
-            fn = f.get("filename", "")
-            sha = (f.get("sha256") or "").lower()
-            if re.fullmatch(r"go\d+\.\d+(?:\.\d+)?\.linux-(?:amd64|arm64)\.tar\.gz", fn) and re.fullmatch(r"[0-9a-f]{64}", sha):
-                candidates.append((vt, ver, fn, sha))
-
-if not candidates:
-    sys.exit(1)
-candidates.sort(key=lambda x: x[0], reverse=True)
-_, ver, fn, sha = candidates[0]
-print(f"{ver}\t{fn}\t{sha}")
-PY
-)"
-    fi
-
-    if [[ -z "${dl_meta}" ]]; then
-        dl_json="$(curl -fsSL --retry 3 --retry-delay 2 --max-time 20 "https://go.dev/dl/?mode=json&include=all" 2>/dev/null || true)"
-        if [[ -n "${dl_json}" ]]; then
-            dl_meta="$(printf '%s' "${dl_json}" | python3 - "${min_ver}" "${arch}" "${FALLBACK_GO_VER}" <<'PY' 2>/dev/null || true
-import json, re, sys
-
-min_ver_str, arch, fallback = sys.argv[1], sys.argv[2], sys.argv[3]
-
-def parse_ver(v):
-    v = v.lstrip("go")
-    m = re.match(r"^(\d+)\.(\d+)(?:\.(\d+))?$", v)
-    return tuple(int(x or 0) for x in m.groups()) if m else None
-
-min_tuple = parse_ver(min_ver_str)
-if min_tuple is None:
-    sys.exit(2)
-
-releases = json.load(sys.stdin)
-candidates = []
-for rel in releases:
-    if not rel.get("stable"):
-        continue
-    ver = rel.get("version", "")
-    vt = parse_ver(ver)
-    if vt is None or vt < min_tuple:
-        continue
-    for f in rel.get("files", []):
-        if f.get("os") == "linux" and f.get("arch") == arch and f.get("kind") == "archive":
-            fn = f.get("filename", "")
-            sha = (f.get("sha256") or "").lower()
-            if re.fullmatch(r"go\d+\.\d+(?:\.\d+)?\.linux-(?:amd64|arm64)\.tar\.gz", fn) and re.fullmatch(r"[0-9a-f]{64}", sha):
-                candidates.append((vt, ver, fn, sha))
-
-if not candidates:
-    sys.exit(1)
-candidates.sort(key=lambda x: x[0], reverse=True)
-_, ver, fn, sha = candidates[0]
-print(f"{ver}\t{fn}\t{sha}")
-PY
-)"
+    for dl_url in "https://go.dev/dl/?mode=json" "https://go.dev/dl/?mode=json&include=all"; do
+        rm -f "${dl_json_file}" "${dl_meta_file}"
+        if ! curl -fsSL --retry 3 --retry-delay 2 --max-time 20 "${dl_url}" -o "${dl_json_file}" 2>/dev/null; then
+            continue
         fi
-    fi
+        if python3 - "${dl_json_file}" "${min_ver}" "${arch}" "${dl_meta_file}" <<'PY' 2>/dev/null
+import json, re, sys
+
+json_path, min_ver_str, arch, out_path = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+
+def parse_ver(v):
+    v = v.lstrip("go")
+    m = re.match(r"^(\d+)\.(\d+)(?:\.(\d+))?$", v)
+    return tuple(int(x or 0) for x in m.groups()) if m else None
+
+min_tuple = parse_ver(min_ver_str)
+if min_tuple is None:
+    sys.exit(2)
+
+with open(json_path, "r", encoding="utf-8") as fp:
+    releases = json.load(fp)
+
+candidates = []
+for rel in releases:
+    if not rel.get("stable"):
+        continue
+    ver = rel.get("version", "")
+    vt = parse_ver(ver)
+    if vt is None or vt < min_tuple:
+        continue
+    for f in rel.get("files", []):
+        if f.get("os") == "linux" and f.get("arch") == arch and f.get("kind") == "archive":
+            fn = f.get("filename", "")
+            sha = (f.get("sha256") or "").lower()
+            if re.fullmatch(r"go\d+\.\d+(?:\.\d+)?\.linux-(?:amd64|arm64)\.tar\.gz", fn) and re.fullmatch(r"[0-9a-f]{64}", sha):
+                candidates.append((vt, ver, fn, sha))
+
+if not candidates:
+    sys.exit(1)
+candidates.sort(key=lambda x: x[0], reverse=True)
+_, ver, fn, sha = candidates[0]
+with open(out_path, "w", encoding="utf-8") as out:
+    out.write(f"{ver}\t{fn}\t{sha}\n")
+PY
+        then
+            if [[ -s "${dl_meta_file}" ]]; then
+                IFS= read -r dl_meta < "${dl_meta_file}" || true
+                break
+            fi
+        fi
+    done
+    rm -f "${dl_json_file}" "${dl_meta_file}"
 
     [[ -n "${dl_meta}" ]] || die "无法从 go.dev/dl/?mode=json 获取满足 >= ${min_ver} (${arch}) 的官方 Go 工具链 SHA-256，已拒绝未校验下载"
 
@@ -842,15 +810,7 @@ PY
     info "下载官方 Go 工具链: ${go_ver} (${arch})..."
     curl -fSL --retry 3 --retry-delay 2 "${tgz_url}" -o "${tmp_tgz}"
 
-    actual_sha="$(python3 - "${tmp_tgz}" <<'PY'
-import hashlib, sys
-h = hashlib.sha256()
-with open(sys.argv[1], "rb") as f:
-    for chunk in iter(lambda: f.read(1 << 20), b""):
-        h.update(chunk)
-print(h.hexdigest())
-PY
-)"
+    actual_sha="$(python3 -c 'import hashlib, sys; h = hashlib.sha256(); f = open(sys.argv[1], "rb"); [h.update(c) for c in iter(lambda: f.read(1 << 20), b"")]; f.close(); print(h.hexdigest())' "${tmp_tgz}")"
     if [[ "${actual_sha}" != "${expected_sha}" ]]; then
         rm -f "${tmp_tgz}"
         die "Go 工具链 SHA-256 校验失败！期望: ${expected_sha}，实际: ${actual_sha}"
@@ -2325,7 +2285,7 @@ do_uninstall() {
         swapoff /swapfile 2>/dev/null || true
         rm -f /swapfile
         if [[ -f /etc/fstab ]]; then
-            python3 - <<'PY' 2>/dev/null || sed -i '\|^/swapfile none swap sw,pri=-2 0 0$|d' /etc/fstab 2>/dev/null || true
+            if ! python3 - <<'PY' 2>/dev/null
 from pathlib import Path
 p = Path("/etc/fstab")
 lines = p.read_text().splitlines(keepends=True)
@@ -2333,6 +2293,9 @@ filtered = [l for l in lines if l.strip() != "/swapfile none swap sw,pri=-2 0 0"
 if len(filtered) != len(lines):
     p.write_text("".join(filtered))
 PY
+            then
+                sed -i '\|^/swapfile none swap sw,pri=-2 0 0$|d' /etc/fstab 2>/dev/null || true
+            fi
         fi
     fi
 
