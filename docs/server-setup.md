@@ -54,7 +54,7 @@ Download [scripts/install-node.sh](../scripts/install-node.sh) directly onto you
 
 ```bash
 # Download the installer script directly from main
-curl -fsSL https://raw.githubusercontent.com/theslugger/yamabiko-slugger/main/scripts/install-node.sh -o yamabiko-node-install.sh
+curl -fsSL https://raw.githubusercontent.com/brian952700/yamabiko-slugger/main/scripts/install-node.sh -o yamabiko-node-install.sh
 
 # 1. Recommended (v3.2.0+): Zero-cert Chrome 158 QUIC/TLS 1.3 mimicry + ML-KEM-768 PQ
 sudo bash yamabiko-node-install.sh \
@@ -121,7 +121,7 @@ This repository vendors the patched `310.34-yamabiko` server source under `third
 ### 3.1 Cross-Compile Locally & Install via `--binary`
 
 ```bash
-git clone https://github.com/theslugger/yamabiko-slugger.git
+git clone https://github.com/brian952700/yamabiko-slugger.git
 cd yamabiko-slugger/third_party/tsubasa
 
 go version   # Requires Go 1.27.3+
