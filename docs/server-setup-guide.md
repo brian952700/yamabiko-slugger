@@ -54,7 +54,7 @@
 
 ```bash
 # 直接从 main 分支下载安装脚本
-curl -fsSL https://raw.githubusercontent.com/theslugger/yamabiko-slugger/main/scripts/install-node.sh -o yamabiko-node-install.sh
+curl -fsSL https://raw.githubusercontent.com/brian952700/yamabiko-slugger/main/scripts/install-node.sh -o yamabiko-node-install.sh
 
 # 1. 推荐（v3.2.0+）：免证书 Chrome 158 QUIC/TLS 1.3 拟态 + ML-KEM-768 后量子握手
 sudo bash yamabiko-node-install.sh \
@@ -121,7 +121,7 @@ sudo bash yamabiko-node-install.sh --uninstall   # 完整卸载服务、nft/UFW 
 ### 3.1 从本仓库本地交叉编译并交由脚本安装
 
 ```bash
-git clone https://github.com/theslugger/yamabiko-slugger.git
+git clone https://github.com/brian952700/yamabiko-slugger.git
 cd yamabiko-slugger/third_party/tsubasa
 
 # 确认 Go >= 1.27.3
