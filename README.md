@@ -8,7 +8,7 @@ Unofficial native multi-platform clients (**iOS**, **macOS**, **Android**, **Win
 
 ## Upstream Attribution & Disclaimer
 
-This repository (`theslugger/yamabiko-slugger`) is an **independent, unofficial native multi-platform client** implementing the [`AFK-in-RL/tsubasa`](https://github.com/AFK-in-RL/tsubasa) transport protocol, inspired by [`AFK-in-RL/yamabiko`](https://github.com/AFK-in-RL/yamabiko). It is **not affiliated with, maintained by, or endorsed by `AFK-in-RL`**.
+This repository (`brian952700/yamabiko-slugger`) is an **independent, unofficial native multi-platform client** implementing the [`AFK-in-RL/tsubasa`](https://github.com/AFK-in-RL/tsubasa) transport protocol, inspired by [`AFK-in-RL/yamabiko`](https://github.com/AFK-in-RL/yamabiko). It is **not affiliated with, maintained by, or endorsed by `AFK-in-RL`**.
 
 - **Protocol & reference Go server**: The core protocol design, wire format, congestion control, FEC/HARQ algorithms, and vendored Go server under `third_party/tsubasa/` are Copyright 2026 [AFK-in-RL](https://github.com/AFK-in-RL).
 - **Native client protocol engines**: `packages/TsubasaCore/` (Swift + C SIMD), `android/tsubasa-core/` (Kotlin), and `windows/crates/tsubasa-core/` (Rust) are derivative ports of `AFK-in-RL/tsubasa`.
@@ -67,7 +67,7 @@ Open these firewall / cloud security group ports on your Linux VPS (Debian 12/13
 Download and run the hardened installer (`312.25-yamabiko` / Wire Protocol v2 — auto-detects client disguise while preserving TCP/TLS fallback for iOS/Android):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/theslugger/yamabiko-slugger/main/scripts/install-node.sh -o yamabiko-node-install.sh
+curl -fsSL https://raw.githubusercontent.com/brian952700/yamabiko-slugger/main/scripts/install-node.sh -o yamabiko-node-install.sh
 
 # Option A (Recommended for v3.3.0+): Zero-cert Chrome 158 QUIC/TLS 1.3 mimicry + Cap312/CapBack/CapPQ + TCP/TLS fallback
 sudo bash yamabiko-node-install.sh --look quic --look-site www.cloudflare.com:443 --name MyNode
@@ -86,7 +86,7 @@ When installation completes, the script automatically prints your ready-to-impor
 
 ### Step 2 — Install Clients & Import `tsubasa://`
 
-Download the latest release assets from **[GitHub Releases (`releases/latest`)](https://github.com/theslugger/yamabiko-slugger/releases/latest)**, then import the `tsubasa://` link printed in Step 1:
+Download the latest release assets from **[GitHub Releases (`releases/latest`)](https://github.com/brian952700/yamabiko-slugger/releases/latest)**, then import the `tsubasa://` link printed in Step 1:
 
 - **macOS (`macOS 14.0+`)**: Install `Yamabiko-macOS-vX.Y.Z-arm64.dmg` (drag `Yamabiko.app` into `/Applications`). If macOS Gatekeeper warns on an ad-hoc signed build, run:
   ```bash
@@ -201,7 +201,7 @@ We prefer transparent engineering trade-offs over marketing claims:
 Clone the repository first:
 
 ```bash
-git clone https://github.com/theslugger/yamabiko-slugger.git
+git clone https://github.com/brian952700/yamabiko-slugger.git
 cd yamabiko-slugger
 ```
 
