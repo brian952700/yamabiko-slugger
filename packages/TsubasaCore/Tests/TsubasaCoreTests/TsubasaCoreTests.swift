@@ -131,8 +131,8 @@ final class TsubasaCoreTests: XCTestCase {
         _ = enc.addSource(s1)
         _ = enc.addSource(s2)
         let (metas, coded) = enc.seal(repairs: 2)
-        XCTAssertEqual(metas[0], RepairMeta(gen: 0, k: 3, e: 34, seed: 0, mixed: false))
-        XCTAssertEqual(metas[1], RepairMeta(gen: 0, k: 3, e: 34, seed: 885_181_228, mixed: false))
+        XCTAssertEqual(metas[0], RepairMeta(gen: 0, k: 3, e: 34, seed: 0, mixed: false, r: 0))
+        XCTAssertEqual(metas[1], RepairMeta(gen: 0, k: 3, e: 34, seed: 885_181_228, mixed: false, r: 1))
         XCTAssertEqual(coded[0].map { String(format: "%02x", $0) }.joined(), "004971f5d5b10000003cf1be0f59dabe00320f6eadec9f1da3a22104526ead045c89")
         XCTAssertEqual(coded[1].map { String(format: "%02x", $0) }.joined(), "00ca85e85e095d3604573da1af654abefbfeafb5d0f3d59370be361f10b5d01fb037")
 
@@ -1645,11 +1645,20 @@ final class TsubasaCoreTests: XCTestCase {
         XCTAssertFalse(TunAddressHelper.isMaskedIPv4Prefix(picked))
         XCTAssertTrue(TunAddressHelper.isHost(picked, insideSubnet: "10.9.0.0/24"))
 
-        // StreamConn PR #26 & StreamBBR PR #30 (cr.sent == 0 retreat)
+        // StreamConn PR #26 & StreamBBR PR #30 (cr.sent == 0 retreat + seeded prior cleanup)
         let rate = CCRate(mss: 1200)
         let now: ContinuousClock.Instant = .now
-        rate.resume(CCResumeHint(rate: 500_000, rttNs: 40_000_000, at: now), now: now)
-        rate.crJudge() // cr.sent == 0 must retreat cleanly without NaN or trap
+        rate.crStart(CCResume(bandwidth: 500_000, minRTTNs: 40_000_000, loss: 0.05))
+        rate.minRTTNs = 40_000_000
+        rate.crCheck(now: now, waiting: rate.initCwnd + 1)
+        XCTAssertEqual(rate.cr.state, .unvalidated)
+        XCTAssertTrue(rate.cr.seeded)
+        rate.crCheck(now: now.advanced(by: .nanoseconds(50_000_000)), waiting: 0) // cr.sent == 0 must retreat cleanly
+        XCTAssertEqual(rate.cr.state, .done)
+        XCTAssertEqual(rate.cr.outcome, "retreated")
+        XCTAssertFalse(rate.cr.seeded)
+        XCTAssertEqual(rate.fateRuns, 0)
+        XCTAssertEqual(rate.lossDown, 0)
         XCTAssertEqual(rate.mode, .startup)
     }
 
@@ -1775,10 +1784,10 @@ final class TsubasaCoreTests: XCTestCase {
         StreamWireCodec.appendLastRepair(&spkt, back: 10, span: 12, k: 4, brief: true, uncut: true, r: 2, coded: Data(repeating: 0xEE, count: 32))
         let parsed = try XCTUnwrap(StreamWireCodec.parsePacket(Data(spkt)))
         XCTAssertEqual(parsed.pn, 100)
-        XCTAssertTrue(parsed.frames.contains { $0.type == .again && $0.max == 125 })
+        XCTAssertTrue(parsed.frames.contains { $0.type == .again && $0.id == 125 })
         XCTAssertTrue(parsed.frames.contains { $0.type == .ways && $0.data.count >= 2 })
         XCTAssertTrue(parsed.frames.contains { $0.type == .copy })
-        XCTAssertTrue(parsed.frames.contains { $0.type == .briefMember && $0.brief })
+        XCTAssertTrue(parsed.frames.contains { $0.type == .member && $0.brief })
         XCTAssertTrue(parsed.frames.contains { $0.type == .repair && $0.brief && $0.uncut && $0.data.count == 32 })
 
         // AutoWire v312: sustained stream download triggers Fake-TCP trial at 0% loss, plus pause() & back
